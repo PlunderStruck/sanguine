@@ -45,12 +45,17 @@ for pair in "${PROGRAMS[@]}"; do
     set -e
     [ "$ended" -eq 0 ] && [ ! -s dist/.said ] || fail "ended with $ended when nobody read its help: $(cat dist/.said)"
     rm dist/.said
-    best=999999999
-    for _ in {1..20}; do
-        from=$(date +%s%N); "dist/$name" --version >/dev/null </dev/null; took=$(($(date +%s%N) - from))
-        if [ $took -lt $best ]; then best=$took; fi
-    done
-    printf '%-15s %6d kB %6d.%d ms  %s\n' "$name" $(($(stat -c %s "dist/$name") / 1000)) $((best / 1000000)) $((best / 100000 % 10)) "$version"
+    start=-
+    # The clock of macOS may not know nanoseconds.
+    if [[ $(date +%N) =~ ^[0-9]+$ ]]; then
+        best=999999999
+        for _ in {1..20}; do
+            from=$(date +%s%N); "dist/$name" --version >/dev/null </dev/null; took=$(($(date +%s%N) - from))
+            if [ $took -lt $best ]; then best=$took; fi
+        done
+        start="$((best / 1000000)).$((best / 100000 % 10)) ms"
+    fi
+    printf '%-15s %6d kB %9s  %s\n' "$name" $(($(wc -c < "dist/$name") / 1000)) "$start" "$version"
 done
 
 if wanted web; then
@@ -60,7 +65,7 @@ if wanted web; then
     mkdir -p dist/web/lib dist/web/wasm
     cp lib/* dist/web/lib/
     cp wasm/sanguine.wasm dist/web/wasm/
-    printf '%-15s %6d kB, %d kB packed' web $(($(stat -c %s dist/web/wasm/sanguine.wasm) / 1000)) $(($(gzip -9c dist/web/wasm/sanguine.wasm | wc -c) / 1000))
+    printf '%-15s %6d kB, %d kB packed' web $(($(wc -c < dist/web/wasm/sanguine.wasm) / 1000)) $(($(gzip -9c dist/web/wasm/sanguine.wasm | wc -c) / 1000))
     if command -v node >/dev/null; then
         node -e '
             const from = performance.now();

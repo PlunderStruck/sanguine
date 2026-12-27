@@ -1,0 +1,88 @@
+namespace sc.mcp
+
+/// Pictures wider than this are made smaller by models that look at them, and then the pixels no longer fit.
+priv const WIDEST: u64 = 1536
+priv const LARGEST: u64 = 768
+
+/// Turn and tilt of `front`, of `35,10`, or of the side where a camera of the script stands.
+fn Engine.side(e: Engine, name: str) -> (f64, f64) fails { sc.Error } {
+    if sc.render.side_named(name) is .Some(s) { return s }
+    if (try name.split_once(",")) is .Ok(two) {
+        let (a, b) = (two.before, two.after)
+        let turn = std.num.parse_f64(a.trim()) ?? std.f64.INFINITY
+        let tilt = std.num.parse_f64(b.trim()) ?? std.f64.INFINITY
+        if std.f64.is_finite(turn) && std.f64.is_finite(tilt) { return (turn, tilt) }
+    }
+    let cameras = e.stage.scene.now.cameras.clone()
+    if cameras.find_index({ c => c.name == name }) is .Some(k) { return sc.render.side_of(cameras[k].eye, cameras[k].target) }
+    let known = if cameras.is_empty() { "" } else { ", or a camera: ${std.text.join([c.name.clone() for c in cameras], ", ")}" }
+    fail sc.err("no side is called '$name' (front, right, back, left, top, bottom, iso, or turn,tilt in degrees such as \"35,10\"$known)")
+}
+/// Look at the scene. Pixels in `zoom` and `pick` are those of the last picture.
+fn Engine.look(mut e: Engine, c: Close, mut said: Said) needs { std.tasks.Tasks } fails { sc.Error } {
+    let parts = if c.part is .Some(name) { e.stage.scene.shown(.One { name: name.clone() }) catch { x => fail sc.err(x.text()) } } else { e.stage.scene.shown_finished() }
+    let box = sc.render.bounds(parts)
+    if !box.is_valid() { fail sc.err("there is nothing to look at yet") }
+    let unit = e.stage.scene.now.unit.symbol()
+    let lines: Vec<str> = []
+    let marks: Vec<sc.V3> = []
+    let views: Vec<sc.render.Look3> = []
+    let sides = [e.side(n)? for n in c.from]
+    if c.zoom.is_some() || !c.picks.is_empty() {
+        let .Some(last) = e.sheet else { fail sc.err("zoom and pick name pixels of the last picture, and there is none: look first") }
+        for i in 0..c.picks.len() {
+            let (x, y) = c.picks[i]
+            if last.pick(parts, x, y) is .Some(h) {
+                let (k, _, _) = last.tile(x, y)
+                lines.push("${i + 1}: ${h.name} at=${sc.render.point_text(h.at, last.views[k].span / last.size.to_f64())} out=${sc.render.point_text(h.out, 0.1)}")
+                marks.push(h.at)
+            } else { lines.push("${i + 1}: nothing at pixel ${sc.num(x)},${sc.num(y)}") }
+        }
+        if c.zoom is .Some(z) {
+            views.push(last.zoomed(parts, z) ?? { fail sc.err("'zoom' must be a box [x0, y0, x1, y1] with some width and height") })
+        } else if sides.is_empty() && c.at.is_none() && c.span.is_none() && c.before.is_none() {
+            // Naming points needs no new picture.
+            said.text = std.text.join(lines, "\n")
+            return
+        }
+    }
+    let first: Option<sc.render.Look3> = if views.is_empty() { .None } else { .Some(views[0]) }
+    if first.is_none() || !sides.is_empty() {
+        let turns: Vec<(f64, f64)> = if sides.is_empty() { [(35.0f64, 25.0f64)] } else { move sides }
+        views = [sc.render.Look3 { turn: s.0, tilt: s.1, at: if first is .Some(l) { l.at } else { box.center() }, span: 1.0 } for s in turns]
+        let span = 0.0
+        for v in views { span = std.f64.max(span, v.fitting(box)) }
+        if first is .Some(l) { span = l.span }
+        for v in mut views { v.span = span }
+    }
+    for v in mut views {
+        if c.at is .Some(p) { v.at = p }
+        if c.span is .Some(s) { v.span = s }
+    }
+    // One side before and after fits in a row; more sides get a row each.
+    let n = views.len()
+    let old: Option<Vec<sc.render.Shown>> = if c.before is .Some(tag) { .Some(e.stage.scene.shown_before(if tag == "last" { .None } else { .Some(tag.clone()) }) catch { x => fail sc.err(x.text()) }) } else { .None }
+    if old is .Some(o) && o.is_empty() { fail sc.err("there was nothing before") }
+    let cols = if old.is_some() { 3 } else { n }
+    let size = std.num.min(c.size ?? LARGEST, WIDEST / cols)
+    let sheet = sc.render.Sheet { views: if old.is_some() { [views[i / 3] for i in 0..3 * n] } else { views.clone() }, cols, size }
+    let pixel = views[0].span / size.to_f64()
+    let from = std.text.join(["\"${sc.num(v.turn)},${sc.num(v.tilt)}\"" for v in views], ",")
+    lines.push("view: from=[$from] at=[${sc.render.point_text(views[0].at, pixel).replace("(", "").replace(")", "").replace(" ", "")}] span=${sc.render.length_text(views[0].span, 0.1 * pixel)}   (1 px = ${sc.sci(pixel, 1)} $unit)")
+    let rows: Vec<Vec<sc.render.Picture>> = []
+    if old is .Some(was) {
+        let kept = if c.part is .Some(name) { [sc.render.Shown { name: p.name.clone(), mesh: p.mesh.clone() } for p in was if p.name == name] } else { [sc.render.Shown { name: p.name.clone(), mesh: p.mesh.clone() } for p in was] }
+        let found = sc.render.changes(kept, parts)
+        for m in found.moved { lines.push("changed: ${m.text(pixel)}") }
+        if found.moved.is_empty() { lines.push("changed: no part that is in both") }
+        for v in views { rows.push([sc.render.look_picture(kept, v, size, c.coat)?, sc.render.look_picture(parts, v, size, c.coat)?, sc.render.look_picture(found.new, v, size, .Own)?]) }
+    } else { rows.push([sc.render.look_picture(parts, v, size, c.coat)? for v in views]) }
+    let picture = sc.render.side_by_side(rows)
+    picture.numbered()
+    if old.is_some() { for (i, name) in [(0u64, "BEFORE"), (1, "AFTER"), (2, "CHANGE")] { picture.label(i * size + 24, 24, name) } }
+    for i in 0..marks.len() { sheet.mark(mut picture, marks[i], i + 1) }
+    said.pictures.push(Picture { mime: "image/png", bytes: picture.encode(.Png)?, width: picture.w, height: picture.h })
+    said.text = std.text.join(lines, "\n")
+    e.saw(parts, sheet)
+    e.sheet = .Some(move sheet)
+}

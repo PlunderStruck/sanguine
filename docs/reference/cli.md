@@ -9,11 +9,13 @@
 | `eval` | Runs a script, prints the report, and writes the files you ask for |
 | `lint` | Runs a script and reports weak points and contacts between parts |
 | `render` | Runs a script and writes a picture. Needs `--out` |
+| `look` | Runs a script and draws close-ups to correct it by eye. [More](#look) |
 | `draw` | Runs a script and writes a drawing with measures as SVG. Needs `--out` |
 | `inspect` | Reports on a mesh file: closed or not, size, planes, bores, walls |
 | `convert` | Changes a file into other formats |
 | `spec` | Prints the language description |
 | `ledger` | Adds up what the calls in a log of `sanguine-mcp` cost |
+| `setup` | Connects the [agents](../how-to/connect-ai-agents.md) on this computer to `sanguine-mcp` and gives them the skill. `--dry-run` only says what it would do, `--remove` takes it back |
 | `doctor` | Checks the surroundings: version, Node.js, `SANGUINE_MCP_ROOT` |
 | `version`, `help` | Print the version and the help |
 
@@ -93,6 +95,21 @@ frame_0003.png
 
 Give either `fov_y_degrees` or `ortho_height`, which is the height of the picture in units of the model, without perspective. `width` and `height` can be up to 2048.
 
+## `look`
+
+`sanguine look [OPTIONS] SCRIPT -o PICTURE` draws plain clay with pixel numbers along the edge. Its first line repeats the options for exactly the same view.
+
+| Option | Meaning |
+| --- | --- |
+| `--from SIDE` | `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, `TURN,TILT` in degrees, or the name of a `camera()`. Up to six views, side by side |
+| `--zoom X0,Y0,X1,Y1` | A close-up of this box of the picture that the same options draw without `--zoom` |
+| `--at X,Y,Z`, `--span LEN` | The middle of the picture, and how much it shows |
+| `--pick X,Y` | Which part is at this pixel, where, and the way its skin looks. May be given more than once |
+| `--before OLD.sang` | Three rows: before, after, and what moved, red out and blue in |
+| `--part NAME` | One part alone |
+| `--color`, `--wire` | With its own colours, or with its triangles |
+| `--size PX` | Width of each view |
+
 ## `convert`
 
 `sanguine convert [OPTIONS] INPUT OUTPUT`, or `sanguine convert [OPTIONS] INPUT -o A,B,...`. [Formats](language-and-formats.md#formats) lists what can be read and written. STEP files are read by `sanguine-cad convert`, which takes the same options.
@@ -117,7 +134,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 
 ## `spec`
 
-`sanguine spec` prints the language on one page. `sanguine spec TOPIC` or `--topic TOPIC` prints a chapter: `patterns`, `deform`, `curves`, `forms`, `uv`, `remesh`, `scene`, `stdlib` or `limits`. `--dialect compact` prints the short dialect, and `--gbnf` a grammar for [language models whose output can be held to one](../how-to/connect-ai-agents.md#hold-a-local-model-to-the-grammar).
+`sanguine spec` prints the language on one page. `sanguine spec TOPIC` or `--topic TOPIC` prints a chapter: `patterns`, `look`, `deform`, `curves`, `forms`, `uv`, `remesh`, `scene`, `stdlib` or `limits`. `--dialect compact` prints the short dialect, and `--gbnf` a grammar for [language models whose output can be held to one](../how-to/connect-ai-agents.md#hold-a-local-model-to-the-grammar).
 
 ## Exit codes
 
@@ -161,6 +178,8 @@ Limits for each profile:
 | `visual` | 0.3% | 80 | 300 | 0.03% |
 
 `visual` also lets screws and other small parts sit inside larger ones.
+
+Every run also says when a step did nothing you can see: a tool that is beside the part, a shape that is buried in another, or a hollow inside that nothing reaches. After writing a STEP file it says how many faces are flat and round.
 
 A clean report does not mean that a part can be printed. Use `sanguine-print check` for overhangs and bridges.
 

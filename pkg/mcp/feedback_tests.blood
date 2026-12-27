@@ -1,0 +1,112 @@
+namespace sc.mcp
+
+/// What an edit says about itself, line by line.
+priv fn lines_with(text: str, start: str) -> Vec<str> { [l.clone() for l in text.split("\n") if l.starts_with(start)] }
+priv fn eval_of(code: str) -> str { "{\"code\":${std.json.encode(code)}}" }
+
+test "an edit says what it did, where, and shows it once" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let first = e.ask("eval", eval_of("units(\"mm\")\np = box(40,30,8)\nq = box(4,4,4,at=(0,40,0))"))
+        assert !first.bad && first.pictures.len() == 1 && (first.pictures[0].width, first.pictures[0].height) == (3 * SQUARE, SQUARE)
+        // The corners of a drilled hole all lie in the old skin, so only the middles of its walls tell.
+        let drilled = e.ask("eval", eval_of("p = box(40,30,8) | cut(cyl(4,20,at=(10,0,0)))"))
+        let told = lines_with(drilled.text, "changed: ")
+        assert told.len() == 1 && told[0].starts_with("changed: p, ") && told[0].contains("; in by up to ") && told[0].ends_with("; holes through it: 0 -> 1") && !told[0].contains("out by") && drilled.pictures.len() == 1
+        // Filled again: the new skin alone would show nothing.
+        let filled = e.ask("eval", eval_of("p = box(40,30,8)"))
+        assert lines_with(filled.text, "changed: p, ")[0].contains("; out by up to ") && filled.pictures.len() == 1
+        assert lines_with(e.ok("eval", eval_of("q = box(4,4,4,at=(0,40,3))")), "changed: ") == ["changed: q, moved by (0, 0, 3.0000)"]
+        // The same again is no change, and gets no picture.
+        let same = e.ask("eval", eval_of("q = box(4,4,4,at=(0,40,3))"))
+        assert lines_with(same.text, "changed: ")[0].starts_with("changed: nothing") && same.pictures.is_empty()
+        let dyed = e.ask("eval", eval_of("q = box(4,4,4,at=(0,40,3)) | color(1,0,0)"))
+        assert lines_with(dyed.text, "changed: ") == ["changed: only colors or shading of q"] && dyed.pictures.len() == 1
+        // Who wants no picture gets none, and who asks for one gets only that.
+        assert e.ask("eval", "{\"code\":\"q = box(5,5,5,at=(0,40,3))\",\"inline\":false}").pictures.is_empty()
+        let own = e.ask("eval", "{\"code\":\"q = box(6,6,6,at=(0,40,3))\",\"out\":[\"/q.png\"],\"size\":128}")
+        assert own.pictures.len() == 1 && own.pictures[0].width == 128
+        let undone = e.ask("tx", "{\"action\":\"undo\"}")
+        assert lines_with(undone.text, "changed: q, ").len() == 1 && undone.pictures.is_empty()
+        assert e.ok("tx", "{\"action\":\"checkpoint\",\"tag\":\"a\"}").starts_with("OK") && e.ok("eval", eval_of("del(\"q\")")).contains("-q")
+        assert lines_with(e.ok("tx", "{\"action\":\"rollback\",\"tag\":\"a\"}"), "OK rolled back").len() == 1
+    }
+}
+
+test "a flaw is told once, then counted, then solved" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let first = e.ok("eval", eval_of("a = box(4,4,4)\nb = box(2,2,4,at=(0,0,3))"))
+        assert lines_with(first, "lint[WARN|PART_INTERSECTION]: a<->b").len() == 1
+        let next = e.ok("eval", eval_of("c = box(1,1,1,at=(9,0,0))"))
+        assert lines_with(next, "lint[").is_empty() && next.contains("still open: 1 told before")
+        let last = e.ok("eval", eval_of("b = box(2,2,4,at=(0,0,9))"))
+        assert last.contains("solved: PART_INTERSECTION a<->b") && !last.contains("still open")
+        // A name that was nearly right does not bring the list of all names with it.
+        let wrong = e.no("eval", eval_of("d = boxx(1,1,1)"))
+        assert wrong.contains("did you mean 'box'") && wrong.len() < 200
+    }
+}
+
+test "a look goes on from the last picture, and work that nobody looked at is named" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        assert e.no("look", "{}").contains("nothing to look at")
+        let _ = e.ok("eval", "{\"code\":\"a = box(4,4,4)\\nb = box(0.4,0.4,0.4,at=(0,0,2.2))\\ncamera((9,0,0), (0,0,0), name='side')\",\"inline\":false}")
+        assert e.no("look", "{\"zoom\":[0,0,9,9]}").contains("look first")
+        let front = e.ask("look", "{\"from\":[\"front\",\"side\"],\"size\":200}")
+        assert !front.bad && front.text.contains("from=[\"0,0\",\"90,0\"]") && (front.pictures[0].width, front.pictures[0].height) == (400, 200)
+        // Picking gives points and no new picture.
+        let picked = e.ask("look", "{\"pick\":[[100,120],[300,120],[2,2]]}")
+        assert picked.pictures.is_empty() && picked.text.contains("1: a at=") && picked.text.contains("out=(0, -1.00, 0)") && picked.text.contains("2: a at=") && picked.text.contains("3: nothing at pixel 2,2")
+        let far = e.ok("export", "{\"path\":\"/a.stl\",\"scene\":true}")
+        assert far.contains("unfinished: no close look since the last change at b; not seen as it is now from back, left, top, bottom")
+        let near = e.ask("look", "{\"at\":[0,0,2.2],\"span\":1,\"from\":[\"back\",\"left\",\"top\",\"bottom\"]}")
+        assert !near.bad && !e.ok("export", "{\"path\":\"/a.stl\",\"scene\":true}").contains("unfinished")
+        // A change makes it unseen again.
+        let _ = e.ok("eval", "{\"code\":\"b = box(0.5,0.5,0.4,at=(0,0,2.2))\",\"inline\":false}")
+        assert e.ok("inspect", "{}").contains("no close look since the last change at b")
+        let before = e.ask("look", "{\"before\":\"last\",\"from\":[\"top\"]}")
+        assert before.text.contains("changed: b, ") && before.pictures[0].width == 3 * before.pictures[0].height
+        for (args, says) in [("{\"from\":[\"nowhere\"]}", "or a camera: side"), ("{\"at\":[1,2]}", "'at' must be a list of 3 numbers"), ("{\"span\":0}", "'span' must be a number above 0"), ("{\"color\":\"blue\"}", "clay, own or wire"), ("{\"before\":\"x\"}", "x")] {
+            assert e.no("look", args).contains(says)
+        }
+    }
+}
+
+test "the open model can be checked for making and for strength" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        assert e.ok("check", "{}").contains("print_file") && e.no("check", "{\"kind\":\"print\"}").contains("nothing to check yet")
+        let _ = e.ok("eval", eval_of("units(\"mm\")\np = box(60,30,8) | cut(cyl(4,20,at=(20,0,0)))\nq = box(60,10,2,at=(-40,0,3))"))
+        let bad = e.ask("check", "{\"kind\":\"print\"}")
+        assert !bad.bad && bad.text.starts_with("FAIL printer=") && bad.text.contains("  pass: ") && bad.pictures.len() == 1
+        let good = e.ask("check", "{\"kind\":\"print\",\"part\":\"p\",\"with\":{\"material\":\"PETG\"}}")
+        assert good.text.starts_with("PASS printer=") && good.text.contains("material=PETG") && good.pictures.is_empty() && !good.changed
+        assert e.ok("check", "{\"kind\":\"orient\"}").starts_with("ORIENT ")
+        assert e.ok("check", "{\"kind\":\"cnc\",\"part\":\"p\",\"with\":{\"machine\":\"3axis\"}}").contains("setups=1")
+        let push: fn(f64) -> str = { f => "{\"kind\":\"stress\",\"part\":\"p\",\"with\":{\"material\":\"alu6061\",\"fixed\":\"min_x\",\"load_face\":\"max_x\",\"force_n\":[0,0,$f]}}" }
+        assert e.ok("check", push(-10.0)).ends_with("PASS") && e.ok("check", push(-1e6)).ends_with("FAIL")
+        assert e.ok("check", "{\"kind\":\"probe\",\"with\":{\"point\":[20,4,0]}}").contains("\"diameter\":8.0")
+        assert e.ok("check", "{\"kind\":\"fit\",\"with\":{\"nominal_mm\":20,\"hole\":\"H7\",\"shaft\":\"g6\"}}").contains("\"max_mm\":20.021")
+        assert e.ok("check", "{\"kind\":\"print_file\",\"with\":{\"out\":\"/p.3mf\"}}").starts_with("OK wrote") && there("/p.3mf")
+        for (args, says) in [("{\"kind\":\"nope\"}", "unknown check 'nope'"), ("{\"kind\":\"print\",\"with\":{\"materiel\":\"x\"}}", "unknown 'materiel'"), ("{\"kind\":\"stress\",\"with\":{\"force_n\":[1,2,3]}}", "needs 'material'")] { assert e.no("check", args).contains(says) }
+    }
+}
+
+test "a STEP file goes into the open scene and can be taken back" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = Engine.new(sc.stdio.Rules { roots: ["/in"] })
+        std.sys.Fs.make_dir_all("/in")?
+        let sheet = "{\"name\":\"b\",\"width\":60,\"depth\":30,\"thickness\":2,\"bend_radius\":2,\"flanges\":[{\"edge\":\"east\",\"length\":20}]}"
+        assert e.ok("check", "{\"kind\":\"unfold\",\"with\":{\"part\":$sheet,\"out\":\"/in/f.dxf\"}}").contains("flat_width") && there("/in/f.dxf")
+        assert e.ok("check", "{\"kind\":\"fold\",\"with\":{\"part\":$sheet,\"out\":\"/in/f.step\"}}").contains("8 flat and 2 round faces")
+        assert e.no("check", "{\"kind\":\"fold\",\"with\":{\"part\":$sheet,\"out\":\"/out/f.step\"}}").contains("outside the allowed --root") && e.no("check", "{\"kind\":\"import\",\"with\":{\"input\":\"/out/f.step\"}}").contains("outside the allowed --root")
+        let _ = e.ok("eval", eval_of("units(\"cm\")\np = box(1,1,1,at=(20,0,0))"))
+        let put = e.ask("check", "{\"kind\":\"import\",\"with\":{\"input\":\"/in/f.step\"}}")
+        // 60 mm are 6 of this scene's units.
+        assert !put.bad && put.changed && put.pictures.len() == 1 && put.text.contains("size=[6.00,3.00,2.00]") && e.stage.scene.part_names().len() == 2
+        assert e.ok("export", "{\"path\":\"/in/g.step\",\"scene\":true}").contains("faces, ")
+        assert e.ok("tx", "{\"action\":\"undo\"}").contains("-sanguine_solid") && e.stage.scene.part_names() == ["p"]
+    }
+}

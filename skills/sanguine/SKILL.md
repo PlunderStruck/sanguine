@@ -9,11 +9,11 @@ Sanguine runs a short script and gives back 3D parts. Every part is checked: it 
 
 ## Start
 
-- **MCP, if there is one:** the tools `eval`, `inspect`, `tx` and `export` of `sanguine-mcp`. The description of `eval` has the whole language in short. The scene stays between calls.
-- **Shell:** `sanguine eval`, `sanguine render`, `sanguine convert`, `sanguine inspect`. `sanguine spec` prints the language on one page. Read it before your first script.
-- **More on one subject:** `sanguine spec TOPIC` or `inspect` with `topic`: `forms`, `patterns`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib`, `limits`.
+- **MCP, if you have its tools:** `eval`, `look`, `inspect`, `check`, `tx` and `export` of the server `sanguine`. They do everything on this page. The description of `eval` has the whole language in short, and the scene stays between calls.
+- **Shell, if you do not:** the same with `sanguine eval`, `sanguine look`, `sanguine inspect` and so on. `sanguine spec` prints the language on one page. Read it before your first script.
+- **More on one subject:** `sanguine spec TOPIC` or `inspect` with `topic`: `look`, `forms`, `patterns`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib`, `limits`.
 
-If the programs are missing, [the documentation](https://github.com/PlunderStruck/sanguine/blob/HEAD/docs/README.md#build-the-programs) says how to build them.
+If both are missing, [the documentation](https://github.com/PlunderStruck/sanguine/blob/HEAD/docs/README.md#install) says how to install them. `sanguine setup` connects the MCP server to the agents on a computer.
 
 ## Choose: meshes or forms
 
@@ -28,7 +28,7 @@ A form is an exact recipe. It shows up in pictures and files only after `mesh()`
 
 1. Z is up, the front looks along Y. One unit is a metre until you write `units("mm")`. Shapes stand around the origin until you give `at=` or `z0=`.
 2. Names with `_` in front are helpers. Every other name is a part. `del("name")` removes one.
-3. Only the part that changed last is written, unless you pass `--scene` or `scene: true`. Do not join parts only to see them together.
+3. Only the part that changed last is written, unless you pass `scene: true` or `--scene`. Do not join parts only to see them together.
 4. Read the report: `WT=ok NM=0 B=0` means a closed solid, `g` counts the holes that go through, `size` is the size. A script that fails changes nothing, so you need no checkpoint before each step.
 5. Make cutters longer than the part, let joined shapes overlap a little, and use `bevel()` before `shell()`.
 6. When the size is given, check it in the script with `assert abs(size_x(part) - 40) < 0.02`.
@@ -41,10 +41,57 @@ A form is an exact recipe. It shows up in pictures and files only after `mesh()`
 
 **The look is wanted** (a tool, an animal, a prop): a first rough shape is not the result.
 
-1. Get the outline right first, with few large shapes. Look at it from all sides with `--view quad --size 1024`.
+1. Get the outline right first, with few large shapes. Look at it from all sides.
 2. Split the thing into parts that are separate in reality, each with its own `mat()`. Use `inst()` for screws and other copies.
-3. Add edges, joints and small details. Use `--critique --profile visual` to find gaps and parts that run into each other.
+3. Add edges, joints and small details. `inspect` with `lint: true, profile: "visual"` finds gaps and parts that run into each other, as does `sanguine eval --critique --profile visual`.
 4. Place a `camera()` and make a photo. Look at it, and repeat with what you see.
+
+## The loop: required for everything you make
+
+A script that runs without errors is a first draft. What makes a model good is many small corrections, each one looked at. **Do not hand over a model before it went through this loop**, and use all five steps. Read the topic `look` first.
+
+1. **Look at the whole**, from at least three sides in one picture. Write down the three things that look most wrong, the largest first.
+2. **Zoom in** on each of them, and on every place that people look at first. Faults hide at full size.
+3. **Pick** the spot. The numbers along the edge of the picture are pixels. Never guess a coordinate: picking gives the exact point on the skin and the name of the part.
+4. **Correct it.** If the whole proportion is wrong, change the shapes of the script. If one place is wrong, nudge it, with the point from step 3 and at the end of the part:
+   `| nudge(at=(12, -30, 8), d=1.5, r=6, mirror=x)`
+   It also takes strokes for creases and edges, and `how=` `smooth`, `swell`, `pinch`, `flatten` or `scale`.
+5. **Compare** with how it was. Better: keep it. Worse or no different: take it back.
+
+| Step | With the MCP tools | In a shell |
+| --- | --- | --- |
+| 1 | `look {"from": ["front", "90,0", "40,10"]}` | `sanguine look part.sang --from front --from 90,0 --from 40,10 -o a.png` |
+| 2 | `look {"zoom": [300, 200, 500, 400]}` | the same, and `--zoom 300,200,500,400` |
+| 3 | `look {"pick": [[412, 305]]}` | the same, and `--pick 412,305` |
+| 4 | `eval`, with the part written again | change the script |
+| 5 | in the answer of `eval`, or `look {"before": "last"}` | `sanguine look new.sang --before part.sang --from front -o d.png` |
+
+**Read every answer of `eval` before you go on.** It says by itself what your change did: `changed:` how far each part went out or in and where, `solved:` and `lint[...]` which flaws went and came, and a small picture with the change painted (red out, blue in) and that place before and after. When that is not what you meant, put it right first, or `tx {"action": "undo"}`. `export` ends with `unfinished:` when there are places that nobody looked at from near or flaws that are open. Do those before you hand the model over.
+
+Then start again at 1. Go from large to small: outline and proportions, then the main volumes, then edges and creases, then the finest details.
+
+**You are done when** a fresh look at the whole and close-ups of every important place show nothing that you would correct. For something alive, a product or a vehicle, that takes ten rounds or more. For a part made to given sizes, `assert` proves the sizes, and one or two rounds with `look` find what is missing, buried or on the wrong side: nudge nothing there. Read every `WARN` line, and fix it or know why it is fine.
+
+## Checks that are required, by need
+
+Find every row that fits the job, and run its check on the final model. Fix what it finds, or say in your answer why it may stay. Do not claim that something fits, prints or holds without it.
+
+| When the model | Then you must | In a shell |
+| --- | --- | --- |
+| is anything at all | go through the loop above, and read every `WARN` | |
+| has given sizes | `assert` each size in the script: `size_x(part)`, `distance(form, point)`, `touch(form, from, dir)` | |
+| has parts that fit or move together | `assert gap(_a, _b) > 0.15` on the forms, and `inspect {"lint": true, "profile": "mechanical"}` | `sanguine eval --scene --critique --profile mechanical part.sang` |
+| has a shaft in a hole | `check {"kind": "fit", "with": {"nominal_mm": 20, "hole": "H7", "shaft": "g6"}}` | `sanguine-cad fit 20 H7 g6` |
+| will be 3D printed | `check {"kind": "print"}`, and `"orient"` when it needs supports | `sanguine-print check part.sang` |
+| will be milled or turned | `check {"kind": "cnc", "with": {"machine": "3axis"}}` | `sanguine-cad cnc-check part.sang --machine 3axis` |
+| is bent from sheet metal | `check` with `"unfold"` instead of a drawing by hand | `sanguine-sheet unfold spec.json flat.dxf` |
+| has to carry a load | `check` with `"stress"`, the material, the side that is held and the force | `sanguine-fem check part.stl MATERIAL FIXED_SIDE LOAD_SIDE FX FY FZ` |
+| goes out as STEP | read how many faces are flat and round, and why some are flat where round ones belong | `sanguine-cad inspect-step part.step` |
+| starts from a loaded file | look at it and `inspect` it before you change it, and `repair()` when it is not closed | `sanguine inspect file.glb` |
+| is for a game or the web | count the faces in the report against the budget | `sanguine inspect part.glb` |
+| is to be shown to people | a photo with `"mode": "photo"`, looked at close up, because materials and light show faults that clay hides | `--mode photo` |
+
+`check` without `kind` tells what each one takes.
 
 ## Scripts to start from
 
@@ -109,6 +156,8 @@ bolt = _head | add(thread(3.2, 4, 1.25, 12) | align_z0(3.8)) | move(70, 0, 0)
 ```
 
 ## Files and pictures
+
+`export {"paths": ["part.glb", "part.step"], "scene": true}` writes them, and `options` holds the finer choices. In a shell:
 
 ```bash
 cat > part.sang <<'END'

@@ -1,0 +1,288 @@
+/// Close looks at a model: views that can be asked for again and moved, points picked in a picture, and what changed.
+namespace sc.render
+
+/// A straight look at one place, without perspective. `turn` 0 is from the front, 90 from the right; `tilt` 90 is from above.
+@derive(Copy, Eq, Show) pub struct Look3 { pub turn: f64, pub tilt: f64, pub at: sc.V3, pub span: f64 }
+
+/// Towards the viewer.
+pub fn Look3.out(l: sc.render.Look3) -> sc.V3 {
+    let (a, b) = (sc.radians(l.turn), sc.radians(l.tilt))
+    sc.v3(std.f64.sin(a) * std.f64.cos(b), -std.f64.cos(a) * std.f64.cos(b), std.f64.sin(b))
+}
+priv fn Look3.up(l: sc.render.Look3) -> sc.V3 {
+    let (a, b) = (sc.radians(l.turn), sc.radians(l.tilt))
+    sc.v3(-std.f64.sin(a) * std.f64.sin(b), std.f64.cos(a) * std.f64.sin(b), std.f64.cos(b))
+}
+priv fn Look3.right(l: sc.render.Look3) -> sc.V3 { l.up().cross(l.out()) }
+/// The point under pixel `(x, y)` of a square picture `size` wide, on the plane through the middle of the look.
+pub fn Look3.under(l: sc.render.Look3, x: f64, y: f64, size: u64) -> sc.V3 {
+    let k = l.span / size.to_f64()
+    let half = 0.5 * size.to_f64()
+    l.at.add_scaled(l.right(), (x - half) * k).add_scaled(l.up(), (half - y) * k)
+}
+/// The pixel where a point shows.
+pub fn Look3.pixel(l: sc.render.Look3, p: sc.V3, size: u64) -> (f64, f64) {
+    let k = size.to_f64() / l.span
+    let d = p.sub(l.at)
+    (0.5 * size.to_f64() + d.dot(l.right()) * k, 0.5 * size.to_f64() - d.dot(l.up()) * k)
+}
+/// The span that shows all of `box`, seen this way.
+pub fn Look3.fitting(l: sc.render.Look3, box: sc.Aabb) -> f64 {
+    let half = box.size().scale(0.5)
+    let wide: fn(sc.V3, sc.V3) -> f64 = { d, h => std.f64.abs(d.x) * h.x + std.f64.abs(d.y) * h.y + std.f64.abs(d.z) * h.z }
+    2.2 * std.f64.max(std.f64.max(wide(l.right(), half), wide(l.up(), half)), 1e-9)
+}
+
+/// A part of the model and its name.
+pub struct Shown { pub name: str, pub mesh: sc.Mesh }
+/// What lies under a pixel: which part, where, and which way its skin looks.
+@derive(Eq, Show) pub struct Picked { pub name: str, pub at: sc.V3, pub out: sc.V3 }
+
+pub fn bounds(parts: [sc.render.Shown]) -> sc.Aabb {
+    let box = sc.Aabb.empty()
+    for p in parts { box = box.join(p.mesh.aabb()) }
+    box
+}
+/// The first skin under a pixel, or `.None` beside the model.
+pub fn pick(parts: [sc.render.Shown], l: sc.render.Look3, x: f64, y: f64, size: u64) -> Option<sc.render.Picked> {
+    let far = far_from(parts, l)
+    let from = l.under(x, y, size).add_scaled(l.out(), far)
+    let dir = l.out().neg()
+    let best = std.f64.INFINITY
+    let found: Option<(u64, sc.V3)> = .None
+    let cuts: Vec<[u64; 3]> = []
+    for i in 0..parts.len() {
+        let m = parts[i].mesh
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            cuts.clear()
+            if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+            for c in cuts {
+                let (a, b, d) = (m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]])
+                if sc.ray_triangle(from, dir, a, b, d) is .Some(h) && h.t < best && h.t >= 0.0 {
+                    best = h.t
+                    found = .Some((i, b.sub(a).cross(d.sub(a)).normalized()))
+                }
+            }
+        }
+    }
+    let .Some((i, out)) = found else { return .None }
+    .Some(sc.render.Picked { name: parts[i].name.clone(), at: from.add_scaled(dir, best), out })
+}
+/// Far enough out along the look to have the whole model in front.
+priv fn far_from(parts: [sc.render.Shown], l: sc.render.Look3) -> f64 {
+    let box = sc.render.bounds(parts)
+    if !box.is_valid() { return 1.0 }
+    box.center().sub(l.at).len() + box.size().len() + l.span
+}
+
+/// How to draw a look.
+@derive(Copy, Eq, Show) pub enum Coat { Clay, Own, Wire }
+fn clay_of(m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    for f in mut out.faces { f.colors = []; f.mat_id = 0 }
+    out.materials = [sc.Material { color: [0.72, 0.70, 0.67, 1.0], metallic: 0.0, roughness: 0.75 }]
+    out
+}
+pub fn look_picture(parts: [sc.render.Shown], l: sc.render.Look3, size: u64, coat: sc.render.Coat) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+    if !(l.span > 0.0 && std.f64.is_finite(l.span)) { fail sc.err("the span must be above 0") }
+    let eye = l.at.add_scaled(l.out(), far_from(parts, l))
+    let camera = sc.render.Camera { eye: eye.to_array(), target: l.at.to_array(), up: l.up().to_array(), width: size, height: size, ortho_height: .Some(l.span) }
+    let dressed: Vec<sc.Mesh> = if coat == .Clay { [clay_of(p.mesh) for p in parts] } else { [] }
+    let seen: Vec<view sc.Mesh> = []
+    for i in 0..parts.len() { let v: view sc.Mesh = if coat == .Clay { dressed[i] } else { parts[i].mesh }; seen.push(v) }
+    sc.render.camera_picture(seen, camera, .{ mode: if coat == .Wire { .Wire } else { .Shaded }, aa: size <= 1024 })?
+}
+
+/// Pictures in rows of equal size, one beside the other, with a thin line between them.
+pub fn side_by_side(rows: [Vec<sc.render.Picture>]) -> sc.render.Picture {
+    let side = rows[0][0].w
+    let out = sc.render.Picture { w: side * rows[0].len(), h: side * rows.len(), rgba: Vec.filled(side * side * 4 * rows[0].len() * rows.len(), 255), transparent: false }
+    for r in 0..rows.len() { for c in 0..rows[r].len() {
+        for y in 0..side {
+            let from = y * side * 4
+            let to = ((r * side + y) * out.w + c * side) * 4
+            for k in 0..side * 4 { out.rgba[to + k] = rows[r][c].rgba[from + k] }
+        }
+    } }
+    let all = Rect { x0: 0, y0: 0, x1: out.w.to_i64(), y1: out.h.to_i64() }
+    for c in 1..rows[0].len() { down(mut out, (c * side).to_i64(), 0, all.y1, DIVIDER, all) }
+    for r in 1..rows.len() { across(mut out, 0, all.x1, (r * side).to_i64(), DIVIDER, all) }
+    out
+}
+/// Pixel numbers along the top and the left side, so that places in the picture can be named.
+pub fn Picture.numbered(mut p: sc.render.Picture) {
+    let all = Rect { x0: 0, y0: 0, x1: p.w.to_i64(), y1: p.h.to_i64() }
+    let x: i64 = 50
+    while x < all.x1 {
+        down(mut p, x, 0, if x % 100 == 0 { 9 } else { 5 }, RULER, all)
+        if x % 100 == 0 { write(mut p, x + 3, 2, "$x", 2, RULER) }
+        x += 50
+    }
+    let y: i64 = 50
+    while y < all.y1 {
+        across(mut p, 0, if y % 100 == 0 { 9 } else { 5 }, y, RULER, all)
+        if y % 100 == 0 { write(mut p, 2, y + 3, "$y", 2, RULER) }
+        y += 50
+    }
+}
+pub fn Picture.label(mut p: sc.render.Picture, x: u64, y: u64, text: str) { write(mut p, x.to_i64(), y.to_i64(), text, 2, INK) }
+/// A cross in a ring with a number beside it.
+pub fn Picture.mark(mut p: sc.render.Picture, x: f64, y: f64, text: str) {
+    let red: [u8; 3] = [222, 38, 38]
+    let (cx, cy) = (std.f64.round(x).to_i64(), std.f64.round(y).to_i64())
+    for i in 0..23u64 { let k = i.to_i64() - 11; if k < -3 || k > 3 { dot_at(mut p, cx + k, cy, red); dot_at(mut p, cx, cy + k, red) } }
+    for k in 0..64 {
+        let a = std.f64.PI * k.to_f64() / 32.0
+        dot_at(mut p, std.f64.round(x + 7.0 * std.f64.cos(a)).to_i64(), std.f64.round(y + 7.0 * std.f64.sin(a)).to_i64(), red)
+    }
+    write(mut p, cx + 10, cy - 16, text, 2, red)
+}
+
+/// How one part differs from what it was: the farthest that its skin went out and in, where, how much of it moved at all, and
+/// the box around all that did. `by` is set when the part is the same and only stands somewhere else.
+pub struct Moved { pub name: str, pub out: f64, pub out_at: sc.V3, pub in: f64, pub in_at: sc.V3, pub share: f64, pub box: sc.Aabb, pub by: Option<sc.V3> = .None }
+/// What `changes` found. `new` are the new parts, red where the skin went out and blue where it went in, and `old` the old
+/// ones, painted where something is gone from them.
+pub struct Changes { pub new: Vec<sc.render.Shown>, pub old: Vec<sc.render.Shown>, pub moved: Vec<sc.render.Moved> }
+
+/// How far the corners of a mesh, and then the middles of its triangles, are from another mesh; below zero inside it.
+/// Corners alone would miss a drilled hole: all of its corners lie in the skin that was there before.
+priv struct Apart { corners: Vec<f64>, middles: Vec<f64>, faces: Vec<u64>, at: Vec<sc.V3> }
+priv fn triangles(m: sc.Mesh) -> (Vec<[sc.V3; 3]>, Vec<u64>) {
+    let tris: Vec<[sc.V3; 3]> = []
+    let of: Vec<u64> = []
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+        for c in cuts { tris.push([m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]]); of.push(fi) }
+    }
+    (tris, of)
+}
+priv fn apart(from: sc.Mesh, to: sc.Mesh) -> Apart needs { std.tasks.Tasks } {
+    let (tris, _) = triangles(to)
+    let (own, faces) = triangles(from)
+    let tree = sc.bvh.build_wide([sc.tri_box(t) for t in tris])
+    let ways: Vec<sc.V3> = Vec.filled(from.verts.len(), sc.ZERO)
+    for f in from.faces { let d = sc.loop_normal(from.verts, f.ring.view()); for v in f.ring.view() { ways[v] = ways[v].add(d) } }
+    let corners = from.verts.len()
+    let far = std.tasks.par_map_dynamic(sc.shares(corners + own.len(), 512), 1) { r =>
+        let out: Vec<f64> = []
+        for k in r.0..r.1 {
+            let (q, way) = if k < corners { (from.verts[k], ways[k]) } else {
+                let t = own[k - corners]
+                (t[0].add(t[1]).add(t[2]).scale(1.0 / 3.0), t[1].sub(t[0]).cross(t[2].sub(t[0])))
+            }
+            // Of a thin wall, only the side that looks the same way counts.
+            let near = tree.nearest(q, std.f64.INFINITY) { i => if way.dot(tris[i][1].sub(tris[i][0]).cross(tris[i][2].sub(tris[i][0]))) < 0.0 { std.f64.INFINITY } else { sc.closest_on_triangle(q, tris[i][0], tris[i][1], tris[i][2]).sub(q).len_sq() } }
+            let hit = if near.is_some() { near } else { tree.nearest(q, std.f64.INFINITY) { i => sc.closest_on_triangle(q, tris[i][0], tris[i][1], tris[i][2]).sub(q).len_sq() } }
+            let .Some(h) = hit else { out.push(0.0); continue }
+            let t = tris[h.item]
+            let d = q.sub(sc.closest_on_triangle(q, t[0], t[1], t[2]))
+            out.push(if d.dot(t[1].sub(t[0]).cross(t[2].sub(t[0]))) < 0.0 { -d.len() } else { d.len() })
+        }
+        out
+    }
+    let all: Vec<f64> = []
+    for f in far { all.append_copy(f) }
+    let middles = all[corners..].to_vec()
+    all.truncate(corners)
+    Apart { corners: move all, middles, faces: move faces, at: [t[0].add(t[1]).add(t[2]).scale(1.0 / 3.0) for t in own] }
+}
+/// Take in what lies farthest: `sign` is -1 when old skin was measured against new, where being outside means that stuff went.
+priv fn Moved.take(mut m: sc.render.Moved, far: [f64], at: [sc.V3], sign: f64) {
+    for i in 0..far.len() {
+        let d = sign * far[i]
+        if d > m.out * (1.0 + 1e-6) { m.out = d; m.out_at = at[i] }
+        if -d > m.in * (1.0 + 1e-6) { m.in = -d; m.in_at = at[i] }
+    }
+}
+/// The one step between all corners, when there is one.
+priv fn step_between(a: sc.Mesh, b: sc.Mesh) -> Option<sc.V3> {
+    if a.verts.len() != b.verts.len() || a.faces.len() != b.faces.len() || a.verts.is_empty() { return .None }
+    let by = b.verts[0].sub(a.verts[0])
+    let slack = 1e-9 * (a.aabb().size().len() + b.verts[0].len() + a.verts[0].len())
+    for i in 0..a.verts.len() { if b.verts[i].sub(a.verts[i]).sub(by).len() > slack { return .None } }
+    .Some(by)
+}
+/// Paint a mesh by how far its skin is from another. The box grows by all that moved, and the answer is how much area that is.
+priv fn painted(m: sc.Mesh, far: Option<Apart>, sign: f64, most: f64, least: f64, mut box: sc.Aabb) -> (sc.Mesh, f64) {
+    let out = clay_of(m)
+    out.materials[0].color = [1.0, 1.0, 1.0, 1.0]
+    let (moved, whole) = (0.0f64, 0.0f64)
+    let mid: Vec<f64> = Vec.filled(m.faces.len(), 0.0)
+    if far is .Some(a) { for i in 0..a.faces.len() { if std.f64.abs(a.middles[i]) > std.f64.abs(mid[a.faces[i]]) { mid[a.faces[i]] = a.middles[i] } } }
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        let tint: Vec<[f32; 4]> = []
+        if far is .Some(a) {
+            let area = sc.loop_normal(m.verts, ring).len()
+            whole += area
+            let flat = ring.all({ v => std.f64.abs(a.corners[v]) <= least })
+            if !flat || std.f64.abs(mid[fi]) > least {
+                moved += area
+                for v in ring { box = box.join(sc.Aabb { min: m.verts[v], max: m.verts[v] }) }
+            }
+            for v in ring { tint.push(heat(if most > 0.0 { sign * (if flat { mid[fi] } else { a.corners[v] }) / most } else { 0.0 })) }
+        } else { for _ in ring { tint.push(heat(0.0)) } }
+        out.faces[fi].colors = tint
+    }
+    (out, if whole > 0.0 { moved / whole } else { 0.0 })
+}
+/// Compare parts of the same name.
+pub fn changes(old: [sc.render.Shown], new: [sc.render.Shown]) -> sc.render.Changes needs { std.tasks.Tasks } {
+    let out = sc.render.Changes { new: [], old: [], moved: [] }
+    let fars: Vec<Option<(Apart, Apart, u64)>> = []
+    let most: f64 = 0.0
+    for p in new {
+        let .Some(k) = old.find_index({ q => q.name == p.name }) else { fars.push(.None); continue }
+        let before = old[k].mesh
+        if before.fingerprint() == p.mesh.fingerprint() { fars.push(.None); continue }
+        let m = sc.render.Moved { name: p.name.clone(), out: 0.0, out_at: sc.ZERO, in: 0.0, in_at: sc.ZERO, share: 0.0, box: sc.Aabb.empty(), by: step_between(before, p.mesh) }
+        let (now, was) = (apart(p.mesh, before), apart(before, p.mesh))
+        m.take(now.corners, p.mesh.verts, 1.0)
+        m.take(now.middles, now.at, 1.0)
+        m.take(was.corners, before.verts, -1.0)
+        m.take(was.middles, was.at, -1.0)
+        most = std.f64.max(most, std.f64.max(m.out, m.in))
+        out.moved.push(move m)
+        fars.push(.Some((move now, move was, k)))
+    }
+    let at: u64 = 0
+    for i in 0..new.len() {
+        if std.mem.replace(mut fars[i], .None) is .Some((now, was, k)) {
+            // What a new drawing of the same skin leaves is no change.
+            let least = 0.021 * std.f64.max(out.moved[at].out, out.moved[at].in)
+            let box = sc.Aabb.empty()
+            let (red, share) = painted(new[i].mesh, .Some(move now), 1.0, most, least, mut box)
+            let (gone, lost) = painted(old[k].mesh, .Some(move was), -1.0, most, least, mut box)
+            out.moved[at].share = std.f64.max(share, lost)
+            out.moved[at].box = box
+            at += 1
+            out.new.push(sc.render.Shown { name: new[i].name.clone(), mesh: move red })
+            out.old.push(sc.render.Shown { name: new[i].name.clone(), mesh: move gone })
+            continue
+        }
+        let none = sc.Aabb.empty()
+        let (same, _) = painted(new[i].mesh, .None, 1.0, most, 0.0, mut none)
+        if !old.any({ q => q.name == new[i].name }) { for f in mut same.faces { for c in mut f.colors { c = heat(1.0) } } }
+        out.new.push(sc.render.Shown { name: new[i].name.clone(), mesh: move same })
+    }
+    for p in old {
+        if out.old.any({ q => q.name == p.name }) { continue }
+        let none = sc.Aabb.empty()
+        let (same, _) = painted(p.mesh, .None, 1.0, most, 0.0, mut none)
+        if !new.any({ q => q.name == p.name }) { for f in mut same.faces { for c in mut f.colors { c = heat(-1.0) } } }
+        out.old.push(sc.render.Shown { name: p.name.clone(), mesh: move same })
+    }
+    out
+}
+/// Red for 1, blue for -1, and clay between.
+priv fn heat(x: f64) -> [f32; 4] {
+    let k = std.f64.sqrt(std.f64.min(std.f64.abs(x), 1.0))
+    if k < 0.12 { return [0.66, 0.66, 0.66, 1.0] }
+    let to: [f64; 3] = if x > 0.0 { [0.90, 0.08, 0.05] } else { [0.05, 0.22, 0.92] }
+    [(0.66 + (to[0] - 0.66) * k).to_f32(), (0.66 + (to[1] - 0.66) * k).to_f32(), (0.66 + (to[2] - 0.66) * k).to_f32(), 1.0]
+}

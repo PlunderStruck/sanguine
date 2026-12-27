@@ -197,6 +197,18 @@ Outlines are `form_rect(w, h, r=0, at=(x, y))`, `form_disc(r, at=(x, y))`, `form
 
 `distance(form, point)`, `touch(form, from, dir)` and `gap(a, b)` measure without drawing. `paint(form, color)` colours a mesh where the form covers it.
 
+`nudge(at, d, r)` moves the skin of a mesh near one place, or along a stroke when `at` is a list of points. It finds the nearest skin, so it stays in place when the shape below changes.
+
+| Option | Meaning |
+| --- | --- |
+| `d`, or `by=(dx,dy,dz)` | How far out (below 0 in), or which way |
+| `r` | Nothing further away than this moves |
+| `how` | `push`, `swell`, `smooth`, `flatten`, `pinch` or `scale` |
+| `edge` | `soft`, `sharp` or `flat` |
+| `ends` | `fade`, or `full` for a stroke that keeps its strength to the ends |
+| `mirror` | `x`, `y` or `z`: the same on the other side |
+| `detail` | Longest side of the triangles there |
+
 ```sanguine
 units("mm")
 _body = form_slab(form_rect(60, 40, 8), 10, top=2, bottom=2) | cut(form_rod(6, 30), round=1)

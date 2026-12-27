@@ -19,12 +19,28 @@ Sanguine makes 3D models from short scripts and checks that every part is a clos
 
 Whole models with pictures are in [`examples/`](../examples/README.md). Agents find a short guide in [`skills/sanguine/SKILL.md`](../skills/sanguine/SKILL.md).
 
+## Install
+
+```bash no-run
+curl -fsSL https://raw.githubusercontent.com/PlunderStruck/sanguine/HEAD/install.sh | sh
+```
+
+This works on Linux with an x86-64 processor and glibc 2.27 or newer (from 2018 on), in WSL on Windows, and on Macs with an Apple chip and macOS 15 or newer. It puts the programs into `~/.sanguine` with links in `~/.local/bin`, connects the [agents](how-to/connect-ai-agents.md) that it finds, and makes a small model as a test. Run the line again for a newer version.
+
+To load the programs by hand, take the file for your computer from the [releases](https://github.com/PlunderStruck/sanguine/releases), unpack it, and run `bin/sanguine setup`. macOS stops programs that came through a browser; `xattr -dr com.apple.quarantine FOLDER` lets them run.
+
+To remove everything:
+
+```bash no-run
+sanguine setup --remove && rm -r ~/.sanguine ~/.local/bin/sanguine*
+```
+
 ## Build the programs
 
-There are no finished programs to download. You build them from source with [Blood](https://github.com/anomalyco/blood).
+You can also build them from source with [Blood](https://github.com/anomalyco/blood).
 
 1. Look at what you need:
-   - Linux on x86-64 with glibc 2.27 or newer, or macOS 15 or newer on Apple Silicon. We checked Linux only.
+   - Linux on x86-64 with glibc 2.27 or newer, or macOS 15 or newer on Apple Silicon.
    - `git`, `curl` and Clang 16 or newer.
    - For the web library also `wasm-ld`. It comes with LLVM, often in a package called `lld`.
 2. Install Blood, when you do not have it:

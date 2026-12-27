@@ -1,0 +1,120 @@
+namespace sc.ops
+
+priv fn any_nudge(mut t: std.Tape, size: f64) -> sc.ops.Nudge {
+    let spot: fn(u64) -> f64 = { k => 2.0 * k.to_f64() / 1000.0 - 1.0 }
+    let at: Vec<sc.V3> = []
+    for _ in 0..1 + t.pick(3) { at.push(sc.v3(spot(t.pick(1001)), spot(t.pick(1001)), spot(t.pick(1001))).scale(size)) }
+    let how: [sc.ops.NudgeKind; 6] = [.Push, .Swell, .Smooth, .Flatten, .Pinch, .Scale]
+    let fade: [sc.ops.Fade; 3] = [.Soft, .Sharp, .Flat]
+    let r = size * (0.2 + 0.1 * t.pick(6).to_f64())
+    let n = sc.ops.Nudge { at, r, how: how[t.pick(6)], fade: fade[t.pick(3)], detail: r / 5.0 }
+    n.amount = match n.how { .Push | .Swell => 0.4 * r * spot(t.pick(1001)), .Scale => 0.7 + 0.1 * t.pick(7).to_f64(), _ => 0.25 * t.pick(5).to_f64() }
+    if t.pick(2) == 0 { n.mirror = .Some(t.pick(3)) }
+    n
+}
+
+test "a nudge keeps a skin closed and moves nothing out of reach" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 77_301, trials: 150) { mut t =>
+            let m = if t.pick(2) == 0 { sc.prim.sphere(2.0, 24, 16, 1) } else { sc.prim.box(3.0, 2.0, 4.0, 1) }
+            let n = any_nudge(mut t, 2.0)
+            let got = sc.ops.nudge(m, n)?
+            let i = sc.check.compute(got.mesh)
+            assert i.boundary_edges == 0 && i.non_manifold_edges == 0
+            assert got.mesh.verts.all({ v => v.is_finite() })
+            // Every point further from the strokes than r, plus how far they were moved onto the skin, lies on the old skin.
+            let old = sc.spatial.shape(m)
+            for v in got.mesh.verts {
+                let near = std.f64.INFINITY
+                let p = v
+                near = on_line(n.at, p).0.sub(p).len()
+                if n.mirror is .Some(k) { near = sc.lesser(near, on_line([flipped(q, k) for q in n.at], p).0.sub(p).len()) }
+                if near > n.r + 2.0 * got.off + 4.0 { assert old.near(p, 1e-9) }
+            }
+            true
+        }
+    }
+}
+
+test "a push goes out by the distance asked for, on both sides alike" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.icosphere(10.0, 4, 1)
+        for mirror in [Option<u64>.None, .Some(0)] {
+            let got = sc.ops.nudge(ball, .{ at: [sc.v3(6.0, -8.0, 0.0)], r: 3.0, amount: 1.0, mirror })?
+            assert near(got.moved, 1.0, 0.01) && got.folded == 0
+            let s = sc.spatial.shape(got.mesh)
+            let there = s.nearest(sc.v3(6.6, -8.8, 0.0))
+            assert if there is .Some(h) { near(h.0.len(), 11.0, 0.03) } else { false }
+            let other = s.nearest(sc.v3(-6.6, -8.8, 0.0))
+            assert if other is .Some(h) { near(h.0.len(), if mirror.is_some() { 11.0 } else { 10.0 }, 0.03) } else { false }
+        }
+        // In the middle both sides are the same place, which must not count twice.
+        let mid = sc.ops.nudge(ball, .{ at: [sc.v3(0.0, -10.0, 0.0)], r: 3.0, amount: 1.0, mirror: .Some(0) })?
+        assert near(mid.moved, 1.0, 0.01)
+    }
+}
+
+test "a nudge stays on the skin when the shape below it changes" {
+    provide { std.tasks.PoolTasks } {
+        let n = sc.ops.Nudge { at: [sc.v3(6.0, -8.0, 0.0)], r: 3.0, amount: 1.0 }
+        for size in [8.5f64, 10.0, 11.5] {
+            let got = sc.ops.nudge(sc.prim.icosphere(size, 4, 1), n)?
+            assert near(got.off, std.f64.abs(size - 10.0), 0.05) && near(got.moved, 1.0, 0.01)
+            let s = sc.spatial.shape(got.mesh)
+            assert if s.nearest(sc.v3(6.0, -8.0, 0.0).scale(1.0 + size / 10.0)) is .Some(h) { near(h.0.len(), size + 1.0, 0.05) } else { false }
+        }
+    }
+}
+
+test "a nudge of one side of a thin wall leaves the other side alone" {
+    provide { std.tasks.PoolTasks } {
+        let wall = sc.prim.box(40.0, 1.0, 40.0, 1)
+        let got = sc.ops.nudge(wall, .{ at: [sc.v3(0.0, -0.5, 0.0)], r: 5.0, amount: 2.0 })?
+        assert near(got.mesh.aabb().max.y, 0.5, 1e-9) && near(got.mesh.aabb().min.y, -2.5, 0.01)
+    }
+}
+
+test "smoothing takes a bump away and wrong numbers are refused" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.icosphere(10.0, 4, 1)
+        let bump = sc.ops.nudge(ball, .{ at: [sc.v3(0.0, -10.0, 0.0)], r: 1.5, amount: 1.0 })?.mesh
+        let less = sc.ops.nudge(bump, .{ at: [sc.v3(0.0, -10.0, 0.0)], r: 4.0, amount: 1.0, how: .Smooth })?.mesh
+        assert -less.aabb().min.y < 10.4 && -less.aabb().min.y > 9.0
+        for (n, why) in [
+            (sc.ops.Nudge { at: [], r: 1.0 }, "at has no points"), (sc.ops.Nudge { at: [sc.ZERO], r: 0.0 }, "r must be above 0 (got 0)")
+            (sc.ops.Nudge { at: [sc.ZERO], r: 1.0, how: .Scale }, "a place can only be scaled by a factor above 0 (got 0)")
+            (sc.ops.Nudge { at: [sc.ZERO], r: 5.0, amount: 1.0, detail: 1e-4, most: 9000 }, "this needs more than the limit of 9000 faces")
+        ] {
+            let r = try sc.ops.nudge(ball, n)
+            assert if r is .Err(e) { e.msg.starts_with(why) } else { false }
+        }
+    }
+}
+
+test "a stroke fades out at its ends unless told not to" {
+    provide { std.tasks.PoolTasks } {
+        let wall = sc.prim.box(40.0, 2.0, 20.0, 1)
+        let at: Vec<sc.V3> = [sc.v3(-12.0, -1.0, 0.0), sc.v3(12.0, -1.0, 0.0)]
+        let fading = sc.ops.nudge(wall, .{ at: at.clone(), r: 3.0, amount: -0.5 })?.mesh
+        let full = sc.ops.nudge(wall, .{ at: at.clone(), r: 3.0, amount: -0.5, blunt: true })?.mesh
+        let depth: fn(sc.Mesh, f64) -> f64 = { m, x =>
+            let best: f64 = 0.0
+            for v in m.verts { if v.y < 0.0 && std.f64.abs(v.x - x) < 0.4 { best = std.f64.max(best, v.y + 1.0) } }
+            best
+        }
+        assert near(depth(full, 0.0), 0.5, 0.02) && near(depth(fading, 0.0), 0.5, 0.02)
+        assert depth(full, 11.8) > 0.4 && depth(fading, 11.8) < 0.1
+    }
+}
+
+test "a wide nudge of a fine mesh stays within the limit of faces when the detail is free" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.icosphere(10.0, 4, 1)
+        let n = sc.ops.Nudge { at: [sc.v3(0.0, -10.0, 0.0)], r: 6.0, amount: 1.0, most: 6000 }
+        let got = sc.ops.nudge(ball, n)?
+        assert got.mesh.faces.len() <= 6000 && near(got.moved, 1.0, 0.05)
+        n.detail = 0.2
+        let r = try sc.ops.nudge(ball, n)
+        assert r.is_err()
+    }
+}

@@ -9,8 +9,7 @@
 
 <p align="center">
   <a href="#gallery">See it</a> ·
-  <a href="#build-it">Build it</a> ·
-  <a href="#give-it-to-an-agent">Give it to an agent</a> ·
+  <a href="#give-it-to-your-agent">Give it to your agent</a> ·
   <a href="#what-is-new-here">What is new</a> ·
   <a href="docs/README.md">Docs</a>
 </p>
@@ -167,7 +166,17 @@ Everything Sculta is loved for. Scripts end in `.sang` here:
 | **`sanguine-sheet`, `sanguine-fem`** | Sheet metal that folds and unfolds, and how far a part bends under a load |
 | **For programs** | An MCP server, an HTTP server, and a WebAssembly library for browsers and Node |
 
-## Build it
+## Give it to your agent
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/PlunderStruck/sanguine/HEAD/install.sh | sh
+```
+
+That is all. It works on Linux, in WSL, and on Macs with an Apple chip. It loads the programs, connects Claude Code, Claude Desktop, Codex, Cursor, Copilot, Gemini CLI or opencode, whichever you have, gives them a [skill](skills/sanguine/SKILL.md), and makes a small model as a test. Then start your agent anew and say what you want.
+
+The agent works like someone who looks at what they make. After each change it is told what moved, how far and where, which flaws are new or solved, and sees a small picture of that place before and after. It can zoom in, point at a spot, correct it and compare. [More about that](docs/how-to/connect-ai-agents.md).
+
+### Build it yourself
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.23 and a C linker.
 
@@ -175,24 +184,10 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.23 and a C linker.
 git clone https://github.com/PlunderStruck/sanguine
 cd sanguine
 tools/build_all.sh
-dist/sanguine spec          # the whole language on one page
+dist/sanguine setup         # connects your agents
 ```
 
 That puts seven programs and the web library into `dist/`. To build just the main one, run `tools/build_all.sh sanguine`.
-
-## Give it to an agent
-
-Point any MCP client at the server:
-
-```json
-{
-  "mcpServers": {
-    "sanguine": { "command": "/path/to/sanguine/dist/sanguine-mcp", "args": ["--root", "/path/to/project"] }
-  }
-}
-```
-
-It has four tools (`eval`, `inspect`, `tx` and `export`) and answers with sizes, volumes, holes and warnings, so an agent can check its work without looking. An agent with a shell needs only `sanguine spec`. There is a ready skill in [skills/sanguine/SKILL.md](skills/sanguine/SKILL.md).
 
 ## How it is tested
 
@@ -200,7 +195,7 @@ Blood has property tests and a fuzzer built in, and this was a good excuse to us
 
 | | |
 |---|---|
-| **Tests** | 2,222, and all of them pass. 472 checks in there state a rule and try it on hundreds or thousands of random shapes |
+| **Tests** | 2,238, and all of them pass. 472 checks in there state a rule and try it on hundreds or thousands of random shapes |
 | **Sculta's own tests** | More than 1,000 of its 1,122 are rewritten here and pass. The others test Rust itself or something we left out. Its end-to-end suite passed too, 206 of 206, before our commands got their own name |
 | **Side by side** | Thousands of scripts, command lines and server calls went through both versions. Every difference was looked at and written down |
 | **STEP** | In the last round, 466 random parts were opened in OpenCASCADE. All were closed solids with the right volume, and every face was where it belongs |

@@ -45,6 +45,19 @@ What each step does:
 5. **Paint.** `paint(form, color)` colours the skin where the form covers it. Here that is the bill, made a little larger with `grow`. `soft` blurs the edge.
 6. **Eyes.** `touch(form, from, dir)` finds the point where a line meets the skin. So the eye sits right on it. The eyes are a part of their own with a finer mesh.
 
+## Correct it by eye
+
+Look closely, find the place, move it a little, and compare:
+
+```bash
+sanguine look duck.sang --from front --from right -o a.png
+sanguine look duck.sang --from front --from right --pick 384,200 -o b.png
+sed 's/^  | paint(_bill/  | nudge(at=(9, -14, 27), d=1.2, r=6, mirror=x)\n&/' duck.sang > rounder.sang
+sanguine look rounder.sang --before duck.sang --from front -o c.png
+```
+
+The second command prints which part is at that pixel, and the point on its skin. `nudge` then pushes the cheeks 1.2 mm out. The last picture shows before, after, and what moved.
+
 ## Limbs, stems and feelers
 
 - `form_cord(points, r)` is a round cord along a curve. Give one radius for each point to make it thinner at the end: `form_cord([(0,0,0), (0,-6,8), (0,-14,10)], [3, 2, 1])`.

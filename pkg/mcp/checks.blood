@@ -1,0 +1,185 @@
+namespace sc.mcp
+
+// Checks of the model that is open, and the small calculators that go with them. Each of them is also a program of its own.
+
+/// What `check` can do. It is told when somebody asks, not in every conversation.
+priv const KINDS: str = """
+check(kind, part=, with={..}). These look at the open scene, at one part, or at all of it:
+print      with: printer, material, nozzle. Walls, overhangs, bed, islands. A picture shows the faults.
+orient     with: printer, material. Which way up it prints best.
+cnc        with: machine 3axis|5axis|lathe, material alu6061|steel304|brass360|delrin, min_endmill_radius_mm
+stress     with: material, fixed, load_face (min_x|max_x|min_y|max_y|min_z|max_z), force_n [x,y,z], target_safety_factor
+probe      with: point [x,y,z]. The exact surface there: plane, bore, cone.
+print_file with: out (.3mf|.stl|.step), printer, material, orient true. A file ready for the slicer.
+These calculate, or read what `with` names:
+fit        nominal_mm, hole "H7", shaft "g6", or fastener "M3"
+print_fit  fit {shaft_mm, clearance_mm, orientation}, printer, material
+profiles   tech fdm|sla|sls. Printers, materials, inserts.
+materials  For stress and sheet metal.
+step       input FILE. What a STEP file holds.
+import     input FILE.step. Puts its parts into the open scene, in the scene's unit.
+params     input SCRIPT, overrides {name: number}, out. Named sizes of a script.
+sketch     A 2D sketch with constraints: entities, constraints.
+workplane  input FILE, references. Do planes on faces still hold?
+bend       thickness, inside_radius, angle_deg, k_factor
+unfold     part {width, depth, thickness, bend_radius, material, flanges [{edge, length, angle_deg}], holes [{x, y, diameter}]}, out .dxf
+fold       part, out .step
+"""
+
+struct Check { kind: str, part: Option<str>, with: std.json.Value }
+fn check_of(args: std.json.Value) -> Check fails { sc.Error } {
+    let with = sc.stdio.value_at(args, "with")
+    if with.is_null() { with = std.json.Value.parse("{}") ?? .Null }
+    if !with.is_object() { fail sc.err("'with' must be an object, such as {\"material\": \"PETG\"}") }
+    Check { kind: (sc.stdio.word(args, "kind")? ?? ""), part: sc.stdio.word(args, "part")?, with }
+}
+/// A scene with what is to be checked: one part, or all that is not only a helper.
+priv fn Engine.checked_scene(e: Engine, part: Option<str>) -> sc.scene.Scene needs { std.tasks.Tasks } fails { sc.Error } {
+    let parts = if part is .Some(name) { e.stage.scene.shown(.One { name: name.clone() }) catch { x => fail sc.err(x.text()) } } else { e.stage.scene.shown_finished() }
+    if parts.is_empty() { fail sc.err("there is nothing to check yet") }
+    let s = sc.scene.Scene.new()
+    s.max_faces_per_part = 0
+    s.set_unit(e.stage.scene.now.unit)
+    for p in move parts {
+        let sc.render.Shown { name, mesh } = move p
+        let _ = s.set_part(name, move mesh) catch { x => fail sc.err(x.text()) }
+    }
+    move s
+}
+priv fn only(with: std.json.Value, kind: str, names: [str]) fails { sc.Error } {
+    for k in keys_of(with) { if !names.any({ n => n == k }) { fail sc.err("check $kind: unknown '$k' in 'with' (valid: ${std.text.join(names.to_vec(), ", ")})") } }
+}
+priv fn number_in(with: std.json.Value, key: str) -> Option<f64> fails { sc.Error } { sc.stdio.argument(with, key, "a number") { v => v.as_f64() }? }
+priv fn needed(with: std.json.Value, name: str) -> f64 fails { sc.Error } { number_in(with, name)? ?? { fail sc.err("check bend: 'with' needs the number '$name'") } }
+priv fn side_in(with: std.json.Value, name: str) -> sc.fem.BoundaryPlane fails { sc.Error } {
+    sc.fem.BoundaryPlane.parse(sc.stdio.word(with, name)? ?? { fail sc.err("check stress: 'with' needs '$name', a side such as min_z") })?
+}
+
+fn Engine.check(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let w = c.with
+    match c.kind {
+        "" | "help" => said.text = KINDS.trim().clone()
+        "print" | "orient" | "print_file" => {
+            only(w, c.kind, ["printer", "material", "nozzle", "out", "orient"])?
+            let scene = e.checked_scene(c.part)?
+            let (printer, material) = sc.print.cli.setup_of(sc.stdio.word(w, "printer")? ?? sc.print.DEFAULT_PRINTER, sc.stdio.word(w, "material")?)?
+            let (model, _) = sc.print.cli.in_mm(sc.print.of_scene(scene, c.part ?? "model")?, .Auto, .None)?
+            let o = sc.print.AuditOptions { nozzle_mm: number_in(w, "nozzle")? }
+            if c.kind == "orient" {
+                let (_, found) = sc.print.orient_parts(model.parts, printer, material, o)?
+                said.text = sc.print.cli.turn_text(found, printer, material)
+                return
+            }
+            if c.kind == "print_file" {
+                let out = sc.stdio.word(w, "out")? ?? { fail sc.err("check print_file: 'with' must name the file: {\"out\": \"part.3mf\"}") }
+                e.may_write([out.clone()])?
+                let made = sc.print.cli.written(model, out, (printer.clone(), material.clone()), o, sc.stdio.flag(w, "orient", false)?)?
+                save(out, made.bytes)?
+                said.text = "OK wrote '$out' for ${printer.id} in ${material.id} (${made.bytes.len()} bytes, parts=${made.parts})"
+                return
+            }
+            let r = sc.print.audit_parts(model.parts, printer, material, o)
+            said.text = sc.print.cli.report_text(r, true)
+            if !r.issues.is_empty() {
+                let png = sc.print.heatmap_png(sc.print.merged(model.parts), r.face_severities, SQUARE)?
+                said.pictures.push(Picture { mime: "image/png", bytes: move png, width: SQUARE, height: SQUARE })
+            }
+        }
+        "cnc" => {
+            only(w, "cnc", ["machine", "material", "min_endmill_radius_mm"])?
+            let how = sc.cad.CncOptions {}
+            if sc.stdio.word(w, "machine")? is .Some(name) { how.machine = sc.cad.CncMachine.parse(name)? }
+            if sc.stdio.word(w, "material")? is .Some(name) { how.material = sc.cad.CncMaterial.parse(name)? }
+            if number_in(w, "min_endmill_radius_mm")? is .Some(r) { how.min_endmill_radius_mm = r }
+            said.text = std.text.join([sc.cad.cli.cnc_text(r, true) for r in sc.cad.cli.cnc_reports(e.checked_scene(c.part)?, how)?], "\n")
+        }
+        "stress" => {
+            only(w, "stress", ["material", "fixed", "load_face", "force_n", "max_grid_cells", "target_safety_factor"])?
+            let scene = e.checked_scene(c.part)?
+            let f = numbers(sc.stdio.value_at(w, "force_n"), "force_n", 3)?
+            let o = sc.fem.Options {
+                material: sc.stdio.word(w, "material")? ?? { fail sc.err("check stress: 'with' needs 'material' (check materials lists them)") }
+                fixed: side_in(w, "fixed")?, load_face: side_in(w, "load_face")?, force_n: sc.check.Triple { x: f[0], y: f[1], z: f[2] }
+                scale_to_mm: 1000.0 * scene.now.unit.meters_per_unit(), target_safety_factor: number_in(w, "target_safety_factor")? ?? 2.0
+            }
+            if number_in(w, "max_grid_cells")? is .Some(n) { o.max_grid_cells = std.f64.clamp(n, 4.0, 48.0).to_u64() }
+            let mesh = scene.mesh(.All) catch { x => fail sc.err(x.text()) }
+            let done = sc.fem.solve_static_with(mesh, sc.fem.material(o.material)?, o)?
+            let r = done.report
+            said.text = r.summary.clone()
+            for n in done.notes { said.text.push("\nnote: $n") }
+        }
+        "probe" => {
+            only(w, "probe", ["point"])?
+            let p = numbers(sc.stdio.value_at(w, "point"), "point", 3)?
+            let found = sc.cad.cli.probed(e.checked_scene(c.part)?, sc.v3(p[0], p[1], p[2]), .None)?
+            said.text = std.json.encode(found)
+        }
+        "fit" => said.text = e.passed_on("cad_iso_fit", w)?
+        "step" => said.text = e.passed_on("cad_inspect_step", w)?
+        "import" => {
+            only(w, "import", ["input"])?
+            e.import_step(sc.stdio.word(w, "input")? ?? { fail sc.err("check import: 'with' must name the file: {\"input\": \"part.step\"}") }, mut said)?
+        }
+        "params" => said.text = e.passed_on("cad_params", w)?
+        "sketch" => said.text = e.passed_on("cad_solve_sketch", w)?
+        "workplane" => said.text = e.passed_on("cad_resolve_workplane", w)?
+        "print_fit" | "profiles" => said.text = sc.print.cli.profiles_tool(sc.stdio.Request.of("print_profiles", w.clone()), e.rules.roots)?
+        "materials" => said.text = "{\"stress\":${std.json.encode(sc.fem.materials())},\"sheet\":${std.json.encode(sc.sheet.materials())}}"
+        "bend" => {
+            only(w, "bend", ["thickness", "inside_radius", "angle_deg", "k_factor"])?
+            said.text = std.json.encode(sc.sheet.compute_bend(needed(w, "thickness")?, needed(w, "inside_radius")?, needed(w, "angle_deg")?, number_in(w, "k_factor")? ?? 0.42)?)
+        }
+        "unfold" | "fold" => {
+            only(w, c.kind, ["part", "out"])?
+            let part = sc.sheet.Part.parse(sc.stdio.value_at(w, "part").encode())?
+            let out = sc.stdio.word(w, "out")?
+            if out is .Some(p) { e.may_write([p.clone()])? }
+            let lines = ["warning: $t" for t in part.warnings()?]
+            if c.kind == "unfold" {
+                let flat = sc.sheet.unfold(part)?
+                lines.push(std.json.encode(flat))
+                if out is .Some(p) { save(p, std.bytes.of_str(flat.to_r12_dxf()))?; lines.push("OK wrote '$p'") }
+            } else {
+                let folded = sc.sheet.fold(part)?
+                lines.push("folded: vol=${sc.fixed(folded.volume_mm3, 2)}mm3, ${folded.analytic_planes} flat and ${folded.analytic_cylinders} round faces, WT=${if folded.watertight { "ok" } else { "BAD" }}")
+                if out is .Some(p) { save(p, folded.to_file(sc.stdio.extension(p, "step"))?)?; lines.push("OK wrote '$p'; check import opens it") }
+            }
+            said.text = std.text.join(lines, "\n")
+        }
+        k => fail sc.err("unknown check '$k' (print, orient, cnc, stress, probe, print_file, fit, print_fit, profiles, materials, step, import, params, sketch, workplane, bend, unfold, fold)")
+    }
+}
+/// Put the parts of a STEP file into the scene, as one edit.
+priv fn Engine.import_step(mut e: Engine, path: str, mut said: Said) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    sc.roots.check_inside_roots(e.rules.roots, path, "input path")?
+    let file = sc.cad.step.load(sc.cad.step.read_file(path)?)?
+    let lost = file.defect_summary()
+    let from = file.take_scene()?
+    let before = e.stage.scene.measures()
+    let unit = if before.is_empty() { from.now.unit } else { e.stage.scene.now.unit }
+    let k = from.now.unit.meters_per_unit() / unit.meters_per_unit()
+    let parts = from.shown(.All) catch { x => fail sc.err(x.text()) }
+    e.stage.scene.begin_watch()
+    let done = e.stage.scene.with_transaction { mut s =>
+        try {
+            s.set_unit(unit)
+            for p in parts {
+                let mesh = p.mesh.clone()
+                if k != 1.0 { mesh.scale(sc.V3.splat(k)) }
+                let _ = s.set_part(p.name, move mesh)?
+            }
+        }
+    }
+    if done is .Err(x) { e.stage.scene.end_watch(false); fail sc.err(x.text()) }
+    said.changed = true
+    let lines: Vec<str> = [e.stage.scene.observe(0.0, .Some(move before)).text.clone()]
+    if lost is .Some(t) { lines.push("WARN: incomplete STEP import: $t") }
+    e.tell_change(true, mut lines, mut said)?
+    e.tell_flaws(mut lines)
+    said.text = std.text.join(lines, "\n")
+}
+/// A call that the CAD program answers as it does for its own clients.
+priv fn Engine.passed_on(e: Engine, tool: str, with: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    sc.cad.cli.use_tool(sc.stdio.Request.of(tool, with.clone()), e.rules.roots)?.text
+}

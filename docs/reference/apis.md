@@ -10,7 +10,7 @@ All interfaces run the same language and give the same report. [Language, units 
 - **Protocol versions:** `2024-11-05`, `2025-06-18` and `2025-11-25`. The server answers with the one the client asks for. For any other it answers `2024-11-05`.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`. `notifications/cancelled` stops a running script. The scene is then as it was before.
 - **Prompts:** `print-ready-part`, `visual-review`, `assembly-check`.
-- **Resources:** `sanguine://spec`, and `sanguine://spec/` with `patterns`, `deform`, `curves`, `forms`, `uv`, `normals`, `remesh`, `scene`, `stdlib` or `limits`.
+- **Resources:** `sanguine://spec`, and `sanguine://spec/` with `patterns`, `look`, `deform`, `curves`, `forms`, `uv`, `normals`, `remesh`, `scene`, `stdlib` or `limits`.
 - **Longest message:** 16 MiB. A longer one gets error `-32600`, and the session goes on.
 
 The scene lives in a second process. When a script brings that process down, the call gets an error and the scene is built again.
@@ -19,10 +19,12 @@ The scene lives in a second process. When a script brings that process down, the
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `eval` | `code`, `strict`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports what changed |
-| `inspect` | `part`, `lint`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts. `topic`: a chapter of the language description |
+| `eval` | `code`, `strict`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it |
+| `look` | `from`, `zoom`, `pick`, `at`, `span`, `before`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or tells what is at a pixel of the last picture |
+| `inspect` | `part`, `lint`, `profile`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts, by the rules of `profile`. `topic`: a chapter of the language description |
+| `check` | `kind`, `part`, `with` | The work of the four programs below, on the open scene. Without arguments it lists the kinds and what each takes in `with` |
 | `tx` | `action`, `tag` | `checkpoint`, `rollback`, `undo` or `reset`. `tag` is `default` when you give none |
-| `export` | `path` or `paths`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Writes files or pictures of the scene as it is |
+| `export` | `path` or `paths`, `part`, `scene`, `size`, `view`, `mode`, `inline`, `options` | Writes files or pictures of the scene as it is |
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
@@ -34,7 +36,14 @@ The scene lives in a second process. When a script brings that process down, the
 | `size` | whole number | width and height of a picture in pixels, 128 to 2048. 512 when not given |
 | `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene. `export` also takes `camera:NAME` |
 | `mode` | text | `shaded`, `section`, `wire`, `scale` or `photo` |
-| `inline` | yes or no | send PNG and JPG pictures along with the answer. On when not given |
+| `inline` | yes or no | send pictures along with the answer. On when not given |
+| `options` | object | pictures: `paths` of light for a photo, `aa`, `height`, `transparent`. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
+| `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
+| `zoom` | 4 numbers | the box of the last picture that is to fill the new one: left, top, right, bottom |
+| `pick` | list of points | pixels of the last picture. The answer has the part, the point on its skin and the way it looks |
+| `at`, `span` | 3 numbers, number | the middle of the picture and how much it shows, in units of the model |
+| `before` | text | compare with `last`, the state before the last change, or with a checkpoint |
+| `color` | text | `clay`, `own` or `wire`. `clay` when not given |
 
 An unknown argument or a value of the wrong type is refused before anything runs. The scene and the files stay as they were.
 
@@ -65,7 +74,7 @@ A root that is empty or no folder stops the server with exit code 2. A relative 
 | `sanguine-fem mcp` | `fem_materials`, `fem_check` |
 | `sanguine-sheet mcp` | `sheet_bend_calc`, `sheet_unfold`, `sheet_fold` |
 
-All four take `--root` after `--mcp` or `mcp`, with the same meaning, and `SANGUINE_MCP_ROOT`. The first two take `--log` as well.
+Agents need these only when they have no `sanguine-mcp`, whose tool `check` does the same work on the open scene. All four take `--root` after `--mcp` or `mcp`, with the same meaning, and `SANGUINE_MCP_ROOT`. The first two take `--log` as well.
 
 ## JavaScript
 

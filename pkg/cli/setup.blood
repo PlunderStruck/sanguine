@@ -1,0 +1,178 @@
+namespace sc.cli
+
+// `sanguine setup`: connects the agents of this computer to `sanguine-mcp`, gives them the skill, and proves that both work.
+
+/// The name of the server in the settings of every agent.
+priv const SERVER: str = "sanguine"
+/// How an agent learns of a server: through its own program, or by an entry under `key` in a file of settings.
+priv enum Link { Program { name: str, add: Vec<str>, drop: Vec<str> }, File { path: str, key: str, entry: str } }
+/// An agent that may be on this computer. It is when one of `signs` is there, or its program.
+priv struct Agent { name: str, signs: Vec<str>, skills: Option<str> = .None, link: Link }
+priv enum Task { Connect, Remove, Tell }
+
+/// The agents that Sanguine knows, with the places where they keep things below `home`.
+priv fn agents(home: str, server: str) -> Vec<Agent> needs { std.sys.Env } {
+    let mac = std.os.target() is .MacOs
+    let settings = if mac { "$home/Library/Application Support" } else { std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config" }
+    let claude = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex"
+    let open = "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/opencode"
+    let path = std.json.encode(server)
+    let plain = "{\"command\":$path,\"args\":[]}"
+    [
+        Agent {
+            name: "Claude Code", signs: [claude.clone()], skills: .Some("$claude/skills")
+            link: .Program { name: "claude", add: ["mcp", "add", "--scope", "user", SERVER, "--", server.clone()], drop: ["mcp", "remove", "--scope", "user", SERVER] }
+        }
+        Agent {
+            name: "Codex", signs: [codex.clone()], skills: .Some("$home/.agents/skills")
+            link: .Program { name: "codex", add: ["mcp", "add", SERVER, "--", server.clone()], drop: ["mcp", "remove", SERVER] }
+        }
+        Agent { name: "Claude Desktop", signs: ["$settings/Claude"], link: .File { path: "$settings/Claude/claude_desktop_config.json", key: "mcpServers", entry: plain.clone() } }
+        Agent { name: "Cursor", signs: ["$home/.cursor"], skills: .Some("$home/.cursor/skills"), link: .File { path: "$home/.cursor/mcp.json", key: "mcpServers", entry: plain.clone() } }
+        Agent { name: "Gemini CLI", signs: ["$home/.gemini/settings.json"], skills: .Some("$home/.gemini/skills"), link: .File { path: "$home/.gemini/settings.json", key: "mcpServers", entry: plain.clone() } }
+        Agent { name: "Copilot", signs: ["$home/.copilot"], skills: .Some("$home/.copilot/skills"), link: .File { path: "$home/.copilot/mcp-config.json", key: "mcpServers", entry: "{\"type\":\"stdio\",\"command\":$path,\"args\":[]}" } }
+        Agent {
+            name: "opencode", signs: [open.clone()], skills: .Some("$open/skills")
+            link: .Program { name: "opencode", add: ["mcp", "add", "--global", SERVER, "--", server.clone()], drop: [] }
+        }
+    ]
+}
+
+fn setup(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.stdio.Stop } {
+    let task: Task = .Connect
+    loop {
+        let word = w.next() ?? { break }
+        match word {
+            "--remove" => { task = .Remove }
+            "--dry-run" => { task = .Tell }
+            _ => fail misused("unknown argument '$word' for `sanguine setup`. Usage: sanguine setup [--dry-run | --remove]")
+        }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? { fail stopped("HOME is not set, so there is no place to look for agents") }
+    let own = own_folder() ?? { fail stopped("cannot tell where this program is") }
+    let server = std.path.join(own, "sanguine-mcp")
+    if !there(server) && !(task is .Remove) { fail stopped("there is no 'sanguine-mcp' beside this program, in $own") }
+    let skill = skill_text(own)
+    let found: u64 = 0
+    let failed: u64 = 0
+    for a in agents(home, server) {
+        if !a.is_here() { continue }
+        found += 1
+        let done = try a.serve(task, skill)
+        let _ = match done {
+            .Ok(what) => say("${sc.stdio.left(a.name, 15)} $what")?
+            .Err(e) => { failed += 1; say("${sc.stdio.left(a.name, 15)} NOT done: ${e.msg}")? }
+        }
+    }
+    if found == 0 { let _ = say("No agent found. Any that speaks MCP works: give it the command $server")? }
+    if task is .Connect {
+        let made = proof(server) catch { e => fail stopped("the test model failed: ${e.msg}") }
+        let _ = say("${sc.stdio.left("Test", 15)} $made")?
+        if found > failed { let _ = say("\nStart your agent anew and ask it for a model.")? }
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+priv fn stopped(why: str) -> sc.stdio.Stop { sc.stdio.Stop { say: "ERR: $why", code: 1 } }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+/// The folder of this program, also when it was started through a link.
+priv fn own_folder() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    try { std.path.parent(std.sys.Fs.resolve(std.sys.Process.self_path()?)?)? }
+}
+/// The skill lies beside the folder of the programs, in a download as in the repository.
+priv fn skill_text(own: str) -> Option<str> needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(std.path.join(std.path.parent(own)?, "skills/sanguine/SKILL.md"))? }
+}
+
+priv fn Agent.is_here(a: Agent) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if a.signs.any({ s => there(s) }) { return true }
+    if a.link is .Program { name, .. } { std.sys.which(name, .AllowScripts).is_some() } else { false }
+}
+/// Connect the agent, or take the connection away, and say what was done.
+priv fn Agent.serve(a: Agent, task: Task, skill: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.Error } {
+    let place = if a.skills is .Some(s) { "$s/$SERVER" } else { "" }
+    if task is .Tell {
+        let how = match a.link { .Program { name, add, .. } => "run: $name ${std.text.join(add, " ")}", .File { path, key, .. } => "add '$SERVER' under '$key' in $path" }
+        return if place != "" && skill.is_some() { "would $how, and write $place/SKILL.md" } else { "would $how" }
+    }
+    let off = task is .Remove
+    match a.link {
+        .Program { name, add, drop } => {
+            let program = std.sys.which(name, .AllowScripts) ?? { fail sc.err(if off { "'$name' is not on the PATH" } else { "'$name' is not on the PATH. In its settings, add an MCP server with the command ${add[add.len() - 1]}" }) }
+            if off && drop.is_empty() { fail sc.err("$name has no command for that. Take '$SERVER' out of its settings by hand") }
+            // What an earlier version left would be in the way. When there is nothing, that is as good.
+            let dropped = try { if !drop.is_empty() { call(program, drop)? } }
+            if !off { call(program, add)? } else if dropped is .Err(e) { if !e.msg.contains("No ") && !e.msg.contains("not found") { fail e } }
+        }
+        .File { path, key, entry } => with_entry(path, key, if off { .None } else { .Some(entry.clone()) })?
+    }
+    if place == "" { return if off { "removed" } else { "connected" } }
+    if off { remove_skill(place)?; return "removed" }
+    let .Some(text) = skill else { return "connected, without the skill, which is not beside this program" }
+    let file = "$place/SKILL.md"
+    try { std.sys.Fs.make_dir_all(place)?; std.sys.Fs.write_atomic(file, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail sc.err("connected, but $file cannot be written") }
+    "connected, with the skill"
+}
+/// Only what `setup` wrote goes. A folder that holds more stays.
+priv fn remove_skill(place: str) needs { std.sys.Fs } fails { sc.Error } {
+    if !there("$place/SKILL.md") { return }
+    try { std.sys.Fs.remove("$place/SKILL.md")? } catch { std.sys.IoError { .. } => fail sc.err("$place/SKILL.md cannot be removed") }
+    if (try std.sys.Fs.list(place)) is .Ok(left) { if left.is_empty() { let _ = try std.sys.Fs.remove_tree(place) } }
+}
+priv fn call(program: str, args: Vec<str>) needs { std.sys.Process } fails { sc.Error } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail sc.err("`$program ${args[0]} ${args[1]}` did not run")
+        std.sys.Nonzero { output } => fail sc.err("`$program ${args[0]} ${args[1]}` said: ${(if output.stderr.trim() == "" { output.stdout } else { output.stderr }).trim()}")
+    }
+}
+
+/// Put `entry` under `key` and the name of the server into a file of settings, or take it out. All else stays as it is. A
+/// file that is no plain JSON, such as one with comments, is not touched.
+fn with_entry(path: str, key: str, entry: Option<str>) needs { std.sys.Fs } fails { sc.Error } {
+    let by_hand = if entry is .Some(e) { "by hand, add under \"$key\": \"$SERVER\": $e" } else { "take '$SERVER' out by hand" }
+    // Settings with comments are in a file beside this one.
+    if !there(path) && there("${path}c") { return with_entry("${path}c", key, entry)? }
+    let old = if !there(path) { "" } else { std.sys.Fs.read_text(path) catch { _ => fail sc.err("$path cannot be read; $by_hand") } }
+    if old == "" && entry.is_none() { return }
+    let all = std.json.Value.parse(if old.trim() == "" { "{}" } else { old }) catch { std.json.Bad { .. } => fail sc.err("$path is not plain JSON and was left as it is; $by_hand") }
+    let servers = if all.get_view(key) is .Some(v) { v.to_owned() } else { std.json.Value.parse("{}") ?? .Null }
+    if !all.is_object() || !servers.is_object() { fail sc.err("$path has another shape than expected and was left as it is; $by_hand") }
+    if entry.is_none() && servers.get_view(SERVER) is .None { return }
+    let new = put_in(all, key, .Some(put_in(servers, SERVER, entry)))
+    try { std.sys.Fs.make_dir_all(std.path.parent(path)?)?; std.sys.Fs.write_atomic(path, std.bytes.of_str("${sc.stdio.pretty(new)}\n"))? } catch { _ => fail sc.err("$path cannot be written; $by_hand") }
+}
+/// An object with `value`, as JSON text, under `key`, in the place where it was, or at the end. Without a value the key goes.
+priv fn put_in(object: std.json.Value, key: str, value: Option<str>) -> str {
+    let out: Vec<str> = []
+    let put = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let own = keys[i] == key
+            if own && (put || value.is_none()) { continue }
+            put = put || own
+            let held = if own { (value ?? "").clone() } else { values[i].encode() }
+            out.push("${std.json.encode(keys[i])}:$held")
+        }
+    }
+    if !put { if value is .Some(v) { out.push("${std.json.encode(key)}:$v") } }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Have the server make a small part, as an agent would, and look at its answer.
+priv fn proof(server: str) -> str needs { std.sys.Process } fails { sc.Error } {
+    let ask = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval","arguments":{"code":"units(\"mm\")\ntest = form_box(40, 20, 8, r=2) | cut(form_rod(4, 20), round=1) | mesh(tol=0.05)"}}}"#
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "printf '%s\\n' \"$1\" | \"$0\"", server.clone(), ask] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail sc.err("$server did not answer")
+        std.sys.Nonzero { output } => fail sc.err("$server stopped: ${output.stderr.trim()}")
+    }
+    if !out.stdout.contains("WT=ok NM=0 B=0 g=1") { fail sc.err("$server answered: ${out.stdout[..std.num.min(out.stdout.len(), 300)]}") }
+    if !out.stdout.contains("image/png") { fail sc.err("$server sent no picture") }
+    "the server made a plate with a rounded hole, a closed solid, and sent its picture"
+}

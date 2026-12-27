@@ -1,0 +1,145 @@
+namespace sc.mcp
+
+// What a call did, told without being asked: the parts that changed, how far and where, the flaws that came and went, and
+// one small picture of the place.
+
+/// A flaw that was told already is only counted. This is the start of its line, without the numbers.
+priv fn flaw_key(line: str) -> str {
+    let rest = line.split_once("]: ") ?? { return line.clone() }
+    let part = rest.after.split_once(": ") ?? { return line.clone() }
+    "${rest.before.replace("lint[", "").replace("WARN|", "").replace("INFO|", "")} ${part.before}"
+}
+/// A look that a client had at a part: what the part was then, from which sides, and whether from near.
+struct Glimpse { name: str, print: sc.Print, sides: u64, near: bool }
+/// So many parts are told of one by one.
+priv const MOST_TOLD: u64 = 8
+/// Each square of the small picture. Three of them cost a model that looks at pictures about 600 tokens.
+const SQUARE: u64 = 384
+/// A part with more faces than this has detail that shows only from near.
+priv const DETAILED: u64 = 1500
+
+/// Say what is different from the moment remembered. `picture` asks for the small picture too.
+fn Engine.tell_change(mut e: Engine, picture: bool, mut lines: Vec<str>, mut said: Said) needs { std.tasks.Tasks } fails { sc.Error } {
+    if e.stage.scene.is_as_watched() {
+        e.stage.scene.end_watch(false)
+        lines.push("changed: nothing")
+        return
+    }
+    let old = e.stage.scene.shown_before() catch { x => fail sc.err(x.text()) }
+    let new = e.stage.scene.shown_finished()
+    let found = sc.render.changes(old, new)
+    let shaped = !found.moved.is_empty() || new.any({ p => !old.any({ q => q.name == p.name }) }) || old.any({ p => !new.any({ q => q.name == p.name }) })
+    if !shaped {
+        let dyed = [p.name.clone() for p in new if old.any({ q => q.name == p.name && !sc.render.same_coat(q.mesh, p.mesh) })]
+        e.stage.scene.end_watch(!dyed.is_empty())
+        lines.push(if dyed.is_empty() { "changed: nothing, the shapes are the same as before" } else { "changed: only colors or shading of ${few(dyed)}" })
+        if dyed.is_empty() { return }
+    } else { e.stage.scene.end_watch(true) }
+    let box = sc.render.bounds(new)
+    let pixel = if box.is_valid() { std.f64.max(box.size().len(), 1e-9) / 1000.0 } else { 1.0 }
+    for i in 0..std.num.min(found.moved.len(), MOST_TOLD) { lines.push("changed: ${found.moved[i].text(pixel)}${holes_of(old, new, found.moved[i].name)}") }
+    if found.moved.len() > MOST_TOLD { lines.push("changed: ${found.moved.len() - MOST_TOLD} more parts") }
+    if !picture || old.is_empty() && new.is_empty() { return }
+    let strip = sc.render.change_strip(old, new, found, SQUARE)?
+    if shaped && strip.hidden { lines.push("this change shows from no side outside; mode=\"section\" cuts the model open") }
+    said.pictures.push(Picture { mime: "image/png", bytes: strip.picture.encode(.Png)?, width: strip.picture.w, height: strip.picture.h })
+    e.saw(new, strip.sheet)
+    e.sheet = .Some(move strip.sheet)
+}
+/// The count of holes that go through a part, when an edit changed it.
+priv fn holes_of(old: Vec<sc.render.Shown>, new: Vec<sc.render.Shown>, name: str) -> str needs { std.tasks.Tasks } {
+    let before = old.find_index({ p => p.name == name }) ?? { return "" }
+    let after = new.find_index({ p => p.name == name }) ?? { return "" }
+    let (a, b) = (sc.check.compute_shared(old[before].mesh), sc.check.compute_shared(new[after].mesh))
+    if !a.watertight || !b.watertight || a.genus == b.genus { "" } else { "; holes through it: ${a.genus} -> ${b.genus}" }
+}
+/// The names, or the first of them when there are many.
+fn few(names: Vec<str>) -> str {
+    let out = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), 6)], ", ")
+    if names.len() > 6 { out.push(" and ${names.len() - 6} more") }
+    out
+}
+/// Tell new flaws in full and old ones only by number, and say which are gone.
+fn Engine.tell_flaws(mut e: Engine, mut lines: Vec<str>) needs { std.tasks.Tasks } {
+    let now: Vec<str> = []
+    if e.stage.scene.lint(sc.check.LintOptions {}).critique_text() is .Some(t) { for l in t.split("\n") { now.push(l.clone()) } }
+    let known = [flaw_key(l) for l in e.flaws]
+    let keys = [flaw_key(l) for l in now]
+    let standing: u64 = 0
+    let fresh: u64 = 0
+    let kinds: Vec<(str, u64)> = []
+    for i in 0..now.len() {
+        if known.contains(keys[i]) { standing += 1; continue }
+        fresh += 1
+        if fresh <= MOST_TOLD { lines.push(now[i].clone()); continue }
+        let kind = keys[i][..(keys[i].find(" ") ?? keys[i].len())].clone()
+        if kinds.find_index({ k => k.0 == kind }) is .Some(k) { kinds[k].1 += 1 } else { kinds.push((move kind, 1)) }
+    }
+    if !kinds.is_empty() { lines.push("and more lint: ${std.text.join(["${k.0} x${k.1}" for k in kinds], ", ")} (inspect lint=true)") }
+    let gone = [k.clone() for k in known if !keys.contains(k)]
+    if !gone.is_empty() { lines.push("solved: ${few(gone)}") }
+    if standing > 0 { lines.push("still open: $standing told before (inspect lint=true)") }
+    e.flaws = move now
+}
+
+/// Note what a picture showed of each part.
+fn Engine.saw(mut e: Engine, parts: [sc.render.Shown], sheet: sc.render.Sheet) {
+    for p in parts {
+        let box = p.mesh.aabb()
+        if !box.is_valid() { continue }
+        let (sides, near) = (0u64, false)
+        for l in sheet.views {
+            let whole = l.fitting(box)
+            let (x, y) = l.pixel(box.center(), 1000)
+            let inside = x > 0.0 && y > 0.0 && x < 1000.0 && y < 1000.0
+            // A part that is a speck in a picture of everything has not been looked at.
+            if inside && whole >= 0.25 * l.span && whole <= 1.3 * l.span {
+                let d = l.out()
+                for (k, w) in [(1u64, -d.y), (2, d.x), (4, d.y), (8, -d.x), (16, d.z), (32, -d.z)] { if w > 0.4 { sides |= k } }
+                if p.mesh.faces.len() <= DETAILED { near = true }
+            }
+            if l.span <= 0.6 * whole && box.overlaps(sc.Aabb { min: l.at, max: l.at }, 0.1 * l.span) { near = true }
+        }
+        if sides == 0 && !near { continue }
+        let print = p.mesh.fingerprint()
+        if e.glimpses.find_index({ g => g.name == p.name }) is .Some(i) {
+            let g = e.glimpses[i].clone()
+            e.glimpses[i] = if g.print == print { Glimpse { sides: g.sides | sides, near: g.near || near, ..g } } else { Glimpse { name: p.name.clone(), print, sides, near } }
+        } else { e.glimpses.push(Glimpse { name: p.name.clone(), print, sides, near }) }
+    }
+}
+/// The same as for pictures that are drawn, when a call is only run again.
+fn Engine.saw_all(mut e: Engine, w: Wanted) { for p in w.paths { if sc.render.Format.of_path(p).is_some() { e.saw_picture(w) } } }
+/// A picture that was asked for shows its parts too, all of them small enough to fit.
+fn Engine.saw_picture(mut e: Engine, w: Wanted) {
+    let what: sc.scene.Pick = if w.scene { .All } else if w.part is .Some(p) { .One { name: p.clone() } } else { .Newest }
+    let parts = e.stage.scene.shown(what) ?? []
+    let sides: Vec<str> = match std.text.ascii_lower_str(w.view) { "quad" | "all" => ["front", "right", "top"], "hero" => ["iso"], v => [v] }
+    let box = sc.render.bounds(parts)
+    if !box.is_valid() { return }
+    let views: Vec<sc.render.Look3> = []
+    for s in sides { if (try e.side(s)) is .Ok(d) { let l = sc.render.Look3 { turn: d.0, tilt: d.1, at: box.center(), span: 1.0 }; views.push(sc.render.Look3 { span: l.fitting(box), ..l }) } }
+    if !views.is_empty() { let n = views.len(); e.saw(parts, sc.render.Sheet { views: move views, cols: n, size: 512 }) }
+}
+/// What was not looked at or not put right yet, as plain facts, or `.None`.
+fn Engine.unfinished(e: Engine) -> Option<str> {
+    let parts = e.stage.scene.shown_finished()
+    if parts.is_empty() { return .None }
+    let far: Vec<str> = []
+    let sides: u64 = 0
+    for p in parts {
+        let g: Option<u64> = e.glimpses.find_index({ g => g.name == p.name })
+        if g is .Some(i) && e.glimpses[i].print == p.mesh.fingerprint() {
+            sides |= e.glimpses[i].sides
+            if e.glimpses[i].near { continue }
+        }
+        // Copies are looked at through the part they repeat.
+        if e.stage.scene.has_part(p.name) { far.push(p.name.clone()) }
+    }
+    let said: Vec<str> = []
+    if !far.is_empty() { said.push("no close look since the last change at ${few(far)}") }
+    let unseen = [n.clone() for (k, n) in [(1u64, "front"), (2, "right"), (4, "back"), (8, "left"), (16, "top"), (32, "bottom")] if sides & k == 0]
+    if !unseen.is_empty() { said.push("not seen as it is now from ${std.text.join(unseen, ", ")}") }
+    if !e.flaws.is_empty() { said.push("${e.flaws.len()} open lint (inspect lint=true)") }
+    if said.is_empty() { .None } else { .Some("unfinished: ${std.text.join(said, "; ")}") }
+}
