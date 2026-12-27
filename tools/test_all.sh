@@ -9,7 +9,7 @@ grep -B2 -A4 'fail cases\|timeout cases\|^error' "$log"
 tail -n 1 "$log"
 grep -q '^\(ok \)\{0,1\}listed=.* failed=0 ' "$log" || exit 1
 names=()
-while IFS= read -r name; do names+=("$name"); done < <(sed -n 's/^refused \(.*\): \(tape, search and trace require VM\|the test runs VM fibers\).*/\1/p' "$log")
+while IFS= read -r name; do names+=("$name"); done < <(sed -nE 's/^refused (.*): (tape, search and trace require VM|the test runs VM fibers).*/\1/p' "$log")
 # Anything else that was refused is a mistake.
 [ "$(grep -c '^refused ' "$log")" = "${#names[@]}" ] || { grep '^refused ' "$log" | grep -v ' VM '; exit 1; }
 [ "${#names[@]}" = 0 ] || blood test --engine vm --timeout=600 "${names[@]}" | tail -n 5
