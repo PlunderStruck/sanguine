@@ -200,10 +200,10 @@ Blood has property tests and a fuzzer built in, and this was a good excuse to us
 
 | | |
 |---|---|
-| **Tests** | 2,218, and all of them pass. 470 checks in there state a rule and try it on hundreds or thousands of random shapes |
+| **Tests** | 2,222, and all of them pass. 472 checks in there state a rule and try it on hundreds or thousands of random shapes |
 | **Sculta's own tests** | More than 1,000 of its 1,122 are rewritten here and pass. The others test Rust itself or something we left out. Its end-to-end suite passed too, 206 of 206, before our commands got their own name |
 | **Side by side** | Thousands of scripts, command lines and server calls went through both versions. Every difference was looked at and written down |
-| **STEP** | The last 3,736 random parts were opened in OpenCASCADE. All were closed solids with the right volume. One had a face in the wrong place, and that is next on the list |
+| **STEP** | In the last round, 466 random parts were opened in OpenCASCADE. All were closed solids with the right volume, and every face was where it belongs |
 | **Other formats** | Read back by programs we did not write: Blender, MeshLab, Assimp, three.js, PrusaSlicer, lib3mf, OpenUSD, the Khronos glTF validator and more. The last round took 32,000 files |
 | **Fuzzing** | 8.75 million inputs over 49 entry points, 264,000 damaged files, 1.6 million wild calls. What crashed is fixed and has a test |
 
@@ -211,25 +211,25 @@ That does not prove there is nothing left to find. If you find something, open a
 
 ## Speed
 
-The rewrite did not cost speed. Of 50 jobs, 40 are faster than in the Rust version, 2 take as long, and 8 are slower. Most of the gain comes from better methods, not from the language.
+The rewrite did not cost speed. Of 50 jobs, 45 are faster than in the Rust version, 4 take as long, and 1 is slower. Most of the gain comes from better methods, not from the language.
 
 | | Sanguine | Sculta in Rust | |
 |---|---|---|---|
-| A gear with 200 teeth | 0.556 ms | 5.13 ms | **9.2×** |
-| Melt two shapes together | 32.5 ms | 174 ms | **5.4×** |
-| Join two balls of 147,000 triangles | 73.2 ms | 212 ms | **2.9×** |
-| A thread with 300 turns | 11.1 ms | 28.7 ms | **2.6×** |
-| Read an OBJ of a million triangles | 70.9 ms | 159 ms | **2.2×** |
-| Draw a picture, 1024 pixels wide | 3.73 ms | 7.9 ms | **2.1×** |
-| A flange with 72 holes | 18.3 ms | 36.1 ms | **2.0×** |
-| Write a 3MF of a million triangles | 102 ms | 164 ms | **1.6×** |
-| Bevel a gear | 5.82 ms | 5.88 ms | same |
-| Mill slots and bores | 6.11 ms | 5.48 ms | 0.90× |
-| Write a scene as STEP | 1.81 ms | 0.976 ms | 0.54× |
-| Hollow a bevelled box | 1.12 ms | 0.405 ms | 0.36× |
-| Write 20,000 flat faces as STEP | 30.2 ms | 10.1 ms | 0.33× |
+| A gear with 200 teeth | 0.571 ms | 5.2 ms | **9.1×** |
+| Melt two shapes together | 32 ms | 174 ms | **5.4×** |
+| Join two balls of 147,000 triangles | 58.1 ms | 212 ms | **3.6×** |
+| Write a 3MF of a million triangles | 51 ms | 164 ms | **3.2×** |
+| Read an OBJ of a million triangles | 53.7 ms | 164 ms | **3.1×** |
+| A thread with 300 turns | 11.3 ms | 28.6 ms | **2.5×** |
+| A flange with 72 holes | 16.5 ms | 36.3 ms | **2.2×** |
+| Draw a picture, 1024 pixels wide | 3.74 ms | 7.89 ms | **2.1×** |
+| Hollow a bevelled box | 0.374 ms | 0.398 ms | **1.1×** |
+| Mill slots and bores | 5.51 ms | 5.5 ms | same |
+| Write a scene as STEP | 0.987 ms | 0.992 ms | same |
+| Bevel a gear | 5.88 ms | 5.87 ms | same |
+| Run a script of one box | 0.0042 ms | 0.0017 ms | 0.40× |
 
-Both ran on the same four cores of a Ryzen 9 7900, and this is the best of many runs. A photo from the gallery took 9 to 35 seconds on all 12 cores.
+Both ran on the same four cores of a Ryzen 9 7900, and this is the best of many runs. Starting the program for a small script takes 1.4 ms, against 1.0 ms. A photo from the gallery took 9 to 35 seconds on all 12 cores.
 
 ## Known limits
 
@@ -238,9 +238,8 @@ Both ran on the same four cores of a Ryzen 9 7900, and this is the best of many 
 - Eggs, soft joints and bumps have no exact CAD surface, so STEP files hold them as facets. The rest of such a part stays exact with `mesh(exact=true)`.
 - About one in 200 of our random parts comes out in STEP as facets all over. Such a file is closed and right, but not exact.
 - A very thin, wide form takes many triangles. Use `extrude2d()` for flat sheets.
-- Details smaller than `smallest` can be missed when a form is meshed. With `exact=false`, sharp edges can get tiny notches.
+- Details smaller than `smallest` can be missed when a form is meshed. With `exact=false`, sharp edges can get tiny notches. In one of about 1,500 random parts, a spot on the surface was 0.4 mm off even with `exact=true`.
 - Rounded joints between many cords, and thin fins on a form, are right but slow. `soft=` instead of `round=` is much faster.
-- In one of the last 3,736 random parts, the STEP file had a face with a wrong outline, and OpenCASCADE called it faulty. That is the next thing to fix.
 - There is no npm package and there are no ready-made binaries yet. Sculta's Python package, Node.js programs and Blender bridge were not carried over.
 - It has been built and tested on 64-bit Linux only.
 

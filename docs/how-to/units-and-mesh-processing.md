@@ -55,8 +55,8 @@ sanguine convert enclosure.glb --unit mm -o enclosure.step,enclosure.usdz,enclos
 ```
 
 ```text output
-OK [0.67ms] glb -> stl (m -> mm, up y -> z) parts=1 V=32 F=36 WT=ok NM=0 B=0 size=[100.00,60.00,25.00] -> enclosure.stl (3084 B)
-OK [2.18ms] glb -> step (m -> mm, up y -> z) parts=1 V=32 F=36 WT=ok NM=0 B=0 size=[100.00,60.00,25.00] -> enclosure.step (26857 B)
+OK [0.63ms] glb -> stl (m -> mm, up y -> z) parts=1 V=32 F=36 WT=ok NM=0 B=0 size=[100.00,60.00,25.00] -> enclosure.stl (3084 B)
+OK [2.69ms] glb -> step (m -> mm, up y -> z) parts=1 V=32 F=36 WT=ok NM=0 B=0 size=[100.00,60.00,25.00] -> enclosure.step (23567 B)
    glb -> usdz (m -> mm, up y -> y) parts=1 V=32 F=36 WT=ok NM=0 B=0 size=[100.00,60.00,25.00] -> enclosure.usdz (3101 B)
    glb -> png (m -> mm, up y -> z) parts=1 V=32 F=36 WT=ok NM=0 B=0 size=[100.00,60.00,25.00] -> enclosure.png (19670 B)
 ```

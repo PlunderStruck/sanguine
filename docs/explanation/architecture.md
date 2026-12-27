@@ -28,6 +28,7 @@ flowchart LR
 | `cli`, `mcp`, `server`, `cad`, `print`, `fem`, `sheet` | `sc.cli` and so on | One program each |
 | `wasm` | `sc.wasm` | The engine for JavaScript |
 | `stdio` | `sc.stdio` | What the servers share: messages, limits, the log, the second process |
+| `heap` | `sc.heap` | How the native programs get memory from the system |
 | `fuzz` | `fuzz` | Random scripts, to find what breaks |
 
 No package but `core` knows how a mesh is stored, and no package but `lang` knows the language. So all programs give the same shapes and the same messages.

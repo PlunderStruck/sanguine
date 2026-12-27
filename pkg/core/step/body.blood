@@ -33,12 +33,17 @@ fn bodies(m: sc.Mesh, name: str) -> Vec<sc.step.Solid> needs { std.tasks.Tasks }
     let which = [i for i in 0..pieces.len() if volumes[i] > 0.0]
     let outer = which.len()
     for i in 0..pieces.len() { if owner[i] != NONE { which.push(i) } }
-    let lifted = std.tasks.par_map_dynamic(which, 1) { i => lift(if owner[i] == NONE { pieces[i].clone() } else { pieces[i].turned() }, m.surfaces) }
+    let lifted = std.tasks.par_map_dynamic(which, 1) { i =>
+        // A hollow is given as the body that would fill it.
+        if owner[i] != NONE { return lift(pieces[i].turned(), m.surfaces) }
+        if pieces[i].plain_shell(pieces[i].size()) is .Some(shell) { .Some(shell) } else { lift(pieces[i].clone(), m.surfaces) }
+    }
     let out: Vec<sc.step.Solid> = []
     let place: Vec<u64> = Vec.filled(pieces.len(), NONE)
     let k: u64 = 0
     for r in move lifted {
         let .Some(shell) = move r else { fail sc.err("the faces of '$name' do not fit together in STEP") }
+        shell.split_beside_corners()
         let i = which[k]
         if k < outer {
             place[i] = k
@@ -68,22 +73,112 @@ priv fn encloses(outer: Skin, inner: Skin) -> bool {
     lead > 0
 }
 
-/// Write all bodies of a mesh. More than one get numbered names.
-fn write_body(mut o: Out, name: str, m: sc.Mesh, all: [sc.step.Solid]) -> Vec<Written> needs { std.tasks.Tasks } fails { sc.Error } {
-    if all.is_empty() { fail sc.err("empty STEP shell in '$name'") }
-    o.noise = 1e-15 * m.aabb().size().len()
-    let out: Vec<Written> = []
-    for i in 0..all.len() {
-        let label = if all.len() > 1 { quoted("${name}_$i") } else { quoted(name) }
-        let faces: Vec<(u64, u16)> = []
-        let outer = write_shell(mut o, all[i].outer, mut faces)
-        let hollows: Vec<u64> = []
-        for h in all[i].hollows {
-            let shell = write_shell(mut o, h, mut faces)
+/// All bodies of one part. Coordinates below `noise` are written as zero.
+struct Body { name: str, noise: f64, solids: Vec<sc.step.Solid> }
+
+/// Where the entities of a shell go: `hollow` is 0 for the outer skin of its solid. The vertices come first, each behind its
+/// point. Edge `i` has the numbers from `edges[i]` up to `edges[i + 1]`, and is itself the last of them; the same holds for `faces`.
+/// The shell comes at number `end`.
+priv struct Place { body: u64, solid: u64, hollow: u64, points: u64, edges: Vec<u64>, faces: Vec<u64>, end: u64 }
+priv fn place_shell(s: sc.step.Shell, noise: f64, points: u64, body: u64, solid: u64, hollow: u64) -> Place needs { std.tasks.Tasks } {
+    let edges: Vec<u64> = Vec.with_capacity(s.edges.len() + 1)
+    let next = points + 2 * s.verts.len()
+    for e in s.edges {
+        edges.push(next)
+        next += edge_entities(e)
+    }
+    edges.push(next)
+    let faces: Vec<u64> = Vec.with_capacity(s.faces.len() + 1)
+    let counts = std.tasks.par_map_dynamic(sc.shares(s.faces.len(), 2048), 1) { r => [face_entities(s, f, noise) for f in s.faces[r.0..r.1]] }
+    for some in counts {
+        for n in some {
+            faces.push(next)
+            next += n
+        }
+    }
+    faces.push(next)
+    Place { body, solid, hollow, points, edges: move edges, faces: move faces, end: next }
+}
+/// A share of a shell's text: these vertices, edges and faces.
+@derive(Copy) priv struct Job { place: u64, verts: (u64, u64), edges: (u64, u64), faces: (u64, u64) }
+/// Small shells are not worth cutting up.
+priv const SHARE: u64 = 1024
+
+/// Write the bodies of all parts. More than one of a part get numbered names.
+fn write_bodies(mut o: Out, all: [Body]) -> Vec<Vec<Written>> needs { std.tasks.Tasks } {
+    // Every entity's number is known beforehand, so the text can be written in parts.
+    let places: Vec<Place> = []
+    let next = o.next
+    for b in 0..all.len() {
+        for i in 0..all[b].solids.len() {
+            places.push(place_shell(all[b].solids[i].outer, all[b].noise, next, b, i, 0))
+            next = places[places.len() - 1].end + 1
+            for k in 0..all[b].solids[i].hollows.len() {
+                places.push(place_shell(all[b].solids[i].hollows[k], all[b].noise, next, b, i, k + 1))
+                next = places[places.len() - 1].end + 2
+            }
+            next += 1
+        }
+    }
+    let jobs: Vec<Job> = []
+    for k in 0..places.len() {
+        let (v, e, f) = ((places[k].edges[0] - places[k].points) / 2, places[k].edges.len() - 1, places[k].faces.len() - 1)
+        if v + e + f <= 2 * SHARE {
+            jobs.push(Job { place: k, verts: (0, v), edges: (0, e), faces: (0, f) })
+            continue
+        }
+        for r in sc.shares(v, SHARE) { jobs.push(Job { place: k, verts: r, edges: (0, 0), faces: (0, 0) }) }
+        for r in sc.shares(e, SHARE) { jobs.push(Job { place: k, verts: (v, v), edges: r, faces: (0, 0) }) }
+        for r in sc.shares(f, SHARE) { jobs.push(Job { place: k, verts: (v, v), edges: (e, e), faces: r }) }
+    }
+    let order = sc.heaviest_first([j.verts.1 - j.verts.0 + j.edges.1 - j.edges.0 + j.faces.1 - j.faces.0 for j in jobs])
+    let written = std.tasks.par_map_dynamic(order, 1) { n =>
+        let j = jobs[n]
+        let at = places[j.place]
+        let solid = all[at.body].solids[at.solid]
+        let noise = all[at.body].noise
+        if at.hollow == 0 { shell_text(solid.outer, at, noise, j) } else { shell_text(solid.hollows[at.hollow - 1], at, noise, j) }
+    }
+    let texts = sc.put_back(order, move written)
+    texts.reverse()
+    let pieces: Vec<std.bytes.Bytes> = [std.mem.take(mut o.text)]
+    let out: Vec<Vec<Written>> = []
+    for _ in all { out.push([]) }
+    let k: u64 = 0
+    let hollows: Vec<u64> = []
+    for n in 0..places.len() {
+        let at = places[n]
+        while k < jobs.len() && jobs[k].place == n {
+            if texts.try_pop() is .Some(t) { pieces.push(move t) }
+            k += 1
+        }
+        o.next = at.end
+        let solid = all[at.body].solids[at.solid]
+        let done = out[at.body].len()
+        if at.hollow == 0 {
+            out[at.body].push(Written { id: 0, faces: [], solid: solid.outer.closed })
+            hollows.clear()
+        } else { done -= 1 }
+        let mats = if at.hollow == 0 { [f.mat for f in solid.outer.faces] } else { [f.mat for f in solid.hollows[at.hollow - 1].faces] }
+        for i in 0..mats.len() { out[at.body][done].faces.push((at.faces[i + 1] - 1, mats[i])) }
+        let shell = o.begin(if at.hollow > 0 || solid.outer.closed { "CLOSED_SHELL('',(" } else { "OPEN_SHELL('',(" })
+        for i in 0..mats.len() {
+            if i > 0 { o.say(",") }
+            o.ref_to(at.faces[i + 1] - 1)
+        }
+        o.say("));\n")
+        if at.hollow > 0 {
             hollows.push(o.begin("ORIENTED_CLOSED_SHELL('',*,#$shell,.F."))
             o.end()
         }
-        let id = if !all[i].outer.closed { o.begin("SHELL_BASED_SURFACE_MODEL('$label',(#$outer)") }
+        if at.hollow < solid.hollows.len() {
+            pieces.push(std.mem.take(mut o.text))
+            continue
+        }
+        let name = all[at.body].name
+        let label = if all[at.body].solids.len() > 1 { quoted("${name}_${at.solid}") } else { quoted(name) }
+        let outer = places[n - at.hollow].end
+        out[at.body][done].id = if !solid.outer.closed { o.begin("SHELL_BASED_SURFACE_MODEL('$label',(#$outer)") }
             else if hollows.is_empty() { o.begin("MANIFOLD_SOLID_BREP('$label',#$outer") }
             else {
                 let id = o.begin("BREP_WITH_VOIDS('$label',#$outer,(")
@@ -92,79 +187,60 @@ fn write_body(mut o: Out, name: str, m: sc.Mesh, all: [sc.step.Solid]) -> Vec<Wr
                 id
             }
         o.end()
-        out.push(Written { id, faces: move faces, solid: all[i].outer.closed })
+        pieces.push(std.mem.take(mut o.text))
     }
+    o.text = joined(pieces)
     out
 }
-
-priv fn write_shell(mut o: Out, s: sc.step.Shell, mut faces: Vec<(u64, u16)>) -> u64 needs { std.tasks.Tasks } {
-    // Every entity's number is known beforehand, so the text can be written in parts. The vertices
-    // come first, each behind its point.
-    let points = o.next
-    let edges: Vec<u64> = Vec.with_capacity(s.edges.len() + 1)
-    let next = points + 2 * s.verts.len()
-    for e in s.edges {
-        edges.push(next)
-        next += edge_entities(e)
+/// Texts one after the other, with some room behind them. Threads share the copying when there is much of it.
+priv fn joined(pieces: [std.bytes.Bytes]) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0]
+    for p in pieces { starts.push(starts[starts.len() - 1] + p.len()) }
+    let size = starts[pieces.len()]
+    let room = size + size / 64 + 4096
+    if size < 4 * PIECE {
+        let out = std.bytes.Bytes.new()
+        out.reserve(room)
+        for p in pieces { out.push_bytes(p.view_of()) }
+        return out
     }
-    edges.push(next)
-    let own: Vec<u64> = Vec.with_capacity(s.faces.len() + 1)
-    for f in s.faces {
-        own.push(next)
-        next += face_entities(f)
-    }
-    own.push(next)
-    let corners = std.tasks.par_map_dynamic(sc.shares(s.verts.len(), 1024), 1) { r =>
-        let part = o.part(points + 2 * r.0)
-        for p in s.verts[r.0..r.1] {
-            let at = part.point(p)
-            let _ = part.begin("VERTEX_POINT('',")
-            part.ref_to(at)
-            part.end()
+    let out = std.Vec.zeroed_u8(room)
+    std.tasks.par_for_chunks_mut(mut out, PIECE) { c, mut part =>
+        let (lo, hi) = (c * PIECE, std.num.min(size, c * PIECE + part.len))
+        for k in 0..pieces.len() {
+            if starts[k + 1] <= lo || starts[k] >= hi { continue }
+            let (a, b) = (std.num.max(lo, starts[k]), std.num.min(hi, starts[k + 1]))
+            let from = pieces[k].view_range(a - starts[k], b - starts[k])
+            for i in 0..b - a { part[a - lo + i] = from[i] }
         }
-        part.done(points + 2 * r.1)
     }
-    let lines = std.tasks.par_map_dynamic(sc.shares(s.edges.len(), 1024), 1) { r =>
-        let part = o.part(edges[r.0])
-        for e in s.edges[r.0..r.1] {
-            let curve = write_curve(mut part, s, e, points + 2 * e.from)
-            let _ = part.begin("EDGE_CURVE('',")
-            part.refs([points + 2 * e.from + 1, points + 2 * e.to + 1, curve])
-            part.say(",.T.")
-            part.end()
-        }
-        part.done(edges[r.1])
-    }
-    let sides = std.tasks.par_map_dynamic(sc.shares(s.faces.len(), 1024), 1) { r =>
-        let part = o.part(own[r.0])
-        for f in s.faces[r.0..r.1] { write_face(mut part, s, f, points, edges) }
-        part.done(own[r.1])
-    }
-    o.gather([corners, lines, sides], next)
-    // A face comes last of the entities it is made of.
-    for i in 0..s.faces.len() { faces.push((own[i + 1] - 1, s.faces[i].mat)) }
-    let id = o.begin(if s.closed { "CLOSED_SHELL('',(" } else { "OPEN_SHELL('',(" })
-    for i in 0..s.faces.len() {
-        if i > 0 { o.say(",") }
-        o.ref_to(own[i + 1] - 1)
-    }
-    o.say(")")
-    o.end()
-    id
+    out.truncate(size)
+    std.bytes.Bytes.from_vec(move out)
 }
-/// The text of a part, whose entities must have used up all numbers before `next`.
-priv fn Out.done(move o: Out, next: u64) -> std.bytes.Bytes {
-    assert o.next == next
+/// How many bytes a thread copies in one go.
+priv const PIECE: u64 = 262144
+priv fn shell_text(s: sc.step.Shell, at: Place, noise: f64, j: Job) -> std.bytes.Bytes {
+    let points = at.points
+    let first = if j.verts.0 < j.verts.1 { points + 2 * j.verts.0 } else if j.edges.0 < j.edges.1 { at.edges[j.edges.0] } else { at.faces[j.faces.0] }
+    let last = if j.faces.0 < j.faces.1 { at.faces[j.faces.1] } else if j.edges.0 < j.edges.1 { at.edges[j.edges.1] } else { points + 2 * j.verts.1 }
+    let o = Out { text: std.bytes.Bytes.new(), next: first, noise }
+    // Few entities take more than this on average.
+    o.text.reserve(56 * (last - first))
+    for p in s.verts[j.verts.0..j.verts.1] {
+        let at = o.point(p)
+        let _ = o.begin("VERTEX_POINT('',#")
+        o.text.push_u64(at)
+        o.end()
+    }
+    for e in s.edges[j.edges.0..j.edges.1] {
+        let curve = write_curve(mut o, s, e, points + 2 * e.from)
+        let _ = o.begin("EDGE_CURVE('',")
+        o.refs([points + 2 * e.from + 1, points + 2 * e.to + 1, curve])
+        o.say(",.T.);\n")
+    }
+    for f in s.faces[j.faces.0..j.faces.1] { write_face(mut o, s, f, points, at.edges) }
+    assert o.next == last
     o.text
-}
-/// Append texts written apart, up to the entity before number `next`.
-priv fn Out.gather(mut o: Out, parts: [Vec<std.bytes.Bytes>], next: u64) {
-    let size: u64 = 0
-    for k in parts { for p in k { size += p.len() } }
-    // With room for the list of faces that follows, the text moves to a larger place only once.
-    o.text.reserve(size + size / 32)
-    for k in parts { for p in k { o.text.push_bytes(p.view_of()) } }
-    o.next = next
 }
 /// How many entities `write_curve` and its edge take.
 priv fn edge_entities(e: sc.step.Edge) -> u64 {
@@ -175,8 +251,8 @@ priv fn edge_entities(e: sc.step.Edge) -> u64 {
     }
 }
 /// How many entities `write_face` takes.
-priv fn face_entities(f: sc.step.Face) -> u64 {
-    let n: u64 = if f.net is .Some(net) { net.entities() + 1 } else if spindle(f.surface) is .Some(_) { 11 } else { 6 }
+priv fn face_entities(s: sc.step.Shell, f: sc.step.Face, noise: f64) -> u64 {
+    let n: u64 = if s.known_frame(f, noise) is .Some(_) { 4 } else if f.net is .Some(net) { net.entities() + 1 } else if spindle(f.surface) is .Some(_) { 11 } else { 6 }
     for b in f.bounds {
         n += 2
         if b is .Loop { uses, .. } { n += uses.len() }
@@ -184,11 +260,32 @@ priv fn face_entities(f: sc.step.Face) -> u64 {
     n
 }
 
+/// A corner and a straight edge of a flat face that lie in its plane to the last digit: the file has a point and a direction for
+/// them already, which place the plane just as well as its own.
+priv fn Shell.known_frame(s: sc.step.Shell, f: sc.step.Face, noise: f64) -> Option<(u64, u64)> {
+    if !(f.surface.shape is .Plane) || f.bounds.is_empty() { return .None }
+    let .Loop { uses, .. } = f.bounds[0] else { return .None }
+    let e = s.edges[uses[0].edge]
+    if !(e.curve is .Line) || e.from == e.to { return .None }
+    let along = s.verts[e.to].sub(s.verts[e.from])
+    if std.f64.abs(f.surface.signed_distance(s.verts[e.from])) > 10.0 * noise || std.f64.abs(along.dot(f.surface.axis)) > 1e-10 * along.len() { return .None }
+    .Some((e.from, uses[0].edge))
+}
 /// `points` is the number of the shell's first point. Edge `i` is the last entity before number `edges[i + 1]`.
 priv fn write_face(mut o: Out, s: sc.step.Shell, f: sc.step.Face, points: u64, edges: [u64]) {
     let bounds: Vec<u64> = []
     for b in f.bounds { bounds.push(write_bound(mut o, b, points, edges)) }
-    let surface = if f.net is .Some(net) { write_net(mut o, net) } else if spindle(f.surface) is .Some(tip) { write_spindle(mut o, f.surface, s.tube_used(f, tip)) } else { write_surface(mut o, f.surface) }
+    let surface = if f.net is .Some(net) { write_net(mut o, net) } else if s.known_frame(f, o.noise) is .Some((v, e)) {
+        let z = o.direction(f.surface.axis)
+        let frame = o.begin("AXIS2_PLACEMENT_3D('',")
+        // The direction comes first of the entities of a straight edge.
+        o.refs([points + 2 * v, z, edges[e]])
+        o.end()
+        let id = o.begin("PLANE('',")
+        o.ref_to(frame)
+        o.end()
+        id
+    } else if spindle(f.surface) is .Some(tip) { write_spindle(mut o, f.surface, s.tube_used(f, tip)) } else { write_surface(mut o, f.surface) }
     let _ = o.begin("ADVANCED_FACE('',(")
     o.refs(bounds)
     o.say("),")
@@ -208,10 +305,9 @@ priv fn write_bound(mut o: Out, b: sc.step.Bound, points: u64, edges: [u64]) -> 
         .Loop { uses, outer } => {
             let sides: Vec<u64> = []
             for u in uses {
-                sides.push(o.begin("ORIENTED_EDGE('',*,*,"))
-                o.ref_to(edges[u.edge + 1] - 1)
-                o.say(if u.forward { ",.T." } else { ",.F." })
-                o.end()
+                sides.push(o.begin("ORIENTED_EDGE('',*,*,#"))
+                o.text.push_u64(edges[u.edge + 1] - 1)
+                o.say(if u.forward { ",.T.);\n" } else { ",.F.);\n" })
             }
             if outer { kind = "FACE_OUTER_BOUND('',"}
             let id = o.begin("EDGE_LOOP('',(")
@@ -223,8 +319,7 @@ priv fn write_bound(mut o: Out, b: sc.step.Bound, points: u64, edges: [u64]) -> 
     o.end()
     let id = o.begin(kind)
     o.ref_to(inner)
-    o.say(",.T.")
-    o.end()
+    o.say(",.T.);\n")
     id
 }
 
@@ -232,8 +327,9 @@ priv fn write_curve(mut o: Out, s: sc.step.Shell, e: sc.step.Edge, start: u64) -
     match e.curve {
         .Line => {
             let d = o.direction(s.verts[e.to].sub(s.verts[e.from]).normalized())
-            let v = o.begin("VECTOR('',#$d,1.0")
-            o.end()
+            let v = o.begin("VECTOR('',#")
+            o.text.push_u64(d)
+            o.say(",1.0);\n")
             let id = o.begin("LINE('',")
             o.refs([start, v])
             o.end()

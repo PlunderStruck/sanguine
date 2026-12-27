@@ -9,26 +9,35 @@ priv struct Cavity {
     mouth: Vec<Option<u64>>
     /// Whether it has a flat floor and upright walls.
     prism: bool = false
+    /// Whether every corner was put on the moved surfaces of the faces round it.
+    settled: bool = false
 }
 /// A face of the cavity. Its loop looks the same way as `behind`, the face of the solid that it runs along.
 priv struct CavityFace { ring: Vec<u64>, behind: u64 }
 
 /// What to hollow out: a solid, how thick its walls must be, and the faces to leave open. `m` is the solid with its
-/// warped faces cut into triangles, so that both sides of a wall bend along the same lines.
-priv struct Job { whole: sc.Mesh, m: sc.Mesh, t: f64, open: Vec<bool>, up: sc.V3, op_id: u32 }
+/// warped faces cut into triangles, so that both sides of a wall bend along the same lines, and `whole` is the solid
+/// itself where the two differ. `normals` are those of `m`.
+priv struct Job { whole: Option<sc.Mesh>, m: sc.Mesh, normals: Vec<sc.V3>, closed: bool, t: f64, open: Vec<bool>, up: sc.V3, op_id: u32 }
+priv fn Job.solid(j: Job) -> view sc.Mesh { if j.whole is .Some(w) { w } else { j.m } }
+priv fn normals_of(m: sc.Mesh) -> Vec<sc.V3> { [m.face_normal(fi) for fi in 0..m.faces.len()] }
 priv fn job_of(move solid: sc.Mesh, t: f64, open_top: bool, op_id: u32) -> Job {
-    if solid.is_closed_solid() { let _ = solid.ensure_outward_winding() }
+    let closed = solid.is_closed_solid()
+    if closed { let _ = solid.ensure_outward_winding() }
     let near = 1e-6 * solid.aabb().size().len()
-    let open = if open_top { flat_tops(solid) } else { Vec.filled(solid.faces.len(), false) }
+    let normals = normals_of(solid)
+    let open = if open_top { flat_tops(solid, normals) } else { Vec.filled(solid.faces.len(), false) }
+    let warped = [ {
+        let o = solid.face_centroid(fi)
+        !open[fi] && (solid.faces[fi].ring.view().any { v => std.f64.abs(solid.verts[v].sub(o).dot(normals[fi])) > near })
+    } for fi in 0..solid.faces.len()]
+    if !warped.contains(true) { return Job { whole: .None, m: move solid, normals: move normals, closed, t, open: move open, up: sc.AXIS_Z, op_id } }
     let cut = frame_for(solid)
     let spans: Vec<sc.SmoothSpan> = []
     let is_open: Vec<bool> = []
     for fi in 0..solid.faces.len() {
         let f = solid.faces[fi]
-        let n = solid.face_normal(fi)
-        let o = solid.face_centroid(fi)
-        let is_warped = !open[fi] && (f.ring.view().any { v => std.f64.abs(solid.verts[v].sub(o).dot(n)) > near })
-        if is_warped {
+        if warped[fi] {
             for t in solid.triangulate_face(fi) {
                 let piece = sc.Face { ring: sc.Ring.tri(t[0], t[1], t[2]), ..f.clone() }
                 piece.uvs.clear()
@@ -43,7 +52,8 @@ priv fn job_of(move solid: sc.Mesh, t: f64, open_top: bool, op_id: u32) -> Job {
         sc.push_span(mut spans, cut.faces.len(), solid.face_smooth(fi))
     }
     if spans.len() > 1 { cut.smooth_spans = move spans } else if spans.len() == 1 { cut.smooth = spans[0].smooth }
-    Job { whole: move solid, m: move cut, t, open: move is_open, up: sc.AXIS_Z, op_id }
+    normals = normals_of(cut)
+    Job { whole: .Some(move solid), m: move cut, normals: move normals, closed, t, open: move is_open, up: sc.AXIS_Z, op_id }
 }
 priv fn is_open(j: Job) -> bool { j.open.contains(true) }
 
@@ -61,14 +71,14 @@ pub fn shell_solid(m: sc.Mesh, thickness: f64, open_top: bool, op_id: u32) -> sc
     if open_top && !job.open.contains(true) {
         fail sc.err("open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)")
     }
-    let skins = skins_of(job.m)
+    let skins = skins_of(job.m, job.normals)
     // A prism is settled in its outline, where whole sides can vanish or the inside can fall apart.
     if prism_cavity(job, skins, sc.AXIS_Z)? is .Some(c) && hollowed(job, skins, c) is .Some(out) { return out }
     let sealed = false
     for route in 0..5u64 {
-        let out = if route == 3 { by_route(job, skins_of(job.m, false), route) } else { by_route(job, skins, route) }
+        let out = if route == 3 { by_route(job, skins_of(job.m, job.normals, false), route) } else { by_route(job, skins, route) }
         if out is .Some(solid) {
-            if !is_open(job) || top_area(solid) < (1.0 - 1e-9) * top_area(job.whole) { return solid.clone() }
+            if !is_open(job) || top_area(solid) < (1.0 - 1e-9) * top_area(job.solid()) { return solid.clone() }
             sealed = true
         }
     }
@@ -85,17 +95,20 @@ priv fn by_route(job: Job, skins: [Skin], route: u64) -> Option<sc.Mesh> needs {
     if c is .Some(cavity) { hollowed(job, skins, cavity) } else { .None }
 }
 priv fn top_area(m: sc.Mesh) -> f64 {
-    let top = flat_tops(m)
+    let bb = m.aabb()
+    let near = std.f64.max(1e-4 * bb.size().z, 1e-9)
     let sum = 0.0
-    for fi in 0..top.len() { if top[fi] { sum += m.face_area(fi) } }
+    for fi in 0..m.faces.len() { if is_flat_top(m, fi, bb.max.z - near) && m.face_normal(fi).z > 0.85 { sum += m.face_area(fi) } }
     sum
 }
 /// The flat faces at the very top.
-priv fn flat_tops(m: sc.Mesh) -> Vec<bool> {
+priv fn flat_tops(m: sc.Mesh, normals: [sc.V3]) -> Vec<bool> {
     let bb = m.aabb()
     let near = std.f64.max(1e-4 * bb.size().z, 1e-9)
-    [m.face_normal(fi).z > 0.85 && (m.faces[fi].ring.view().all { v => bb.max.z - m.verts[v].z < near }) for fi in 0..m.faces.len()]
+    [normals[fi].z > 0.85 && is_flat_top(m, fi, bb.max.z - near) for fi in 0..m.faces.len()]
 }
+/// Whether a face lies above `z` with all its corners.
+priv fn is_flat_top(m: sc.Mesh, fi: u64, z: f64) -> bool { m.faces[fi].ring.view().all { v => m.verts[v].z > z } }
 
 /// Move every vertex inwards along the faces round it. `.None` when some face would not survive that.
 priv fn pushed_cavity(j: Job, skins: [Skin]) -> Option<Cavity> {
@@ -104,15 +117,15 @@ priv fn pushed_cavity(j: Job, skins: [Skin]) -> Option<Cavity> {
     let level = Vec.filled(m.verts.len(), false)
     if is_open(j) {
         for fi in 0..m.faces.len() {
-            if !j.open[fi] && m.face_normal(fi).dot(j.up) > 0.85 { for v in m.faces[fi].ring.view() { level[v] = true } }
+            if !j.open[fi] && j.normals[fi].dot(j.up) > 0.85 { for v in m.faces[fi].ring.view() { level[v] = true } }
         }
     }
     let to = pulled_vertices(m, skins) { fi, v, h =>
         if !j.open[fi] { return .Some(h - j.t) }
         if level[v] { .None } else { .Some(h) }
     }?
-    if !(kept_shape(m, to) { fi => !j.open[fi] }) { return .None }
-    let out = Cavity { verts: [], faces: [], mouth: Vec.filled(m.verts.len(), Option.None) }
+    if !(kept_shape(m, j.normals, to) { fi => !j.open[fi] }) { return .None }
+    let out = Cavity { verts: [], faces: [], mouth: Vec.filled(m.verts.len(), Option.None), settled: true }
     for fi in 0..m.faces.len() {
         if j.open[fi] { continue }
         let ring: Vec<u64> = []
@@ -136,13 +149,15 @@ priv fn hollowed(j: Job, skins: [Skin], c: Cavity) -> Option<sc.Mesh> needs { st
     let out = frame_for(m)
     out.verts.append_copy(c.verts)
     let spans: Vec<sc.SmoothSpan> = []
-    let open = if is_open(j) { flat_tops(j.whole) } else { Vec.filled(j.whole.faces.len(), false) }
-    for fi in 0..j.whole.faces.len() {
+    let open = if j.whole is .Some(w) { if is_open(j) { flat_tops(w, normals_of(w)) } else { Vec.filled(w.faces.len(), false) } } else { j.open.clone() }
+    let solid = j.solid()
+    out.faces.reserve(solid.faces.len() + c.faces.len())
+    for fi in 0..solid.faces.len() {
         if open[fi] { continue }
-        let f = j.whole.faces[fi].clone()
+        let f = solid.faces[fi].clone()
         f.tags.add("outer")
         out.faces.push(move f)
-        sc.push_span(mut spans, out.faces.len(), j.whole.face_smooth(fi))
+        sc.push_span(mut spans, out.faces.len(), solid.face_smooth(fi))
     }
     let kept = out.faces.len()
     let near = 1e-6 * m.aabb().size().len()
@@ -150,7 +165,7 @@ priv fn hollowed(j: Job, skins: [Skin], c: Cavity) -> Option<sc.Mesh> needs { st
     for x in c.faces {
         let tags = sc.Tags.new()
         if c.prism {
-            let up = m.face_normal(x.behind).z
+            let up = j.normals[x.behind].z
             tags.add(if up > 0.85 { "top" } else if up < -0.85 { "bottom" } else { "side" })
         }
         tags.add("cavity")
@@ -163,19 +178,24 @@ priv fn hollowed(j: Job, skins: [Skin], c: Cavity) -> Option<sc.Mesh> needs { st
             let s = out.surfaces[r.id.to_u64()]
             // Where a cut left the outer face a little off its surface, the inner one may be off as much.
             let off = near
-            for v in m.faces[x.behind].ring.view() { off = std.f64.max(off, std.f64.abs(height_of(skins[x.behind], m.verts[v]))) }
-            if (x.ring.all { v => std.f64.abs(s.signed_distance(c.verts[v])) <= off + near }) {
+            if !c.settled { for v in m.faces[x.behind].ring.view() { off = std.f64.max(off, std.f64.abs(height_of(skins[x.behind], m.verts[v]))) } }
+            if c.settled || (x.ring.all { v => std.f64.abs(s.signed_distance(c.verts[v])) <= off + near }) {
                 out.faces[fi].surface = .Some(sc.SurfaceRef { id: r.id, same_sense: !r.same_sense })
             }
         }
         sc.push_span(mut spans, out.faces.len(), m.face_smooth(x.behind))
     }
     let walls = out.faces.len()
-    if !add_rim(j, c, mut out, mut spans) { return .None }
+    let adj = m.build_adjacency()
+    if !add_rim(j, c, adj, mut out, mut spans) { return .None }
     if spans.len() > 1 { out.smooth_spans = move spans } else if spans.len() == 1 { out.smooth = spans[0].smooth }
     out.compact_unused_verts()
+    if is_nested(j, c, adj) {
+        out.certify(true, false)
+        return .Some(move out)
+    }
     if newly_crossed(mut out, m) { return .None }
-    if m.is_closed_solid() && !(out.signed_volume() > 0.0 && out.signed_volume() < m.signed_volume()) { return .None }
+    if j.closed && !(out.signed_volume() > 0.0 && out.signed_volume() < m.signed_volume()) { return .None }
     let sides = sc.spatial.shapes([piece(out, 0, kept), piece(out, kept, walls)])
     if sides[0].gap(sides[1], THIN * j.t, THIN * j.t) is .Some(_) { return .None }
     .Some(move out)
@@ -190,11 +210,40 @@ priv fn piece(m: sc.Mesh, from: u64, to: u64) -> sc.Mesh {
     out
 }
 
+/// Whether the cavity surely lies well inside a solid without hollows. When every side of such a solid slopes away from the
+/// next, and every face of the cavity runs level with the one it belongs to, the cavity has no hollows either, and none of
+/// its corners is closer to a face than its own faces are.
+priv fn is_nested(j: Job, c: Cavity, adj: sc.EdgeAdjacency) -> bool {
+    if c.mouth.is_empty() || !j.closed || !j.solid().certified().0 { return false }
+    let m = j.m
+    let hair = 1e-10 * m.aabb().size().len()
+    let normals = j.normals.view_of()
+    for e in 0..adj.len() {
+        let sides = adj.sides(e)
+        if sides.len() != 2 { return false }
+        let (a, b) = side_ends(adj, e, sides[0])
+        let along = m.verts[b].sub(m.verts[a])
+        if !(normals[sides[0].face.to_u64()].cross(normals[sides[1].face.to_u64()]).dot(along) >= -1e-9 * along.len()) { return false }
+    }
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        let (n, o) = (normals[fi], m.verts[ring[0]])
+        let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for v in ring {
+            let .Some(k) = c.mouth[v] else { return false }
+            let h = c.verts[k].sub(o).dot(n)
+            low = std.f64.min(low, h)
+            high = std.f64.max(high, h)
+        }
+        if !(high - low <= hair && high <= (if j.open[fi] { hair } else { -THIN * j.t })) { return false }
+    }
+    true
+}
+
 /// Close the gap between the skin and the mouth of the cavity, wherever a face of the skin has nothing beside it.
-priv fn add_rim(j: Job, c: Cavity, mut out: sc.Mesh, mut spans: Vec<sc.SmoothSpan>) -> bool {
+priv fn add_rim(j: Job, c: Cavity, adj: sc.EdgeAdjacency, mut out: sc.Mesh, mut spans: Vec<sc.SmoothSpan>) -> bool {
     let m = j.m
     let base = m.verts.len()
-    let adj = m.build_adjacency()
     let edges: Vec<(u64, u64, Option<u64>)> = []
     for e in 0..adj.len() {
         for s in adj.sides(e) {

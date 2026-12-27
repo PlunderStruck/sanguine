@@ -209,13 +209,13 @@ sanguine-cad hardware M4
 ```
 
 ```text output
-STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=222  solids=1  assembly_links=0  colors=0
+STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=210  solids=1  assembly_links=0  colors=0
   - plate (faces=8): Cylinder=2, Plane=6
-OK step -> glb (mm -> mm) parts=1 V=104 F=208 WT=ok size=[60.00,30.00,8.00] -> plate.glb (8172 B)
+OK step -> glb (mm -> mm) parts=1 V=104 F=208 WT=ok size=[60.00,30.00,8.00] -> plate.glb (8176 B)
 OK step -> 3mf (mm -> mm) parts=1 V=104 F=208 WT=ok size=[60.00,30.00,8.00] -> plate.3mf (13943 B)
 Evaluated 1 part(s) with 1 override(s)
   width : 60 -> 80 (+20.000)
-Wrote wide.step (9649 bytes)
+Wrote wide.step (8932 bytes)
 part=plate face=183 dist=0.0000 pt=(20.000,3.000,4.000) surface=Cylinder bore O6.000
 ISO 286 H7/g6 (20.000 mm): Clearance
   Hole  H7: +0.0 .. +21.0 um (20.0000 .. 20.0210 mm)

@@ -6,6 +6,8 @@ namespace sc.step
     /// Where an arc starts and how far it turns.
     from: f64 = 0.0
     sweep: f64 = 0.0
+    /// Whether it is a side of the mesh, straight and in its place.
+    still: bool = false
     /// Its first and last point, and a box around all of it.
     a: sc.V3
     b: sc.V3
@@ -17,8 +19,13 @@ namespace sc.step
 
 /// Look at every face for edges that cross each other, or end on one another. The mesh cannot have such edges, but its
 /// flat pieces can hide that the exact solid is pinched off or cut through at that place.
-fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<Vec<sc.step.Use>>], out: sc.step.Shell, size: f64, mut stuck: Vec<Snag>) {
-    for i in 0..lay.patches.len() {
+fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<Vec<sc.step.Use>>], out: sc.step.Shell, size: f64, mut stuck: Vec<Snag>) needs { std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(sc.shares(lay.patches.len(), 512), 1) { r => crossings_in(s, lay, runs, sides, loops, out, size, r) }
+    for some in move found { stuck.append_move(some) }
+}
+priv fn crossings_in(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<Vec<sc.step.Use>>], out: sc.step.Shell, size: f64, r: (u64, u64)) -> Vec<Snag> {
+    let stuck: Vec<Snag> = []
+    for i in r.0..r.1 {
         let on = lay.patches[i].surface
         let edges: Vec<u64> = []
         // The straight sides of a facet are the mesh's own, and loose ones do not lie in its plane.
@@ -26,13 +33,26 @@ fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<V
         for l in loops[i] { for u in l { if exact || !out.edges[u.edge].loose { edges.push(u.edge) } } }
         let over = false
         for l in loops[i] {
+            if l.all({ u => out.is_still(s, u.edge, runs, sides, size) }) { continue }
             if !out.is_turned_over(s, lay.patches[i], l, runs, sides, size) && !out.is_squeezed(s, lay.patches[i], l, runs) { continue }
             over = true
             // A small patch goes as a whole.
             for u in l { stuck.push(Snag { patch: if exact { i } else { if out.edges[u.edge].curve is .Line { i } else { weaker(lay, runs[u.edge].at) } }, at: if exact && lay.patches[i].count < 20 { NONE } else { s.from[sides[runs[u.edge].at.first]] } }) }
         }
         if over || !exact && edges.all({ e => out.edges[e].curve is .Line }) { continue }
-        let spans = [out.span(e, i, lay, runs[e].at, size) for e in edges]
+        // The sides of one polygon do not cross each other, so only those that come near another edge matter. Those of
+        // several can: a mesh may pass through itself.
+        let own = [out.is_still(s, e, runs, sides, size) for e in edges]
+        let spans = [if own[k] { out.side_span(edges[k], on, size) } else { out.span(edges[k], i, lay, runs[edges[k]].at, size) } for k in 0..edges.len() if !own[k] || lay.patches[i].count > 1]
+        if spans.is_empty() { continue }
+        let moved = spans.len()
+        for k in 0..edges.len() {
+            if !own[k] || lay.patches[i].count > 1 { continue }
+            let box = sc.Aabb.of([out.verts[out.edges[edges[k]].from], out.verts[out.edges[edges[k]].to]])
+            let more = sc.V3.splat(1e-6 * size)
+            let (lo, hi) = (box.min.sub(more), box.max.add(more))
+            if spans[0..moved].any({ x => x.lo.x <= hi.x && x.hi.x >= lo.x && x.lo.y <= hi.y && x.hi.y >= lo.y && x.lo.z <= hi.z && x.hi.z >= lo.z }) { spans.push(out.side_span(edges[k], on, size)) }
+        }
         spans.sort_by { (a: Span, b: Span) -> Ordering => if a.lo.x < b.lo.x { .Less } else if a.lo.x > b.lo.x { .Greater } else { .Equal } }
         for j in 0..spans.len() {
             for k in j + 1..spans.len() {
@@ -40,6 +60,9 @@ fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<V
                 let b = spans[k]
                 if b.lo.x > a.hi.x { break }
                 if b.lo.y > a.hi.y || a.lo.y > b.hi.y || b.lo.z > a.hi.z || a.lo.z > b.hi.z || a.edge == b.edge { continue }
+                if a.still && b.still && part_ways(out.edges[a.edge], out.edges[b.edge], a, b) { continue }
+                if a.still { a = out.span(a.edge, i, lay, runs[a.edge].at, size) }
+                if b.still { b = out.span(b.edge, i, lay, runs[b.edge].at, size) }
                 let met = out.crossing(on, a, b, size)
                 if met.is_none() { met = out.crossing(on, b, a, size) }
                 if met.is_none() { met = out.touch(a, b, size) }
@@ -52,9 +75,9 @@ fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<V
                     if pick == NONE || lay.patches[c].count < lay.patches[pick].count { pick = c }
                 }
                 for e in [a.edge, b.edge] {
-                    let r = runs[e].at
+                    let along = runs[e].at
                     let at = NONE
-                    for v in s.path(sides[r.first..r.first + r.count], r.closed) {
+                    for v in s.path(sides[along.first..along.first + along.count], along.closed) {
                         if at == NONE || s.verts[v].sub(p).len_sq() < s.verts[at].sub(p).len_sq() { at = v }
                     }
                     stuck.push(Snag { patch: if pick == NONE { i } else { pick }, at })
@@ -62,6 +85,21 @@ fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<V
             }
         }
     }
+    stuck
+}
+/// Whether two straight edges leave a common corner in clearly different directions, and so meet nowhere else.
+priv fn part_ways(e: sc.step.Edge, f: sc.step.Edge, a: Span, b: Span) -> bool {
+    if e.from != f.from && e.from != f.to && e.to != f.from && e.to != f.to { return false }
+    let (d, g) = (a.b.sub(a.a), b.b.sub(b.a))
+    d.cross(g).len_sq() > 1e-4 * d.len_sq() * g.len_sq()
+}
+/// Whether an edge is just the one side of the mesh that it stands for. A loop of nothing else goes round the way the mesh does.
+priv fn Shell.is_still(s: sc.step.Shell, skin: Skin, edge: u64, runs: [Run], sides: [u64], size: f64) -> bool {
+    let r = runs[edge].at
+    let e = s.edges[edge]
+    if !(e.curve is .Line) || r.closed || r.count != 1 { return false }
+    let h = sides[r.first]
+    s.verts[e.from].sub(skin.verts[skin.from[h]]).len_sq() <= 1e-24 * size * size && s.verts[e.to].sub(skin.verts[skin.to(h)]).len_sq() <= 1e-24 * size * size
 }
 /// Whether a loop goes round the other way than the corners of the mesh along it do: the bow of an edge can be wider
 /// than a thin face.
@@ -84,14 +122,19 @@ priv fn Shell.is_turned_over(s: sc.step.Shell, skin: Skin, p: Patch, uses: [sc.s
             .Spline(c) => n = 4 * c.knots.len()
         }
         // Each edge leaves its last point to the next one.
-        for i in 0..n {
-            let k = if u.forward { i } else { n - i }
-            let t = k.to_f64() / n.to_f64()
-            drawn.push(if k == 0 { a } else if k == n { b } else { match e.curve {
-                .Line => a.lerp(b, t)
-                .Arc(o) => o.at(from + sweep * t)
-                .Spline(c) => c.at(c.knots[c.knots.len() - 1] * t)
-            } })
+        match e.curve {
+            .Arc(o) => {
+                let step = sweep / n.to_f64()
+                let w = if u.forward { o.walk(from, step) } else { o.walk(from + sweep, -step) }
+                for i in 0..n {
+                    let p = w.next()
+                    drawn.push(if i > 0 { p } else if u.forward { a } else { b })
+                }
+            }
+            _ => for i in 0..n {
+                let k = if u.forward { i } else { n - i }
+                drawn.push(if k == 0 { a } else if k == n { b } else if e.curve is .Spline(c) { c.at(c.knots[c.knots.len() - 1] * (k.to_f64() / n.to_f64())) } else { a.lerp(b, k.to_f64() / n.to_f64()) })
+            }
         }
         let r = runs[u.edge].at
         let path = skin.path(sides[r.first..r.first + r.count], r.closed)
@@ -155,6 +198,12 @@ priv fn Shell.near_end(s: sc.step.Shell, u: sc.step.Use, last: bool) -> sc.V3 {
 /// The patch on the other side of a border.
 fn Layout.across(lay: Layout, r: Stretch, i: u64) -> u64 { if r.left == i { r.right } else { r.left } }
 
+/// The box alone of a side of the mesh, which is enough for most of them.
+priv fn Shell.side_span(s: sc.step.Shell, e: u64, on: sc.Surface, size: f64) -> Span {
+    let (a, b) = (s.verts[s.edges[e].from], s.verts[s.edges[e].to])
+    let hair = sc.V3.splat(1e-7 * size)
+    Span { edge: e, still: true, a, b, lo: a.min(b).sub(hair), hi: a.max(b).add(hair), other: on }
+}
 priv fn Shell.span(s: sc.step.Shell, e: u64, i: u64, lay: Layout, r: Stretch, size: f64) -> Span {
     let edge = s.edges[e]
     let on = lay.patches[i].surface
@@ -173,7 +222,8 @@ priv fn Shell.span(s: sc.step.Shell, e: u64, i: u64, lay: Layout, r: Stretch, si
             out.sweep = if edge.from == edge.to { std.f64.TAU } else { turn_between(out.from, o.angle_of(b)) }
             // Between samples the arc bulges out a little.
             let n = (out.sweep / 0.4).to_u64() + 1
-            for k in 0..n + 1 { box.include(o.at(out.from + out.sweep * k.to_f64() / n.to_f64())) }
+            let w = o.walk(out.from, out.sweep / n.to_f64())
+            for _ in 0..n + 1 { box.include(w.next()) }
             let more = sc.V3.splat(0.021 * o.a)
             box = sc.Aabb.of([box.min.sub(more), box.max.add(more)])
             out.other = sc.Surface.plane(o.center, o.axis)

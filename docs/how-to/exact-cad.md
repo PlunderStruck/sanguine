@@ -119,7 +119,7 @@ sanguine-cad inspect-step holder.step
 ```
 
 ```text output
-STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=1330  solids=1  assembly_links=0  colors=1
+STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=1308  solids=1  assembly_links=0  colors=1
   - holder (faces=44 color=(0.45,0.47,0.50)): Cone=10, Cylinder=14, Plane=13, Torus=7
 ```
 
@@ -176,7 +176,7 @@ sanguine-cad inspect-step block.step
 ```
 
 ```text output
-STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=8320  solids=18  assembly_links=6  colors=4
+STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=8236  solids=18  assembly_links=6  colors=4
   - balls_0 (faces=2 color=(0.86,0.87,0.89)): Sphere=2
   - balls_1 (faces=2 color=(0.86,0.87,0.89)): Sphere=2
   - balls_2 (faces=2 color=(0.86,0.87,0.89)): Sphere=2
