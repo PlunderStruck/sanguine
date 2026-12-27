@@ -1,0 +1,149 @@
+namespace sc.bevel
+
+// The exact surfaces of the new faces: a fillet between flat faces is part of a cylinder, along a round rim part of a
+// ring, in a corner part of a ball. A surface is only set when every point of the faces lies on it.
+
+/// Below this many lanes the author asked for a few flat faces, not for a curve.
+priv const CURVE: u64 = 3
+
+priv fn tag_exact(w: Work, k: Skin, t: f64, strips: [(u64, u64)], corners: [(u64, u64)], plain: bool, mut out: sc.Mesh) {
+    let tol = 1e-9 * w.m.aabb().size().len()
+    let shelf = Shelf { tol, at: Map.new() }
+    let flat = w.form.segments == 1 || w.form.shape == LINE
+    for e in 0..strips.len() {
+        let (from, to) = strips[e]
+        if from == to { continue }
+        let s: Option<sc.Surface> = if flat { cut_surface(w, k, e, t, tol) } else if w.form.segments >= CURVE { round_surface(w, k, e, t) } else { .None }
+        if s is .Some(x) { set_surface(mut out, mut shelf, x, from, to) }
+    }
+    if w.form.segments >= CURVE {
+        for b in k.balls {
+            let from = corners[b.from].0
+            let to = corners[b.to - 1].1
+            if from == to { continue }
+            let middle = w.m.verts[b.v].add_scaled(b.middle, t)
+            let s = if b.axis == sc.ZERO { sc.Surface.sphere(middle, b.radius * t) } else { sc.Surface.torus(middle, b.axis, b.major * t, b.radius * t) }
+            set_surface(mut out, mut shelf, s, from, to)
+        }
+    }
+    if !flat && !plain { return }
+    let first = if strips.is_empty() { out.faces.len() } else { strips[0].0 }
+    for fi in first..out.faces.len() { tag_plane(mut out, mut shelf, fi) }
+}
+/// The surfaces added so far, by a number that hardly differs between equal surfaces, so that equal ones are found and
+/// shared without comparing all with all.
+priv struct Shelf { tol: f64, at: Map<i64, Vec<u32>> }
+priv fn cell_of(s: sc.Surface, tol: f64) -> i64 {
+    // Any direction serves, as long as few surfaces of a part look the same from it.
+    let odd = sc.v3(0.5377, 0.2971, 0.7891)
+    let (from, extra) = match s.shape {
+        .Plane => (s.axis.scale(s.origin.dot(s.axis)), s.axis.dot(odd))
+        .Cylinder(r) => (s.origin.add_scaled(s.axis, -s.origin.dot(s.axis)), std.f64.abs(s.axis.dot(odd)) + 1e-9 * r / tol)
+        .Sphere(r) => (s.origin, 1e-9 * r / tol)
+        .Torus { major, minor } => (s.origin, std.f64.abs(s.axis.dot(odd)) + 1e-9 * (major - 0.7 * minor) / tol)
+        .Cone { base_radius, semi_angle } => (s.origin, s.axis.dot(odd) + semi_angle + 1e-9 * base_radius / tol)
+        .Rolled { radius, .. } => (s.origin, 1e-9 * radius / tol)
+    }
+    // Far away all share one cell, and that one still has neighbours.
+    let far = 1e18
+    std.f64.floor(std.num.clamp((from.dot(odd) * 1e-9 / tol + extra) * 1e5, -far, far)).to_i64()
+}
+/// Give a new face its own plane if it is flat and has no surface yet.
+priv fn tag_plane(mut out: sc.Mesh, mut shelf: Shelf, fi: u64) {
+    if out.faces[fi].surface.is_some() { return }
+    let n = out.face_normal(fi)
+    let p = out.verts[out.faces[fi].ring.at(0)]
+    let tol = shelf.tol
+    if n == sc.ZERO || !out.faces[fi].ring.view().all({ v => std.f64.abs(out.verts[v].sub(p).dot(n)) <= tol }) { return }
+    set_surface(mut out, mut shelf, sc.Surface.plane(p, n), fi, fi + 1)
+}
+
+/// Give faces `from` to `to` the surface `s` if they lie on it.
+priv fn set_surface(mut out: sc.Mesh, mut shelf: Shelf, s: sc.Surface, from: u64, to: u64) {
+    if !s.is_valid() { return }
+    let tol = 10.0 * shelf.tol
+    for fi in from..to { for v in out.faces[fi].ring.view() { if std.f64.abs(s.signed_distance(out.verts[v])) > tol { return } } }
+    let cell = cell_of(s, shelf.tol)
+    let slot: Option<u32> = .None
+    for c in [cell - 1, cell, cell + 1] {
+        let some: Vec<u32> = shelf.at.get(c) ?? []
+        for i in some { if slot.is_none() && same_surface(out.surfaces[i.to_u64()], s, tol) { slot = .Some(i) } }
+    }
+    let id = if slot is .Some(i) { i } else {
+        let i = out.add_surface(s)
+        let row: Vec<u32> = shelf.at.get(cell) ?? []
+        row.push(i)
+        shelf.at.insert(cell, row)
+        i
+    }
+    for fi in from..to {
+        // Seen from the corners, because the middle of a face of a coarse ring can lie far inside the surface.
+        let n = out.face_normal(fi)
+        let outward: f64 = 0.0
+        for v in out.faces[fi].ring.view() { outward += out.surfaces[id.to_u64()].unit_normal(out.verts[v]).dot(n) }
+        out.faces[fi].surface = .Some(sc.SurfaceRef { id, same_sense: outward >= 0.0 })
+    }
+}
+priv fn same_surface(a: sc.Surface, b: sc.Surface, tol: f64) -> bool {
+    let across = b.origin.sub(a.origin)
+    let off = across.add_scaled(a.axis, -across.dot(a.axis)).len()
+    let aligned = a.axis.cross(b.axis).len() < 1e-9
+    match (a.shape, b.shape) {
+        (.Plane, .Plane) => aligned && a.axis.dot(b.axis) > 0.0 && std.f64.abs(across.dot(a.axis)) <= tol
+        (.Cylinder(r), .Cylinder(q)) => aligned && off <= tol && std.f64.abs(r - q) <= tol
+        (.Sphere(r), .Sphere(q)) => across.len() <= tol && std.f64.abs(r - q) <= tol
+        (.Torus { major, minor }, .Torus { major: m2, minor: n2 }) => aligned && across.len() <= tol && std.f64.abs(major - m2) <= tol && std.f64.abs(minor - n2) <= tol
+        (.Cone { base_radius, semi_angle }, .Cone { base_radius: b2, semi_angle: s2 }) => {
+            a.axis.dot(b.axis) > 0.0 && aligned && across.len() <= tol && std.f64.abs(base_radius - b2) <= tol && std.f64.abs(semi_angle - s2) < 1e-9
+        }
+        (.Rolled { .. }, .Rolled { .. }) => a.same_oriented_quadric(true, b, true, tol)
+        _ => false
+    }
+}
+
+/// The line that both faces beside an edge turn round, as the top and the wall of a round peg do.
+priv fn shared_axis(w: Work, e: u64) -> Option<(sc.V3, sc.V3)> {
+    let sides = [w.m.faces[w.picked.first[e].face.to_u64()].surface, w.m.faces[w.picked.second[e].face.to_u64()].surface]
+    let out: Option<(sc.V3, sc.V3)> = .None
+    for r in sides {
+        let .Some(x) = r else { continue }
+        if !is_flat(w.m, r) {
+            let s = w.m.surfaces[x.id.to_u64()]
+            if !(s.shape is .Rolled { .. }) { out = .Some((s.origin, s.axis)) }
+        }
+    }
+    out
+}
+
+/// The surface of a round strip, from the circles it follows at its two ends.
+priv fn round_surface(w: Work, k: Skin, e: u64, t: f64) -> Option<sc.Surface> {
+    let (low, high) = k.rounds[e]
+    let .Some(a) = low else { return .None }
+    let .Some(b) = high else { return .None }
+    if std.f64.abs(a.radius - b.radius) > 1e-6 * a.radius { return .None }
+    let c = w.m.verts[w.picked.keys[e].0].add_scaled(a.middle, t)
+    if shared_axis(w, e) is .Some(line) {
+        let (o, axis) = line
+        let up = c.sub(o).dot(axis)
+        let middle = o.add_scaled(axis, up)
+        let major = c.sub(middle).len()
+        return .Some(if major < 1e-6 * a.radius * t { sc.Surface.sphere(middle, a.radius * t) } else { sc.Surface.torus(middle, axis, major, a.radius * t) })
+    }
+    let d = w.m.verts[w.picked.keys[e].1].add_scaled(b.middle, t)
+    .Some(sc.Surface.cylinder(c, d.sub(c), a.radius * t))
+}
+/// The surface of a flat cut: a plane along a straight edge, a cone along a round rim.
+priv fn cut_surface(w: Work, k: Skin, e: u64, t: f64, tol: f64) -> Option<sc.Surface> {
+    let (o, axis) = shared_axis(w, e) ?? { return .None }
+    let ids = k.low[e].ids
+    let p = spot_at(k.spots[ids[0]], t).sub(o)
+    let q = spot_at(k.spots[ids[ids.len() - 1]], t).sub(o)
+    let hp = p.dot(axis)
+    let hq = q.dot(axis)
+    let rp = p.add_scaled(axis, -hp).len()
+    let rq = q.add_scaled(axis, -hq).len()
+    if std.f64.abs(hp - hq) <= tol { return .None }
+    if std.f64.abs(rp - rq) <= tol { return .Some(sc.Surface.cylinder(o, axis, rp)) }
+    let (h0, r0, h1, r1) = if rp < rq { (hp, rp, hq, rq) } else { (hq, rq, hp, rp) }
+    .Some(sc.Surface.cone(o.add_scaled(axis, h0), if h1 > h0 { axis } else { axis.neg() }, r0, std.f64.atan2(r1 - r0, std.f64.abs(h1 - h0))))
+}

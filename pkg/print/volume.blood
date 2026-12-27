@@ -1,0 +1,83 @@
+namespace sc.print
+
+priv const FIT_SLACK: f64 = 1e-4
+
+/// Does the part, moved to its place on the bed, stay inside the space the printer can reach?
+priv fn check_volume(m: sc.Mesh, s: Skin, printer: sc.print.Printer, mut r: sc.print.Report) {
+    let shift = r.checked_pose.shift()
+    let size = s.bounds.size()
+    let room = sc.v3(printer.build_volume_mm[0], printer.build_volume_mm[1], printer.build_volume_mm[2])
+    let from = sc.v3(printer.usable_origin_offset_mm[0], printer.usable_origin_offset_mm[1], 0.0)
+    let space = sc.Aabb { min: from, max: from.add(room) }.grown(FIT_SLACK)
+    let outside: Vec<u64> = []
+    for f in 0..s.boxes.len() {
+        let b = s.boxes[f]
+        if !inside(b.min.add(shift), space) || !inside(b.max.add(shift), space) { outside.push(f) }
+    }
+    let grown = room.add(sc.V3.splat(FIT_SLACK))
+    let fits = size.x <= grown.x && size.y <= grown.y && size.z <= grown.z
+    r.checks.build_volume = .Pass
+    if !fits || outside.len() > 0 {
+        r.checks.build_volume = .Fail
+        r.mark_all(outside, .Critical)
+        let turned = (size.x > room.x || size.y > room.y) && size.y <= grown.x && size.x <= grown.y && size.z <= grown.z
+        let hint = if turned { " (fits if rotated 90 deg around Z)" } else { "" }
+        r.issues.push(sc.print.Issue {
+            check: "build_volume", severity: .Critical, count: std.num.max(outside.len(), 1), affected_faces: move outside
+            message: "part dimensions [${mm2(size)}] mm exceed usable build volume [${mm2(room)}] mm on ${printer.id}$hint"
+            measured_value: .Some(std.f64.max(std.f64.max(size.x, size.y), size.z))
+            threshold_value: .Some(std.f64.min(std.f64.min(room.x, room.y), room.z))
+        })
+    }
+    for z in printer.exclusion_zones { check_zone(m, s, z, std.f64.max(s.bounds.max.z + shift.z, room.z) + 1.0, mut r) }
+}
+priv fn inside(p: sc.V3, b: sc.Aabb) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+priv fn mm2(p: sc.V3) -> str { "${sc.fixed(p.x, 2)} x ${sc.fixed(p.y, 2)} x ${sc.fixed(p.z, 2)}" }
+
+/// `top` stands in for a zone without an upper end.
+priv fn check_zone(m: sc.Mesh, s: Skin, z: sc.print.ExclusionZone, top: f64, mut r: sc.print.Report) {
+    let shift = r.checked_pose.shift()
+    let zone = sc.Aabb { min: sc.v3(z.x_min_mm, z.y_min_mm, z.z_min_mm), max: sc.v3(z.x_max_mm, z.y_max_mm, z.z_max_mm ?? top) }.grown(-FIT_SLACK)
+    if !zone.is_valid() { return }
+    let hit: Vec<u64> = []
+    for f in 0..s.boxes.len() {
+        let b = sc.Aabb { min: s.boxes[f].min.add(shift), max: s.boxes[f].max.add(shift) }
+        if b.overlaps(zone, 0.0) && s.tris_of(f).any({ t => triangle_meets_box(m.verts[t[0]].add(shift), m.verts[t[1]].add(shift), m.verts[t[2]].add(shift), zone) }) {
+            hit.push(f)
+        }
+    }
+    if hit.is_empty() { return }
+    r.mark_all(hit, .Critical)
+    r.checks.build_volume = .Fail
+    r.issues.push(sc.print.Issue {
+        check: "build_volume", severity: .Critical, count: hit.len(), affected_faces: move hit
+        message: "part overlaps printer exclusion zone '${z.name}' (${z.reason})"
+        location_mm: .Some([0.5 * (z.x_min_mm + z.x_max_mm), 0.5 * (z.y_min_mm + z.y_max_mm), z.z_min_mm])
+    })
+}
+
+/// Do a triangle and a box share a point? They do unless one of 13 directions separates them.
+priv fn triangle_meets_box(a: sc.V3, b: sc.V3, c: sc.V3, bb: sc.Aabb) -> bool {
+    let o = bb.center()
+    let h = bb.max.sub(o)
+    let p = a.sub(o)
+    let q = b.sub(o)
+    let r = c.sub(o)
+    if separates(sc.AXIS_X, p, q, r, h) || separates(sc.AXIS_Y, p, q, r, h) || separates(sc.AXIS_Z, p, q, r, h) { return false }
+    let e = q.sub(p)
+    let f = r.sub(q)
+    if separates(e.cross(f), p, q, r, h) { return false }
+    for side in [e, f, p.sub(r)] {
+        if separates(sc.AXIS_X.cross(side), p, q, r, h) || separates(sc.AXIS_Y.cross(side), p, q, r, h) || separates(sc.AXIS_Z.cross(side), p, q, r, h) { return false }
+    }
+    true
+}
+@inline priv fn separates(axis: sc.V3, p: sc.V3, q: sc.V3, r: sc.V3, half: sc.V3) -> bool {
+    let reach = half.x * std.f64.abs(axis.x) + half.y * std.f64.abs(axis.y) + half.z * std.f64.abs(axis.z)
+    let a = p.dot(axis)
+    let b = q.dot(axis)
+    let c = r.dot(axis)
+    std.f64.min(std.f64.min(a, b), c) > reach || std.f64.max(std.f64.max(a, b), c) < -reach
+}

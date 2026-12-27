@@ -1,0 +1,319 @@
+namespace sc.cad.sketch
+
+/// `base` plus each free variable times its factor. Every coordinate of every anchor is one of these,
+/// which leaves lengths and angles as the only curved parts of a drawing.
+@derive(Eq) struct Linear { base: f64, terms: Vec<(u64, f64)> }
+
+fn Linear.of(value: f64) -> sc.cad.sketch.Linear { sc.cad.sketch.Linear { base: value, terms: [] } }
+/// `a + b * k`, with terms of the same variable joined, so what cancels is really gone.
+fn Linear.plus(a: sc.cad.sketch.Linear, b: sc.cad.sketch.Linear, k: f64) -> sc.cad.sketch.Linear {
+    let out = a.clone()
+    out.base += b.base * k
+    for (v, f) in b.terms {
+        let slot = out.terms.find_index { t => t.0 == v }
+        if slot is .Some(i) { out.terms[i] = (v, out.terms[i].1 + f * k) } else { out.terms.push((v, f * k)) }
+    }
+    out.terms.retain { t => t.1 != 0.0 }
+    out
+}
+fn Linear.minus(a: sc.cad.sketch.Linear, b: sc.cad.sketch.Linear) -> sc.cad.sketch.Linear { a.plus(b, -1.0) }
+fn Linear.at(a: sc.cad.sketch.Linear, x: [f64]) -> f64 {
+    let sum = a.base
+    for (v, f) in a.terms { sum += f * x[v] }
+    sum
+}
+/// Add `k` times the slope to a row of slopes.
+fn Linear.slope(a: sc.cad.sketch.Linear, k: f64, mut row: [f64]) { for (v, f) in a.terms { row[v] += f * k } }
+
+/// Something that must be zero. All of them measure a length, so their errors compare.
+@derive(Eq) enum Equation {
+    Flat(sc.cad.sketch.Linear)
+    /// `|of| = value`.
+    Gap { of: sc.cad.sketch.Linear, value: f64 }
+    /// The vector is as long as `len`, or as `|len|` when `either_way`.
+    Reach { x: sc.cad.sketch.Linear, y: sc.cad.sketch.Linear, len: sc.cad.sketch.Linear, either_way: bool }
+    /// The turn from `from` onto `to` is `angle` radians. `arm` turns that into a length.
+    Turn { from: sc.cad.sketch.Arrow, to: sc.cad.sketch.Arrow, angle: f64, arm: f64 }
+}
+@derive(Eq) struct Arrow { x: sc.cad.sketch.Linear, y: sc.cad.sketch.Linear }
+
+/// An angle brought into the half open turn from -PI to PI.
+fn wrap_angle(a: f64) -> f64 {
+    let r = std.f64.rem_euclid(a + std.f64.PI, std.f64.TAU) - std.f64.PI
+    if r <= -std.f64.PI { std.f64.PI } else { r }
+}
+fn Arrow.angle(a: sc.cad.sketch.Arrow, x: [f64]) -> f64 { std.f64.atan2(a.y.at(x), a.x.at(x)) }
+priv fn Arrow.angle_slope(a: sc.cad.sketch.Arrow, k: f64, x: [f64], mut row: [f64]) {
+    let vx = a.x.at(x)
+    let vy = a.y.at(x)
+    let sq = vx * vx + vy * vy
+    if sq == 0.0 { return }
+    a.x.slope(-k * vy / sq, mut row)
+    a.y.slope(k * vx / sq, mut row)
+}
+
+/// How far the equation is from holding.
+fn Equation.error(e: sc.cad.sketch.Equation, x: [f64]) -> f64 {
+    match e {
+        .Flat(f) => f.at(x)
+        .Gap { of, value } => std.f64.abs(of.at(x)) - value
+        .Reach { x: dx, y: dy, len, either_way } => {
+            let want = len.at(x)
+            std.f64.hypot(dx.at(x), dy.at(x)) - (if either_way { std.f64.abs(want) } else { want })
+        }
+        .Turn { from, to, angle, arm } => arm * wrap_angle(to.angle(x) - from.angle(x) - angle)
+    }
+}
+/// The exact slope of [`Equation.error`] in every variable, written over `row`.
+fn Equation.slopes(e: sc.cad.sketch.Equation, x: [f64], mut row: [f64]) {
+    for f in mut row { f = 0.0 }
+    match e {
+        .Flat(f) => f.slope(1.0, mut row)
+        .Gap { of, .. } => of.slope(if of.at(x) < 0.0 { -1.0 } else { 1.0 }, mut row)
+        .Reach { x: dx, y: dy, len, either_way } => {
+            let vx = dx.at(x)
+            let vy = dy.at(x)
+            let l = std.f64.hypot(vx, vy)
+            // Two points in one place must part somehow; any direction will do.
+            dx.slope(if l > 0.0 { vx / l } else { 1.0 }, mut row)
+            dy.slope(if l > 0.0 { vy / l } else { 0.0 }, mut row)
+            len.slope(if either_way && len.at(x) < 0.0 { 1.0 } else { -1.0 }, mut row)
+        }
+        .Turn { from, to, arm, .. } => {
+            to.angle_slope(arm, x, mut row)
+            from.angle_slope(-arm, x, mut row)
+        }
+    }
+}
+fn Equation.is_straight(e: sc.cad.sketch.Equation) -> bool { if e is .Flat(_) { true } else { false } }
+fn Equation.variables(e: sc.cad.sketch.Equation) -> Vec<u64> {
+    let parts: Vec<sc.cad.sketch.Linear> = match e {
+        .Flat(f) => [f.clone()]
+        .Gap { of, .. } => [of.clone()]
+        .Reach { x, y, len, .. } => [x.clone(), y.clone(), len.clone()]
+        .Turn { from, to, .. } => [from.x.clone(), from.y.clone(), to.x.clone(), to.y.clone()]
+    }
+    let out: Vec<u64> = []
+    for p in parts { for (v, _) in p.terms { if !out.contains(v) { out.push(v) } } }
+    out
+}
+
+/// Where an entity sits, in terms of the free variables. `half_x` and `half_y` reach from the center to the sides.
+struct Placed { kind: sc.cad.sketch.Kind, x: sc.cad.sketch.Linear, y: sc.cad.sketch.Linear, half_x: sc.cad.sketch.Linear, half_y: sc.cad.sketch.Linear }
+@derive(Copy, Eq) enum Kind { Point, Circle, Rect }
+
+/// A drawing turned into equations.
+struct Problem {
+    /// Starting values of the free variables.
+    start: Vec<f64>
+    /// Whether the variable is a size, which cannot drop below zero.
+    is_size: Vec<bool>
+    placed: Map<str, sc.cad.sketch.Placed>
+    /// Equations of driving constraints with the constraint each came from, in order.
+    equations: Vec<(u64, sc.cad.sketch.Equation)>
+    /// The largest coordinate or size in the drawing.
+    scale: f64
+}
+
+priv fn bad(msg: str) -> sc.Error { sc.err("invalid CNC profile or option: $msg") }
+
+fn Problem.variable(mut p: sc.cad.sketch.Problem, value: f64, fixed: bool, is_size: bool) -> sc.cad.sketch.Linear {
+    if fixed { return Linear.of(value) }
+    p.start.push(value)
+    p.is_size.push(is_size)
+    sc.cad.sketch.Linear { base: 0.0, terms: [(p.start.len() - 1, 1.0)] }
+}
+
+/// The two coordinates of a named anchor.
+fn Problem.point(p: sc.cad.sketch.Problem, r: sc.cad.sketch.EntityRef) -> sc.cad.sketch.Arrow fails { sc.Error } {
+    let .Some(e) = p.placed.get_view(r.entity) else { fail bad("unknown sketch entity '${r.entity}'") }
+    let name = r.anchor ?? "center"
+    let sides: Option<(f64, f64)> = match name {
+        "center" => .Some((0.0, 0.0))
+        "left" => .Some((-1.0, 0.0))
+        "right" => .Some((1.0, 0.0))
+        "bottom" => .Some((0.0, -1.0))
+        "top" => .Some((0.0, 1.0))
+        "bottom_left" => .Some((-1.0, -1.0))
+        "bottom_right" => .Some((1.0, -1.0))
+        "top_left" => .Some((-1.0, 1.0))
+        "top_right" => .Some((1.0, 1.0))
+        _ => .None
+    }
+    if sides is .Some((sx, sy)) {
+        let corner = sx != 0.0 && sy != 0.0
+        let center = sx == 0.0 && sy == 0.0
+        if center || e.kind == .Rect || (e.kind == .Circle && !corner) {
+            return sc.cad.sketch.Arrow { x: e.x.plus(e.half_x, sx), y: e.y.plus(e.half_y, sy) }
+        }
+    }
+    match e.kind {
+        .Rect => fail bad("unknown anchor '$name' on rect '${r.entity}' (expected center, left, right, bottom, top)")
+        .Circle => fail bad("unknown anchor '$name' on circle '${r.entity}' (expected center, left, right, bottom, top)")
+        .Point => fail bad("unknown anchor '$name' on point '${r.entity}' (expected center)")
+    }
+}
+fn Problem.arrow(p: sc.cad.sketch.Problem, a: sc.cad.sketch.EntityRef, b: sc.cad.sketch.EntityRef) -> sc.cad.sketch.Arrow fails { sc.Error } {
+    let from = p.point(a)?
+    let to = p.point(b)?
+    sc.cad.sketch.Arrow { x: to.x.minus(from.x), y: to.y.minus(from.y) }
+}
+fn Problem.radius(p: sc.cad.sketch.Problem, id: str) -> sc.cad.sketch.Linear fails { sc.Error } {
+    let .Some(e) = p.placed.get_view(id) else { fail bad("unknown circle entity '$id'") }
+    if e.kind != .Circle { fail bad("entity '$id' is not a circle") }
+    e.half_x.clone()
+}
+/// The two arrows an angle runs between. The X axis stands in when no first line is named.
+fn Problem.angle_arms(
+    p: sc.cad.sketch.Problem, a: sc.cad.sketch.EntityRef, b: sc.cad.sketch.EntityRef, c: Option<sc.cad.sketch.EntityRef>, d: Option<sc.cad.sketch.EntityRef>,
+) -> (sc.cad.sketch.Arrow, sc.cad.sketch.Arrow) fails { sc.Error } {
+    let to = p.arrow(a, b)?
+    if c is .Some(cc) {
+        if d is .Some(dd) { return (p.arrow(cc, dd)?, move to) }
+    }
+    if c.is_some() || d.is_some() { fail bad("an angle needs both 'c' and 'd', or neither") }
+    (sc.cad.sketch.Arrow { x: Linear.of(1.0), y: Linear.of(0.0) }, move to)
+}
+
+fn Problem.equations_of(p: sc.cad.sketch.Problem, rule: sc.cad.sketch.Rule) -> Vec<sc.cad.sketch.Equation> fails { sc.Error } {
+    match rule {
+        .FixX { target, value } => [.Flat(p.point(target)?.x.plus(Linear.of(value), -1.0))]
+        .FixY { target, value } => [.Flat(p.point(target)?.y.plus(Linear.of(value), -1.0))]
+        .Horizontal { a, b } => [.Flat(p.arrow(b, a)?.y)]
+        .Vertical { a, b } => [.Flat(p.arrow(b, a)?.x)]
+        .Coincident { a, b } => {
+            let d = p.arrow(b, a)?
+            [.Flat(d.x.clone()), .Flat(d.y.clone())]
+        }
+        .Distance { a, b, value } => {
+            let d = p.arrow(a, b)?
+            // No distance at all pins both coordinates, which one length cannot express.
+            if value == 0.0 { [.Flat(d.x.clone()), .Flat(d.y.clone())] } else { [.Reach { x: d.x.clone(), y: d.y.clone(), len: Linear.of(value), either_way: false }] }
+        }
+        .DistanceX { a, b, value, signed } => {
+            let d = p.arrow(a, b)?.x
+            [if signed || value == 0.0 { .Flat(d.plus(Linear.of(value), -1.0)) } else { .Gap { of: move d, value } }]
+        }
+        .DistanceY { a, b, value, signed } => {
+            let d = p.arrow(a, b)?.y
+            [if signed || value == 0.0 { .Flat(d.plus(Linear.of(value), -1.0)) } else { .Gap { of: move d, value } }]
+        }
+        .SymmetricX { a, b, axis_x } => {
+            let (pa, pb) = (p.point(a)?, p.point(b)?)
+            [.Flat(Linear.of(-axis_x).plus(pa.x, 0.5).plus(pb.x, 0.5)), .Flat(pa.y.minus(pb.y))]
+        }
+        .SymmetricY { a, b, axis_y } => {
+            let (pa, pb) = (p.point(a)?, p.point(b)?)
+            [.Flat(Linear.of(-axis_y).plus(pa.y, 0.5).plus(pb.y, 0.5)), .Flat(pa.x.minus(pb.x))]
+        }
+        .EqualRadius { a, b } => [.Flat(p.radius(a)?.minus(p.radius(b)?))]
+        .Radius { circle, value } => [.Flat(p.radius(circle)?.plus(Linear.of(value), -1.0))]
+        .TangentCircles { a, b, internal } => {
+            let (ra, rb) = (p.radius(a)?, p.radius(b)?)
+            let d = p.arrow(sc.cad.sketch.at(a), sc.cad.sketch.at(b))?
+            [.Reach { x: d.x.clone(), y: d.y.clone(), len: ra.plus(rb, if internal { -1.0 } else { 1.0 }), either_way: internal }]
+        }
+        .Angle { a, b, c, d, value } => {
+            let (from, to) = p.angle_arms(a, b, c, d)?
+            let arm = std.f64.hypot(to.x.at(p.start), to.y.at(p.start))
+            [.Turn { from: move from, to: move to, angle: sc.radians(value), arm: if arm > 0.0 { arm } else { p.scale } }]
+        }
+    }
+}
+
+/// What a constraint that is not driving measures: its own dimension, or how far it is from holding.
+fn Problem.measure(p: sc.cad.sketch.Problem, rule: sc.cad.sketch.Rule, x: [f64]) -> f64 fails { sc.Error } {
+    match rule {
+        .FixX { target, .. } => p.point(target)?.x.at(x)
+        .FixY { target, .. } => p.point(target)?.y.at(x)
+        .Distance { a, b, .. } => {
+            let d = p.arrow(a, b)?
+            std.f64.hypot(d.x.at(x), d.y.at(x))
+        }
+        .DistanceX { a, b, signed, .. } => {
+            let d = p.arrow(a, b)?.x.at(x)
+            if signed { d } else { std.f64.abs(d) }
+        }
+        .DistanceY { a, b, signed, .. } => {
+            let d = p.arrow(a, b)?.y.at(x)
+            if signed { d } else { std.f64.abs(d) }
+        }
+        .Radius { circle, .. } => p.radius(circle)?.at(x)
+        .Angle { a, b, c, d, .. } => {
+            let (from, to) = p.angle_arms(a, b, c, d)?
+            sc.degrees(wrap_angle(to.angle(x) - from.angle(x)))
+        }
+        _ => {
+            let worst = 0.0
+            for e in p.equations_of(rule)? { worst = std.f64.max(worst, std.f64.abs(e.error(x))) }
+            worst
+        }
+    }
+}
+
+/// Name every free coordinate and turn the driving constraints into equations.
+fn Problem.new(spec: sc.cad.sketch.Spec) -> sc.cad.sketch.Problem fails { sc.Error } {
+    let p = sc.cad.sketch.Problem { start: [], is_size: [], placed: Map.new(), equations: [], scale: 0.0 }
+    for e in spec.entities {
+        let id = e.id()
+        if p.placed.contains(id) { fail bad("duplicate sketch entity id '$id'") }
+        let numbers: Vec<f64> = match e {
+            .Point { x, y, .. } => [x, y]
+            .Circle { x, y, r, .. } => [x, y, r]
+            .Rect { cx, cy, w, h, .. } => [cx, cy, w, h]
+        }
+        for v in numbers {
+            if !std.f64.is_finite(v) { fail bad("sketch entity '$id' has a coordinate that is not a finite number") }
+            p.scale = std.f64.max(p.scale, std.f64.abs(v))
+        }
+        let nothing = Linear.of(0.0)
+        let spot = match e {
+            .Point { x, y, fixed, .. } => {
+                let px = p.variable(x, fixed, false)
+                let py = p.variable(y, fixed, false)
+                sc.cad.sketch.Placed { kind: .Point, x: move px, y: move py, half_x: nothing.clone(), half_y: nothing.clone() }
+            }
+            .Circle { x, y, r, fixed_center, fixed_radius, .. } => {
+                let px = p.variable(x, fixed_center, false)
+                let py = p.variable(y, fixed_center, false)
+                let pr = p.variable(r, fixed_radius, true)
+                sc.cad.sketch.Placed { kind: .Circle, x: move px, y: move py, half_x: pr.clone(), half_y: move pr }
+            }
+            .Rect { cx, cy, w, h, fixed_center, fixed_size, .. } => {
+                let px = p.variable(cx, fixed_center, false)
+                let py = p.variable(cy, fixed_center, false)
+                let pw = p.variable(w, fixed_size, true)
+                let ph = p.variable(h, fixed_size, true)
+                sc.cad.sketch.Placed { kind: .Rect, x: move px, y: move py, half_x: nothing.plus(pw, 0.5), half_y: nothing.plus(ph, 0.5) }
+            }
+        }
+        p.placed.insert(id.to_owned(), move spot)
+    }
+    for c in spec.constraints { p.scale = std.f64.max(p.scale, c.rule.length()) }
+    if !std.f64.is_finite(p.scale) { fail bad("a sketch constraint has a value that is not a finite number") }
+    // Errors are squared, and beyond this the squares no longer fit a double.
+    if p.scale > 1e150 { fail bad("the sketch has a number too large to solve with") }
+    if p.scale == 0.0 { p.scale = 1.0 }
+    for i in 0..spec.constraints.len() {
+        let c = spec.constraints[i]
+        let made = p.equations_of(c.rule)?
+        if c.driving { for e in made { p.equations.push((i, e.clone())) } }
+    }
+    p
+}
+/// The length a rule names, infinite when one of its numbers is not finite.
+priv fn Rule.length(r: sc.cad.sketch.Rule) -> f64 {
+    let v = match r {
+        .FixX { value, .. } => value
+        .FixY { value, .. } => value
+        .Distance { value, .. } => value
+        .DistanceX { value, .. } => value
+        .DistanceY { value, .. } => value
+        .Radius { value, .. } => value
+        .SymmetricX { axis_x, .. } => axis_x
+        .SymmetricY { axis_y, .. } => axis_y
+        .Angle { value, .. } => if std.f64.is_finite(value) { 0.0 } else { value }
+        _ => 0.0
+    }
+    if std.f64.is_finite(v) { std.f64.abs(v) } else { std.f64.INFINITY }
+}

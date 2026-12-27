@@ -1,0 +1,443 @@
+namespace sc.fmt.dae
+
+priv struct Material { name: str, effect: str }
+/// Faces that share one material, as positions in a list of points.
+/// `shades` are positions in the list of colours `paint`, one for each corner when the corners have colours.
+priv struct Group { symbol: str, source: str, sizes: Vec<u64>, corners: Vec<i64>, paint: str = "", shades: Vec<i64> = [] }
+priv struct Geometry { name: str, points: Map<str, Vec<sc.V3>>, groups: Vec<Group>, paints: Map<str, Vec<[f32; 4]>> }
+/// A geometry put into the scene. `bound` pairs the symbols its faces use with materials.
+priv struct Item { name: str, geometry: str, place: sc.fmt.Place, bound: Vec<(str, str)> }
+/// What an effect says. `clear` is the colour of `<transparent>` and how it counts, `clearness` the number of `<transparency>`.
+priv struct Effect { diffuse: Option<[f32; 4]> = .None, glow: [f32; 3] = [0.0, 0.0, 0.0], clear: Option<[f32; 4]> = .None, by_zero: bool = false, by_rgb: bool = false, clearness: Option<f32> = .None }
+priv struct Library { effects: Map<str, Effect>, materials: Map<str, Material>, geometries: Map<str, Geometry> }
+
+/// The id a `#id` link means.
+priv fn link(r: sc.fmt.xml.Reader, key: str) -> str { target_of(r.attr(key) ?? "") }
+priv fn target_of(text: str) -> str { if text.starts_with("#") { text[1..].clone() } else { text.clone() } }
+
+/// The last `<color>` in a tag such as `<diffuse>`.
+priv fn color_in(mut r: sc.fmt.xml.Reader, tag: str) -> Option<[f32; 4]> fails { sc.Error } {
+    let out: Option<[f32; 4]> = .None
+    if r.empty { return out }
+    loop {
+        match r.next()? {
+            .End => return out,
+            .Text => {},
+            .Close => if r.name() == tag { return out },
+            .Open => if r.name() == "color" {
+                let v = sc.fmt.floats(r.content()?) ?? []
+                if v.len() >= 3 {
+                    let c = [0.0f32, 0.0, 0.0, 1.0]
+                    for i in 0..std.num.min(4, v.len()) { c[i] = std.f64.clamp(v[i], 0.0, 1.0).to_f32() }
+                    out = .Some(c)
+                }
+            },
+        }
+    }
+}
+
+/// The number in a `<float>` inside a tag that holds only that.
+priv fn number_in(mut r: sc.fmt.xml.Reader) -> Option<f32> fails { sc.Error } {
+    if r.empty { return .None }
+    let v = sc.fmt.floats(r.content()?) ?? { return .None }
+    if v.is_empty() { .None } else { .Some(v[0].to_f32()) }
+}
+/// A list of numbers in the file, kept as text until a face needs it, and how many of them make a point.
+priv struct Source { text: str, stride: u64 }
+
+priv fn points_of(s: Source) -> Vec<sc.V3> fails { sc.Error } {
+    let v = sc.fmt.floats(s.text) ?? { fail sc.err("DAE position list has something that is not a number") }
+    if v.len() / s.stride > sc.fmt.MAX_VERTS { fail sc.err("DAE exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+    let out: Vec<sc.V3> = [sc.v3(v[i * s.stride], v[i * s.stride + 1], v[i * s.stride + 2]) for i in 0..v.len() / s.stride]
+    out
+}
+priv fn shades_of(s: Source) -> Vec<[f32; 4]> fails { sc.Error } {
+    let v = sc.fmt.floats(s.text) ?? { fail sc.err("DAE colour list has something that is not a number") }
+    let out: Vec<[f32; 4]> = []
+    for i in 0..v.len() / s.stride {
+        let c = [1.0f32; 4]
+        for k in 0..std.num.min(s.stride, 4) { c[k] = std.f64.clamp(v[i * s.stride + k], 0.0, 1.0).to_f32() }
+        out.push(c)
+    }
+    out
+}
+priv fn read_source(mut r: sc.fmt.xml.Reader) -> Source fails { sc.Error } {
+    let out = Source { text: "", stride: 3 }
+    if r.empty { return out }
+    loop {
+        match r.next()? {
+            .End => return out,
+            .Text => {},
+            .Close => if r.name() == "source" { return out },
+            .Open => if r.name() == "float_array" { out.text = r.content()? } else if r.name() == "accessor" {
+                // Lists of pairs are texture coordinates, never points.
+                out.stride = std.num.clamp(std.text.parse_u64(r.attr("stride") ?? "3") ?? 3, 3, 1000)
+            },
+        }
+    }
+}
+
+/// `<triangles>`, `<polylist>` or `<polygons>`.
+priv fn read_group(mut r: sc.fmt.xml.Reader, positions: Map<str, str>, mut budget: sc.fmt.Budget) -> Group fails { sc.Error } {
+    let kind = r.name().to_owned()
+    let g = Group { symbol: r.attr("material") ?? "", source: "", sizes: [], corners: [] }
+    let at: u64 = 0
+    let shade: u64 = 0
+    let stride: u64 = 1
+    let sizes: Vec<i64> = []
+    if r.empty { return g }
+    loop {
+        match r.next()? {
+            .End => return g,
+            .Text => {},
+            .Close => if r.name() == kind { return g },
+            .Open => match r.name() {
+                "input" => {
+                    let off = std.num.min(std.text.parse_u64(r.attr("offset") ?? "0") ?? 0, 1_000_000_000)
+                    stride = std.num.max(stride, off + 1)
+                    let meaning = (r.attr("semantic") ?? "").upper()
+                    if meaning == "VERTEX" || meaning == "POSITION" {
+                        at = off
+                        let source = link(r, "source")
+                        g.source = if meaning == "VERTEX" { positions.get_cloned(source) ?? "" } else { source }
+                    } else if meaning == "COLOR" && g.paint.is_empty() {
+                        shade = off
+                        g.paint = link(r, "source")
+                    }
+                },
+                "vcount" => sizes = whole_numbers(r.content()?)?,
+                "p" => {
+                    let p = whole_numbers(r.content()?)?
+                    let corners = p.len() / stride
+                    let from: u64 = 0
+                    if kind == "polygons" { sizes = [corners.to_i64()] }
+                    let faces = if kind == "triangles" { corners / 3 } else { sizes.len() }
+                    budget.step(faces)?
+                    for i in 0..faces {
+                        let n: u64 = if kind == "triangles" { 3 } else if sizes[i] < 0 { corners } else { sizes[i].to_u64() }
+                        if n > corners - from { break }
+                        if n >= 3 {
+                            g.sizes.push(n)
+                            for k in from..from + n {
+                                g.corners.push(p[k * stride + at])
+                                if !g.paint.is_empty() { g.shades.push(p[k * stride + shade]) }
+                            }
+                        }
+                        from += n
+                    }
+                },
+                _ => {},
+            },
+        }
+    }
+}
+priv fn whole_numbers(text: str) -> Vec<i64> fails { sc.Error } { sc.fmt.indices(text) ?? { fail sc.err("DAE index list has something that is not a whole number") } }
+
+priv fn read_geometry(mut r: sc.fmt.xml.Reader, mut budget: sc.fmt.Budget) -> Geometry fails { sc.Error } {
+    let g = Geometry { name: r.attr("name") ?? (r.attr("id") ?? "mesh"), points: Map.new(), groups: [], paints: Map.new() }
+    let sources: Map<str, Source> = Map.new()
+    // Which source holds the points of each `<vertices>`.
+    let positions: Map<str, str> = Map.new()
+    let first = ""
+    let vertices = ""
+    let closed = r.empty
+    while !closed {
+        match r.next()? {
+            .End => closed = true,
+            .Text => {},
+            .Close => closed = r.name() == "geometry",
+            .Open => match r.name() {
+                "source" => {
+                    let id = r.attr("id") ?? ""
+                    if sources.is_empty() { first = id.clone() }
+                    sources.insert(id, read_source(mut r)?)
+                },
+                "vertices" => vertices = r.attr("id") ?? "",
+                "input" => if std.text.eq_ignore_ascii_case(r.attr("semantic") ?? "", "POSITION") { positions.insert(vertices.clone(), link(r, "source")) },
+                "triangles" | "polylist" | "polygons" => {
+                    let group = read_group(mut r, positions, mut budget)?
+                    if !group.sizes.is_empty() { g.groups.push(group) }
+                },
+                _ => {},
+            },
+        }
+    }
+    for group in mut g.groups {
+        if !sources.contains(group.source) { group.source = first.clone() }
+        if !g.points.contains(group.source) && sources.get_view(group.source) is .Some(s) { g.points.insert(group.source.clone(), points_of(s)?) }
+        if !group.paint.is_empty() && !g.paints.contains(group.paint) && sources.get_view(group.paint) is .Some(s) { g.paints.insert(group.paint.clone(), shades_of(s)?) }
+    }
+    g
+}
+
+/// The nodes of a scene, each placed inside the one around it.
+priv fn read_scene(mut r: sc.fmt.xml.Reader, mut items: Vec<Item>) fails { sc.Error } {
+    let names: Vec<str> = []
+    let places: Vec<sc.fmt.Place> = [sc.fmt.Place.identity()]
+    if r.empty { return }
+    loop {
+        match r.next()? {
+            .End => return,
+            .Text => {},
+            .Close => {
+                if r.name() == "visual_scene" { return }
+                if r.name() == "node" && names.try_pop().is_some() { let _ = places.try_pop() }
+            },
+            .Open => match r.name() {
+                "node" => if !r.empty {
+                    names.push(r.attr("name") ?? (r.attr("id") ?? "node"))
+                    places.push(places[places.len() - 1])
+                },
+                "matrix" | "translate" | "scale" | "rotate" => {
+                    let kind = r.name().to_owned()
+                    let v = sc.fmt.floats(r.content()?) ?? []
+                    if !names.is_empty() && step_of(kind, v) is .Some(step) { places[places.len() - 1] = places[places.len() - 1].mul(step) }
+                },
+                "instance_geometry" => items.push(Item { name: if names.is_empty() { "mesh" } else { names[names.len() - 1].clone() }, geometry: link(r, "url"), place: places[places.len() - 1], bound: [] }),
+                "instance_material" => if !items.is_empty() { items[items.len() - 1].bound.push((r.attr("symbol") ?? "", link(r, "target"))) },
+                _ => {},
+            },
+        }
+    }
+}
+priv fn step_of(kind: str, v: Vec<f64>) -> Option<sc.fmt.Place> {
+    match kind {
+        "matrix" => if v.len() == 16 { .Some(sc.fmt.Place.from_rows(v)) } else { .None },
+        "translate" => if v.len() >= 3 { .Some(sc.fmt.Place.shift(v[0], v[1], v[2])) } else { .None },
+        "scale" => if v.len() >= 3 { .Some(sc.fmt.Place.stretch(v[0], v[1], v[2])) } else { .None },
+        _ => if v.len() >= 4 { .Some(sc.fmt.Place.turn(sc.v3(v[0], v[1], v[2]), sc.radians(v[3]))) } else { .None },
+    }
+}
+
+/// The material a group of faces shows, by the id it has in the file.
+priv fn material_of(g: Group, item: Item) -> str {
+    for (symbol, target) in item.bound { if symbol == g.symbol { return target.clone() } }
+    if item.bound.is_empty() { g.symbol.clone() } else { item.bound[0].1.clone() }
+}
+priv fn look_of(lib: Library, id: str) -> Option<sc.Material> {
+    let m = lib.materials.get_cloned(id) ?? Material { name: id.clone(), effect: id.clone() }
+    let e = lib.effects.get_view(m.effect) ?? { return .None }
+    let c = e.diffuse ?? { return .None }
+    if e.clear.is_some() || e.clearness.is_some() {
+        // The standard has four ways to say how clear something is. Alpha one, the usual one, is opaque at 1.
+        let t = e.clear ?? [1.0, 1.0, 1.0, 1.0]
+        let share = (if e.by_rgb { 0.212671 * t[0] + 0.71516 * t[1] + 0.072169 * t[2] } else { t[3] }) * (e.clearness ?? 1.0)
+        c[3] = std.f32.clamp(if e.by_zero { 1.0 - share } else { share }, 0.0, 1.0)
+    }
+    let out = sc.fmt.painted(m.name, c)
+    out.emissive = e.glow
+    .Some(out)
+}
+
+priv fn mesh_of(g: Geometry, item: Item, lib: Library, up: sc.fmt.Up, scale: f64, mut budget: sc.fmt.Budget) -> Option<sc.Mesh> fails { sc.Error } {
+    let b = sc.fmt.Builder.new()
+    let slots: Map<str, u16> = Map.new()
+    let looks: Vec<Option<sc.Material>> = []
+    let flip = item.place.mirrors()
+    for group in g.groups {
+        let points = g.points.get_view(group.source) ?? { continue }
+        let id = material_of(group, item)
+        if !slots.contains(id) {
+            if looks.len() > 65_535 { fail sc.err("DAE geometry uses more than 65535 materials") }
+            slots.insert(id.clone(), looks.len().to_u16())
+            looks.push(look_of(lib, id))
+        }
+        let slot = slots.get(id) ?? 0
+        let paint = g.paints.get_view(group.paint)
+        let from: u64 = 0
+        for n in group.sizes {
+            let ids: Vec<u64> = []
+            for k in from..from + n {
+                let v = group.corners[k]
+                if v < 0 || v.to_u64() >= points.len() { fail sc.err("DAE face vertex index out of bounds") }
+                let p = up.level(item.place.apply(points[v.to_u64()]))
+                ids.push(b.point(if scale == 1.0 { p } else { p.scale(scale) }))
+            }
+            let colors: Vec<[f32; 4]> = []
+            if paint is .Some(all) { for k in from..from + n { if group.shades[k] >= 0 && group.shades[k].to_u64() < all.len() { colors.push(all[group.shades[k].to_u64()]) } } }
+            if colors.len() < n { colors.clear() }
+            let _ = b.face(mut budget, ids, colors, slot, flip)?
+            from += n
+        }
+    }
+    let mesh = b.finish("DAE")? ?? { return .None }
+    sc.fmt.set_materials(mut mesh, looks)
+    .Some(mesh)
+}
+
+/// Read a COLLADA file as one part for each geometry in its scene, or for each geometry when it has no scene.
+pub fn read(bytes: [u8]) -> sc.fmt.Scene fails { sc.Error } {
+    sc.fmt.check_size(bytes, "DAE")?
+    let text = sc.fmt.text_of(bytes, "DAE")?
+    let r = sc.fmt.xml.Reader.over(text)
+    let meters = 1.0
+    let up = sc.fmt.Up.Y
+    let lib = Library { effects: Map.new(), materials: Map.new(), geometries: Map.new() }
+    let items: Vec<Item> = []
+    let effect = ""
+    let material = ""
+    let material_name = ""
+    let parsing = sc.fmt.Budget.new("DAE")
+    loop {
+        let event = r.next()?
+        if event is .End { break }
+        if !(event is .Open) { continue }
+        match r.name() {
+            "unit" => {
+                let m = std.num.parse_f64(r.attr("meter") ?? "") ?? 0.0
+                if std.f64.is_finite(m) && m > 0.0 { meters = m }
+            },
+            "up_axis" => {
+                let axis = r.content()?.trim().upper()
+                up = if axis == "Y_UP" { .Y } else if axis == "X_UP" { .X } else { .Z }
+            },
+            "effect" => {
+                effect = r.attr("id") ?? ""
+                lib.effects.insert(effect.clone(), Effect {})
+            },
+            "diffuse" | "emission" | "transparent" => {
+                let tag = r.name().to_owned()
+                let e = lib.effects.get_cloned(effect) ?? Effect {}
+                if tag == "transparent" {
+                    let how = r.attr("opaque") ?? "A_ONE"
+                    e.by_zero = how.ends_with("ZERO")
+                    e.by_rgb = how.starts_with("RGB")
+                }
+                let c = color_in(mut r, tag)?
+                if tag == "diffuse" && c.is_some() { e.diffuse = c } else if tag == "transparent" { e.clear = c } else if tag == "emission" && c is .Some(x) { e.glow = [x[0], x[1], x[2]] }
+                lib.effects.insert(effect.clone(), e)
+            },
+            "transparency" => if lib.effects.get_cloned(effect) is .Some(e) {
+                let e = e.clone()
+                if number_in(mut r)? is .Some(x) { e.clearness = .Some(x) }
+                lib.effects.insert(effect.clone(), e)
+            },
+            "material" => {
+                material = r.attr("id") ?? ""
+                material_name = r.attr("name") ?? material.clone()
+            },
+            "instance_effect" => lib.materials.insert(material.clone(), Material { name: material_name.clone(), effect: link(r, "url") }),
+            "geometry" => {
+                let id = r.attr("id")
+                let g = read_geometry(mut r, mut parsing)?
+                if !g.groups.is_empty() && !g.points.is_empty() && id is .Some(key) { lib.geometries.insert(key, g) }
+            },
+            "visual_scene" => read_scene(mut r, mut items)?,
+            _ => {},
+        }
+    }
+    if items.is_empty() { for id in lib.geometries.keys() {
+        let name = if lib.geometries.get_view(id) is .Some(g) { g.name.clone() } else { "" }
+        items.push(Item { name, geometry: id.clone(), place: sc.fmt.Place.identity(), bound: [] })
+    } }
+    let (unit, scale) = sc.fmt.unit_and_scale(meters)
+    let names = sc.fmt.Names.new()
+    let budget = sc.fmt.Budget.new("DAE")
+    let parts: Vec<sc.fmt.Part> = []
+    for item in items {
+        let g = lib.geometries.get_view(item.geometry) ?? { continue }
+        if mesh_of(g, item, lib, up, scale, mut budget)? is .Some(mesh) { parts.push(sc.fmt.Part { name: names.unique(item.name), mesh }) }
+    }
+    if parts.is_empty() { fail sc.err("DAE contained no valid geometry") }
+    sc.fmt.Scene { unit, y_up: up is .Y, parts }
+}
+
+priv fn five(x: f32) -> str { sc.fixed(x.to_f64(), 5) }
+
+/// Write parts as COLLADA text, each with its materials.
+pub fn write(parts: Vec<sc.fmt.PartView>, unit: sc.units.Unit, y_up: bool) -> Vec<u8> fails { sc.Error } {
+    let keep = sc.fmt.drawable(parts, "DAE")?
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n  <asset>\n    <contributor><authoring_tool>${sc.fmt.PRODUCER}</authoring_tool></contributor>\n    <unit name=\"${unit.threemf_name()}\" meter=\"${sc.num(unit.meters_per_unit())}\"/>\n    <up_axis>${if y_up { "Y_UP" } else { "Z_UP" }}</up_axis>\n  </asset>\n"
+    // One entry for each material of each part: its number in the file, name and colour.
+    let effects = ""
+    let materials = ""
+    let first: Vec<u64> = []
+    let n: u64 = 0
+    for k in keep {
+        let mesh = parts[k].mesh
+        first.push(n)
+        let solid = most_solid(mesh)
+        for i in 0..std.num.max(1, mesh.materials.len()) {
+            let plain = mesh.materials.is_empty()
+            let look = if plain { sc.Material.standard() } else { mesh.materials[i].clone() }
+            // The colours of the corners say all, so that it is the same whether a program multiplies them by that of the
+            // material, as colours or as light, or shows them alone.
+            if sc.fmt.has_corner_colors(mesh) { look.color = [1.0, 1.0, 1.0, look.color[3] * solid[i]] }
+            effects.push("    <effect id=\"eff-$n\">\n      <profile_COMMON><technique sid=\"common\"><lambert>\n${shading(look)}      </lambert></technique></profile_COMMON>\n    </effect>\n")
+            materials.push("    <material id=\"mat-$n\" name=\"${if plain { "mat_$n" } else { sc.fmt.xml_escape(look.name) }}\"><instance_effect url=\"#eff-$n\"/></material>\n")
+            n += 1
+        }
+    }
+    out.push("  <library_effects>\n$effects  </library_effects>\n  <library_materials>\n$materials  </library_materials>\n  <library_geometries>\n")
+    for i in 0..keep.len() { push_geometry(mut out, parts[keep[i]], i, first[i], y_up) }
+    out.push("  </library_geometries>\n  <library_visual_scenes>\n    <visual_scene id=\"scene-0\" name=\"Scene\">\n")
+    // Some programs show the id of a node and not its name. The other ids have a `-`, which none made from a name has.
+    let ids = sc.fmt.Names.new()
+    for i in 0..keep.len() {
+        out.push("      <node id=\"${ids.unique(sc.fmt.ident(parts[keep[i]].name))}\" name=\"${sc.fmt.xml_escape(parts[keep[i]].name)}\"><instance_geometry url=\"#geo-$i\"><bind_material><technique_common>")
+        for m in first[i]..first[i] + std.num.max(1, parts[keep[i]].mesh.materials.len()) { out.push("<instance_material symbol=\"mat-$m\" target=\"#mat-$m\"/>") }
+        out.push("</technique_common></bind_material></instance_geometry></node>\n")
+    }
+    out.push("    </visual_scene>\n  </library_visual_scenes>\n  <scene><instance_visual_scene url=\"#scene-0\"/></scene>\n</COLLADA>\n")
+    std.bytes.of_str(out)
+}
+/// The highest opacity of the corners that each material has. The material takes it over, because three.js looks at
+/// the opacity of a corner only where that of the material is less than 1.
+priv fn most_solid(mesh: sc.Mesh) -> Vec<f32> {
+    let out: Vec<Option<f32>> = Vec.filled(std.num.max(1, mesh.materials.len()), .None)
+    for f in mesh.faces {
+        let m = std.num.min(f.mat_id.to_u64(), out.len() - 1)
+        for c in 0..f.ring.len() { out[m] = .Some(std.f32.max(out[m] ?? 0.0, own_opacity(f, c))) }
+    }
+    [x ?? 1.0 for x in out]
+}
+priv fn own_opacity(f: sc.Face, c: u64) -> f32 { if c < f.colors.len() { f.colors[c][3] } else { 1.0 } }
+/// The look of a corner, but for the opacity that the material says.
+priv fn tint(mesh: sc.Mesh, f: sc.Face, c: u64, solid: f32) -> [f32; 4] {
+    let look = sc.fmt.corner_color(mesh, f, c)
+    [look[0], look[1], look[2], if solid > 0.0 { own_opacity(f, c) / solid } else { 1.0 }]
+}
+priv fn shading(m: sc.Material) -> str {
+    let (c, glow) = (m.color, m.emissive)
+    let out = if glow != [0.0f32, 0.0, 0.0] { "        <emission><color>${five(glow[0])} ${five(glow[1])} ${five(glow[2])} 1</color></emission>\n" } else { "" }
+    out.push("        <diffuse><color>${five(c[0])} ${five(c[1])} ${five(c[2])} 1</color></diffuse>\n")
+    if c[3] < 1.0 { out.push("        <transparent opaque=\"A_ONE\"><color>1 1 1 1</color></transparent>\n        <transparency><float>${five(c[3])}</float></transparency>\n") }
+    out
+}
+priv fn push_geometry(mut out: str, part: sc.fmt.PartView, i: u64, first: u64, y_up: bool) {
+    let mesh = part.mesh
+    out.push("    <geometry id=\"geo-$i\" name=\"${sc.fmt.xml_escape(part.name)}\"><mesh>\n      <source id=\"pos-$i\"><float_array id=\"pos-arr-$i\" count=\"${mesh.verts.len() * 3}\">")
+    for v in 0..mesh.verts.len() {
+        if v > 0 { out.push(" ") }
+        sc.fmt.push_point(mut out, sc.fmt.to_y_up(mesh.verts[v], y_up))
+    }
+    out.push("</float_array>\n        <technique_common><accessor source=\"#pos-arr-$i\" count=\"${mesh.verts.len()}\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>\n")
+    let tinted = sc.fmt.has_corner_colors(mesh)
+    let shades = sc.fmt.Palette.new()
+    let groups = sc.fmt.faces_by_material(mesh)
+    let solid = most_solid(mesh)
+    let lists = ""
+    for g in 0..groups.len() {
+        let list = ""
+        let n: u64 = 0
+        for fi in groups[g] { for t in mesh.triangulate_face_corners(fi) {
+            let f = mesh.faces[fi]
+            for c in t {
+                if !list.is_empty() { list.push(" ") }
+                list.push("${f.ring.at(c)}")
+                if tinted { list.push(" ${shades.slot(tint(mesh, f, c, solid[g]))}") }
+            }
+            n += 1
+        } }
+        if n > 0 || groups.len() == 1 { lists.push("      <triangles material=\"mat-${first + g}\" count=\"$n\"><input semantic=\"VERTEX\" source=\"#verts-$i\" offset=\"0\"/>${if tinted { "<input semantic=\"COLOR\" source=\"#col-$i\" offset=\"1\" set=\"0\"/>" } else { "" }}<p>$list</p></triangles>\n") }
+    }
+    if tinted {
+        out.push("      <source id=\"col-$i\"><float_array id=\"col-arr-$i\" count=\"${shades.colors.len() * 4}\">")
+        for k in 0..shades.colors.len() {
+            let c = shades.colors[k]
+            out.push("${if k > 0 { " " } else { "" }}${five(c[0])} ${five(c[1])} ${five(c[2])} ${five(c[3])}")
+        }
+        out.push("</float_array>\n        <technique_common><accessor source=\"#col-arr-$i\" count=\"${shades.colors.len()}\" stride=\"4\"><param name=\"R\" type=\"float\"/><param name=\"G\" type=\"float\"/><param name=\"B\" type=\"float\"/><param name=\"A\" type=\"float\"/></accessor></technique_common></source>\n")
+    }
+    out.push("      <vertices id=\"verts-$i\"><input semantic=\"POSITION\" source=\"#pos-$i\"/></vertices>\n$lists    </mesh></geometry>\n")
+}

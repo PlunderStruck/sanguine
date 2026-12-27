@@ -1,0 +1,366 @@
+namespace sc.import
+
+/// The mesh in a GLB file, or the words it was refused with.
+priv fn why_glb(file: [u8]) -> str needs { std.tasks.Tasks } { refusal(try { glb(file, .{})? }) }
+priv fn near(a: sc.V3, b: sc.V3, slack: f64) -> bool { a.sub(b).len() < slack }
+priv fn is_solid(m: sc.Mesh) -> bool { m.is_closed() && m.signed_volume() > 0.0 }
+priv fn png() -> Vec<u8> { sc.export.TINY_PNG.to_vec() }
+
+test "glb files come back in place, whichever way is up" {
+    provide { std.tasks.PoolTasks } {
+        let box = sc.test_box(sc.v3(-1.5, -2.0, 2.5), sc.v3(2.5, 0.0, 3.5))
+        let file = sc.export.glb(box, .{})?
+        let doc = sc.export.doc_of(file)?
+        assert sc.export.yes_at(doc, "asset.extras.sanguine_yup")
+        let at = "accessors.${sc.export.whole_at(doc, "meshes.0.primitives.0.attributes.POSITION")}"
+        for (k, want) in [(1u64, 1.0f64), (2, 2.0)] { assert std.f64.abs((sc.export.find(doc, "$at.max.$k").as_f64() ?? 0.0) - (sc.export.find(doc, "$at.min.$k").as_f64() ?? 0.0) - want) < 1e-4 }
+        let back = glb(file, .{})?
+        assert is_solid(back) && near(back.aabb().min, box.aabb().min, 1e-4) && near(back.aabb().max, box.aabb().max, 1e-4)
+
+        let flat = sc.export.glb(box, yup: false)?
+        let same = glb(flat, .{})?
+        assert near(same.aabb().min, box.aabb().min, 1e-4) && near(same.aabb().max, box.aabb().max, 1e-4)
+        for old in ["0.2", "0.4"] {
+            let legacy = glb(sc.export.edited(flat, [("asset", "{\"version\":\"2.0\",\"generator\":\"sculta-core $old\"}")])?, .{})?
+            assert near(legacy.aabb().size(), box.aabb().size(), 1e-4)
+        }
+        assert std.f64.abs(glb(flat, yup: .Some(true))?.aabb().size().z - 2.0) < 1e-4
+
+        // A node in a mirror keeps its outside outside, and the scene that is not shown is not read.
+        let mirror = sc.export.edited(file, [
+            ("nodes", r#"[{"mesh":0,"scale":[-1,1,1]},{"mesh":0,"translation":[100,0,0]}]"#)
+            ("scenes", r#"[{"nodes":[0]},{"nodes":[1]}]"#)
+        ])?
+        let m = glb(mirror, .{})?
+        assert is_solid(m) && m.faces.len() == 6 && std.f64.abs(m.aabb().max.x - 1.5) < 1e-4
+    }
+}
+
+/// Two boxes side by side in one mesh, the second one red.
+fn two_boxes() -> Vec<u8> fails { sc.Error } {
+    let bin = std.bytes.Bytes.new()
+    let corners: [u16; 36] = [0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5]
+    for left in [0.0f64, 3.0] {
+        for i in 0..8u64 { for c in [left + (i / 4).to_f64(), (i / 2 % 2).to_f64(), (i % 2).to_f64()] { bin.push_u32_le(c.to_f32().to_bits()) } }
+        for i in corners { bin.push_u16_le(i) }
+    }
+    sc.export.joined(r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1},{"attributes":{"POSITION":2},"indices":3,"material":0}]}],
+        "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"},
+            {"bufferView":2,"componentType":5126,"count":8,"type":"VEC3"},{"bufferView":3,"componentType":5123,"count":36,"type":"SCALAR"}],
+        "bufferViews":[{"buffer":0,"byteLength":96},{"buffer":0,"byteOffset":96,"byteLength":72},{"buffer":0,"byteOffset":168,"byteLength":96},{"buffer":0,"byteOffset":264,"byteLength":72}],
+        "buffers":[{"byteLength":336}]}"#, bin.view_of())?
+}
+test "faces without a material keep the default one" {
+    provide { std.tasks.PoolTasks } {
+        let parts = glb_parts(two_boxes()?, .{})?.parts
+        assert parts.len() == 1
+        for m in [glb(two_boxes()?, .{})?, parts[0].mesh.clone()] {
+            assert m.materials.len() == 2 && m.materials[0] == sc.Material {}
+            assert std.f32.abs(m.materials[1].color[0] - 1.0) < 1e-5 && m.materials[1].color[1] < 1e-5
+            assert m.faces.count { f => f.mat_id == 1 } == 12 && m.faces.count { f => f.mat_id == 0 } == 12
+        }
+    }
+}
+
+test "a dented quad is cut along its inside" {
+    provide { std.tasks.PoolTasks } {
+        let base = [(0.0f64, 5.0f64), (-2.0, -1.0), (0.0, 0.0), (2.0, -1.0)]
+        for turn in 0..2u64 {
+            let m = sc.Mesh.new()
+            for z in [0.0f64, 1.0] { for i in 0..4u64 { m.verts.push(sc.v3(base[(i + turn) % 4].0, base[(i + turn) % 4].1, z)) } }
+            for f in [[3u64, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] { let _ = m.add_face(f, 0, "side") }
+            let area: fn(sc.V3, sc.V3, sc.V3) -> f64 = { a, b, c => 0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) }
+            for t in m.triangulate_face(1) { assert std.f64.abs(area(m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]) - 5.0) < 1e-9 }
+            let back = glb(sc.export.glb(m, .{})?, .{})?.triangulated()
+            let tops: u64 = 0
+            for f in back.faces {
+                let a = back.verts[f.ring.at(0)]
+                let b = back.verts[f.ring.at(1)]
+                let c = back.verts[f.ring.at(2)]
+                if std.f64.abs(a.z - 1.0) > 1e-4 || std.f64.abs(b.z - 1.0) > 1e-4 || std.f64.abs(c.z - 1.0) > 1e-4 { continue }
+                assert std.f64.abs(area(a, b, c) - 5.0) < 1e-4
+                tops += 1
+            }
+            assert tops == 2
+        }
+    }
+}
+
+test "strips of triangles become a closed solid" {
+    provide { std.tasks.PoolTasks } {
+        let places: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        // The first corner twice makes the first triangle flat.
+        let strip: [u16; 7] = [0, 0, 1, 2, 3, 0, 1]
+        for indexed in [true, false] {
+            let bin = std.bytes.Bytes.new()
+            let count: u64 = if indexed { 4 } else { 7 }
+            for i in 0..count { for c in places[if indexed { i } else { strip[i].to_u64() }] { bin.push_u32_le(c.to_f32().to_bits()) } }
+            for i in strip { bin.push_u16_le(i) }
+            // Positions serve as colours too, and as texture coordinates with their first two numbers.
+            let file = sc.export.joined(sc.export.filled(r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"mode":5,"attributes":{"POSITION":0,"COLOR_0":0,"TEXCOORD_0":1}@}]}],"buffers":[{}],
+            "bufferViews":[{"buffer":0,"byteLength":@,"byteStride":12},{"buffer":0,"byteOffset":@,"byteLength":14}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":@,"type":"VEC3"},{"bufferView":0,"componentType":5126,"count":@,"type":"VEC2"},
+                {"bufferView":1,"componentType":5123,"count":7,"type":"SCALAR"}]}"#, [if indexed { ",\"indices\":2" } else { "" }, "${count * 12}", "${count * 12}", "$count", "$count"]), bin.view_of())?
+            let m = glb(file, yup: .Some(false))?
+            assert m.faces.len() == 4 && m.is_closed() && std.f64.abs(m.signed_volume() - 1.0 / 6.0) < 1e-9
+            for f in m.faces {
+                for k in 0..3u64 {
+                    let p = m.verts[f.ring.at(k)]
+                    assert f.uvs[k][0] == p.x.to_f32() && f.uvs[k][1] == (1.0 - p.y).to_f32()
+                    assert std.f64.abs(f.colors[k][0].to_f64() - p.x) < 1e-6 && std.f64.abs(f.colors[k][1].to_f64() - p.y) < 1e-6 && std.f64.abs(f.colors[k][2].to_f64() - p.z) < 1e-6
+                }
+            }
+        }
+    }
+}
+test "fans of triangles are read" {
+    provide { std.tasks.PoolTasks } {
+        let file = two_boxes()?
+        // Corner 0 with the ring 4 5 1 around it.
+        let fan = sc.export.split_glb(file)?.1
+        for (i, v) in [(0u64, 0u8), (1, 4), (2, 5), (3, 1)] { fan[96 + 2 * i] = v }
+        let m = glb(sc.export.joined(sc.export.split_glb(sc.export.edited(file, [("meshes.0.primitives.1", ""), ("meshes.0.primitives.0.mode", "6"), ("accessors.1.count", "4")])?)?.0, fan)?, .{})?
+        assert m.faces.len() == 2 && m.verts.len() == 4 && std.f64.abs(m.faces[0].ring.len().to_f64() - 3.0) < 0.1
+    }
+}
+
+/// A 2 by 4 by 6 box on a grid of small whole numbers, brought to size by its node.
+fn grid_box(component: u64, normalized: bool, lo: f64, hi: f64) -> Vec<u8> fails { sc.Error } {
+    let bin = std.bytes.Bytes.new()
+    for i in 0..8u64 {
+        for k in 0..3u64 {
+            let c = if (i >> (2 - k).to_u32()) % 2 == 0 { lo } else { hi }
+            if component < 5122 { bin.push_byte(c.to_i64().to_u8()) } else { bin.push_u16_le(c.to_i64().to_u16()) }
+        }
+        while bin.len() % 4 != 0 { bin.push_byte(0) }
+    }
+    let step = bin.len() / 8
+    for i in [0u16, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5] { bin.push_u16_le(i) }
+    let one: f64 = if !normalized { 1.0 } else if component == 5120 { 127.0 } else { 32767.0 }
+    let span = (hi - lo) / one
+    let mid = 0.5 * (hi + lo) / one
+    sc.export.joined(sc.export.filled(r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"],
+        "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"scale":[@,@,@],"translation":[@,@,@]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+        "accessors":[{"bufferView":0,"componentType":@,"normalized":@,"count":8,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}],
+        "bufferViews":[{"buffer":0,"byteLength":@,"byteStride":@},{"buffer":0,"byteOffset":@,"byteLength":72}],"buffers":[{}]}"#, [
+        "${2.0 / span}", "${4.0 / span}", "${6.0 / span}", "${-mid * 2.0 / span}", "${-mid * 4.0 / span}", "${-mid * 6.0 / span}", "$component", "$normalized", "${step * 8}", "$step", "${step * 8}",
+    ]), bin.view_of())?
+}
+test "positions in whole numbers are read" {
+    provide { std.tasks.PoolTasks } {
+        for (component, normalized, lo, hi) in [(5123u64, false, 0.0f64, 65535.0f64), (5122, true, -32767.0, 32767.0), (5120, true, -127.0, 127.0), (5121, false, 0.0, 255.0)] {
+            let m = glb(grid_box(component, normalized, lo, hi)?, .{})?
+            assert near(m.aabb().size(), sc.v3(2.0, 6.0, 4.0), 1e-9)
+            assert m.is_closed() && std.f64.abs(m.signed_volume() - 48.0) < 1e-9
+        }
+    }
+}
+test "compression that must be undone is named with a way out" {
+    provide { std.tasks.PoolTasks } {
+        let plain = grid_box(5123, false, 0.0, 65535.0)?
+        for (name, command) in [("KHR_draco_mesh_compression", "gltf-transform copy"), ("EXT_meshopt_compression", "gltf-transform copy"), ("KHR_meshopt_compression", "gltfpack -i in.glb -o out.glb -noq")] {
+            let both = "[\"KHR_mesh_quantization\",\"$name\"]"
+            let why = why_glb(sc.export.edited(plain, [("extensionsUsed", both.clone()), ("extensionsRequired", both.clone())])?)
+            assert why.contains("'$name'") && why.contains(command)
+            // Only offered beside plain data: the plain data is read.
+            assert std.f64.abs(glb(sc.export.edited(plain, [("extensionsUsed", both)])?, .{})?.signed_volume() - 48.0) < 1e-9
+        }
+    }
+}
+
+/// Each corner's place and texture coordinate in a GLB file, on a fine grid and in order.
+priv fn corner_uvs(file: [u8]) -> Vec<str> fails { std.Malformed, std.json.Bad } {
+    let doc = sc.export.doc_of(file)?
+    let bin = sc.export.split_glb(file)?.1
+    let p = sc.export.find(doc, "meshes.0.primitives.0.attributes")
+    let at = sc.export.rows_of(doc, bin, sc.export.whole_at(p, "POSITION"))
+    let uv = sc.export.rows_of(doc, bin, sc.export.whole_at(p, "TEXCOORD_0"))
+    let out: Vec<str> = []
+    for i in 0..at.len() {
+        let g: fn(f64) -> i64 = { x => std.f64.round(x * 8192.0).to_i64() }
+        out.push("${g(at[i][0])} ${g(at[i][1])} ${g(at[i][2])} ${g(uv[i][0])} ${g(uv[i][1])}")
+    }
+    out.sort()
+    out
+}
+test "texture coordinates come back as they were" {
+    provide { std.tasks.PoolTasks } {
+        let file = sc.export.glb(sc.export.textured_box(), .{})?
+        let m = glb(file, .{})?
+        assert m.faces.all { f => f.uvs.len() == f.ring.len() }
+        let again = sc.export.glb(m, .{})?
+        assert sc.export.has(sc.export.doc_of(again)?, "meshes.0.primitives.0.attributes.TEXCOORD_0") && corner_uvs(again)? == corner_uvs(file)?
+
+        let doc = sc.export.doc_of(file)?
+        let id = sc.export.whole_at(doc, "meshes.0.primitives.0.attributes.TEXCOORD_0")
+        let (_, bin) = sc.export.split_glb(file)?
+        let rows = sc.export.rows_of(doc, bin, id)
+        let more = std.bytes.Bytes.new()
+        more.push_bytes(bin)
+        for r in rows { for x in r { more.push_u16_le(std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 65535.0).to_u16()) } }
+        let views = sc.export.find(doc, "bufferViews").len()
+        let packed = sc.export.edited(file, [
+            ("bufferViews.$views", "{\"buffer\":0,\"byteOffset\":${bin.len()},\"byteLength\":${rows.len() * 4}}")
+            ("accessors.$id", "{\"bufferView\":$views,\"componentType\":5123,\"normalized\":true,\"count\":${rows.len()},\"type\":\"VEC2\"}")
+        ])?
+        let whole = sc.export.joined(sc.export.split_glb(packed)?.0, more.view_of())?
+        assert corner_uvs(sc.export.glb(glb(whole, .{})?, .{})?)? == corner_uvs(file)?
+        // Without a view the values are zeros or sparse: the mesh loads, without texture coordinates.
+        let bare = glb(sc.export.edited(whole, [("accessors.$id.bufferView", "")])?, .{})?
+        assert bare.faces.len() == 6 && bare.faces.all { f => f.uvs.is_empty() }
+    }
+}
+
+test "pictures a mesh cannot use are dropped" {
+    provide { std.tasks.PoolTasks } {
+        let file = sc.export.glb(sc.export.textured_box(), .{})?
+        let doc = sc.export.doc_of(file)?
+        let (json, bin) = sc.export.split_glb(sc.export.edited(file, [("materials.0.pbrMetallicRoughness.baseColorTexture.texCoord", "1")])?)?
+        let at = sc.export.whole_at(doc, "bufferViews.${sc.export.whole_at(doc, "images.1.bufferView")}.byteOffset")
+        let riff: [u8] = "RIFF"
+        for i in 0..4u64 { bin[at + i] = riff[i] }
+        let (m, note) = glb_noted(sc.export.joined(json, bin)?, .{})?
+        assert m.materials.len() == 1 && m.materials[0].name == "label" && m.materials[0].base_color_tex.is_none() && m.materials[0].emissive_tex.is_none()
+        assert m.materials[0].color.all { c => std.f32.abs(c - 1.0) < 1e-4 }
+        assert note == .Some("GLB features not kept on import: textures sampled from TEXCOORD_1+, emissive images")
+    }
+}
+test "pictures that name the same bytes cannot fill memory" {
+    provide { std.tasks.PoolTasks } {
+        let file = sc.export.glb(sc.export.textured_box(), .{})?
+        let doc = sc.export.doc_of(file)?
+        let bin = sc.export.split_glb(file)?.1
+        let view_id = sc.export.whole_at(doc, "images.0.bufferView")
+        let prim = sc.export.find(doc, "meshes.0.primitives.0")
+        for shared in [false, true] {
+            let images: Vec<str> = [sc.export.find(doc, "images.0").encode(), sc.export.find(doc, "images.1").encode()]
+            let textures: Vec<str> = []
+            let materials: Vec<str> = []
+            let prims: Vec<str> = []
+            for i in 0..100u64 {
+                images.push("{\"bufferView\":$view_id,\"mimeType\":\"image/png\"}")
+                textures.push("{\"source\":${if shared { 0 } else { i + 2 }}}")
+                materials.push("{\"name\":\"m$i\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":$i}}}")
+                prims.push(sc.export.with(prim, "material", "$i"))
+            }
+            let m = glb(sc.export.edited(file, [("images", "[${std.text.join(images, ",")}]"), ("textures", "[${std.text.join(textures, ",")}]"), ("materials", "[${std.text.join(materials, ",")}]"), ("meshes.0.primitives", "[${std.text.join(prims, ",")}]")])?, .{})?
+            assert m.materials.len() == 100
+            let kept: u64 = 0
+            for mat in m.materials { if mat.base_color_tex is .Some(t) { kept += t.data.len() } }
+            // One picture used a hundred times is a hundred copies that somebody asked for.
+            if shared { assert kept == 100 * png().len() } else { assert 100 * png().len() > bin.len() && kept <= bin.len() && kept > 0 }
+        }
+    }
+}
+
+/// `file` as read when its colour and glow pictures are laid out by these `KHR_texture_transform`s.
+priv fn moved(file: [u8], base: str, glow: str) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error, std.Malformed, std.json.Bad } {
+    let at = "extensions.KHR_texture_transform"
+    glb(sc.export.edited(file, [("materials.0.pbrMetallicRoughness.baseColorTexture.$at", base.clone()), ("materials.0.emissiveTexture.$at", glow.clone())])?, .{})?
+}
+/// Whether each corner of `m` went from (u, v), V down as in the file, to where `to` puts it.
+priv fn went(m: sc.Mesh, plain: sc.Mesh, to: |f64, f64| -> (f64, f64)) -> bool {
+    if m.faces.len() != plain.faces.len() { return false }
+    for i in 0..m.faces.len() {
+        for k in 0..m.faces[i].uvs.len() {
+            let want = to(plain.faces[i].uvs[k][0].to_f64(), 1.0 - plain.faces[i].uvs[k][1].to_f64())
+            let got = m.faces[i].uvs[k]
+            if std.f64.abs(got[0].to_f64() - want.0) > 1e-5 || std.f64.abs(1.0 - got[1].to_f64() - want.1) > 1e-5 { return false }
+        }
+    }
+    true
+}
+test "a moved picture moves the texture coordinates" {
+    provide { std.tasks.PoolTasks } {
+        let file = sc.export.glb(sc.export.textured_box(), .{})?
+        let plain = glb(file, .{})?
+        let c = std.f64.cos(0.3)
+        let s = std.f64.sin(0.3)
+        let t = r#"{"offset":[0.25,-0.5],"rotation":0.3,"scale":[2.0,0.5]}"#
+        let both = moved(file, t, t)?
+        assert went(both, plain, { u, v => (c * 2.0 * u + s * 0.5 * v + 0.25, -s * 2.0 * u + c * 0.5 * v - 0.5) })
+        assert both.materials[0].base_color_tex.is_some() && both.materials[0].emissive_tex.is_some()
+        // The extension's own example: only the lower left quarter of the picture.
+        let quarter = "{\"offset\":[0,1],\"rotation\":${std.f64.PI / 2.0},\"scale\":[0.5,0.5]}"
+        assert went(moved(file, quarter, quarter)?, plain, { u, v => (0.5 * v, 1.0 - 0.5 * u) })
+        // A picture looked up with another set of coordinates cannot change these.
+        let other = moved(file, r#"{"texCoord":1,"offset":[2.0,3.0]}"#, r#"{"texCoord":1,"offset":[2.0,3.0]}"#)?
+        assert other.materials[0].base_color_tex.is_none() && other.materials[0].emissive_tex.is_none() && went(other, plain, { u, v => (u, v) })
+        // Faces hold one set. It follows the colour picture, and a glow picture that needs another is dropped.
+        for glow in [r#"{"scale":[3.0,3.0]}"#, r#"{"scale":[2.0,2.0],"texCoord":1}"#] {
+            let m = moved(file, r#"{"scale":[2.0,2.0]}"#, glow)?
+            assert m.materials[0].base_color_tex.is_some() && m.materials[0].emissive_tex.is_none() && went(m, plain, { u, v => (2.0 * u, 2.0 * v) })
+        }
+    }
+}
+
+test "dropped features are named once, and only for materials in use" {
+    provide { std.tasks.PoolTasks } {
+        let plain = sc.export.glb(sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0)), .{})?
+        assert glb_noted(plain, .{})?.1 == .None
+        let look = r#"[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1},"metallicRoughnessTexture":{"index":0}},"normalTexture":{"index":0},"occlusionTexture":{"index":0}}]"#
+        let unused = sc.export.edited(plain, [("materials", look), ("meshes.0.primitives.0.material", "")])?
+        assert glb_noted(unused, .{})?.1 == .None
+        let one = sc.export.edited(unused, [("meshes.0.primitives.0.material", "0"), ("meshes.0.primitives.0.attributes.TEXCOORD_1", "0")])?
+        let twice = sc.export.edited(one, [("meshes.0.primitives.1", sc.export.find(sc.export.doc_of(one)?, "meshes.0.primitives.0").encode())])?
+        let want = "GLB features not kept on import: normal maps, occlusion maps, metallic-roughness maps, textures sampled from TEXCOORD_1+, extra UV sets TEXCOORD_1+"
+        assert glb_noted(twice, .{})?.1 == .Some(want.clone()) && glb_parts(twice, .{})?.note == .Some(want)
+    }
+}
+
+test "the notes in a file of Sculta are read too" {
+    provide { std.tasks.PoolTasks } {
+        let bar = sc.test_cylinder(0.6, 1.0, 24)
+        let side = bar.add_surface(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 0.6))
+        for f in mut bar.faces { if f.ring.len() == 4 { f.surface = .Some(sc.SurfaceRef { id: side, same_sense: true }) } }
+        for yup in [true, false] {
+            let ours = sc.export.glb(bar, .{ yup })?
+            // Two spaces make up for the shorter name.
+            let theirs: Vec<u8> = []
+            let (name, notes) = (std.bytes.of_str("\"sanguine_"), 0u64)
+            let i: u64 = 0
+            while i < ours.len() {
+                if i + name.len() <= ours.len() && ours[i..i + name.len()] == name[..] {
+                    theirs.append_move(std.bytes.of_str("  \"sculta_"))
+                    notes += 1
+                    i += name.len()
+                } else { theirs.push(ours[i]); i += 1 }
+            }
+            let (a, b) = (glb(ours, .{})?, glb(theirs, .{})?)
+            assert notes >= 3 && theirs.len() == ours.len() && b.surfaces.len() == 1 && b.faces.count { f => f.surface.is_some() } == 24
+            assert a.verts == b.verts && a.faces.len() == b.faces.len() && b.aabb().max.z > b.aabb().min.z + 0.99
+        }
+    }
+}
+test "quads and exact surfaces come back, also from a moved, turned and grown part" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.export.ball(0.45, 24)
+        let bar = sc.test_cylinder(0.6, 1.0, 24)
+        let side = bar.add_surface(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 0.6))
+        for f in mut bar.faces { if f.ring.len() == 4 { f.surface = .Some(sc.SurfaceRef { id: side, same_sense: true }) } }
+        let m = glb(sc.export.glb(ball, .{})?, .{})?
+        assert m.faces.len() == ball.faces.len() && m.faces.count { f => f.ring.len() == 4 } == 24 * 10
+        let at = sc.inst.Trs { translation: sc.v3(2.0, -1.0, 0.5), rotation: sc.inst.Quat { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }, scale: sc.v3(3.0, 3.0, 3.0) }
+        let parts = glb_parts(sc.export.glb_of([sc.export.Shown { name: "ball", mesh: ball, at: at }, sc.export.Shown { name: "bar", mesh: bar, at: at }], .{})?, .{})?.parts
+        assert parts.len() == 2 && parts[0].name == "ball" && parts[1].name == "bar"
+        for (k, want) in [(0u64, 24u64 * 12), (1, 24)] {
+            let p = parts[k].mesh
+            assert is_solid(p) && p.surfaces.len() == 1
+            let on: u64 = 0
+            for fi in 0..p.faces.len() {
+                let .Some(r) = p.faces[fi].surface else { continue }
+                on += 1
+                let s = p.surfaces[r.id.to_u64()]
+                for v in p.faces[fi].ring.view() { assert std.f64.abs(s.signed_distance(p.verts[v])) < 2e-6 }
+                assert p.face_normal(fi).dot(s.oriented_normal(p.face_centroid(fi), r.same_sense)) > 0.95
+            }
+            assert on == want
+        }
+        // The bar stood along Z, and the turn takes Z to X.
+        let s = parts[1].mesh.surfaces[0]
+        assert std.f64.abs(s.axis.dot(sc.AXIS_X)) > 1.0 - 1e-9 && s.shape is .Cylinder(r) && std.f64.abs(r - 1.8) < 1e-9
+    }
+}

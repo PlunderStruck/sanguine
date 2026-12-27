@@ -1,0 +1,535 @@
+namespace sc.step
+
+/// What one polygon of the mesh says about itself.
+@derive(Copy, Eq) struct Kind {
+    /// Index of its exact surface, or `FLAT` when it has none.
+    on: u64 = FLAT
+    same_sense: bool = true
+    mat: u16 = 0
+    /// Faces marked off by an imprint stay apart from the ones around them.
+    imprint: bool = false
+}
+priv const FLAT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Polygons with their sides matched up. Sides are numbered polygon by polygon.
+struct Skin {
+    verts: Vec<sc.V3> = []
+    kinds: Vec<Kind> = []
+    /// First side of each polygon, and the number of sides at the end.
+    start: Vec<u64> = [0]
+    /// The vertex each side leaves.
+    from: Vec<u64> = []
+    /// The polygon each side belongs to.
+    face: Vec<u64> = []
+    /// The side that runs the other way along the same edge, or `NONE` at a rim.
+    twin: Vec<u64> = []
+}
+
+@inline fn Skin.next(s: Skin, h: u64) -> u64 {
+    let f = s.face[h]
+    if h + 1 < s.start[f + 1] { h + 1 } else { s.start[f] }
+}
+@inline fn Skin.prev(s: Skin, h: u64) -> u64 {
+    let f = s.face[h]
+    if h > s.start[f] { h - 1 } else { s.start[f + 1] - 1 }
+}
+@inline fn Skin.to(s: Skin, h: u64) -> u64 { s.from[s.next(h)] }
+@inline fn Skin.loop_of(s: Skin, f: u64) -> [u64] { s.from[s.start[f]..s.start[f + 1]] }
+fn Skin.add(mut s: Skin, ids: [u64], kind: Kind) {
+    let f = s.kinds.len()
+    let first = s.from.len()
+    for i in 0..ids.len() {
+        if s.from.len() > first && s.from[s.from.len() - 1] == ids[i] { continue }
+        s.from.push(ids[i])
+    }
+    while s.from.len() > first + 1 && s.from[s.from.len() - 1] == s.from[first] { s.from.truncate(s.from.len() - 1) }
+    if s.from.len() < first + 3 {
+        s.from.truncate(first)
+        return
+    }
+    for _ in first..s.from.len() { s.face.push(f) }
+    s.start.push(s.from.len())
+    s.kinds.push(kind)
+}
+fn Skin.is_closed(s: Skin) -> bool { s.twin.len() > 0 && !s.twin.contains(NONE) }
+fn Skin.size(s: Skin) -> f64 { sc.Aabb.of(s.verts).size().len() }
+
+/// The polygons of a mesh as one skin, not yet matched up.
+priv fn gather(m: sc.Mesh) -> Skin {
+    let good = [s.is_valid() for s in m.surfaces]
+    let out = Skin { verts: m.verts.clone() }
+    let sides: u64 = 0
+    for f in m.faces { sides += f.ring.len() }
+    out.from.reserve(sides)
+    out.face.reserve(sides)
+    for f in m.faces {
+        let kind = Kind { mat: f.mat_id, imprint: f.tags.has("imprint") || f.tags.has("imprint_split") }
+        if f.surface is .Some(r) {
+            if r.id.to_u64() < good.len() && good[r.id.to_u64()] {
+                kind.on = r.id.to_u64()
+                kind.same_sense = r.same_sense
+            }
+        }
+        out.add(f.ring.view(), kind)
+    }
+    out
+}
+
+/// Pair every side with the one that runs back along it. Where more than two polygons share an
+/// edge, the pairs are chosen so that each encloses solid between them, unless more surfaces carry
+/// on across the edge with the pairs that enclose air: a hollow that touches a flat face from
+/// below along a line does not split the face.
+priv fn Skin.stitch(mut s: Skin) {
+    let sides = s.from.len()
+    s.twin = Vec.filled(sides, NONE)
+    // A list of sides per lower end, threaded through one array.
+    let first: Vec<u64> = Vec.filled(s.verts.len(), NONE)
+    let after: Vec<u64> = Vec.filled(sides, NONE)
+    for back in 0..sides {
+        let h = sides - 1 - back
+        let lo = std.num.min(s.from[h], s.to(h))
+        after[h] = first[lo]
+        first[lo] = h
+    }
+    let same: Vec<u64> = []
+    // Sides without a partner must not be looked at twice, or they take one that has a partner.
+    let seen = Vec.filled(sides, false)
+    for lo in 0..s.verts.len() {
+        let h = first[lo]
+        while h != NONE {
+            if !seen[h] {
+                let hi = s.from[h] + s.to(h) - lo
+                same.clear()
+                let g = h
+                while g != NONE {
+                    if s.from[g] + s.to(g) - lo == hi {
+                        same.push(g)
+                        seen[g] = true
+                    }
+                    g = after[g]
+                }
+                if same.len() == 2 {
+                    if s.from[same[0]] != s.from[same[1]] {
+                        s.twin[same[0]] = same[1]
+                        s.twin[same[1]] = same[0]
+                    }
+                } else if same.len() > 2 { pair_by_angle(mut s, same, lo, hi) }
+            }
+            h = after[h]
+        }
+    }
+}
+
+@derive(Copy) priv struct Leaf { angle: i64, up: bool, side: u64 }
+priv fn pair_by_angle(mut s: Skin, sides: [u64], lo: u64, hi: u64) {
+    let axis = s.verts[hi].sub(s.verts[lo]).normalized()
+    let x = sc.ortho_ref_dir(axis, .None)
+    let y = axis.cross(x)
+    let leaves: Vec<Leaf> = []
+    let turn0 = 0.0
+    for h in sides {
+        let up = s.from[h] == lo
+        let n = sc.loop_normal(s.verts, s.loop_of(s.face[h]))
+        let into = if up { n.cross(axis) } else { axis.cross(n) }
+        let turn = std.f64.atan2(into.dot(y), into.dot(x))
+        if leaves.is_empty() { turn0 = turn }
+        // Counted in billionths of a radian, so polygons that lie on each other tie. The count
+        // starts a radian before the first one, since polygons are often a half turn apart.
+        leaves.push(Leaf { angle: (std.f64.rem_euclid(turn - turn0 + 1.0, std.f64.TAU) * 1e9).to_i64(), up, side: h })
+    }
+    // Turning about the axis, a downward side enters the solid and the next upward side leaves it.
+    leaves.sort_by { (a: Leaf, b: Leaf) -> Ordering =>
+        if a.angle != b.angle { a.angle.cmp(b.angle) } else { b.up.cmp(a.up) }
+    }
+    let n = leaves.len()
+    let carried = [0u64, 0]
+    let takes_turns = n % 2 == 0
+    for i in 0..n {
+        let (one, two) = (leaves[i], leaves[(i + 1) % n])
+        takes_turns = takes_turns && one.up != two.up
+        if carries_on(s, one, two) { carried[if one.up { 1u64 } else { 0 }] += 1 }
+    }
+    let over_air = takes_turns && carried[1] > carried[0]
+    for i in 0..n {
+        let one = leaves[i]
+        let two = leaves[(i + 1) % n]
+        if one.up == over_air && two.up != over_air {
+            s.twin[one.side] = two.side
+            s.twin[two.side] = one.side
+        }
+    }
+}
+/// Whether the polygons at two sides of one edge are parts of one surface that runs on across it.
+priv fn carries_on(s: Skin, a: Leaf, b: Leaf) -> bool {
+    let (one, two) = (s.kinds[s.face[a.side]], s.kinds[s.face[b.side]])
+    let apart = std.f64.abs(std.f64.abs((b.angle - a.angle).to_f64() * 1e-9) - std.f64.PI)
+    // Copies of one surface can still have numbers of their own here, so polygons in one plane need no more than that.
+    a.up != b.up && one.mat == two.mat && one.imprint == two.imprint && (apart < 1e-6 || one == two && one.on != FLAT && apart < 0.5)
+}
+
+/// Cut a matched skin into its connected pieces. Pieces that only touch along an edge or at a
+/// corner get vertices of their own.
+fn Skin.pieces(s: Skin) -> Vec<Skin> {
+    let faces = s.kinds.len()
+    let piece: Vec<u64> = Vec.filled(faces, NONE)
+    let out: Vec<Skin> = []
+    let moved: Vec<u64> = Vec.filled(s.from.len(), NONE)
+    let corner: Vec<u64> = Vec.filled(s.from.len(), NONE)
+    let shared: Vec<u64> = Vec.filled(s.verts.len(), NONE)
+    for seed in 0..faces {
+        if piece[seed] != NONE { continue }
+        let id = out.len()
+        let members: Vec<u64> = [seed]
+        piece[seed] = id
+        let open = false
+        loop (i: u64 = 0) {
+            if i == members.len() { break }
+            for h in s.start[members[i]]..s.start[members[i] + 1] {
+                let t = s.twin[h]
+                if t == NONE { open = true } else if piece[s.face[t]] == NONE {
+                    piece[s.face[t]] = id
+                    members.push(s.face[t])
+                }
+            }
+            continue(i + 1)
+        }
+        members.sort_unstable()
+        let p = Skin {}
+        for f in members {
+            for h in s.start[f]..s.start[f + 1] {
+                moved[h] = p.from.len()
+                p.from.push(0)
+                p.face.push(p.kinds.len())
+                if corner[h] != NONE { continue }
+                if open {
+                    if shared[s.from[h]] == NONE {
+                        shared[s.from[h]] = p.verts.len()
+                        p.verts.push(s.verts[s.from[h]])
+                    }
+                    corner[h] = shared[s.from[h]]
+                    continue
+                }
+                let g = h
+                while corner[g] == NONE {
+                    corner[g] = p.verts.len()
+                    g = s.twin[s.prev(g)]
+                }
+                p.verts.push(s.verts[s.from[h]])
+            }
+            p.start.push(p.from.len())
+            p.kinds.push(s.kinds[f])
+        }
+        for f in members {
+            for h in s.start[f]..s.start[f + 1] {
+                p.from[moved[h]] = corner[h]
+                p.twin.push(if s.twin[h] == NONE { NONE } else { moved[s.twin[h]] })
+                if open { shared[s.from[h]] = NONE }
+            }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+/// The polygons of a skin as rings of sides that can be taken out one by one.
+priv struct Rings {
+    /// The corner each side leaves, as it was at first: `corner` says what became of it.
+    from: Vec<u64>
+    next: Vec<u64>
+    prev: Vec<u64>
+    twin: Vec<u64>
+    face: Vec<u64>
+    gone: Vec<bool>
+    /// Corners that became one all lead to the same one in the end.
+    into: Vec<u64>
+}
+fn Rings.corner(r: Rings, v: u64) -> u64 {
+    let at = v
+    while r.into[at] != at { at = r.into[at] }
+    at
+}
+@inline priv fn Rings.start_of(r: Rings, h: u64) -> u64 { r.corner(r.from[h]) }
+@inline priv fn Rings.end_of(r: Rings, h: u64) -> u64 { r.corner(r.from[r.next[h]]) }
+fn Rings.join(mut r: Rings, a: u64, b: u64) {
+    r.next[a] = b
+    r.prev[b] = a
+}
+/// Take a side out of its ring.
+priv fn Rings.drop(mut r: Rings, h: u64) {
+    r.gone[h] = true
+    r.join(r.prev[h], r.next[h])
+}
+/// Take out side `y` and the one after it, which runs straight back. The sides beyond the two then meet.
+priv fn Rings.zip(mut r: Rings, y: u64) {
+    let z = r.next[y]
+    let (p, q) = (r.twin[y], r.twin[z])
+    r.drop(y)
+    r.drop(z)
+    if p == z { return }
+    if p != NONE { r.twin[p] = q }
+    if q != NONE { r.twin[q] = p }
+}
+/// Zip up side `y` and the one after it if they go there and back, and so on from there.
+priv fn Rings.zip_from(mut r: Rings, y: u64) {
+    let at = y
+    while !r.gone[at] {
+        let z = r.next[at]
+        if z == at || r.start_of(at) != r.end_of(z) { return }
+        let before = r.prev[at]
+        r.zip(at)
+        at = before
+    }
+}
+/// Bring the ends of all sides shorter than `hair` together. Says whether there were any.
+priv fn Rings.close_short(mut r: Rings, s: Skin, hair: f64) -> bool {
+    let sides = r.from.len()
+    let short: Vec<u64> = [h for h in 0..sides if !r.gone[h] && s.verts[r.end_of(h)].sub(s.verts[r.start_of(h)]).len_sq() < hair * hair]
+    if short.is_empty() { return false }
+    loop {
+        let .Some(h) = short.try_pop() else {
+            // Sides between corners that have become one have no length either.
+            for x in 0..sides { if !r.gone[x] && r.start_of(x) == r.end_of(x) { short.push(x) } }
+            if short.is_empty() { return true }
+            continue
+        }
+        if r.gone[h] { continue }
+        let (a, b) = (r.start_of(h), r.end_of(h))
+        if a != b { r.into[b] = a }
+        let pair: Vec<u64> = if r.twin[h] == NONE { [h] } else { [h, r.twin[h]] }
+        for x in pair { r.drop(x) }
+        for x in pair {
+            let y = r.next[x]
+            if !r.gone[y] && r.next[y] != y && r.next[r.next[y]] == y { r.zip(y) }
+        }
+    }
+}
+/// The side along which all others of the ring lie, when the ring is thinner than `hair`.
+priv fn Rings.spine(r: Rings, s: Skin, h: u64, hair: f64) -> Option<u64> {
+    let (best, longest) = (h, -1.0f64)
+    let at = h
+    loop {
+        let q = s.verts[r.end_of(at)].sub(s.verts[r.start_of(at)]).len_sq()
+        if q > longest {
+            best = at
+            longest = q
+        }
+        at = r.next[at]
+        if at == h { break }
+    }
+    let a = s.verts[r.start_of(best)]
+    let along = s.verts[r.end_of(best)].sub(a).normalized()
+    let last = std.f64.INFINITY
+    at = r.next[best]
+    while at != best {
+        let d = s.verts[r.start_of(at)].sub(a)
+        let t = d.dot(along)
+        if t > last || d.sub(along.scale(t)).len_sq() > hair * hair { return .None }
+        last = t
+        at = r.next[at]
+    }
+    .Some(best)
+}
+/// Give polygons thinner than `hair` to the one across their longest side. Says whether there were any.
+priv fn Rings.spread_thin(mut r: Rings, s: Skin, hair: f64) -> bool {
+    let any = false
+    for f in 0..s.kinds.len() {
+        let first = NONE
+        for h in s.start[f]..s.start[f + 1] { if !r.gone[h] && r.face[h] == f { first = h; break } }
+        if first == NONE { continue }
+        let .Some(long) = r.spine(s, first, hair) else { continue }
+        let t = r.twin[long]
+        if t == NONE || r.face[t] == f { continue }
+        any = true
+        let at = r.next[long]
+        while at != long {
+            r.face[at] = r.face[t]
+            at = r.next[at]
+        }
+        let (before, after) = (r.prev[t], r.prev[long])
+        r.join(before, r.next[long])
+        r.join(after, r.next[t])
+        r.gone[long] = true
+        r.gone[t] = true
+        r.zip_from(before)
+        r.zip_from(after)
+    }
+    any
+}
+
+/// Cut side `h` in two at corner `v` on it, and its twin with it.
+priv fn Rings.split(mut r: Rings, h: u64, v: u64) {
+    let t = r.twin[h]
+    let rest = r.from.len()
+    for (side, other) in [(h, t), (t, h)] {
+        let new = r.from.len()
+        r.from.push(v)
+        r.face.push(r.face[side])
+        r.twin.push(other)
+        r.gone.push(false)
+        r.next.push(r.next[side])
+        r.prev.push(side)
+        r.prev[r.next[side]] = new
+        r.next[side] = new
+    }
+    r.twin[h] = rest + 1
+    r.twin[t] = rest
+}
+/// Where the solid touches itself along a line, a surface that runs on across it can come cut open there, with other
+/// faces hanging on both lips. Sew such slits up, and the other faces to each other. Says whether there were any.
+priv fn Rings.close_slits(mut r: Rings, s: Skin, hair: f64) -> bool {
+    let any = false
+    let left: Vec<u64> = [h for h in 0..r.from.len()]
+    while left.try_pop() is .Some(h) {
+        if r.gone[h] || r.twin[h] == NONE { continue }
+        let a = s.verts[r.start_of(h)]
+        let along = s.verts[r.end_of(h)].sub(a)
+        // The sides that arrive at this corner, around it.
+        let g = r.prev[h]
+        while r.twin[g] != NONE && r.twin[g] != h {
+            let back = s.verts[r.start_of(g)].sub(a)
+            let (far, near) = (along.len(), back.len())
+            let off = along.cross(back).len()
+            // Both must be lips, so that every step leaves less of them.
+            if along.dot(back) > 0.0 && off <= hair * far && off <= 1e-6 * far * near && s.is_level(r.face[g], r.face[h]) && !s.is_level(r.face[g], r.face[r.twin[g]]) && !s.is_level(r.face[h], r.face[r.twin[h]]) {
+                if far > near + hair {
+                    r.split(h, r.start_of(g))
+                    left.push(r.next[h])
+                } else if near > far + hair {
+                    // What is left of `g` still arrives here.
+                    r.split(g, r.end_of(h))
+                    g = r.next[g]
+                }
+                let (p, q) = (r.twin[h], r.twin[g])
+                r.twin[h] = g
+                r.twin[g] = h
+                r.twin[p] = q
+                r.twin[q] = p
+                let (one, two) = (r.start_of(g), r.end_of(h))
+                if one != two { r.into[one] = two }
+                left.push(r.next[h])
+                // A face that hung on both lips now has a side it runs along there and back.
+                for (y, z) in [(g, h), (h, g), (p, q), (q, p)] { if !r.gone[y] && r.next[y] == z { r.zip_from(y) } }
+                any = true
+                break
+            }
+            g = r.prev[r.twin[g]]
+        }
+    }
+    any
+}
+/// Whether two polygons that share a corner are parts of one surface there.
+priv fn Skin.is_level(s: Skin, f: u64, g: u64) -> bool {
+    let (one, two) = (s.kinds[f], s.kinds[g])
+    if one.mat != two.mat || one.imprint != two.imprint { return false }
+    let turn = sc.loop_normal(s.verts, s.loop_of(f)).normalized().dot(sc.loop_normal(s.verts, s.loop_of(g)).normalized())
+    turn > 1.0 - 1e-12 || one == two && one.on != FLAT && turn > 0.9
+}
+
+/// The same skin without edges too short and polygons too thin for a CAD program to see: the ends of such an edge
+/// become one corner, and such a polygon becomes part of its neighbour. That can pinch the skin apart.
+fn Skin.healed(move s: Skin, hair: f64) -> Vec<Skin> {
+    let sides = s.from.len()
+    let r = Rings {
+        from: s.from.clone(), next: [s.next(h) for h in 0..sides], prev: [s.prev(h) for h in 0..sides], twin: s.twin.clone(), face: s.face.clone()
+        gone: Vec.filled(sides, false), into: [v for v in 0..s.verts.len()]
+    }
+    let changed = false
+    loop {
+        let short = r.close_short(s, hair)
+        let thin = r.spread_thin(s, hair)
+        let slit = r.close_slits(s, hair)
+        if !short && !thin && !slit { break }
+        changed = true
+    }
+    if !changed { return [move s] }
+    let out = Skin { verts: s.verts.clone() }
+    let place: Vec<u64> = Vec.filled(r.from.len(), NONE)
+    for first in 0..r.from.len() {
+        if r.gone[first] || place[first] != NONE { continue }
+        let h = first
+        loop {
+            place[h] = out.from.len()
+            out.from.push(r.start_of(h))
+            out.face.push(out.kinds.len())
+            out.twin.push(r.twin[h])
+            h = r.next[h]
+            if h == first { break }
+        }
+        out.start.push(out.from.len())
+        out.kinds.push(s.kinds[r.face[first]])
+    }
+    for t in mut out.twin { if t != NONE { t = place[t] } }
+    // Rims that ran between two corners at one place can match now.
+    let rims: Map<(u64, u64), u64> = Map.new()
+    for h in 0..out.from.len() {
+        if out.twin[h] != NONE { continue }
+        let (a, b) = (out.from[h], out.to(h))
+        if rims.lookup((b, a)) is .Some(g) && out.twin[g] == NONE {
+            out.twin[h] = g
+            out.twin[g] = h
+        } else { rims.insert((a, b), h) }
+    }
+    out.pieces()
+}
+
+/// Signed volume inside the skin, about its own first vertex.
+fn Skin.volume(s: Skin) -> f64 {
+    let six = 0.0
+    let o = s.verts[0]
+    for f in 0..s.kinds.len() {
+        let ids = s.loop_of(f)
+        let a = s.verts[ids[0]].sub(o)
+        for i in 1..ids.len() - 1 { six += a.dot(s.verts[ids[i]].sub(o).cross(s.verts[ids[i + 1]].sub(o))) }
+    }
+    six / 6.0
+}
+/// How much of the view around `p` a closed skin fills: all of it from inside, none from outside, and a part on the skin itself.
+fn Skin.share_around(s: Skin, p: sc.V3) -> f64 {
+    let half_view = 0.0
+    for f in 0..s.kinds.len() {
+        let ids = s.loop_of(f)
+        let a = s.verts[ids[0]].sub(p)
+        for i in 1..ids.len() - 1 {
+            let b = s.verts[ids[i]].sub(p)
+            let c = s.verts[ids[i + 1]].sub(p)
+            let la = a.len()
+            let lb = b.len()
+            let lc = c.len()
+            half_view += std.f64.atan2(a.dot(b.cross(c)), la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb)
+        }
+    }
+    std.f64.abs(half_view) / std.f64.TAU
+}
+/// The same skin seen from the other side.
+fn Skin.turned(s: Skin) -> Skin {
+    let out = Skin { verts: s.verts.clone(), start: s.start.clone(), face: s.face.clone() }
+    for f in 0..s.kinds.len() {
+        let first = s.start[f]
+        let last = s.start[f + 1] - 1
+        for h in first..last + 1 {
+            out.from.push(s.from[first + last - h])
+            // The side leaving the mirrored corner is the old side that arrived there.
+            let old = s.prev(first + last - h)
+            let t = s.twin[old]
+            if t == NONE { out.twin.push(NONE) } else {
+                let g = s.face[t]
+                out.twin.push(s.start[g] + s.start[g + 1] - 1 - s.next(t))
+            }
+        }
+        out.kinds.push(Kind { same_sense: !s.kinds[f].same_sense, ..s.kinds[f] })
+    }
+    out
+}
+
+/// The connected pieces of a mesh, each with its sides matched up.
+priv fn skins(m: sc.Mesh) -> Vec<Skin> {
+    let whole = gather(m)
+    whole.stitch()
+    let out: Vec<Skin> = []
+    for p in move whole.pieces() {
+        let hair = CLOSE * p.size()
+        out.append_move(p.healed(hair))
+    }
+    out
+}

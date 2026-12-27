@@ -1,0 +1,214 @@
+namespace sc.solid
+
+/// Every surface once, found again by its kind, size and place. Those with the same key are a chain: `heads` has the last of
+/// them, and `before` the one before each.
+priv struct Shelf { all: Vec<Sheet>, heads: Map<(u64, i64), u32>, before: Vec<u32> }
+priv const NOTCH: f64 = 1e-6
+/// Surfaces are told apart by how far they are from here. Nobody draws a shape around a place like this.
+priv const ODD: sc.V3 = sc.V3 { x: 0.3718281, y: -0.5772156, z: 0.8346268 }
+/// Surfaces that are the same land in the same place or in one next to it.
+priv fn place_of(s: Sheet) -> (u64, i64) {
+    let (o, n) = (s.on.origin.sub(ODD), s.on.axis)
+    let (kind, size) = match s.on.shape {
+        .Plane => (0u64, o.dot(n))
+        .Cylinder(r) => (1u64, r + 1.618 * o.cross(n).len())
+        .Cone { base_radius, semi_angle } => (2u64, semi_angle + o.sub(n.scale(base_radius / std.f64.tan(semi_angle))).len())
+        .Sphere(r) => (3u64, r + 1.618 * o.len())
+        .Torus { minor, .. } => (4u64, minor + 1.618 * o.len())
+        .Rolled { radius, .. } => (5u64, radius)
+    }
+    (kind, std.f64.floor(sc.within(size / NOTCH, -1e15, 1e15)).to_i64())
+}
+priv fn Shelf.number(mut f: Shelf, s: Sheet, near: sc.V3) -> u32 {
+    let (kind, at) = place_of(s)
+    for step in [0i64, -1, 1] {
+        let i = f.heads.lookup((kind, at + step)).unwrap_or(NONE)
+        while i != NONE {
+            if same_sheet(.Some(f.all[i.to_u64()]), .Some(s), near) { return i }
+            i = f.before[i.to_u64()]
+        }
+    }
+    let new = f.all.len().to_u32()
+    f.all.push(s)
+    f.before.push(f.heads.lookup((kind, at)).unwrap_or(NONE))
+    f.heads.insert((kind, at), new)
+    new
+}
+
+/// Whether all of the skin can lie on planes, cylinders, cones, balls and rings, but for a few fillets between slanted shapes.
+pub fn Solid.has_named_faces(s: sc.solid.Solid) -> bool {
+    !s.leaves.any({ l => l.shape is .Egg { .. } }) && !s.steps.any({ x => match x.op {
+        .Rough { .. } => true
+        .Join { with } | .Meet { with } => with.kind is .Soft { .. }
+        _ => false
+    } })
+}
+
+/// How thin the thinnest of the shapes and walls is that this one is made of, as far as their own sizes tell. Thinner
+/// places can still come about where shapes meet, and an outline may have some.
+pub fn Solid.thinnest(s: sc.solid.Solid) -> f64 {
+    let out = std.f64.INFINITY
+    for l in s.leaves {
+        let here = match l.shape {
+            .Box { core, r } => 2.0 * (r + sc.lesser(core.x, sc.lesser(core.y, core.z)))
+            .Ball { r } => 2.0 * r
+            .Egg { radii } => 2.0 * sc.lesser(radii.x, sc.lesser(radii.y, radii.z))
+            .Limb { r0, r1, .. } => 2.0 * sc.lesser(r0, r1)
+            .Prism { from, to, .. } => std.f64.abs(to - from)
+            _ => std.f64.INFINITY
+        }
+        // A tip is no thinner part of its own.
+        if here > 0.0 { out = sc.lesser(out, here) }
+    }
+    for x in s.steps { if x.op is .Wall { thick, .. } { out = sc.lesser(out, thick) } }
+    out
+}
+
+/// Draw the skin, and give every triangle the exact surface that it lies on, as CAD files want it. Bumps, eggs and soft
+/// blends lie on none that such a file knows: they stay triangles.
+pub fn Solid.part(s: sc.solid.Solid, how: sc.solid.Detail, move materials: Vec<sc.Material>) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let tol = how.tol_for(s.bounds())
+    let speck = how.speck(tol)
+    let s = s.clone()
+    let bordered = try s.mesh_and_learn(sc.solid.Detail { borders: true, ..how })
+    if bordered is .Err(e) && e.msg.starts_with(TOO_MANY) { fail sc.err(e.msg.clone()) }
+    if bordered is .Ok(skin) {
+        let tips = s.tips(tol)
+        let drawn = s.sorted(skin.clone(), tips, tol)
+        drawn.list_corners()
+        let near = nearby(s)
+        if drawn.mended(mut near, how, tol, speck) is .Some(k) {
+            let m = k.followed(mut near, how, tol, speck)
+            thin_safely(m.verts, mut m.tris, m.on, tips, how.thrift(s.bounds()))
+            // A speck may have become thin enough to go only now.
+            sweep(m.verts, mut m.tris, tol, speck)
+            let done = try m.as_mesh(materials, tol, speck)
+            if done.is_ok() { return done? }
+        }
+    }
+    // Drawing it up to the borders of its faces can do the same, or not close at all. Then their edges come out less neat.
+    let k = s.sorted(s.mesh(how)?, [], 0.0)
+    sweep(k.verts, mut k.tris, tol, speck)
+    let pairs = k.crossings()
+    if !pairs.is_empty() { fail tangled_at(k.at(k.tris[pairs[0].0.to_u64()].v[0])) }
+    k.as_mesh(materials, tol, speck)?
+}
+/// The skin cleaned up along the borders of its faces. Where little room is left, mending can push the skin through
+/// itself. It is then done again without those places, and each time a wider stretch around them. None when that does not
+/// help either.
+fn Sorted.mended(k: Sorted, mut s: Near, how: sc.solid.Detail, tol: f64, speck: f64) -> Option<Sorted> needs { std.tasks.Tasks } {
+    let from = k.clone()
+    let held = k.held.clone()
+    let turn = 0u64
+    while turn < 7 {
+        // The skin was tangled from the start, as where two walls meet in a feather edge.
+        if turn == 4 { from.pull_apart(4.0 * sc.greater(how.smallest, tol), mut held) }
+        let m = from.clone()
+        m.held = held.clone()
+        m.mend(mut s)
+        sweep(m.verts, mut m.tris, tol, speck)
+        let pairs = m.crossings()
+        if pairs.is_empty() { return .Some(m) }
+        from.met = m.met.clone()
+        let edge: Vec<u32> = []
+        for (i, j) in pairs { for x in [i, j] { for t in [m.tris[x.to_u64()], from.tris[x.to_u64()]] { for v in t.v { edge.push(v) } } } }
+        from.hold(mut held, edge, turn * turn)
+        // Leaving out places cannot help where the drawing itself was tangled.
+        if turn == 0 {
+            let before = from.crossings()
+            if pairs.any({ x => before.contains(x) }) { turn = 3 }
+        }
+        turn += 1
+    }
+    .None
+}
+/// The skin with its triangles split until they follow the shape, except where they would pass through each other.
+fn Sorted.followed(mended: Sorted, mut s: Near, how: sc.solid.Detail, tol: f64, speck: f64) -> Sorted needs { std.tasks.Tasks } {
+    let k = mended.clone()
+    k.settle_back(s.s)
+    if !k.crossings().is_empty() { k = mended.clone() }
+    let held = k.held.clone()
+    let strayed = k.strayed(s.s)
+    for turn in 0..4u64 {
+        let m = k.clone()
+        m.held = held.clone()
+        let part_of = m.follow(mut s, strayed, sc.greater(tol, 0.125 * how.smallest))
+        sweep(m.verts, mut m.tris, tol, speck)
+        let pairs = m.crossings()
+        if pairs.is_empty() { return m }
+        let edge: Vec<u32> = []
+        for (i, j) in pairs { for x in [i, j] { for v in k.tris[part_of[x.to_u64()].to_u64()].v { edge.push(v) } } }
+        k.hold(mut held, edge, turn * turn)
+    }
+    k
+}
+/// Hold these corners and those up to so many triangles around them.
+priv fn Sorted.hold(k: Sorted, mut held: Vec<bool>, move edge: Vec<u32>, rings: u64) {
+    for ring in 0..rings + 1 {
+        let next: Vec<u32> = []
+        for v in edge { if !held[v.to_u64()] || ring == 0 {
+            held[v.to_u64()] = true
+            if ring < rings { for i in k.around[v.to_u64()] { for w in k.tris[i.to_u64()].v { if !held[w.to_u64()] { next.push(w) } } } }
+        } }
+        edge = next
+    }
+}
+/// Move the corners of triangles that pass through each other towards the middle of their neighbours, by at most `reach`,
+/// until none do. Triangles that leave their surface that way are on none from then on. All of those corners are `held`.
+priv fn Sorted.pull_apart(mut k: Sorted, reach: f64, mut held: Vec<bool>) needs { std.tasks.Tasks } {
+    let from = k.verts.clone()
+    for _ in 0..60 {
+        let pairs = k.crossings()
+        if pairs.is_empty() { break }
+        let moving: Vec<u32> = []
+        for (i, j) in pairs { for x in [i, j] { for v in k.tris[x.to_u64()].v { if !moving.contains(v) { moving.push(v) } } } }
+        for v in moving {
+            let (sum, n) = (sc.ZERO, 0.0f64)
+            for i in k.around[v.to_u64()] { for w in k.tris[i.to_u64()].v { if w != v {
+                sum = sum.add(k.at(w))
+                n += 1.0
+            } } }
+            let off = k.at(v).lerp(sum.scale(1.0 / n), 0.5).sub(from[v.to_u64()])
+            k.verts[v.to_u64()] = from[v.to_u64()].add(off.scale(sc.lesser(1.0, reach / sc.greater(off.len(), 1e-300))))
+            held[v.to_u64()] = true
+        }
+    }
+    for i in 0..k.tris.len() {
+        let on = k.on[i]
+        if on == NONE || !k.tris[i].v.any({ v => k.at(v) != from[v.to_u64()] }) { continue }
+        if k.tris[i].v.any({ v => !k.all[on.to_u64()].holds(k.at(v)) }) { k.on[i] = NONE }
+    }
+}
+/// The mesh of all triangles that are left, each with its surface.
+/// Without the triangles that were taken away.
+priv fn Cloth.left(k: Cloth) -> Cloth {
+    let keep = [i for i in 0..k.tris.len() if k.tris[i].v[0] != k.tris[i].v[1]]
+    Cloth { verts: k.verts.clone(), tris: [k.tris[i] for i in keep], on: [k.on[i] for i in keep] }
+}
+priv fn Sorted.as_mesh(k: Sorted, materials: [sc.Material], tol: f64, speck: f64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let c = Cloth { verts: k.verts.clone(), tris: k.tris.clone(), on: k.on.clone() }.left().clean()
+    // What hung on the skin by a side only is a piece of its own now.
+    sweep(c.verts, mut c.tris, tol, speck)
+    c = c.left()
+    if c.touching() is .Some(p) { fail tangled_at(p) }
+    let skin = tidy([Knot { p, n: [sc.AXIS_Z, sc.AXIS_Z, sc.AXIS_Z], leaf: [0, 0, 0], k: 1 } for p in c.verts], c.tris)
+    let m = skin.to_mesh([x.clone() for x in materials])
+    for f in 0..c.on.len() { if c.on[f] != NONE { m.faces[f].surface = .Some(sc.SurfaceRef { id: c.on[f], same_sense: k.all[c.on[f].to_u64()].out }) } }
+    m.surfaces = [x.on for x in k.all]
+    m
+}
+/// Find the surface of every triangle.
+fn Solid.sorted(s: sc.solid.Solid, move skin: sc.solid.Skin, tips: [Tip], tol: f64) -> Sorted needs { std.tasks.Tasks } {
+    let found = s.sheets([skin.verts[t.v[0]].add(skin.verts[t.v[1]]).add(skin.verts[t.v[2]]).scale(1.0 / 3.0) for t in skin.tris])
+    let shelf = Shelf { all: [], heads: Map.new(), before: [] }
+    let on: Vec<u32> = Vec.with_capacity(skin.tris.len())
+    let want: Vec<u32> = Vec.with_capacity(skin.tris.len())
+    for i in 0..skin.tris.len() {
+        let name = if found[i] is .Some(x) { shelf.number(x, skin.verts[skin.tris[i].v[0]]) } else { NONE }
+        if found[i] is .Some(x) { skin.tris[i].mat = x.mat }
+        let there = name != NONE && skin.tris[i].v.all({ v => shelf.all[name.to_u64()].holds(skin.verts[v]) })
+        on.push(if there { name } else { NONE })
+        want.push(if there { NONE } else { name })
+    }
+    Sorted { verts: skin.verts.clone(), tris: skin.tris.clone(), on, want, fixed: Vec.filled(skin.tris.len(), false), all: shelf.all.clone(), around: [], held: Vec.filled(skin.verts.len(), false), tips: tips.to_vec(), tol, met: Map.new() }
+}

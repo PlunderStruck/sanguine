@@ -1,0 +1,148 @@
+namespace sc.mcp
+
+/// The longest request that is read, its line break included.
+pub const MAX_REQUEST: u64 = 16_777_216
+/// Requests that wait for the one before them. More are left unread, so that a client that floods is slowed down.
+priv const MOST_WAITING: u64 = 256
+priv const MOST_WAITING_BYTES: u64 = 67_108_864
+
+/// What a line of input came to.
+priv enum Asked { Wants { request: sc.stdio.Message, size: u64 }, Refused { why: sc.stdio.Refusal } }
+
+/// Requests read but not yet answered. Everything is answered in order, except that `ping` never waits.
+priv struct Queue { waiting: std.VecDeque<Asked> = std.VecDeque.new(), bytes: u64 = 0, client_gone: bool = false }
+
+/// The side of the server that talks to the client.
+pub struct Front { queue: Queue = Queue {}, session: Session = Session {}, journal: Journal }
+pub fn Front.new(log: Option<str>) -> Front { Front { journal: Journal.new(log) } }
+
+/// What the client sends, a line at a time.
+pub service Input {
+    /// The next line, once there is one. `.None` when no more will come.
+    fn next() -> Option<sc.stdio.Line>
+    /// The next line if it is there already.
+    fn peek() -> Option<sc.stdio.Line>
+}
+/// Lines that another task reads, so that they can be seen while a script runs.
+pub layer FromTask(lines: std.sync.Channel<sc.stdio.Line>): Input {
+    fn next() -> Option<sc.stdio.Line> { .Some(lines.recv() catch { std.sync.ChannelClosed { .. } => return .None }) }
+    fn peek() -> Option<sc.stdio.Line> { if lines.try_recv() is .Ok(line) { .Some(line) } else { .None } }
+}
+/// Hand on the lines of standard input until it ends.
+pub fn read_lines(lines: std.sync.Channel<sc.stdio.Line>) needs { std.sys.Stdio } {
+    let from = sc.stdio.Lines.new(MAX_REQUEST)
+    loop {
+        let line = from.next() catch { std.sys.IoError { .. } => break }
+        if line is .End { break }
+        if lines.send(move line) is .Err(_) { break }
+    }
+    std.sync.Channel.close(lines)
+}
+
+/// Answer until the input ends, or until nobody reads the answers.
+pub fn Front.run(mut f: Front) needs { Input, Motor, std.sys.Stdio, std.sys.Fs } {
+    while !f.queue.client_gone {
+        if f.queue.waiting.pop_front() is .Some(asked) {
+            if asked is .Wants { size, .. } { f.queue.bytes -= size }
+            f.answer(asked)
+            continue
+        }
+        let .Some(line) = Input.next() else { break }
+        f.queue.take(line)
+    }
+}
+
+priv fn Queue.say(mut q: Queue, line: str) needs { std.sys.Stdio } {
+    if q.client_gone { return }
+    if (try std.sys.Stdio.write_out_no_sigpipe(line)) is .Err(_) { q.client_gone = true }
+}
+/// Read a line and put it in the queue, unless it can be dealt with at once. The answer is the request it calls off.
+priv fn Queue.take(mut q: Queue, line: sc.stdio.Line) -> Option<str> needs { std.sys.Stdio } {
+    match line {
+        .Text { bytes } => {
+            match try sc.stdio.Message.read(bytes) {
+                .Ok(.Some(request)) => {
+                    let .Some(id) = request.id else {
+                        if request.method != "notifications/cancelled" { return .None }
+                        let called_off = sc.stdio.ordered(request.params.get("requestId") ?? .Null)
+                        q.drop(called_off)
+                        return .Some(called_off)
+                    }
+                    if request.method == "ping" { q.say(sc.stdio.result_line(id, "{}")) } else {
+                        q.bytes += bytes.len()
+                        q.waiting.push_back(.Wants { request: request.clone(), size: bytes.len() })
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(why) => q.waiting.push_back(.Refused { why: why.clone() })
+            }
+        }
+        .TooLong => q.waiting.push_back(.Refused { why: sc.stdio.Refusal { code: -32600, text: "request exceeds $MAX_REQUEST-byte frame limit" } })
+        .End => {}
+    }
+    .None
+}
+/// Forget a request that nobody waits for any more.
+priv fn Queue.drop(mut q: Queue, id: str) {
+    for _ in 0..q.waiting.len() {
+        let Option.Some(asked) = q.waiting.pop_front() else { break }
+        if asked is .Wants { request, size } && request.id is .Some(own) && own == id && request.method != "initialize" { q.bytes -= size } else { q.waiting.push_back(move asked) }
+    }
+}
+/// Look at what came in while request `id` runs. True when that one is to be given up.
+priv fn Queue.look(mut q: Queue, id: str) -> bool needs { Input, std.sys.Stdio } {
+    while q.waiting.len() < MOST_WAITING && q.bytes < MOST_WAITING_BYTES {
+        let .Some(line) = Input.peek() else { break }
+        if q.take(line) is .Some(called_off) && called_off == id { return true }
+    }
+    q.client_gone
+}
+
+priv fn Front.answer(mut f: Front, asked: Asked) needs { Input, Motor, std.sys.Stdio, std.sys.Fs } {
+    match asked {
+        .Refused { why } => f.queue.say(sc.stdio.refusal_line("null", why))
+        .Wants { request, .. } => {
+            let id = request.id ?? "null"
+            if request.method == "tools/call" {
+                if use_tool(mut f.session, mut f.queue, mut f.journal, id, request.params) is .Some(result) { f.queue.say(sc.stdio.result_line(id, result)) }
+                return
+            }
+            match try answer_to(request) {
+                .Ok(result) => f.queue.say(sc.stdio.result_line(id, result))
+                .Err(why) => f.queue.say(sc.stdio.refusal_line(id, why))
+            }
+        }
+    }
+}
+/// The answer to a request that needs no scene.
+priv fn answer_to(r: sc.stdio.Message) -> str fails { sc.stdio.Refusal } {
+    match r.method {
+        "initialize" => "{\"capabilities\":{\"prompts\":{},\"resources\":{},\"tools\":{}},\"protocolVersion\":\"${sc.stdio.protocol_version(r.params)}\",\"serverInfo\":{\"name\":\"$NAME\",\"version\":\"$VERSION\"}}"
+        "tools/list" => "{\"tools\":${tools_text()}}"
+        "prompts/list" => "{\"prompts\":${prompts_text()}}"
+        "prompts/get" => prompt_text(text_at(r.params, "name"), r.params.get("arguments") ?? .Null) catch { e => fail sc.stdio.Refusal { code: -32602, text: e.msg.clone() } }
+        "resources/list" => "{\"resources\":${resources_text()}}"
+        "resources/read" => resource_text(text_at(r.params, "uri")) catch { e => fail sc.stdio.Refusal { code: -32602, text: e.msg.clone() } }
+        _ => fail sc.stdio.Refusal { code: -32601, text: "method not found: ${r.method}" }
+    }
+}
+priv fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// Run a tool. `.None` when the client called it off: such a request gets no answer.
+priv fn use_tool(mut session: Session, mut queue: Queue, mut journal: Journal, id: str, params: std.json.Value) -> Option<str> needs { Input, Motor, std.sys.Stdio, std.sys.Fs } {
+    let tool = text_at(params, "name")
+    let args = params.get("arguments") ?? (std.json.Value.parse("{}") ?? .Null)
+    let started = Motor.now()
+    let said = session.call(tool, args) { queue.look(id) }
+    let .Some(said) = said else { return .None }
+    journal.note(tool, args, said, session.last, ms_from(started))
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":[{\"text\":${std.json.encode(said.text)},\"type\":\"text\"}")
+    for p in said.pictures {
+        out.push_str(",{\"data\":\"")
+        out.push_str(sc.codec.base64_encode(p.bytes))
+        out.push_str("\",\"mimeType\":\"${p.mime}\",\"type\":\"image\"}")
+    }
+    out.push_str("],\"isError\":${said.bad}}")
+    .Some(out.into_str_lossy())
+}

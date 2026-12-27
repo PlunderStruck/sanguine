@@ -1,0 +1,368 @@
+namespace sc.fmt.svg
+
+/// Write the outlines a mesh has at height `z` as paths, with Y down as SVG has it.
+pub fn write_section(mesh: sc.Mesh, z: f64, unit: sc.units.Unit) -> Vec<u8> fails { sc.Error } {
+    let loops = sc.fmt.section(mesh, z)?
+    let low = loops[0][0]
+    let high = low
+    for l in loops { for p in l {
+        low = sc.v2(std.f64.min(low.x, p.x), std.f64.min(low.y, p.y))
+        high = sc.v2(std.f64.max(high.x, p.x), std.f64.max(high.y, p.y))
+    } }
+    let w = std.f64.max(high.x - low.x, 1e-6)
+    let h = std.f64.max(high.y - low.y, 1e-6)
+    let pad = std.f64.max(w, h) * 0.05
+    let mm = unit.meters_per_unit() * 1000.0
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\""
+    sc.fmt.push_coord(mut out, (w + 2.0 * pad) * mm)
+    out.push("mm\" height=\"")
+    sc.fmt.push_coord(mut out, (h + 2.0 * pad) * mm)
+    out.push("mm\" viewBox=\"")
+    sc.fmt.push_point(mut out, sc.v3(low.x - pad, 0.0 - (high.y + pad), w + 2.0 * pad))
+    out.push(" ")
+    sc.fmt.push_coord(mut out, h + 2.0 * pad)
+    out.push("\">\n  <g fill=\"none\" stroke=\"black\" stroke-width=\"${sc.fixed(std.f64.max(w, h) * 0.004, 6)}\">\n")
+    for l in loops {
+        out.push("    <path d=\"")
+        for i in 0..l.len() {
+            out.push(if i == 0 { "M" } else { "L" })
+            sc.fmt.push_coord(mut out, l[i].x)
+            out.push(" ")
+            sc.fmt.push_coord(mut out, 0.0 - l[i].y)
+            out.push(" ")
+        }
+        out.push("Z\"/>\n")
+    }
+    out.push("  </g>\n</svg>\n")
+    std.bytes.of_str(out)
+}
+
+/// A flat placement: `x' = a x + c y + e`, `y' = b x + d y + f`.
+@derive(Copy) priv struct Flat { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+priv fn Flat.mul(m: Flat, n: Flat) -> Flat {
+    Flat { a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d, e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f }
+}
+/// The point in the drawing with Y up; an SVG has Y down.
+priv fn Flat.apply(m: Flat, p: sc.V2) -> sc.V2 { sc.v2(m.a * p.x + m.c * p.y + m.e, 0.0 - (m.b * p.x + m.d * p.y + m.f)) }
+
+/// Reads numbers that may stand without a space between them, as in `1-2.5.5`.
+priv struct Numbers { src: view str, at: u64 = 0 }
+priv fn Numbers.peek(n: Numbers) -> u8 { if n.at < n.src.len() { n.src.byte(n.at) } else { 0 } }
+priv fn Numbers.skip(mut n: Numbers) { while n.at < n.src.len() && (std.text.is_ascii_space(n.peek()) || n.peek() == ',') { n.at += 1 } }
+priv fn Numbers.digits(mut n: Numbers) { while std.text.is_ascii_digit(n.peek()) { n.at += 1 } }
+priv fn Numbers.number(mut n: Numbers) -> Option<f64> {
+    n.skip()
+    let from = n.at
+    if n.peek() == '+' || n.peek() == '-' { n.at += 1 }
+    n.digits()
+    if n.peek() == '.' {
+        n.at += 1
+        n.digits()
+    }
+    let end = n.at
+    if n.peek() == 'e' || n.peek() == 'E' {
+        n.at += 1
+        if n.peek() == '+' || n.peek() == '-' { n.at += 1 }
+        // Without digits it is the unit in `1em`.
+        if std.text.is_ascii_digit(n.peek()) { n.digits() } else { n.at = end }
+    }
+    let v = std.num.parse_f64(n.src[from..n.at]) ?? std.f64.NAN
+    if std.f64.is_finite(v) { return .Some(v) }
+    n.at = from
+    .None
+}
+/// A 0 or 1, which may stand right before the next number.
+priv fn Numbers.flag(mut n: Numbers) -> Option<bool> {
+    n.skip()
+    let c = n.peek()
+    if c != '0' && c != '1' { return .None }
+    n.at += 1
+    .Some(c == '1')
+}
+/// The next `count` numbers, or `.None` when they are not all there.
+priv fn Numbers.take(mut n: Numbers, count: u64) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    for _ in 0..count { out.push(n.number() ?? { return .None }) }
+    .Some(out)
+}
+/// All numbers up to the first thing that is none.
+priv fn numbers(text: view str) -> Vec<f64> {
+    let n = Numbers { src: text }
+    let out: Vec<f64> = []
+    while n.number() is .Some(v) { out.push(v) }
+    out
+}
+/// The steps of a `transform`, the last done first.
+priv fn placement(text: str) -> Flat {
+    let out = Flat {}
+    let at: u64 = 0
+    let n = text.len()
+    loop {
+        let open = std.bytes.find_byte(text, at, n, '(')
+        let shut = std.bytes.find_byte(text, open, n, ')')
+        if shut >= n { return out }
+        let v = numbers(text[open + 1..shut])
+        let name = std.text.ascii_lower_str(text[at..open].trim())
+        while name.starts_with(",") { name = name[1..].trim() }
+        at = shut + 1
+        if v.is_empty() { continue }
+        let turn = sc.radians(v[0])
+        out = out.mul(match name {
+            "translate" => Flat { e: v[0], f: if v.len() > 1 { v[1] } else { 0.0 } },
+            "scale" => Flat { a: v[0], d: if v.len() > 1 { v[1] } else { v[0] } },
+            "rotate" => {
+                let r = Flat { a: std.f64.cos(turn), b: std.f64.sin(turn), c: 0.0 - std.f64.sin(turn), d: std.f64.cos(turn) }
+                if v.len() >= 3 { Flat { e: v[1], f: v[2] }.mul(r).mul(Flat { e: 0.0 - v[1], f: 0.0 - v[2] }) } else { r }
+            },
+            "skewx" => Flat { c: std.f64.tan(turn) },
+            "skewy" => Flat { b: std.f64.tan(turn) },
+            "matrix" => if v.len() >= 6 { Flat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } else { Flat {} },
+            _ => Flat {},
+        })
+    }
+}
+
+/// Draws one path. `at` and `start` are in the units of the path, `points` in those of the drawing.
+priv struct Pen { place: Flat, at: sc.V2, start: sc.V2, points: Vec<sc.V2> = [] }
+priv fn Pen.new(place: Flat) -> Pen { Pen { place, at: sc.v2(0.0, 0.0), start: sc.v2(0.0, 0.0) } }
+/// Put down points that lead to `to`. The first ones after a move or a close start from where the pen is.
+priv fn Pen.draw(mut p: Pen, way: Vec<sc.V2>, to: sc.V2) {
+    if p.points.is_empty() { p.points.push(p.place.apply(p.at)) }
+    for q in way { p.points.push(p.place.apply(q)) }
+    p.at = to
+}
+priv fn Pen.line(mut p: Pen, to: sc.V2) { p.draw([to], to) }
+/// Finish the outline. A path that is not closed is filled as if it were.
+priv fn Pen.lift(mut p: Pen, mut out: sc.fmt.Outlines) fails { sc.Error } {
+    let done = std.mem.replace(mut p.points, [])
+    out.add(move done)?
+}
+priv fn Pen.cubic(mut p: Pen, b: sc.V2, c: sc.V2, d: sc.V2) {
+    let a = p.at
+    let way: Vec<sc.V2> = []
+    for s in 1..13u64 {
+        let t = s.to_f64() / 12.0
+        let u = 1.0 - t
+        let (i, j, k, l) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        way.push(sc.v2(i * a.x + j * b.x + k * c.x + l * d.x, i * a.y + j * b.y + k * c.y + l * d.y))
+    }
+    p.draw(way, d)
+}
+priv fn Pen.quad(mut p: Pen, b: sc.V2, c: sc.V2) {
+    let a = p.at
+    let way: Vec<sc.V2> = []
+    for s in 1..11u64 {
+        let t = s.to_f64() / 10.0
+        let u = 1.0 - t
+        let (i, j, k) = (u * u, 2.0 * u * t, t * t)
+        way.push(sc.v2(i * a.x + j * b.x + k * c.x, i * a.y + j * b.y + k * c.y))
+    }
+    p.draw(way, c)
+}
+/// An arc of an ellipse, as the SVG standard works it out from its two ends.
+priv fn Pen.arc(mut p: Pen, wide: f64, high: f64, tilt: f64, large: bool, sweep: bool, to: sc.V2) {
+    let a = p.at
+    let (rx, ry) = (std.f64.abs(wide), std.f64.abs(high))
+    if rx < 1e-9 || ry < 1e-9 || a.sub(to).len() < 1e-9 { return p.line(to) }
+    let (sin, cos) = (std.f64.sin(sc.radians(tilt)), std.f64.cos(sc.radians(tilt)))
+    let half = sc.v2(0.5 * (a.x - to.x), 0.5 * (a.y - to.y))
+    // Work on a circle of radius 1: turn the ellipse straight and divide by its radii.
+    let h = sc.v2((cos * half.x + sin * half.y) / rx, (cos * half.y - sin * half.x) / ry)
+    let grow = std.f64.max(h.len(), 1.0)
+    rx *= grow
+    ry *= grow
+    h = h.scale(1.0 / grow)
+    let off = std.f64.sqrt(std.f64.max(1.0 - h.len_sq(), 0.0)) / std.f64.max(h.len(), 1e-18)
+    if large == sweep { off = 0.0 - off }
+    let c = sc.v2(off * h.y, 0.0 - off * h.x)
+    let from = std.f64.atan2(h.y - c.y, h.x - c.x)
+    let turn = std.f64.atan2(0.0 - h.y - c.y, 0.0 - h.x - c.x) - from
+    if sweep && turn < 0.0 { turn += 2.0 * std.f64.PI }
+    if !sweep && turn > 0.0 { turn -= 2.0 * std.f64.PI }
+    let mid = sc.v2(0.5 * (a.x + to.x), 0.5 * (a.y + to.y))
+    let steps = std.f64.clamp(std.f64.ceil(sc.degrees(std.f64.abs(turn)) / 10.0), 4.0, 64.0).to_u64()
+    let way: Vec<sc.V2> = []
+    for k in 1..steps {
+        let t = from + turn * k.to_f64() / steps.to_f64()
+        let q = sc.v2(rx * (std.f64.cos(t) + c.x), ry * (std.f64.sin(t) + c.y))
+        way.push(sc.v2(cos * q.x - sin * q.y + mid.x, sin * q.x + cos * q.y + mid.y))
+    }
+    way.push(to)
+    p.draw(way, to)
+}
+
+/// The outlines of the `d` of a path. A mistake ends the path, and what came before it is kept.
+priv fn read_path(d: view str, place: Flat, mut out: sc.fmt.Outlines) fails { sc.Error } {
+    let n = Numbers { src: d }
+    let p = Pen.new(place)
+    let kind: u8 = 'M'
+    // What a smooth curve goes on from: the last control point and the kind of curve it belongs to.
+    let (handle, curve) = (p.at, 0u8)
+    loop {
+        n.skip()
+        if n.at >= d.len() { break }
+        if std.text.is_ascii_alpha(n.peek()) {
+            kind = n.peek()
+            n.at += 1
+        } else if kind == 'Z' || kind == 'z' { break }
+        let near = kind >= 'a'
+        let base = if near { p.at } else { sc.v2(0.0, 0.0) }
+        let what = std.text.ascii_upper(kind)
+        let smooth = if curve == what || (what == 'S' && curve == 'C') || (what == 'T' && curve == 'Q') { p.at.scale(2.0).sub(handle) } else { p.at }
+        curve = 0
+        match what {
+            'M' => {
+                let v = n.take(2) ?? { break }
+                p.lift(mut out)?
+                p.at = base.add(sc.v2(v[0], v[1]))
+                p.start = p.at
+                kind = if near { 'l' } else { 'L' }
+            },
+            'L' => {
+                let v = n.take(2) ?? { break }
+                p.line(base.add(sc.v2(v[0], v[1])))
+            },
+            'H' => {
+                let x = n.number() ?? { break }
+                p.line(sc.v2(base.x + x, p.at.y))
+            },
+            'V' => {
+                let y = n.number() ?? { break }
+                p.line(sc.v2(p.at.x, base.y + y))
+            },
+            'C' | 'S' => {
+                let v = n.take(if what == 'C' { 6 } else { 4 }) ?? { break }
+                let first = if what == 'C' { base.add(sc.v2(v[0], v[1])) } else { smooth }
+                handle = base.add(sc.v2(v[v.len() - 4], v[v.len() - 3]))
+                curve = what
+                p.cubic(first, handle, base.add(sc.v2(v[v.len() - 2], v[v.len() - 1])))
+            },
+            'Q' | 'T' => {
+                let v = n.take(if what == 'Q' { 4 } else { 2 }) ?? { break }
+                handle = if what == 'Q' { base.add(sc.v2(v[0], v[1])) } else { smooth }
+                curve = what
+                p.quad(handle, base.add(sc.v2(v[v.len() - 2], v[v.len() - 1])))
+            },
+            'A' => {
+                let r = n.take(3) ?? { break }
+                let large = n.flag() ?? { break }
+                let sweep = n.flag() ?? { break }
+                let v = n.take(2) ?? { break }
+                p.arc(r[0], r[1], r[2], large, sweep, base.add(sc.v2(v[0], v[1])))
+            },
+            'Z' => {
+                p.lift(mut out)?
+                p.at = p.start
+            },
+            _ => break,
+        }
+    }
+    p.lift(mut out)?
+}
+
+/// A length in the units of the drawing. `.None` when it is missing or depends on something else, such as `50%`.
+priv fn length(r: sc.fmt.xml.Reader, key: str) -> Option<f64> {
+    let text = r.attr(key) ?? { return .None }
+    let n = Numbers { src: text }
+    let v = n.number() ?? { return .None }
+    match text[n.at..].trim() {
+        "" | "px" => .Some(v),
+        "in" => .Some(v * 96.0),
+        "cm" => .Some(v * 96.0 / 2.54),
+        "mm" => .Some(v * 96.0 / 25.4),
+        "pt" => .Some(v * 96.0 / 72.0),
+        "pc" => .Some(v * 16.0),
+        _ => .None,
+    }
+}
+priv fn is_hidden(r: sc.fmt.xml.Reader) -> bool {
+    if (r.attr("display") ?? "").trim() == "none" { return true }
+    let style = r.attr("style") ?? { return false }
+    for rule in style.split(";") {
+        let at = std.bytes.find_byte(rule, 0, rule.len(), ':')
+        if at < rule.len() && rule[..at].trim() == "display" && rule[at + 1..].trim() == "none" { return true }
+    }
+    false
+}
+/// Go past everything inside the element just opened.
+priv fn skip(mut r: sc.fmt.xml.Reader) fails { sc.Error } {
+    let depth: u64 = 1
+    while depth > 0 {
+        match r.next()? {
+            .Open => if !r.empty { depth += 1 },
+            .Close => depth -= 1,
+            .End => return,
+            _ => {},
+        }
+    }
+}
+priv fn push_rect(r: sc.fmt.xml.Reader, place: Flat, mut out: sc.fmt.Outlines) fails { sc.Error } {
+    let (x, y, w, h) = (length(r, "x") ?? 0.0, length(r, "y") ?? 0.0, length(r, "width") ?? 0.0, length(r, "height") ?? 0.0)
+    if !(w > 1e-9 && h > 1e-9) { return }
+    let rx = length(r, "rx") ?? (length(r, "ry") ?? 0.0)
+    let ry = std.f64.min(length(r, "ry") ?? rx, 0.5 * h)
+    rx = std.f64.min(rx, 0.5 * w)
+    if !(rx > 1e-9 && ry > 1e-9) { return out.add([place.apply(sc.v2(x, y + h)), place.apply(sc.v2(x + w, y + h)), place.apply(sc.v2(x + w, y)), place.apply(sc.v2(x, y))])? }
+    let p = Pen.new(place)
+    p.at = sc.v2(x + rx, y)
+    p.line(sc.v2(x + w - rx, y))
+    p.arc(rx, ry, 0.0, false, true, sc.v2(x + w, y + ry))
+    p.line(sc.v2(x + w, y + h - ry))
+    p.arc(rx, ry, 0.0, false, true, sc.v2(x + w - rx, y + h))
+    p.line(sc.v2(x + rx, y + h))
+    p.arc(rx, ry, 0.0, false, true, sc.v2(x, y + h - ry))
+    p.line(sc.v2(x, y + ry))
+    p.arc(rx, ry, 0.0, false, true, sc.v2(x + rx, y))
+    p.lift(mut out)?
+}
+priv fn push_ellipse(r: sc.fmt.xml.Reader, rx: f64, ry: f64, place: Flat, mut out: sc.fmt.Outlines) fails { sc.Error } {
+    if !(rx > 1e-9 && ry > 1e-9) { return }
+    let c = sc.v2(length(r, "cx") ?? 0.0, length(r, "cy") ?? 0.0)
+    let points: Vec<sc.V2> = []
+    for k in 0..32u64 {
+        let t = 2.0 * std.f64.PI * k.to_f64() / 32.0
+        points.push(place.apply(sc.v2(c.x + rx * std.f64.cos(t), c.y - ry * std.f64.sin(t))))
+    }
+    out.add(points)?
+}
+
+/// The outlines of the shapes an SVG drawing shows, with Y up. Shapes that are only defined, clip others or are hidden do not count.
+pub fn outlines(bytes: [u8]) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    sc.fmt.check_size(bytes, "SVG")?
+    let r = sc.fmt.xml.Reader.over(sc.fmt.text_of(bytes, "SVG")?)
+    let out = sc.fmt.Outlines.new("SVG")
+    let places: Vec<Flat> = [Flat {}]
+    loop {
+        match r.next()? {
+            .End => break,
+            .Close => if (r.name() == "g" || r.name() == "svg") && places.len() > 1 { let _ = places.try_pop() },
+            .Open => {
+                let name = r.name().to_owned()
+                let unseen = match name {
+                    "defs" | "clipPath" | "mask" | "marker" | "pattern" | "symbol" | "metadata" => true,
+                    _ => is_hidden(r),
+                }
+                if unseen {
+                    if !r.empty { skip(mut r)? }
+                    continue
+                }
+                let place = places[places.len() - 1]
+                if r.attr("transform") is .Some(t) { place = place.mul(placement(t)) }
+                match name {
+                    "g" | "svg" => if !r.empty { places.push(place) },
+                    "rect" => push_rect(r, place, mut out)?,
+                    "circle" => push_ellipse(r, length(r, "r") ?? 0.0, length(r, "r") ?? 0.0, place, mut out)?,
+                    "ellipse" => push_ellipse(r, length(r, "rx") ?? 0.0, length(r, "ry") ?? 0.0, place, mut out)?,
+                    "polygon" | "polyline" => {
+                        let v = numbers(r.attr("points") ?? "")
+                        out.add([place.apply(sc.v2(v[2 * i], v[2 * i + 1])) for i in 0..v.len() / 2])?
+                    },
+                    "path" => if r.attr("d") is .Some(d) { read_path(d, place, mut out)? },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    move out.loops
+}

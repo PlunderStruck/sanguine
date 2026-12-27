@@ -1,0 +1,338 @@
+namespace sc.solid
+
+// Which exact surface the skin follows at one place: a flat, a cylinder, a cone, a ball or a ring. CAD files want these
+// instead of triangles, and measuring tools find holes and rounds by them.
+
+/// A surface that gives a shape's distance around one place: its own distance, turned round when `out` is false.
+/// Radii may be 0 or below here: around the edge of a sharp box, say, points at one distance lie on a cylinder. `mat` is
+/// the material behind it.
+@derive(Copy, Show) struct Sheet { on: sc.Surface, out: bool, mat: u16 = 0 }
+fn Sheet.at(s: Sheet, p: sc.V3) -> f64 { if s.out { s.on.signed_distance(p) } else { -s.on.signed_distance(p) } }
+fn Sheet.normal(s: Sheet, p: sc.V3) -> sc.V3 { s.on.oriented_normal(p, s.out) }
+priv fn Sheet.flipped(s: Sheet) -> Sheet { Sheet { out: !s.out, ..s } }
+/// The sheet of a shape grown by `by`.
+priv fn Sheet.grown(s: Sheet, by: f64) -> Sheet {
+    let d = if s.out { by } else { -by }
+    let on = s.on
+    match on.shape {
+        .Plane => { on.origin = on.origin.add(on.axis.scale(d)) }
+        .Cylinder(r) => { on.shape = .Cylinder(r + d) }
+        .Sphere(r) => { on.shape = .Sphere(r + d) }
+        .Torus { major, minor } => { on.shape = .Torus { major, minor: minor + d } }
+        .Cone { base_radius, semi_angle } => { on.shape = .Cone { base_radius: base_radius + d / std.f64.cos(semi_angle), semi_angle } }
+        .Rolled { radius, a, b } => { on.shape = .Rolled { radius: radius + d, a, b } }
+    }
+    Sheet { on, ..s }
+}
+/// A fillet pushed in or out past where it bends crosses itself, and from there on the nearest place on it is another one.
+/// Keep it only while it is `d` away from `p`.
+priv fn Sheet.if_true(s: Sheet, p: sc.V3, d: f64) -> Option<Sheet> {
+    if s.on.shape is .Rolled { .. } && std.f64.abs(s.at(p) - d) > 1e-9 * (1.0 + p.len()) { .None } else { .Some(s) }
+}
+/// The surface in the form that the rest of the program expects, or none when it has shrunk away.
+fn Sheet.finished(s: Sheet) -> Option<Sheet> {
+    let on = s.on
+    if on.shape is .Cone { base_radius, semi_angle } {
+        if base_radius < 0.0 {
+            on.origin = on.origin.sub(on.axis.scale(base_radius / std.f64.tan(semi_angle)))
+            on.shape = .Cone { base_radius: 0.0, semi_angle }
+        }
+    }
+    if on.is_valid() { .Some(Sheet { on, ..s }) } else { .None }
+}
+priv fn sheet(origin: sc.V3, axis: sc.V3, shape: sc.Shape, out: bool) -> Sheet {
+    Sheet { on: sc.Surface { origin, axis, ref_dir: sc.ortho_ref_dir(axis, .Some(sc.AXIS_X)), shape }, out }
+}
+/// A plane with the solid behind it.
+priv fn flat_sheet(at: sc.V3, normal: sc.V3) -> Sheet { sheet(at, normal, .Plane, true) }
+
+// Surfaces of revolution, drawn in (distance from the axis, height along it).
+
+/// The axis everything turns around.
+@derive(Copy) priv struct Spindle { at: sc.V3, z: sc.V3 }
+priv fn Spindle.flat(a: Spindle, p: sc.V3) -> sc.V2 {
+    let q = p.sub(a.at)
+    let h = q.dot(a.z)
+    sc.v2(q.sub(a.z.scale(h)).len(), h)
+}
+/// A straight line through `q` with the solid behind it, spun round.
+priv fn Spindle.line(a: Spindle, q: sc.V2, n: sc.V2) -> Sheet {
+    if std.f64.abs(n.x) < 1e-12 { return flat_sheet(a.at.add(a.z.scale(q.y)), if n.y > 0.0 { a.z } else { a.z.neg() }) }
+    if std.f64.abs(n.y) < 1e-12 { return sheet(a.at, a.z, .Cylinder(q.x), n.x > 0.0) }
+    // Seen from the side where the solid is within the cone, whose axis points to its wide end.
+    let out = n.x > 0.0
+    let m = if out { n } else { n.scale(-1.0) }
+    let base = q.x + q.y * m.y / m.x
+    sheet(a.at, if m.y > 0.0 { a.z.neg() } else { a.z }, .Cone { base_radius: base, semi_angle: std.f64.atan2(std.f64.abs(m.y), m.x) }, out)
+}
+/// A circle spun round.
+priv fn Spindle.arc(a: Spindle, c: sc.V2, r: f64, out: bool) -> Sheet {
+    let mid = a.at.add(a.z.scale(c.y))
+    // Anything this close to the axis was meant to be on it.
+    if std.f64.abs(c.x) < 1e-12 * (1.0 + std.f64.abs(r)) { return sheet(mid, a.z, .Sphere(r), out) }
+    sheet(mid, a.z, .Torus { major: c.x, minor: r }, out)
+}
+
+/// The surface of a simple shape around `p`.
+priv fn Leaf.sheet(l: Leaf, flats: [sc.solid.Profile], p: sc.V3) -> Option<Sheet> {
+    let q = l.local(p)
+    match l.shape {
+        .Box { core, r } => {
+            let hair = 1e-12 * (1.0 + core.largest() + r)
+            let w = [std.f64.abs(q.x) - core.x, std.f64.abs(q.y) - core.y, std.f64.abs(q.z) - core.z]
+            let axes = [l.x.scale(sign_of(q.x)), l.y.scale(sign_of(q.y)), l.z.scale(sign_of(q.z))]
+            let c = core.to_array()
+            let past = [w[i] > hair for i in 0..3u64]
+            let count = (if past[0] { 1 } else { 0 }) + (if past[1] { 1 } else { 0 }) + (if past[2] { 1u64 } else { 0 })
+            if count < 2 {
+                let best: u64 = 0
+                for i in 1..3u64 { if w[i] > w[best] { best = i } }
+                return .Some(flat_sheet(l.at.add(axes[best].scale(c[best] + r)), axes[best]))
+            }
+            let mid = l.at
+            for i in 0..3u64 { if past[i] { mid = mid.add(axes[i].scale(c[i])) } }
+            if count == 3 { return .Some(sheet(mid, l.z, .Sphere(r), true)) }
+            let along = if !past[0] { l.x } else if !past[1] { l.y } else { l.z }
+            .Some(sheet(mid, along, .Cylinder(r), true))
+        }
+        .Ball { r } => .Some(sheet(l.at, l.z, .Sphere(r), true))
+        .Egg { radii } => if radii.x == radii.y && radii.y == radii.z { .Some(sheet(l.at, l.z, .Sphere(radii.x), true)) } else { .None }
+        .Limb { r0, r1, len, tilt } => {
+            let lean = std.f64.sqrt(1.0 - tilt * tilt)
+            let along = lean * q.z - tilt * q.xy().len()
+            if along < 0.0 { return .Some(sheet(l.at, l.z, .Sphere(r0), true)) }
+            if along > lean * len { return .Some(sheet(l.at.add(l.z.scale(len)), l.z, .Sphere(r1), true)) }
+            .Some(Spindle { at: l.at, z: l.z }.line(sc.v2(r0 * lean, r0 * tilt), sc.v2(lean, tilt)))
+        }
+        .Below { .. } => .Some(flat_sheet(l.at, l.z))
+        .Prism { flat, .. } => {
+            .Some(match flats[flat.to_u64()].nearby(q.xy()) {
+                .Straight { at, n } => flat_sheet(l.standing(at), l.x.scale(n.x).add(l.y.scale(n.y)))
+                .Bent { c, r, out } => sheet(l.standing(c), l.z, .Cylinder(r), out)
+            })
+        }
+        .Lathe { flat } => {
+            let a = Spindle { at: l.at, z: l.z }
+            .Some(match flats[flat.to_u64()].nearby(sc.v2(q.xy().len(), q.z)) {
+                .Straight { at, n } => a.line(at, n)
+                .Bent { c, r, out } => a.arc(c, r, out)
+            })
+        }
+    }
+}
+/// A point of an outline in space.
+priv fn Leaf.standing(l: Leaf, v: sc.V2) -> sc.V3 { l.at.add(l.x.scale(v.x)).add(l.y.scale(v.y)) }
+/// What gives an outline's distance around one place. Around a corner that is a circle of radius 0.
+priv enum Nearby { Straight { at: sc.V2, n: sc.V2 }, Bent { c: sc.V2, r: f64, out: bool } }
+priv fn Profile.nearby(p: sc.solid.Profile, q: sc.V2) -> Nearby {
+    let (i, foot, _) = p.nearest(q)
+    let f = p.at(q)
+    let s = p.segs[i]
+    let along = if s.r == 0.0 { unit(s.b.sub(s.a)) } else { s.turn_dir(foot) }
+    // Past the end of a piece, and not just by a rounding error.
+    if std.f64.abs(f.d) > 1e-9 * (1.0 + foot.len()) && std.f64.abs(q.sub(foot).dot(along)) > 1e-9 * std.f64.abs(f.d) { return .Bent { c: foot, r: 0.0, out: f.d > 0.0 } }
+    if s.r == 0.0 {
+        let n = sc.v2(along.y, -along.x)
+        return .Straight { at: s.a, n: if n.dot(f.g) > 0.0 { n } else { n.scale(-1.0) } }
+    }
+    .Bent { c: s.c, r: std.f64.abs(s.r), out: foot.sub(s.c).dot(f.g) > 0.0 }
+}
+
+/// The surface that the shape's distance comes from around `p`; none for bumps, soft blends, eggs, and fillets that have
+/// one of those on a side.
+fn Solid.sheet(s: sc.solid.Solid, p: sc.V3) -> Option<Sheet> { s.sheet_in(s.steps, p) }
+/// The same for the shape that the steps `from..to` make, with its distance and direction.
+fn Solid.sheet_of(s: sc.solid.Solid, steps: [Step], from: u64, to: u64, p: sc.V3) -> Option<(Probe, Option<Sheet>)> {
+    let st: Vec<(Probe, Option<Sheet>)> = []
+    let scratch = slate()
+    for i in from..to {
+        let step = steps[i]
+        if step.op is .Leaf { at, inside_out } {
+            let l = s.leaves[at.to_u64()]
+            let (d, g) = l.probe(s.flats, p)
+            let r = Probe { d, g, leaf: at }
+            let on: Option<Sheet> = if l.sheet(s.flats, p) is .Some(x) { .Some(Sheet { mat: l.mat, ..x }) } else { .None }
+            st.push(if inside_out { (flip(r), turned_round(on)) } else { (r, on) })
+            continue
+        }
+        if step.op is .Join { with } | .Meet { with } {
+            let meet = step.op is .Meet { .. }
+            let (Some(b), Some(a)) = (st.try_pop(), st.try_pop()) else { return .None }
+            let (x, y) = if meet { ((flip(a.0), turned_round(a.1)), (flip(b.0), turned_round(b.1))) } else { (a, b) }
+            let r = blend(with, x.0, y.0)
+            let on: Option<Sheet> = .None
+            if with.leans() { r = s.leaned(steps, sides_of(steps, i), with, meet, p, x.0, y.0, mut scratch) }
+            if with.rolls() {
+                let at = sides_of(steps, i)
+                let Rolled { it: mix, ball, .. } = s.rolled_by(steps, at, with, meet, std.f64.INFINITY, p, x.0, y.0, step.id, NOWHERE, mut scratch)
+                r = mix
+                on = if same(r, x.0) { x.1 } else if same(r, y.0) { y.1 } else if ball is .Some(b) {
+                    // The faces that count are those the ball touches.
+                    let (.Some(u), .Some(v)) = (s.sheet_of(steps, at.0, at.1, b.mid), s.sheet_of(steps, at.1, at.2, b.mid)) else { return .None }
+                    if meet { seam_sheet(with, p, r, turned_round(u.1), turned_round(v.1)) } else { seam_sheet(with, p, r, u.1, v.1) }
+                } else { .None }
+            } else { on = if same(r, x.0) { x.1 } else if same(r, y.0) { y.1 } else { seam_sheet(with, p, r, x.1, y.1) } }
+            st.push(if meet { (flip(r), turned_round(on)) } else { (r, on) })
+            continue
+        }
+        let .Some((r, on)) = st.try_pop() else { return .None }
+        match step.op {
+            .Grow { by } => { st.push((Probe { d: r.d - by, g: r.g, leaf: r.leaf }, if on is .Some(x) { x.grown(by).if_true(p, r.d - by) } else { .None })) }
+            .Wall { thick, inside_out } => {
+                let h = thick * 0.5
+                let by = if inside_out { thick } else { -thick }
+                let far = if inside_out { r.d >= h } else { r.d < -h }
+                if !far {
+                    st.push((r, on))
+                    continue
+                }
+                st.push((Probe { d: by - r.d, g: r.g.neg(), leaf: r.leaf }, if on is .Some(x) { x.grown(by).flipped().if_true(p, by - r.d) } else { .None }))
+            }
+            _ => { st.push((r, .None)) }
+        }
+    }
+    st.try_pop()
+}
+priv fn same(a: Probe, b: Probe) -> bool { a.d == b.d && a.g == b.g }
+priv fn turned_round(s: Option<Sheet>) -> Option<Sheet> { if s is .Some(x) { .Some(x.flipped()) } else { .None } }
+
+/// The surface of the blend between two joined skins, which gives `mix` at `p`. It is made of what the first is made of.
+priv fn seam_sheet(with: Edge, p: sc.V3, mix: Probe, a: Option<Sheet>, b: Option<Sheet>) -> Option<Sheet> {
+    let .Some(x) = a else { return .None }
+    // Next to a place where a skin below it ends, a fillet may rest on something else than the two.
+    let .Some(s) = bare_seam(with, p, mix, a, b) else { return .None }
+    if std.f64.abs(s.at(p) - mix.d) <= 1e-9 * (1.0 + p.len()) { .Some(Sheet { mat: x.mat, ..s }) } else { .None }
+}
+priv fn bare_seam(with: Edge, p: sc.V3, mix: Probe, a: Option<Sheet>, b: Option<Sheet>) -> Option<Sheet> {
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    // Next to bumps and soft blends a fillet has the same radius everywhere only where the angle never changes.
+    let even = x.on.shape is .Plane && y.on.shape is .Plane || std.f64.abs(x.normal(p).dot(y.normal(p))) < 1e-9
+    if with.loose && with.kind is .Round { .. } && !even { return .None }
+    // Between skins that almost lie back to back, blends are only roughly worked out.
+    if std.f64.abs(mix.g.len_sq() - 1.0) > 1e-9 { return .None }
+    match with.kind {
+        .Round { r } => {
+            // The middle of the rolling ball stays `r` away from both.
+            let mid = p.add(mix.g.scale(r - mix.d))
+            match path_of(x.grown(r).on, y.grown(r).on, mid) {
+                .Some(.Line { at, dir }) => .Some(sheet(at, dir, .Cylinder(r), false))
+                .Some(.Circle { a, c }) => .Some(a.arc(c, r, false))
+                .None => if sc.Surface.rolled(x.grown(r).on, y.grown(r).on, (x.out, y.out), r, mid) is .Some(on) { .Some(Sheet { on, out: false }) } else { .None }
+            }
+        }
+        .Bevel { .. } => {
+            let n = mix.g.normalized()
+            let foot = p.sub(n.scale(mix.d))
+            if x.on.shape is .Plane && y.on.shape is .Plane { return .Some(flat_sheet(foot, n)) }
+            let .Some(axis) = common_axis(x.on, y.on) else { return .None }
+            if x.on.shape is .Sphere(_) | .Torus { .. } || y.on.shape is .Sphere(_) | .Torus { .. } { return .None }
+            let rim = p.sub(axis.at)
+            let away = rim.sub(axis.z.scale(rim.dot(axis.z)))
+            if away.len() < 1e-12 { return .None }
+            .Some(axis.line(axis.flat(foot), sc.v2(n.dot(away.normalized()), n.dot(axis.z))))
+        }
+        _ => .None
+    }
+}
+/// The way the middle of a rolling ball goes.
+@derive(Copy) priv enum Path { Line { at: sc.V3, dir: sc.V3 }, Circle { a: Spindle, c: sc.V2 } }
+/// The line or circle where two surfaces cross nearest to `near`.
+priv fn path_of(x: sc.Surface, y: sc.Surface, near: sc.V3) -> Option<Path> {
+    if common_axis(x, y) is .Some(a) {
+        let c = nearest_crossing(a.outline_of(x), a.outline_of(y), a.flat(near))
+        return if c is .Some(v) { .Some(.Circle { a, c: v }) } else { .None }
+    }
+    // Otherwise both may run along one direction.
+    let dir = match (x.shape, y.shape) {
+        (.Plane, .Plane) => x.axis.cross(y.axis)
+        (.Cylinder(_), .Plane) => if std.f64.abs(x.axis.dot(y.axis)) < 1e-9 { x.axis } else { sc.ZERO }
+        (.Plane, .Cylinder(_)) => if std.f64.abs(x.axis.dot(y.axis)) < 1e-9 { y.axis } else { sc.ZERO }
+        (.Cylinder(_), .Cylinder(_)) => if x.axis.cross(y.axis).len() < 1e-9 { x.axis } else { sc.ZERO }
+        _ => sc.ZERO
+    }
+    if dir.len() < 1e-9 { return .None }
+    let z = dir.normalized()
+    let u = sc.ortho_ref_dir(z, .None)
+    let v = z.cross(u)
+    let .Some(c) = nearest_crossing(cut_across(x, near, u, v), cut_across(y, near, u, v), sc.v2(0.0, 0.0)) else { return .None }
+    .Some(.Line { at: near.add(u.scale(c.x)).add(v.scale(c.y)), dir: z })
+}
+/// A plane or cylinder as seen along its length, with `u` to the right and `v` up.
+priv fn cut_across(s: sc.Surface, from: sc.V3, u: sc.V3, v: sc.V3) -> Drawn {
+    let o = s.origin.sub(from)
+    let at = sc.v2(o.dot(u), o.dot(v))
+    if s.shape is .Cylinder(r) { .Ring { c: at, r } } else { .Straight { at, n: unit(sc.v2(s.axis.dot(u), s.axis.dot(v))) } }
+}
+/// The axis that both surfaces are round about, if there is one.
+priv fn common_axis(x: sc.Surface, y: sc.Surface) -> Option<Spindle> {
+    if x.shape is .Rolled { .. } || y.shape is .Rolled { .. } { return .None }
+    let (fx, fy) = (is_free(x), is_free(y))
+    if !fx && !fy {
+        let same = x.axis.cross(y.axis).len() < 1e-9 && off_line(y.origin, x.origin, x.axis) < 1e-9 * (1.0 + x.origin.len())
+        return if same { .Some(Spindle { at: x.origin, z: x.axis }) } else { .None }
+    }
+    if fx && !fy { return common_axis(y, x) }
+    let around: Option<Spindle> = if !fx { .Some(Spindle { at: x.origin, z: x.axis }) } else {
+        match (x.shape, y.shape) {
+            (.Plane, .Plane) => .None
+            (.Plane, _) => .Some(Spindle { at: y.origin, z: x.axis })
+            (_, .Plane) => .Some(Spindle { at: x.origin, z: y.axis })
+            _ => { let to = y.origin.sub(x.origin); if to.len() > 1e-12 { .Some(Spindle { at: x.origin, z: to.normalized() }) } else { .None } }
+        }
+    }
+    let .Some(a) = around else { return .None }
+    let fits = if y.shape is .Plane { y.axis.cross(a.z).len() < 1e-9 } else { off_line(y.origin, a.at, a.z) < 1e-9 * (1.0 + a.at.len()) }
+    if fits { .Some(a) } else { .None }
+}
+/// Planes and balls are round about many axes.
+priv fn is_free(s: sc.Surface) -> bool { s.shape is .Plane | .Sphere(_) }
+priv fn off_line(p: sc.V3, at: sc.V3, dir: sc.V3) -> f64 { p.sub(at).cross(dir).len() }
+
+/// A line or a circle in a flat drawing.
+@derive(Copy) priv enum Drawn { Straight { at: sc.V2, n: sc.V2 }, Ring { c: sc.V2, r: f64 } }
+priv fn Spindle.outline_of(a: Spindle, s: sc.Surface) -> Drawn {
+    let h = s.origin.sub(a.at).dot(a.z)
+    match s.shape {
+        .Plane => .Straight { at: sc.v2(0.0, h), n: sc.v2(0.0, 1.0) }
+        .Cylinder(r) => .Straight { at: sc.v2(r, 0.0), n: sc.v2(1.0, 0.0) }
+        .Sphere(r) => .Ring { c: sc.v2(0.0, h), r }
+        .Torus { major, minor } => .Ring { c: sc.v2(major, h), r: minor }
+        .Cone { base_radius, semi_angle } => {
+            let up = if s.axis.dot(a.z) > 0.0 { 1.0 } else { -1.0 }
+            .Straight { at: sc.v2(base_radius, h), n: sc.v2(std.f64.cos(semi_angle), -up * std.f64.sin(semi_angle)) }
+        }
+        // Not round about any axis, so nothing asks.
+        .Rolled { radius, .. } => .Ring { c: sc.v2(0.0, h), r: radius }
+    }
+}
+priv fn nearest_crossing(x: Drawn, y: Drawn, near: sc.V2) -> Option<sc.V2> {
+    let found: Vec<sc.V2> = match (x, y) {
+        (.Straight { at: a, n: m }, .Straight { at: b, n }) => {
+            let det = m.cross(n)
+            if std.f64.abs(det) < 1e-12 { return .None }
+            let (e, f) = (m.dot(a), n.dot(b))
+            [sc.v2((e * n.y - f * m.y) / det, (m.x * f - n.x * e) / det)]
+        }
+        (.Straight { at, n }, .Ring { c, r }) => line_ring(at, n, c, r)
+        (.Ring { c, r }, .Straight { at, n }) => line_ring(at, n, c, r)
+        (.Ring { c: a, r }, .Ring { c: b, r: q }) => {
+            let to = b.sub(a)
+            let l = to.len()
+            if l < 1e-12 { return .None }
+            let dir = to.scale(1.0 / l)
+            let along = 0.5 * (l + (r - q) * (r + q) / l)
+            line_ring(a.add(dir.scale(along)), dir, a, r)
+        }
+    }
+    let best: Option<sc.V2> = .None
+    for v in found { if best is .Some(b) && b.sub(near).len_sq() <= v.sub(near).len_sq() { continue } else { best = .Some(v) } }
+    best
+}
+priv fn line_ring(at: sc.V2, n: sc.V2, c: sc.V2, r: f64) -> Vec<sc.V2> {
+    let d = at.sub(c).dot(n)
+    let half = (r - d) * (r + d)
+    if half < 0.0 { return [] }
+    let foot = c.add(n.scale(d))
+    let w = sc.v2(-n.y, n.x).scale(std.f64.sqrt(half))
+    [foot.sub(w), foot.add(w)]
+}

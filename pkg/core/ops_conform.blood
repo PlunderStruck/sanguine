@@ -1,0 +1,214 @@
+namespace sc.ops
+
+/// Points a patch may take to follow a curved target. Past this it stays as coarse as it is.
+priv const PATCH_POINTS: u64 = 20_000
+
+/// A flat drawing dropped onto a target, with the skin of the patch under and over each point.
+priv struct Drape { flat: Vec<sc.V2>, under: Vec<sc.V3>, over: Vec<sc.V3> }
+/// The target, and how a drawing is held up against it.
+priv struct Cast {
+    look: sc.spatial.Shape
+    normals: Option<sc.CornerNormals>
+    sheet: PlaneFrame
+    dir: sc.V3
+    offset: f64
+    thickness: f64
+    /// The skins of the target grown to where the patch starts and ends, for a target with sharp edges.
+    grown: Option<(sc.spatial.Shape, sc.spatial.Shape)> = .None
+}
+
+/// Drop a flat outline along `dir` onto a target and thicken it into a patch that lies on it, like a badge on a dome.
+/// The outline is seen the right way round when looking along `dir`, with the middle of the target at 0, 0. Its up is
+/// the world's up, or y when looking straight down. The patch floats `offset` above the target and is `thickness`
+/// thick, both measured square to the target. It follows curves to within a hundredth of its thickness, and wraps
+/// over edges.
+pub fn conform_profile_onto_mesh(profile: [sc.V2], target: sc.Mesh, dir: sc.V3, thickness: f64, offset: f64, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if profile.len() < 3 { fail sc.err("conform: 2D profile requires at least 3 points") }
+    if !std.f64.is_finite(thickness) || thickness <= 0.0 { fail sc.err("conform: thickness must be finite and > 0 (got ${sc.num(thickness)})") }
+    if !std.f64.is_finite(offset) { fail sc.err("conform: offset must be finite (got ${sc.num(offset)})") }
+    let to = dir.normalized()
+    if !dir.is_finite() || !(to.len_sq() > 0.5) { fail sc.err("conform: projection direction cannot be zero") }
+    if target.verts.is_empty() || target.faces.is_empty() { fail sc.err("conform: target mesh is empty") }
+    let bb = target.aabb()
+    let size = bb.size().len()
+    let u = to.cross(if std.f64.abs(to.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_Y }).normalized()
+    let c = Cast {
+        look: sc.spatial.shape(target), normals: if target.has_any_smooth() { .Some(target.corner_normals()) } else { .None }
+        sheet: PlaneFrame { o: bb.center().sub(to.scale(size)), u, v: u.cross(to), size }, dir: to, offset, thickness
+    }
+    if c.look.tris.is_empty() { fail sc.err("conform: target mesh has no triangles") }
+    let ring = sc.sketch.clean_loop(profile)
+    let wide = box_of(profile)
+    let near = 1e-9 * wide.1.sub(wide.0).len()
+    if ring.len() < 3 || outlines_that_meet([ring.clone()], near).is_some() || std.f64.abs(sc.sketch.signed_area(ring)) <= near * near {
+        fail sc.err("conform: failed to triangulate 2D profile")
+    }
+    if sc.sketch.signed_area(ring) < 0.0 { ring = [ring[ring.len() - 1 - i] for i in 0..ring.len()] }
+    let least = 0.002 * wide.1.sub(wide.0).len()
+    if patch_on(target, c, ring, least, op_id)? is .Some(patch) { return patch.clone() }
+    // At a sharp edge the way out jumps, and the patch folds over itself. Between two skins it cannot.
+    if (try grown_by(target, offset)) is .Ok(from) && (try grown_by(target, offset + thickness)) is .Ok(to) {
+        c.grown = .Some((sc.spatial.shape(from), sc.spatial.shape(to)))
+        if patch_on(target, c, ring, least, op_id)? is .Some(patch) { return patch.clone() }
+    }
+    fail sc.err("conform: the patch would run into itself (the target bends too sharply under it: reduce the thickness or move the profile)")
+}
+priv fn grown_by(m: sc.Mesh, d: f64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { if d == 0.0 { m.clone() } else { sc.ops.offset_mesh(m, d)? } }
+
+priv fn patch_on(target: sc.Mesh, c: Cast, outline: [sc.V2], least: f64, op_id: u32) -> Option<sc.Mesh> needs { std.tasks.Tasks } fails { sc.Error } {
+    let ring = outline.to_vec()
+    let inner: Vec<sc.V2> = []
+    let known: Map<(u64, u64), Landing> = Map.new()
+    // No point goes in twice: the triangles would no longer have the numbers of their points.
+    let placed: Set<(u64, u64)> = Set.new()
+    for p in ring { let _ = placed.insert(key_of(p)) }
+    loop {
+        let d = draped(target, c, mut known, ring, inner)?
+        let tris = filled_in(ring.len(), d.flat)?
+        let .Some(more) = too_flat(target, c, mut known, ring.len(), d, tris, least)? else { return .None }
+        let fresh = [p for p in more.1 if placed.insert(key_of(p))]
+        let next: Vec<sc.V2> = []
+        for i in 0..ring.len() {
+            next.push(ring[i])
+            if !more.0.contains(i) { continue }
+            let p = ring[i].lerp(ring[(i + 1) % ring.len()], 0.5)
+            if placed.insert(key_of(p)) { next.push(p) }
+        }
+        let extra = fresh.len() + next.len() - ring.len()
+        if extra == 0 || d.flat.len() + extra > PATCH_POINTS { return patch_of(d, tris, ring.len(), op_id) }
+        inner.append_copy(fresh)
+        ring = move next
+    }
+}
+
+/// The underside and the top of the patch over a point of the drawing, and which way is out there.
+@derive(Copy) priv struct Landing { under: sc.V3, over: sc.V3, up: sc.V3 }
+priv fn key_of(p: sc.V2) -> (u64, u64) { (p.x.to_bits(), p.y.to_bits()) }
+/// `landing`, but looked at only once for each point: a patch is gone over many times while it gets finer.
+priv fn landing_once(target: sc.Mesh, c: Cast, mut known: Map<(u64, u64), Landing>, p: sc.V2) -> Landing fails { sc.Error } {
+    known.get(key_of(p)) ?? {
+        let l = landing(target, c, p)?
+        known.insert(key_of(p), l)
+        l
+    }
+}
+priv fn landing(target: sc.Mesh, c: Cast, p: sc.V2) -> Landing fails { sc.Error } {
+    // The skins may reach further out than the target does.
+    let from = up_of(c.sheet, p).sub(c.dir.scale(2.0 * (std.f64.abs(c.offset) + c.thickness)))
+    let miss = sc.err("conform: profile point (${sc.fixed(p.x, 3)}, ${sc.fixed(p.y, 3)}) missed target surface along projection ray")
+    let .Some(h) = c.look.cast(from, c.dir) else { fail miss }
+    if c.grown is .Some(skins) {
+        let .Some(a) = skins.0.cast(from, c.dir) else { fail miss }
+        let .Some(b) = skins.1.cast(from, c.dir) else { fail miss }
+        return Landing { under: from.add(c.dir.scale(a.t)), over: from.add(c.dir.scale(b.t)), up: c.dir.neg() }
+    }
+    let at = from.add(c.dir.scale(h.t))
+    let f = target.faces[h.face]
+    let n = target.face_normal(h.face)
+    if f.surface is .Some(r) {
+        n = target.surfaces[r.id.to_u64()].oriented_normal(at, r.same_sense)
+    } else if c.normals is .Some(all) {
+        // Shading that bends smoothly over the edges tells how the round it stands for would lie.
+        let own = all.of(h.face)
+        let sum = sc.ZERO
+        for t in target.triangulate_face_corners(h.face) {
+            let ids = [f.ring.at(t[0]), f.ring.at(t[1]), f.ring.at(t[2])]
+            let tri = [target.verts[ids[0]], target.verts[ids[1]], target.verts[ids[2]]]
+            let .Some((off, w)) = sc.closest_weights(at, tri) else { continue }
+            if off <= 1e-18 * c.sheet.size * c.sheet.size { sum = own[t[0]].scale(w[0]).add(own[t[1]].scale(w[1])).add(own[t[2]].scale(w[2])) }
+        }
+        if sum.dot(n) > 0.0 { n = sum.normalized() }
+    }
+    let up = if n.dot(c.dir) > 0.0 { n.neg() } else { n }
+    Landing { under: at.add(up.scale(c.offset)), over: at.add(up.scale(c.offset + c.thickness)), up }
+}
+priv fn draped(target: sc.Mesh, c: Cast, mut known: Map<(u64, u64), Landing>, ring: [sc.V2], inner: Vec<sc.V2>) -> Drape fails { sc.Error } {
+    let d = Drape { flat: ring.to_vec(), under: [], over: [] }
+    d.flat.append_copy(inner)
+    for p in d.flat {
+        let at = landing_once(target, c, mut known, p)?
+        d.under.push(at.under)
+        d.over.push(at.over)
+    }
+    d
+}
+/// Triangles over the first `n` points as an outline, with the others inside.
+priv fn filled_in(n: u64, points: [sc.V2]) -> Vec<[u64; 3]> fails { sc.Error } {
+    let (lo, hi) = box_of(points[..n])
+    let d = sc.cdt.Cdt.new(sc.v2(0.0, 0.0), sc.v2(1.0, 0.0), sc.v2(0.0, 1.0))
+    d.reset_around(lo, hi)
+    let ids: Vec<u32> = []
+    for p in points { ids.push(d.insert(p) ?? { fail sc.err("conform: failed to triangulate 2D profile") }) }
+    for i in 0..n { if (try d.constrain(ids[i], ids[(i + 1) % n], 1)).is_err() { fail sc.err("conform: failed to triangulate 2D profile") } }
+    let out: Vec<[u64; 3]> = []
+    let (label, count) = d.regions()
+    let outside = Vec.filled(count, false)
+    for t in 0..d.t.len() { if d.t[t][0] < 3 || d.t[t][1] < 3 || d.t[t][2] < 3 { outside[label[t].to_u64()] = true } }
+    for t in 0..d.t.len() { if !outside[label[t].to_u64()] { out.push([d.t[t][0].to_u64() - 3, d.t[t][1].to_u64() - 3, d.t[t][2].to_u64() - 3]) } }
+    out
+}
+/// Sides of the outline to cut in half, and points to add inside, where the patch would not follow the target. `.None`
+/// when it jumps however close one looks.
+priv fn too_flat(target: sc.Mesh, c: Cast, mut known: Map<(u64, u64), Landing>, n: u64, d: Drape, tris: [[u64; 3]], least: f64) -> Option<(Vec<u64>, Vec<sc.V2>)> fails { sc.Error } {
+    let sides: Vec<u64> = []
+    let inner: Vec<sc.V2> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    let slack = 0.01 * c.thickness
+    for t in tris {
+        for k in 0..3u64 {
+            let (a, b) = (t[k], t[(k + 1) % 3])
+            if !seen.insert(sc.edge_key(a, b)) { continue }
+            let p = d.flat[a].lerp(d.flat[b], 0.5)
+            let at = landing_once(target, c, mut known, p)?
+            let (low, high) = (d.under[a].lerp(d.under[b], 0.5).sub(at.under), d.over[a].lerp(d.over[b], 0.5).sub(at.over))
+            // The wall stands on a side of the outline, so there it matters too how far the skin is to the side. Points
+            // just inside would else end up beyond the wall.
+            let is_side = a < n && b < n && ((a + 1) % n == b || (b + 1) % n == a)
+            let off: fn(sc.V3, sc.V3, bool) -> f64 = { gap, up, whole => if whole { gap.len() } else { std.f64.abs(gap.dot(up)) } }
+            if off(low, at.up, is_side) <= slack && off(high, at.up, is_side) <= slack { continue }
+            if d.flat[a].sub(d.flat[b]).len() < 2.0 * least {
+                if c.grown.is_none() { return .None }
+                continue
+            }
+            if !is_side { inner.push(p) } else if (a + 1) % n == b { sides.push(a) } else { sides.push(b) }
+        }
+        // Going by the distance to the corners alone, ever thinner triangles along a side would get a point each time.
+        let (p0, p1, p2) = (d.flat[t[0]], d.flat[t[1]], d.flat[t[2]])
+        let longest = std.f64.max(p1.sub(p0).len(), std.f64.max(p2.sub(p1).len(), p0.sub(p2).len()))
+        if p1.sub(p0).cross(p2.sub(p0)) < 3.0 * least * longest { continue }
+        let p = p0.add(p1).add(p2).scale(1.0 / 3.0)
+        let at = landing_once(target, c, mut known, p)?
+        let third = d.under[t[0]].add(d.under[t[1]]).add(d.under[t[2]]).scale(1.0 / 3.0)
+        if std.f64.abs(third.sub(at.under).dot(at.up)) > slack { inner.push(p) }
+    }
+    // A point right beside a side could end up beyond the wall there, so the side gets one instead.
+    let clear: Vec<sc.V2> = []
+    for p in inner {
+        let is_near = false
+        for i in 0..n {
+            let (a, b) = (d.flat[i], d.flat[(i + 1) % n])
+            if sc.closest_on_segment(p.at_z(0.0), a.at_z(0.0), b.at_z(0.0)).sub(p.at_z(0.0)).len() >= least + 2.0 * slack { continue }
+            is_near = true
+            if a.sub(b).len() >= 2.0 * least && !sides.contains(i) { sides.push(i) }
+        }
+        if !is_near { clear.push(p) }
+    }
+    .Some((move sides, move clear))
+}
+priv fn patch_of(d: Drape, tris: [[u64; 3]], n: u64, op_id: u32) -> Option<sc.Mesh> needs { std.tasks.Tasks } {
+    let out = sc.Mesh.new()
+    out.verts = d.under.clone()
+    out.verts.append_copy(d.over)
+    let k = d.flat.len()
+    for t in tris {
+        let _ = out.add_face([t[0], t[2], t[1]], op_id, "bottom")
+        let _ = out.add_face([t[0] + k, t[1] + k, t[2] + k], op_id, "top")
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let _ = out.add_face([i, j, j + k, i + k], op_id, "side")
+    }
+    if !sc.check.compute(out).is_valid_solid() || sc.check.has_self_intersections(out) { return .None }
+    out.certify(true, true)
+    .Some(out)
+}

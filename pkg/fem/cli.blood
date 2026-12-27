@@ -1,0 +1,105 @@
+/// The strength program: `blood run sc.fem.cli.main -- check bracket.stl aluminum min_x max_x 0 0 -100`.
+namespace sc.fem.cli
+
+priv const VERSION: str = "0.1.0"
+priv const CHECK: str = "sanguine-fem check <mesh.stl|glb|obj> <material> <fixed_plane> <load_plane> <fx> <fy> <fz>"
+priv const HELP: str = """
+sanguine-fem $VERSION — how far a part bends under a load, and whether it holds
+
+USAGE:
+sanguine-fem materials
+$CHECK
+sanguine-fem mcp [--root DIR]...
+sanguine-fem --version
+sanguine-fem --help
+
+A plane is a side of the box around the part: min_x, max_x, min_y, max_y, min_z or max_z. The part is held at the first
+and pushed or pulled at the second, by a force in newtons along x, y and z. `mcp` serves the same over standard input, and with --root only reads and writes inside that folder.
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    provide { std.tasks.PoolTasks } { sc.fem.cli.run(std.os.args()) }
+}
+/// The program without its surroundings: do what `args` ask and answer the exit code.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } { sc.stdio.exit_code(try command(args)) }
+
+priv fn command(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    match if args.len == 0 { "help" } else { args[0] } {
+        "materials" => sc.stdio.print(pretty(std.json.encode(sc.fem.materials())))?
+        "check" => check(args)?
+        "mcp" => {
+            let roots = roots_of(args[1..])?
+            serve(roots) catch {
+                std.sys.IoError { kind, .. } => sc.stdio.hung_up(kind, "mcp error")?
+                _ => fail sc.stdio.stop("mcp error: a request is longer than ${sc.stdio.MAX_LINE} bytes")
+            }
+        }
+        "-V" | "--version" | "version" => sc.stdio.print("sanguine-fem $VERSION")?
+        "-h" | "--help" | "help" => sc.stdio.print(HELP)?
+        _ => fail sc.stdio.misuse("unknown command '${args[0]}' (run `sanguine-fem --help`)")
+    }
+}
+priv fn pretty(json: str) -> str { std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() } }
+
+priv fn check(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    if args.len < 7 { fail sc.stdio.usage(CHECK) }
+    let path = args[1]
+    let bytes = model_file(path) catch { e => fail sc.stdio.stop("failed to read $path: ${e.msg}") }
+    let part = sc.fem.load(bytes, sc.stdio.extension(path, "stl")) catch { e => fail sc.stdio.stop("failed to import $path: ${e.msg}") }
+    let o = sc.fem.Options {
+        material: args[2].clone()
+        fixed: side(args[3])?
+        load_face: side(args[4])?
+        force_n: sc.check.Triple { x: sc.stdio.number("fx", args[5])?, y: sc.stdio.number("fy", args[6])?, z: if args.len > 7 { sc.stdio.number("fz", args[7])? } else { 0.0 } }
+        scale_to_mm: part.scale_to_mm
+    }
+    let done = strength(part.mesh, o) catch { e => fail sc.stdio.stop("FEM error: ${e.msg}") }
+    for n in done.notes { std.sys.Stdio.eprintln("note: $n") }
+    sc.stdio.print(pretty(std.json.encode(done.report)))?
+}
+/// The longest model file that is read.
+priv const MAX_MODEL: u64 = 268_435_456
+priv fn model_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { sc.Error } {
+    sc.stdio.read_file(path, MAX_MODEL, sc.err("longer than $MAX_MODEL bytes")) catch { e => fail sc.err(sc.stdio.read_error(e)) }
+}
+priv fn side(name: str) -> sc.fem.BoundaryPlane fails { sc.stdio.Stop } {
+    sc.fem.BoundaryPlane.parse(name) catch { e => fail sc.stdio.Stop { say: e.msg.clone(), code: 2 } }
+}
+priv fn strength(mesh: sc.Mesh, o: sc.fem.Options) -> sc.fem.Checked needs { std.tasks.Tasks } fails { sc.Error } {
+    sc.fem.solve_static_with(mesh, sc.fem.material(o.material)?, o)?
+}
+
+priv const TOOLS: str = """
+[
+ {"name": "fem_materials", "description": "List built-in isotropic materials (Young's modulus, Poisson's ratio, yield strength, density).", "inputSchema": {"type": "object", "properties": {}}},
+ {"name": "fem_check", "description": "Run a static linear-elastic 3D FEM stress/deflection check on a mesh file (.stl/.glb/.obj/.3mf).", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "material": {"type": "string"}, "fixed": {"type": "string"}, "load_face": {"type": "string"}, "force_n": {"type": "array", "items": {"type": "number"}}, "max_grid_cells": {"type": "integer"}, "target_safety_factor": {"type": "number"}}, "required": ["path", "material", "fixed", "load_face", "force_n"]}}
+]
+"""
+/// The part of a request that is about the file. The rest of it is `sc.fem.Options`.
+@derive(std.Json) priv struct FileArgs { path: Option<str> = .None, scale_to_mm: Option<f64> = .None }
+
+/// The folders the server keeps to, from the words after `mcp` and from the surroundings.
+priv fn roots_of(args: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { sc.stdio.Stop } {
+    sc.roots.parse_mcp_root_args([a.clone() for a in args], std.sys.Env.var(sc.roots.ROOT_ENV), "mcp") catch { e => fail sc.stdio.misuse(e.msg) }
+}
+priv fn serve(roots: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.io.TooLong } {
+    let server = sc.stdio.Server.new("sanguine-fem", VERSION, TOOLS)
+    while server.next()? is .Some(call) { call.answer(try use_tool(call, roots))? }
+}
+priv fn use_tool(call: sc.stdio.Call, roots: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    match call.name {
+        "fem_materials" => std.json.encode(sc.fem.materials())
+        "fem_check" => {
+            let file: FileArgs = call.read()?
+            let .Some(path) = file.path else { fail sc.err("missing path") }
+            sc.roots.check_inside_roots(roots, path, "input path")?
+            let bytes = model_file(path)?
+            let part = sc.fem.load(bytes, sc.stdio.extension(path, "stl"))?
+            let o: sc.fem.Options = call.read()?
+            o.scale_to_mm = file.scale_to_mm ?? part.scale_to_mm
+            std.json.encode(strength(part.mesh, o)?.report)
+        }
+        _ => fail sc.err("unknown tool '${call.name}'")
+    }
+}

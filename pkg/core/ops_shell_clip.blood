@@ -1,0 +1,268 @@
+namespace sc.ops
+
+/// The vertices of a side of edge `e`, in the direction its face runs along it.
+priv fn side_ends(adj: sc.EdgeAdjacency, e: u64, s: sc.Side) -> (u64, u64) {
+    let (lo, hi) = adj.key(e)
+    if s.forward { (lo, hi) } else { (hi, lo) }
+}
+/// Chain edges into closed loops. `.None` when two loops meet in a vertex or one stays open.
+priv fn rings_from(edges: [(u64, u64)]) -> Option<Vec<Vec<u64>>> {
+    let next: Map<u64, u64> = Map.new()
+    for e in edges {
+        if next.contains(e.0) { return .None }
+        next.insert(e.0, e.1)
+    }
+    let out: Vec<Vec<u64>> = []
+    let done: Set<u64> = Set.new()
+    for e in edges {
+        if done.contains(e.0) { continue }
+        let ring: Vec<u64> = []
+        let v = e.0
+        while done.insert(v) {
+            ring.push(v)
+            if !next.contains(v) { return .None }
+            v = next.get(v) ?? v
+        }
+        if v != e.0 || ring.len() < 3 { return .None }
+        out.push(move ring)
+    }
+    .Some(move out)
+}
+/// The edges of loops that no other loop has the other way round, as they run in their loops.
+priv fn open_edges(c: Cavity) -> Vec<(u64, u64)> {
+    let all: Set<(u64, u64)> = Set.new()
+    for f in c.faces { for i in 0..f.ring.len() { let _ = all.insert((f.ring[i], f.ring[(i + 1) % f.ring.len()])) } }
+    let out: Vec<(u64, u64)> = []
+    for f in c.faces {
+        for i in 0..f.ring.len() {
+            let e = (f.ring[i], f.ring[(i + 1) % f.ring.len()])
+            if !all.contains((e.1, e.0)) { out.push(e) }
+        }
+    }
+    out
+}
+
+priv fn outline_of(points: [sc.V2], ids: [u64]) -> sc.sketch.Outline { sc.sketch.Outline { points: points.to_vec(), ids: ids.to_vec() } }
+/// Cut the area between outlines into triangles that look out of the plane. The area lies to the left of every
+/// outline. `.None` when it does not, because outlines have passed through each other.
+priv fn filled_between(flat: [Vec<sc.V2>], ids: [Vec<u64>]) -> Option<Vec<Vec<u64>>> {
+    let nest = sc.sketch.nest_of(flat)
+    for i in 0..flat.len() { if (sc.sketch.signed_area(flat[i]) > 0.0) != (nest[i].depth % 2 == 0) { return .None } }
+    let out: Vec<Vec<u64>> = []
+    for i in 0..flat.len() {
+        if nest[i].depth % 2 != 0 { continue }
+        let holes: Vec<sc.sketch.Outline> = []
+        for k in 0..flat.len() { if nest[k].parent == .Some(i) { holes.push(outline_of(flat[k], ids[k])) } }
+        if holes.is_empty() { out.push(ids[i].clone()) } else {
+            for t in sc.sketch.triangulate_with_holes(outline_of(flat[i], ids[i]), holes) { out.push([t[0], t[1], t[2]]) }
+        }
+    }
+    .Some(move out)
+}
+
+/// Cut off all that lies beyond the plane `n . x = d`. Gives the loops that would close the cut, looking along `n`.
+/// `.None` when they touch each other.
+priv fn cut_beyond(mut c: Cavity, n: sc.V3, d: f64, near: f64) -> Option<Vec<Vec<u64>>> {
+    let side = [ {
+        let h = p.dot(n) - d
+        if h > near { 1i64 } else if h < -near { -1i64 } else { 0i64 }
+    } for p in c.verts]
+    if !side.contains(1) { return .Some([]) }
+    let cuts: Map<(u64, u64), u64> = Map.new()
+    let kept: Vec<CavityFace> = []
+    for f in c.faces {
+        if !(f.ring.any { v => side[v] < 0 }) { continue }
+        if !(f.ring.any { v => side[v] > 0 }) {
+            kept.push(CavityFace { ring: f.ring.clone(), behind: f.behind })
+            continue
+        }
+        let ring: Vec<u64> = []
+        for i in 0..f.ring.len() {
+            let a = f.ring[i]
+            let b = f.ring[(i + 1) % f.ring.len()]
+            if side[a] <= 0 { ring.push(a) }
+            if side[a] * side[b] >= 0 { continue }
+            let key = sc.edge_key(a, b)
+            if !cuts.contains(key) {
+                let p = c.verts[key.0]
+                let q = c.verts[key.1]
+                let hp = p.dot(n) - d
+                let x = p.lerp(q, hp / (hp - q.dot(n) + d))
+                c.verts.push(x.sub(n.scale(x.dot(n) - d)))
+                side.push(0)
+                cuts.insert(key, c.verts.len() - 1)
+            }
+            ring.push(cuts.get(key) ?? a)
+        }
+        if ring.len() >= 3 { kept.push(CavityFace { ring: move ring, behind: f.behind }) }
+    }
+    c.faces = move kept
+    rings_from([(e.1, e.0) for e in open_edges(c) if side[e.0] == 0 && side[e.1] == 0])
+}
+
+/// Put the corners exactly where the moved surfaces round them meet, and drop the points without a face.
+priv fn settled(j: Job, skins: [Skin], move c: Cavity) -> Cavity {
+    let size = j.m.aabb().size().len()
+    let at: Vec<Vec<Pull>> = [[] for _ in c.verts]
+    for f in c.faces {
+        let n = f.ring.len()
+        let skin = skins[f.behind]
+        for i in 0..n {
+            let p = c.verts[f.ring[i]]
+            let goal = if !skin.named { height_of(skin, p) } else if j.open[f.behind] { 0.0 } else { -j.t }
+            at[f.ring[i]].push(Pull { skin, goal, angle: angle_at(c.verts[f.ring[(i + n - 1) % n]], p, c.verts[f.ring[(i + 1) % n]]) })
+        }
+    }
+    let out = Cavity { verts: [], faces: [], mouth: [], prism: c.prism }
+    let to: Vec<Option<u64>> = [.None for _ in c.verts]
+    for f in c.faces {
+        if j.open[f.behind] { continue }
+        let ring: Vec<u64> = []
+        for v in f.ring {
+            if to[v] is .None {
+                out.verts.push(pulled(c.verts[v], at[v], size) ?? c.verts[v])
+                to[v] = .Some(out.verts.len() - 1)
+            }
+            ring.push(to[v] ?? 0)
+        }
+        out.faces.push(CavityFace { ring: move ring, behind: f.behind })
+    }
+    out
+}
+
+/// Whether a wall runs into the opening almost level with it. The inside then has no clear edge there.
+priv fn opens_level(j: Job) -> bool {
+    let lip = Vec.filled(j.m.verts.len(), false)
+    for fi in 0..j.m.faces.len() { if j.open[fi] { for v in j.m.faces[fi].ring.view() { lip[v] = true } } }
+    for fi in 0..j.m.faces.len() {
+        if !j.open[fi] && j.m.face_normal(fi).dot(j.up) > 0.85 && (j.m.faces[fi].ring.view().any { v => lip[v] }) { return true }
+    }
+    false
+}
+
+/// The inside of a convex solid is what all its sides, moved inwards, have in common. Sides may vanish.
+priv fn convex_cavity(j: Job, skins: [Skin]) -> Option<Cavity> {
+    let m = j.m
+    if m.faces.len() > 6000 || !is_convex(m) || opens_level(j) { return .None }
+    let none = m.faces.len()
+    let bb = m.aabb()
+    let size = bb.size().len()
+    let lo = bb.min.sub(sc.v3(size, size, size))
+    let hi = bb.max.add(sc.v3(size, size, size))
+    let c = Cavity { verts: [], faces: [], mouth: [] }
+    for z in [lo.z, hi.z] { for p in [(lo.x, lo.y), (hi.x, lo.y), (hi.x, hi.y), (lo.x, hi.y)] { c.verts.push(sc.v3(p.0, p.1, z)) } }
+    let sides: Vec<Vec<u64>> = [[3, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+    for s in sides { c.faces.push(CavityFace { ring: s.clone(), behind: none }) }
+    for fi in 0..none {
+        let n = m.face_normal(fi)
+        let d = m.face_centroid(fi).dot(n)
+        if !j.open[fi] {
+            if skins[fi].named {
+                d = 0.0
+                for v in m.faces[fi].ring.view() { d += m.verts[v].sub(normal_of(skins[fi], m.verts[v]).scale(j.t)).dot(n) }
+                d /= m.faces[fi].ring.len().to_f64()
+            } else { d -= j.t }
+        }
+        let loops = cut_beyond(mut c, n, d, 1e-8 * size)?
+        if c.faces.is_empty() || loops.len() > 1 { return .None }
+        for l in loops { c.faces.push(CavityFace { ring: l.clone(), behind: fi }) }
+    }
+    if (c.faces.any { f => f.behind == none }) { return .None }
+    .Some(settled(j, skins, move c))
+}
+/// Whether a closed solid in one piece bulges at every edge.
+priv fn is_convex(m: sc.Mesh) -> bool {
+    let near = 1e-7 * m.aabb().size().len()
+    let adj = m.build_adjacency()
+    for e in 0..adj.len() {
+        let on = adj.sides(e)
+        if on.len() != 2 || on[0].forward == on[1].forward { return false }
+        let f = on[0].face.to_u64()
+        let g = on[1].face.to_u64()
+        let n = m.face_normal(f)
+        let o = m.face_centroid(f)
+        if (m.faces[g].ring.view().any { v => m.verts[v].sub(o).dot(n) > near }) { return false }
+    }
+    let inv = sc.check.compute(m)
+    inv.components == 1 && inv.genus == 0
+}
+
+/// A flat end of a solid: everything else lies behind it.
+priv struct End { faces: Vec<u64>, n: sc.V3, d: f64 }
+/// The largest flat ends with a clear edge all round that do not touch each other. The opening is always one.
+priv fn ends_of_solid(j: Job) -> Vec<End> {
+    let m = j.m
+    let near = 1e-7 * m.aabb().size().len()
+    let adj = m.build_adjacency()
+    let found: Vec<(f64, End)> = []
+    for group in flat_groups(m, [fi for fi in 0..m.faces.len()], true) {
+        let n = m.face_normal(group[0])
+        let d = m.face_centroid(group[0]).dot(n)
+        let mine: Set<u64> = Set.new()
+        for fi in group { let _ = mine.insert(fi) }
+        let clear = group.all { fi =>
+            let ring = m.faces[fi].ring.view()
+            for i in 0..ring.len() {
+                let .Some(o) = adj.side(m.faces[fi].ring.after(i), ring[i]) else { return false }
+                if !mine.contains(o.face.to_u64()) && m.face_normal(o.face.to_u64()).dot(n) > 0.85 { return false }
+            }
+            true
+        }
+        if !clear || (m.verts.any { p => p.dot(n) > d + near }) { continue }
+        let area = 0.0
+        for fi in group { area += if j.open[fi] { std.f64.INFINITY } else { m.face_area(fi) } }
+        found.push((area, End { faces: group.clone(), n, d }))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let used = Vec.filled(m.verts.len(), false)
+    let out: Vec<End> = []
+    for f in found {
+        let is_beside = f.1.faces.any { fi => m.faces[fi].ring.view().any { v => used[v] } }
+        if is_beside { continue }
+        for fi in f.1.faces { for v in m.faces[fi].ring.view() { used[v] = true } }
+        out.push(End { faces: f.1.faces.clone(), n: f.1.n, d: f.1.d })
+    }
+    out
+}
+
+/// Move only the walls between the flat ends inwards, then cut the ends off at the asked depth. This works where rings
+/// of the walls lie closer to an end than the walls are thick.
+priv fn trimmed_cavity(j: Job, skins: [Skin]) -> Option<Cavity> {
+    let m = j.m
+    if is_open(j) && opens_level(j) { return .None }
+    let ends = ends_of_solid(j)
+    if ends.is_empty() || ends.len() == m.faces.len() { return .None }
+    let is_end = j.open.clone()
+    for e in ends { for fi in e.faces { is_end[fi] = true } }
+    let to = pulled_vertices(m, skins) { fi, _, h => .Some(if is_end[fi] { h } else { h - j.t }) }?
+    if !(kept_shape(m, to) { fi => !is_end[fi] }) { return .None }
+    let c = Cavity { verts: [to[v] ?? m.verts[v] for v in 0..m.verts.len()], faces: [], mouth: [] }
+    for fi in 0..m.faces.len() {
+        if is_end[fi] { continue }
+        let ring = m.faces[fi].ring.view()
+        if is_bulging(c.verts, ring) { c.faces.push(CavityFace { ring: ring.to_vec(), behind: fi }) } else {
+            for t in m.triangulate_face(fi) { c.faces.push(CavityFace { ring: [t[0], t[1], t[2]], behind: fi }) }
+        }
+    }
+    let size = m.aabb().size().len()
+    for e in ends {
+        if j.open[e.faces[0]] { continue }
+        let loops = cut_beyond(mut c, e.n, e.d - j.t, 1e-8 * size)?
+        if loops.is_empty() { return .None }
+        let frame = plane_frame(e.n.scale(e.d - j.t), e.n, size)
+        for ring in filled_between([[flat_of(frame, c.verts[v]) for v in l] for l in loops], loops)? {
+            c.faces.push(CavityFace { ring: ring.clone(), behind: e.faces[0] })
+        }
+    }
+    .Some(settled(j, skins, move c))
+}
+/// Whether a loop turns the same way at every corner.
+priv fn is_bulging(verts: [sc.V3], ring: [u64]) -> bool {
+    let k = ring.len()
+    let n = sc.loop_normal(verts, ring)
+    for i in 0..k {
+        let p = verts[ring[i]]
+        if p.sub(verts[ring[(i + k - 1) % k]]).cross(verts[ring[(i + 1) % k]].sub(p)).dot(n) < 0.0 { return false }
+    }
+    true
+}

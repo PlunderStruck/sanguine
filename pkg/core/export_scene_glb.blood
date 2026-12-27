@@ -1,0 +1,92 @@
+namespace sc.export
+
+/// A whole scene as one GLB file. `nodes` say which of `meshes` are shown and where; the meshes are
+/// written as they are given, so apply [`prepared`] first where a scene has export settings.
+pub fn scene_glb(meshes: [view sc.Mesh], nodes: [sc.inst.Node], options: GlbOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if nodes.len == 0 { fail sc.err("cannot export empty scene to GLB") }
+    let w = GlbWriter.new(options)
+    w.add_scene(meshes, nodes)?
+    w.finish()?
+}
+/// Add every node of a scene, with the meshes they show. How much is shared is up to the options.
+pub fn GlbWriter.add_scene(mut w: GlbWriter, meshes: [view sc.Mesh], nodes: [sc.inst.Node]) needs { std.tasks.Tasks } fails { sc.Error } {
+    let shared = if w.options.deduplicate { sc.inst.deduplicate_scene_nodes(meshes, nodes) } else { as_given(meshes, nodes) }
+    let copies: [sc.inst.Instance] = shared.instances
+    let clusters: Vec<Vec<u64>> = Vec.filled(shared.prototypes.len(), [])
+    for i in 0..copies.len() { clusters[copies[i].proto].push(i) }
+    let ids: Vec<Option<u64>> = []
+    let packing: Vec<sc.inst.ScenePackStrategy> = []
+    let (space, by_corner) = (w.space(), w.options.by_corner)
+    let packed = std.tasks.par_map_dynamic(shared.prototypes, 1) { i => try pack(meshes[i], space, by_corner) }
+    for r in move packed {
+        let prims = (move r)?
+        let p = ids.len()
+        let m = meshes[shared.prototypes[p]]
+        ids.push(w.add_packed(m, prims, nodes[copies[clusters[p][0]].node].name)?)
+        packing.push(packing_of(w.options, m, nodes, copies, clusters[p]))
+    }
+    for i in 0..copies.len() {
+        let c = copies[i]
+        let .Some(mesh) = ids[c.proto] else { continue }
+        let m = meshes[shared.prototypes[c.proto]]
+        if packing[c.proto] == .Standalone || packing[c.proto] == .DataInstance {
+            let n = nodes[c.node]
+            let extras = if n.extras.len() > 0 { n.extras.clone() } else { decal_extras(m, w.space())? }
+            w.add_node(mesh, n.name, at: c.trs, group: n.group.clone(), extras: move extras)
+        } else if i == clusters[c.proto][0] { w.add_batches(mesh, m, nodes, copies, clusters[c.proto], packing[c.proto] == .GpuInstanceSpatialCells) }
+    }
+}
+/// Every mesh that has something to show, each stored once.
+priv fn as_given(meshes: [view sc.Mesh], nodes: [sc.inst.Node]) -> sc.inst.SharedScene {
+    let out = sc.inst.SharedScene { prototypes: [], instances: [], repeats: sc.inst.Repeats {} }
+    let known: Vec<Option<u64>> = Vec.filled(meshes.len(), .None)
+    for i in 0..nodes.len() {
+        let m = nodes[i].mesh
+        if meshes[m].faces.is_empty() || meshes[m].verts.is_empty() { continue }
+        if known[m].is_none() {
+            known[m] = .Some(out.prototypes.len())
+            out.prototypes.push(m)
+        }
+        out.instances.push(sc.inst.Instance { node: i, proto: known[m] ?? 0, trs: nodes[i].trs })
+    }
+    out
+}
+priv fn packing_of(o: GlbOptions, m: sc.Mesh, nodes: [sc.inst.Node], copies: [sc.inst.Instance], cluster: [u64]) -> sc.inst.ScenePackStrategy {
+    let bb = m.aabb()
+    let spread = sc.Aabb.empty()
+    let in_group: Map<str, u64> = Map.new()
+    let most: u64 = 0
+    for i in cluster {
+        spread.include(copies[i].trs.apply_point(bb.center()))
+        let g = nodes[copies[i].node].group
+        let n = (in_group.lookup(g) ?? 0) + 1
+        in_group.insert(g.clone(), n)
+        most = std.num.max(most, n)
+    }
+    sc.inst.choose_scene_pack_strategy(sc.inst.ClusterPackFeatures {
+        instance_count: cluster.len
+        faces_per_instance: m.faces.len()
+        spatial_spread_ratio: spread.size().len() / std.f64.max(bb.size().len(), 1e-6)
+        same_group_fraction: most.to_f64() / cluster.len.to_f64()
+        allow_gpu_instancing: o.gpu_instancing
+        preserve_node_names: o.preserve_node_names
+    })
+}
+/// One node for all copies in a group, or one for each corner of the space they fill.
+priv fn GlbWriter.add_batches(mut w: GlbWriter, mesh: u64, m: sc.Mesh, nodes: [sc.inst.Node], copies: [sc.inst.Instance], cluster: [u64], by_cell: bool) {
+    let center = m.aabb().center()
+    let spots = [c.trs.apply_point(center) for c in copies]
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in cluster { groups.push_entry(nodes[copies[i].node].group.clone(), i) }
+    let names = groups.keys()
+    names.sort()
+    for g in names {
+        let inside = groups.get(g) ?? []
+        let batches: Vec<Vec<u64>> = if by_cell { sc.inst.partition_spatial_cells(spots, inside) } else { Vec.filled(1, inside.clone()) }
+        for k in 0..batches.len() {
+            let first = nodes[copies[batches[k][0]].node].name
+            let name = if batches[k].len() == 1 { first.clone() } else if batches.len() > 1 { "${first}_cell$k" } else { "${first}_instances" }
+            w.add_copies(mesh, name, [copies[i].trs for i in batches[k]], g)
+        }
+    }
+}

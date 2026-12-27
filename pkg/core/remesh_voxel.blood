@@ -1,0 +1,102 @@
+namespace sc.remesh
+
+/// The most cubes along the longest side.
+priv const MAX_CUBES: f64 = 128.0
+
+/// Draw a part anew with faces about `voxel_size` across, 0 to choose from its size. The result is one closed skin.
+///
+/// Parts that overlap become one, and small holes in the skin close. Flat faces, creases, corners and walls
+/// thinner than `voxel_size` stay as they are, though such a wall can end up to `voxel_size` short of its rim.
+/// Details that fit between the lines of the grid are lost.
+pub fn voxel(m: sc.Mesh, voxel_size: f64, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if !(voxel_size >= 0.0 && voxel_size.is_finite()) { fail sc.err("remesh: voxel_size must be finite and >= 0 (got ${sc.num(voxel_size)}). Use 0 for automatic sizing.") }
+    if m.faces.is_empty() || m.verts.is_empty() { fail sc.err("remesh: empty mesh") }
+    let bb = m.aabb()
+    let size = bb.size()
+    let diag = size.len()
+    if !(diag > 0.0 && diag.is_finite()) { fail sc.err("remesh: the part has no size") }
+    let h = if voxel_size > 0.0 { voxel_size } else { diag / 28.0 }
+    h = std.f64.clamp(h, size.largest() / MAX_CUBES, 2.0 * diag)
+
+    let d = drawn_clear(grid_over(bb, h, 0)) { grid =>
+        let skin = sc.spatial.shape(grid.holding(m))
+        let along = std.tasks.par_map_dynamic([0u64, 1, 2], 1) { axis => rays(skin.tris, skin.face_of, grid.size, axis) }
+        let inside = insides(along, grid.size)
+        let hits = joined(std.tasks.par_map_dynamic([0u64, 1, 2], 1) { axis => hits_along(axis, along[axis], inside, grid.size, { _, steps => steps.to_vec() }) }, grid.size)
+        let skin_of = weave(hits, op_id, "remesh", volume_within(skin.tris, along), skin)
+        Drawn { skin: move skin_of, hits: move hits, grid }
+    }
+    if d.skin.mesh.faces.is_empty() { fail sc.err("remesh produced empty surface (voxel_size may be too large)") }
+    d.dressed(m)
+}
+/// A skin drawn on a grid.
+struct Drawn { skin: Woven, hits: Hits, grid: Place }
+/// Faces of a skin that is not worth another try. A scene takes no part this large unless told to.
+priv const THICKET: u64 = 200_000
+/// Two thin walls that bend within one cube can end up running through each other there. On a grid that lies a little
+/// to the side they do so somewhere else or, nearly always, not at all.
+fn drawn_clear(grid: Place, draw: (Place) -> Drawn) -> Drawn {
+    // Pieces are held against each other by their own size, which the look at the whole skin is too coarse for.
+    let is_good: fn(Drawn) -> bool = { d => d.skin.is_clear && !sc.check.has_overlapping_components(d.skin.mesh) }
+    let first = draw(grid)
+    // So large a skin that is still in its own way is a thicket of thin pieces, which no other place on the grid helps.
+    if is_good(first) || first.skin.mesh.faces.len() > THICKET { return first }
+    for aside in [sc.v3(0.31, 0.17, 0.23), sc.v3(-0.19, 0.37, -0.29), sc.v3(0.11, -0.41, 0.43)] {
+        let next = draw(Place { from: grid.back(aside), h: grid.h, size: grid.size })
+        if is_good(next) { return next }
+    }
+    first
+}
+impl Surface for sc.spatial.Shape {
+    fn settle(s: Self, p: sc.V3, room: sc.Aabb) -> (sc.V3, bool) { (on_skin(s, p, room), true) }
+    fn missed(s: Self, low: sc.V3, seen: [Facet]) -> Vec<Facet> { missed_in(s, low, seen) }
+}
+/// The volume inside a skin, if it is clear that all of its solids count once.
+priv fn volume_within(tris: [[sc.V3; 3]], along: [Rays]) -> Option<f64> {
+    if !(along.all { r => (r.least == along[0].least && r.most == along[0].most && r.most - r.least == 1) }) { return .None }
+    let sum = 0.0
+    for t in tris { sum += t[0].dot(t[1].cross(t[2])) }
+    .Some(std.f64.abs(sum) / 6.0)
+}
+/// A finished skin in its place in the world. Each face has the material of the face of `from` that its crossing
+/// lies on.
+fn Drawn.dressed(move d: Drawn, from: sc.Mesh) -> sc.Mesh {
+    let w = move d.skin
+    let out = from.without_geometry()
+    out.surfaces = []
+    out.smooth_spans = []
+    out.next_lineage = w.mesh.next_lineage
+    out.faces = move w.mesh.faces
+    for i in 0..out.faces.len() { out.faces[i].mat_id = from.faces[d.hits.hits[w.hit_of[i].to_u64()].face.to_u64()].mat_id }
+    out.verts = [d.grid.back(p) for p in w.mesh.verts]
+    out.compact_unused_verts()
+    out
+}
+
+/// Where a grid lies in the world: corner 0 at `from`, corners `h` apart.
+@derive(Copy) struct Place { from: sc.V3, h: f64, size: [u64; 3] }
+fn Place.into(g: Place, p: sc.V3) -> sc.V3 { p.sub(g.from).div(g.h) }
+fn Place.back(g: Place, p: sc.V3) -> sc.V3 { g.from.add(p.scale(g.h)) }
+/// A mesh as it lies in the grid.
+fn Place.holding(g: Place, m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    out.verts = [g.into(p) for p in m.verts]
+    out
+}
+/// A grid round a box with a cube or two and `spare` more all round. It is even about the middle of the box, and shifted so that
+/// the sides of the box do not lie on lines of the grid.
+fn grid_over(bb: sc.Aabb, h: f64, spare: u64) -> Place {
+    let c = bb.center()
+    let size: [u64; 3] = [0; 3]
+    let back = sc.ZERO
+    for axis in 0..3u64 {
+        let half = 0.5 * part_of(bb.size(), axis) / h
+        let rest = half - std.f64.floor(half)
+        // With an odd number of corners one of them is in the middle, and the sides are `rest` past a corner.
+        let is_odd = half < 1.0 || (rest >= 0.25 && rest <= 0.75)
+        let n = std.f64.ceil(half).to_u64() + 2 + spare
+        size[axis] = 2 * n + (if is_odd { 1 } else { 0 })
+        back = back.add(from_axis(axis, 0.0, 0.0, if is_odd { n.to_f64() } else { n.to_f64() - 0.5 }))
+    }
+    Place { from: c.sub(back.scale(h)), h, size }
+}

@@ -1,0 +1,159 @@
+namespace sc
+
+/// Points merged within a tolerance: the points kept, and which one each input point became.
+pub struct Weld { pub verts: Vec<sc.V3>, pub to: Vec<u64> }
+
+@inline priv fn total_key(v: f64) -> u64 {
+    // Order the bits of a float the way its value is ordered, -0.0 before 0.0.
+    let b = v.to_bits()
+    if b >> 63 == 1 { ~b } else { b ^ 0x8000000000000000 }
+}
+@derive(Copy, Eq, Ord) priv struct Rank { x: u64, y: u64, z: u64, i: u64 }
+
+/// Merge points closer than `tol`. Kept points come out sorted by x, then y, then z, so the result
+/// does not depend on the order of the input. Each point joins the latest kept point in reach.
+pub fn weld_points(verts: [sc.V3], tol: f64) -> sc.Weld {
+    let order: Vec<Rank> = Vec.with_capacity(verts.len())
+    for i in 0..verts.len() {
+        let p = verts[i]
+        order.push(Rank { x: total_key(p.x), y: total_key(p.y), z: total_key(p.z), i })
+    }
+    order.sort_unstable()
+    let out = sc.Weld { verts: [], to: Vec.filled(verts.len(), 0) }
+    let tol_sq = tol * tol
+    let grid = Grid.for_points(verts, tol)
+    for r in order {
+        let p = verts[r.i]
+        // Short runs along x are quickest to scan; a wall of points at one x needs the grid.
+        let hit: Option<u64> = .None
+        let k = out.verts.len()
+        let steps: u64 = 0
+        while k > 0 && steps < SCAN_LIMIT {
+            let q = out.verts[k - 1]
+            if p.x - q.x > tol { break }
+            if p.sub(q).len_sq() <= tol_sq {
+                hit = .Some(k - 1)
+                break
+            }
+            k -= 1
+            steps += 1
+        }
+        if steps == SCAN_LIMIT {
+            if grid.usable { hit = grid.find(out.verts, p, tol, tol_sq) } else {
+                while k > 0 && p.x - out.verts[k - 1].x <= tol {
+                    if p.sub(out.verts[k - 1]).len_sq() <= tol_sq {
+                        hit = .Some(k - 1)
+                        break
+                    }
+                    k -= 1
+                }
+            }
+        }
+        if hit is .Some(at) { out.to[r.i] = at } else {
+            out.to[r.i] = out.verts.len()
+            out.verts.push(p)
+            grid.add_up_to(out.verts, steps == SCAN_LIMIT)
+        }
+    }
+    out
+}
+priv const SCAN_LIMIT: u64 = 64
+
+/// Kept points bucketed by y and z in cells four tolerances wide. Filled only once a scan runs long.
+priv struct Grid { usable: bool, cell: f64, heads: Map<(i64, i64), u64>, prev: Vec<u64> }
+priv const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+priv fn Grid.for_points(verts: [sc.V3], tol: f64) -> Grid {
+    let cell = 4.0 * tol
+    let ok = std.f64.is_finite(cell) && tol * tol > 1e-300
+    let limit = 1099511627776.0
+    if ok {
+        for p in verts {
+            if !p.is_finite() || std.f64.abs(p.y / cell) > limit || std.f64.abs(p.z / cell) > limit {
+                ok = false
+                break
+            }
+        }
+    }
+    Grid { usable: ok, cell, heads: Map.new(), prev: [] }
+}
+@inline priv fn Grid.key(g: Grid, p: sc.V3) -> (i64, i64) {
+    (std.f64.floor(p.y / g.cell).to_i64(), std.f64.floor(p.z / g.cell).to_i64())
+}
+priv fn Grid.add_up_to(mut g: Grid, kept: [sc.V3], wanted: bool) {
+    if !g.usable || (!wanted && g.prev.is_empty()) { return }
+    while g.prev.len() < kept.len() {
+        let i = g.prev.len()
+        let key = g.key(kept[i])
+        g.prev.push(g.heads.get(key) ?? NONE)
+        g.heads.insert(key, i)
+    }
+}
+priv fn Grid.find(mut g: Grid, kept: [sc.V3], p: sc.V3, tol: f64, tol_sq: f64) -> Option<u64> {
+    g.add_up_to(kept, true)
+    let (y, z) = g.key(p)
+    let best: Option<u64> = .None
+    for dy in 0..3i64 {
+        for dz in 0..3i64 {
+            let k = g.heads.get((y + dy - 1, z + dz - 1)) ?? NONE
+            while k != NONE {
+                if p.x - kept[k].x > tol { break }
+                if p.sub(kept[k]).len_sq() <= tol_sq {
+                    if best is .Some(b) { if k > b { best = .Some(k) } } else { best = .Some(k) }
+                    break
+                }
+                k = g.prev[k]
+            }
+        }
+    }
+    best
+}
+
+/// Merge vertices closer than `tol`, drop faces that collapse, and drop unused vertices.
+pub fn Mesh.weld_and_clean(mut m: sc.Mesh, tol: f64) {
+    if m.verts.is_empty() { return }
+    let w = sc.weld_points(m.verts, tol)
+    m.verts = std.mem.take(mut w.verts)
+    let before = std.mem.take(mut m.faces)
+    let index: u64 = 0
+    let spans: Vec<sc.SmoothSpan> = []
+    let kept: Vec<sc.Face> = Vec.with_capacity(before.len())
+    for f in move before {
+        let smooth = m.face_smooth(index)
+        index += 1
+        if collapse_corners(mut f, w.to) && fan_len_sq(m.verts, f.ring.view()) > 1e-24 {
+            kept.push(move f)
+            if m.smooth_spans.len() > 0 { sc.push_span(mut spans, kept.len(), smooth) }
+        }
+    }
+    m.faces = move kept
+    m.smooth_spans = move spans
+    m.compact_unused_verts()
+}
+/// Renumber a face's corners and drop repeats next to each other. False when fewer than three are left.
+priv fn collapse_corners(mut f: sc.Face, to: [u64]) -> bool {
+    let n = f.ring.len()
+    if n < 3 { return false }
+    let uvs = f.has_uvs()
+    let colors = f.has_colors()
+    let kept: u64 = 0
+    for i in 0..n {
+        let v = to[f.ring.at(i)]
+        if kept > 0 && f.ring.at(kept - 1) == v { continue }
+        f.ring.set(kept, v)
+        if uvs { f.uvs[kept] = f.uvs[i] }
+        if colors { f.colors[kept] = f.colors[i] }
+        kept += 1
+    }
+    if kept > 1 && f.ring.at(0) == f.ring.at(kept - 1) { kept -= 1 }
+    if kept < 3 { return false }
+    f.ring.truncate(kept)
+    if uvs { f.uvs.truncate(kept) }
+    if colors { f.colors.truncate(kept) }
+    true
+}
+priv fn fan_len_sq(verts: [sc.V3], ids: [u64]) -> f64 {
+    let o = verts[ids[0]]
+    let sum = sc.ZERO
+    for i in 1..ids.len() - 1 { sum = sum.add(verts[ids[i]].sub(o).cross(verts[ids[i + 1]].sub(o))) }
+    sum.len_sq()
+}

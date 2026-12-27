@@ -1,0 +1,187 @@
+namespace sc.step
+
+/// Cut a torus face in two along plain circles, where programs that read the file would put their
+/// own borders in the wrong place. A face with nothing but holes gets borders along the outer rim
+/// and the seam, whatever holes are there. And a band whose two ends reach over the same angles
+/// can be taken for the short piece between them instead of the long way round. False when neither
+/// is the case, or when no circle stays clear of all loops.
+fn halve_torus(p: Patch, surface: sc.Surface, loops: [Vec<sc.step.Use>], walks: [Vec<sc.V3>], mut out: sc.step.Shell) -> bool {
+    if !(surface.shape is .Torus { .. }) { return false }
+    if spindle(surface) is .Some(tip) { return halve_spindle(p, surface, tip, loops, walks, mut out) }
+    let maps = [flatten(surface, w, true, 0.0) for w in walks]
+    let winds = [turns(f, surface) for f in maps]
+    let ends = [k for k in 0..walks.len() if winds[k] != (0, 0)]
+    let around = [reach(f, false) for f in maps]
+    let along = [reach(f, true) for f in maps]
+    let early: Vec<sc.step.Bound> = []
+    let late: Vec<sc.step.Bound> = []
+    if ends.is_empty() {
+        if along.all({ r => r.0 > 0.0 && r.0 + r.1 < std.f64.TAU }) { return false }
+        let cuts = two_cuts(free_stretches(around))
+        // Circles around the tube come first, they leave the seam nothing to cut.
+        let across = cuts.is_some()
+        if !across { cuts = two_cuts(free_stretches(along)) }
+        let .Some((from, to)) = cuts else { return false }
+        add_cut(surface, across, from, p.same_sense, mut out, mut late, mut early)
+        add_cut(surface, across, to, p.same_sense, mut out, mut early, mut late)
+        for k in 0..loops.len() {
+            let at = if across { around[k].0 } else { along[k].0 }
+            let hole: sc.step.Bound = .Loop { uses: loops[k].clone(), outer: false }
+            if std.f64.rem_euclid(at - from, std.f64.TAU) < to - from { early.push(move hole) } else { late.push(move hole) }
+        }
+    } else {
+        if ends.len() != 2 { return false }
+        let across = winds[ends[0]].0 == 0
+        let taken = if across { move around } else { move along }
+        if !overlap(taken[ends[0]], taken[ends[1]]) { return false }
+        let free = free_stretches(taken)
+        if free.is_empty() || free[0].1 < 1e-3 { return false }
+        let at = free[0].0 + 0.5 * free[0].1
+        let first = winds[ends[0]]
+        let is_far = (if across { first.1 > 0 } else { first.0 < 0 }) == p.same_sense
+        let (near, far) = if is_far { (ends[1], ends[0]) } else { (ends[0], ends[1]) }
+        // The short piece itself, which stays away from the free angle.
+        if comes_before(maps[near], maps[far], across, at) { return false }
+        // The late piece runs from the cut on to the far end, the early one from the near end up to the cut.
+        add_cut(surface, across, at, p.same_sense, mut out, mut early, mut late)
+        for k in 0..loops.len() {
+            let one: sc.step.Bound = .Loop { uses: loops[k].clone(), outer: false }
+            if k == far || !ends.contains(k) && comes_before(maps[k], maps[far], across, at) { late.push(move one) } else { early.push(move one) }
+        }
+    }
+    out.faces.push(sc.step.Face { surface, same_sense: p.same_sense, bounds: move early, mat: p.mat })
+    out.faces.push(sc.step.Face { surface, same_sense: p.same_sense, bounds: move late, mat: p.mat })
+    true
+}
+
+/// Cut a ring whose tube reaches the axis in two when it has nothing but holes. Its skin ends in two tips, so the cut is
+/// a circle around the axis with a tip on each side of it, or two arcs from tip to tip.
+priv fn halve_spindle(p: Patch, s: sc.Surface, tip: f64, loops: [Vec<sc.step.Use>], walks: [Vec<sc.V3>], mut out: sc.step.Shell) -> bool {
+    let .Torus { major, minor } = s.shape else { return false }
+    let maps = [flatten(s, w, p.same_sense, 0.0) for w in walks]
+    if maps.any({ f => turns(f, s) != (0, 0) }) { return false }
+    let spans = [span_along(f) for f in maps]
+    spans.sort_by { (a: (f64, f64), b: (f64, f64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let belt: (f64, f64) = (0.0, 0.0)
+    let end = -tip
+    for (low, high) in spans {
+        if low - end > belt.1 { belt = (end, low - end) }
+        end = sc.greater(end, high)
+    }
+    if tip - end > belt.1 { belt = (end, tip - end) }
+    let free = free_stretches([reach(f, false) for f in maps])
+    // Arcs need tips that are two places.
+    let arcs: Option<(f64, f64)> = if std.f64.sin(tip) > 1e-4 { two_cuts(free) } else { .None }
+    let share = 0.5
+    let low: Vec<sc.step.Bound> = []
+    let high: Vec<sc.step.Bound> = []
+    if belt.1 > 0.1 || arcs.is_none() && belt.1 > 1e-3 {
+        let at = belt.0 + 0.5 * belt.1
+        add_cut(s, false, at, p.same_sense, mut out, mut low, mut high)
+        low.push(ring_tip(s, -tip, mut out))
+        high.push(ring_tip(s, tip, mut out))
+        share = (skin_below(s, at) + skin_below(s, tip)) / (2.0 * skin_below(s, tip))
+        for k in 0..loops.len() {
+            let hole: sc.step.Bound = .Loop { uses: loops[k].clone(), outer: false }
+            if span_along(maps[k]).0 < at { low.push(move hole) } else { high.push(move hole) }
+        }
+    } else {
+        let .Some((from, to)) = arcs else { return false }
+        share = (to - from) / std.f64.TAU
+        let (first, edge) = (out.verts.len(), out.edges.len())
+        for t in [-tip, tip] { out.verts.push(s.origin.add_scaled(s.axis, minor * std.f64.sin(t))) }
+        for u in [from, to] {
+            let d = s.ref_dir.scale(std.f64.cos(u)).add_scaled(s.axis.cross(s.ref_dir), std.f64.sin(u))
+            let long = d.scale(std.f64.cos(tip)).add_scaled(s.axis, -std.f64.sin(tip))
+            out.edges.push(sc.step.Edge { from: first, to: first + 1, curve: .Arc(sc.step.Oval { center: s.origin.add_scaled(d, major), axis: d.cross(s.axis), long, a: minor, b: minor }) })
+        }
+        // Up along the arc where a half ends and down along the one where it starts.
+        low.push(.Loop { uses: [sc.step.Use { edge: edge + 1, forward: p.same_sense }, sc.step.Use { edge, forward: !p.same_sense }], outer: true })
+        high.push(.Loop { uses: [sc.step.Use { edge, forward: p.same_sense }, sc.step.Use { edge: edge + 1, forward: !p.same_sense }], outer: true })
+        for k in 0..loops.len() {
+            let hole: sc.step.Bound = .Loop { uses: loops[k].clone(), outer: false }
+            if std.f64.rem_euclid(reach(maps[k], false).0 - from, std.f64.TAU) < to - from { low.push(move hole) } else { high.push(move hole) }
+        }
+    }
+    // The larger one first, as it may be the face that tells the inside from the outside.
+    if share < 0.5 { std.mem.swap(mut low, mut high) }
+    out.faces.push(sc.step.Face { surface: s, same_sense: p.same_sense, bounds: move low, mat: p.mat })
+    out.faces.push(sc.step.Face { surface: s, same_sense: p.same_sense, bounds: move high, mat: p.mat })
+    true
+}
+/// A ring whose tube just reaches the axis has both tips in one place, and what is drawn can have a hair of a neck there.
+/// Then a face goes through it from one rim around the axis to another. It is two faces, and each ends in its own tip.
+fn split_at_tips(p: Patch, s: sc.Surface, loops: [Vec<sc.step.Use>], walks: [Vec<sc.V3>], mut out: sc.step.Shell) -> bool {
+    let .Some(tip) = spindle(s) else { return false }
+    let maps = [flatten(s, w, p.same_sense, 0.0) for w in walks]
+    let rims = [k for k in 0..maps.len() if turns(maps[k], s).0 != 0]
+    // The piece between two rims has a skin of its own, the rest of the ring would be less than nothing.
+    if rims.len() != 2 || (skin_area(maps[rims[0]], s) + skin_area(maps[rims[1]], s) > 0.0) == p.same_sense { return false }
+    let first_is_low = (turns(maps[rims[0]], s).0 > 0) != p.same_sense
+    let (low, high) = if first_is_low { (rims[0], rims[1]) } else { (rims[1], rims[0]) }
+    let below: Vec<sc.step.Bound> = [.Loop { uses: loops[low].clone(), outer: false }, ring_tip(s, -tip, mut out)]
+    let above: Vec<sc.step.Bound> = [.Loop { uses: loops[high].clone(), outer: false }, ring_tip(s, tip, mut out)]
+    for k in 0..loops.len() {
+        if rims.contains(k) { continue }
+        let hole: sc.step.Bound = .Loop { uses: loops[k].clone(), outer: false }
+        if comes_before(maps[k], maps[low], false, -std.f64.PI) { below.push(move hole) } else { above.push(move hole) }
+    }
+    out.faces.push(sc.step.Face { surface: s, same_sense: p.same_sense, bounds: move below, mat: p.mat })
+    out.faces.push(sc.step.Face { surface: s, same_sense: p.same_sense, bounds: move above, mat: p.mat })
+    true
+}
+/// The angles around the tube that a walk lies between.
+priv fn span_along(f: Flat) -> (f64, f64) {
+    let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for q in f.points {
+        low = std.f64.min(low, q.y)
+        high = std.f64.max(high, q.y)
+    }
+    (low, high)
+}
+
+/// Add the circle at one angle around the axis, or around the tube, as the end of the piece before
+/// it and the start of the piece after it.
+priv fn add_cut(s: sc.Surface, across: bool, t: f64, same_sense: bool, mut out: sc.step.Shell, mut before: Vec<sc.step.Bound>, mut after: Vec<sc.step.Bound>) {
+    let .Torus { major, minor } = s.shape else { return }
+    let sin = std.f64.sin(t)
+    let cos = std.f64.cos(t)
+    let oval = if across {
+        let d = s.ref_dir.scale(cos).add_scaled(s.axis.cross(s.ref_dir), sin)
+        sc.step.Oval { center: s.origin.add_scaled(d, major), axis: d.cross(s.axis), long: d, a: minor, b: minor }
+    } else {
+        sc.step.Oval { center: s.origin.add_scaled(s.axis, minor * sin), axis: s.axis, long: s.ref_dir, a: major + minor * cos, b: major + minor * cos }
+    }
+    let v = out.verts.len()
+    let edge = out.edges.len()
+    out.verts.push(oval.at(0.0))
+    out.edges.push(sc.step.Edge { from: v, to: v, curve: .Arc(oval) })
+    before.push(.Loop { uses: [sc.step.Use { edge, forward: across == same_sense }], outer: false })
+    after.push(.Loop { uses: [sc.step.Use { edge, forward: across != same_sense }], outer: false })
+}
+/// Two angles inside free stretches, far from the stretches' ends.
+priv fn two_cuts(free: [(f64, f64)]) -> Option<(f64, f64)> {
+    if free.is_empty() || free[0].1 < 1e-3 { return .None }
+    let (at, width) = free[0]
+    if free.len() == 1 || free[1].1 < 0.25 * width { return .Some((at + 0.25 * width, at + 0.75 * width)) }
+    let a = at + 0.5 * width
+    .Some((a, a + std.f64.rem_euclid(free[1].0 + 0.5 * free[1].1 - a, std.f64.TAU)))
+}
+priv fn overlap(a: (f64, f64), b: (f64, f64)) -> bool {
+    std.f64.rem_euclid(b.0 - a.0, std.f64.TAU) <= a.1 || std.f64.rem_euclid(a.0 - b.0, std.f64.TAU) <= b.1
+}
+/// Whether a hole comes before the far end of its band, going up from the cut.
+priv fn comes_before(hole: Flat, far: Flat, across: bool, cut: f64) -> bool {
+    let h = if across { hole.points[0] } else { sc.v2(hole.points[0].y, hole.points[0].x) }
+    let least = std.f64.INFINITY
+    let limit = 0.0
+    for q in far.points {
+        let e = if across { q } else { sc.v2(q.y, q.x) }
+        let off = std.f64.abs(std.f64.rem_euclid(e.y - h.y + std.f64.PI, std.f64.TAU) - std.f64.PI)
+        if off < least {
+            least = off
+            limit = std.f64.rem_euclid(e.x - cut, std.f64.TAU)
+        }
+    }
+    std.f64.rem_euclid(h.x - cut, std.f64.TAU) < limit
+}

@@ -1,0 +1,363 @@
+namespace sc
+
+/// One flat polygon of a mesh. `lineage` follows the face through cuts and copies, `op_id` names
+/// the operation that made it. `uvs` and `colors` are empty or have one entry per corner.
+@derive(Eq) pub struct Face {
+    pub ring: sc.Ring
+    pub lineage: u64 = 0
+    pub tags: sc.Tags = sc.Tags.new()
+    pub op_id: u32 = 0
+    pub mat_id: u16 = 0
+    pub uvs: Vec<[f32; 2]> = []
+    pub colors: Vec<[f32; 4]> = []
+    pub surface: Option<sc.SurfaceRef> = .None
+}
+
+/// A 128-bit fingerprint of vertex positions and face loops.
+@derive(Copy, Eq, Show) pub struct Print { pub hi: u64, pub lo: u64 }
+
+/// A solid or open surface made of flat polygons, plus the exact surfaces those polygons came from.
+///
+/// Every face loop runs counter-clockwise seen from outside.
+@derive(Eq) pub struct Mesh {
+    pub verts: Vec<sc.V3> = []
+    pub faces: Vec<sc.Face> = []
+    pub materials: Vec<sc.Material> = []
+    pub smooth: sc.Smooth = sc.Smooth {}
+    /// Set only where parts with different smoothing were joined; else `smooth` covers every face.
+    pub smooth_spans: Vec<sc.SmoothSpan> = []
+    /// `.None` takes the pivot the scene exports with.
+    pub pivot: Option<sc.Pivot> = .None
+    pub tangent_mode: Option<sc.TangentMode> = .None
+    pub decals: Vec<sc.Decal> = []
+    pub surfaces: Vec<sc.Surface> = []
+    /// How many separate bodies the author asked for. Joining meshes puts it back to one.
+    pub placement_count: u64 = 1
+    /// What the author says a part is for (`seated`, `reveal`, `display`, `sheet`), sorted.
+    pub intents: Vec<str> = []
+    pub next_lineage: u64 = 1
+    /// The geometry last proven free of self-intersections. Any edit changes the fingerprint, so
+    /// an old proof never applies to a changed mesh.
+    pub si_cert: Option<sc.Print> = .None
+    /// The geometry last proven closed, consistently wound and free of pinched vertices.
+    pub manifold_cert: Option<sc.Print> = .None
+    /// Shading directions taken from the true shape the triangles were drawn from.
+    pub exact: Option<sc.ExactNormals> = .None
+}
+/// One direction per face corner, in face order, and the geometry they belong to. They hold only while its
+/// fingerprint does, so an edit that knows nothing of them cannot leave wrong ones behind.
+@derive(Eq) pub struct ExactNormals { pub of: sc.Print, pub normals: Vec<sc.V3> }
+
+pub fn Mesh.new() -> sc.Mesh { sc.Mesh {} }
+
+pub fn Face.new(move ring: sc.Ring, lineage: u64, op_id: u32) -> sc.Face { sc.Face { ring: move ring, lineage, op_id } }
+pub fn Face.has_uvs(f: sc.Face) -> bool { f.uvs.len() > 0 && f.uvs.len() == f.ring.len() }
+pub fn Face.has_colors(f: sc.Face) -> bool { f.colors.len() > 0 && f.colors.len() == f.ring.len() }
+/// The same face attributes on a new loop. Corner data is left out because it belongs to the old corners.
+pub fn Face.with_ring(f: sc.Face, move ring: sc.Ring) -> sc.Face {
+    sc.Face { ring: move ring, lineage: f.lineage, tags: f.tags.clone(), op_id: f.op_id, mat_id: f.mat_id, surface: f.surface }
+}
+/// Turn the loop round, corner data included.
+pub fn Face.reverse(mut f: sc.Face) {
+    if f.uvs.len() == f.ring.len() { f.uvs.reverse() }
+    if f.colors.len() == f.ring.len() { f.colors.reverse() }
+    f.ring.reverse()
+}
+
+pub fn Mesh.alloc_lineage(mut m: sc.Mesh) -> u64 {
+    let id = m.next_lineage
+    m.next_lineage += 1
+    id
+}
+pub fn Mesh.add_vert(mut m: sc.Mesh, p: sc.V3) -> u64 {
+    m.verts.push(p)
+    m.verts.len() - 1
+}
+/// Add a face and return its index. An empty `tag` adds none.
+pub fn Mesh.add_face(mut m: sc.Mesh, ids: [u64], op_id: u32, tag: str) -> u64 {
+    let lineage = m.alloc_lineage()
+    m.faces.push(sc.Face { ring: sc.Ring.from(ids), lineage, op_id, tags: sc.Tags.one(tag) })
+    m.faces.len() - 1
+}
+/// Add a face that already knows its tags, and its lineage when it continues an older face.
+pub fn Mesh.add_face_with_tags(mut m: sc.Mesh, ids: [u64], op_id: u32, lineage: Option<u64>, tags: sc.Tags) -> u64 {
+    let id = if lineage is .Some(l) { l } else { m.alloc_lineage() }
+    m.faces.push(sc.Face { ring: sc.Ring.from(ids), lineage: id, op_id, tags: tags.clone() })
+    m.faces.len() - 1
+}
+pub fn Mesh.tag_all_faces(mut m: sc.Mesh, tag: str) { for f in mut m.faces { f.tags.add(tag) } }
+pub fn Mesh.add_surface(mut m: sc.Mesh, s: sc.Surface) -> u32 {
+    m.surfaces.push(s)
+    (m.surfaces.len() - 1).to_u32()
+}
+/// Forget the exact surfaces, as any bending or remeshing must.
+pub fn Mesh.clear_surfaces(mut m: sc.Mesh) {
+    m.surfaces.clear()
+    for f in mut m.faces { f.surface = .None }
+}
+/// Slot of `mat`, adding it unless an equal one is there.
+pub fn Mesh.add_material(mut m: sc.Mesh, move mat: sc.Material) -> u16 {
+    for i in 0..m.materials.len() { if m.materials[i] == mat { return i.to_u16() } }
+    m.materials.push(move mat)
+    (m.materials.len() - 1).to_u16()
+}
+/// Record that the current geometry was proven clean. Passing `false` leaves a proof as it was.
+pub fn Mesh.certify(mut m: sc.Mesh, no_self_intersection: bool, manifold: bool) {
+    if no_self_intersection || manifold { m.certify_as(m.fingerprint(), no_self_intersection, manifold) }
+}
+/// The same when the fingerprint `p` of the mesh is known already.
+pub fn Mesh.certify_as(mut m: sc.Mesh, p: sc.Print, no_self_intersection: bool, manifold: bool) {
+    if no_self_intersection { m.si_cert = .Some(p) }
+    if manifold { m.manifold_cert = .Some(p) }
+}
+/// `(free of self-intersections, closed manifold)` as far as already proven for this exact geometry.
+pub fn Mesh.certified(m: sc.Mesh) -> (bool, bool) {
+    if m.si_cert.is_none() && m.manifold_cert.is_none() { return (false, false) }
+    let p: Option<sc.Print> = .Some(m.fingerprint())
+    (m.si_cert == p, m.manifold_cert == p)
+}
+pub fn Mesh.clear_certs(mut m: sc.Mesh) { m.si_cert = .None; m.manifold_cert = .None }
+
+pub fn Mesh.has_any_smooth(m: sc.Mesh) -> bool {
+    let on: fn(Option<f64>) -> bool = { a => if a is .Some(d) { d > 0.0 } else { false } }
+    if m.smooth_spans.is_empty() { return on(m.smooth.angle_deg) }
+    m.smooth_spans.any { s => if s.smooth.angle_deg is .Some(d) { d > 0.0 } else { false } }
+}
+/// The smoothing rule of face `fi`.
+pub fn Mesh.face_smooth(m: sc.Mesh, fi: u64) -> sc.Smooth {
+    let lo: u64 = 0
+    let hi = m.smooth_spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.smooth_spans[mid].face_end <= fi { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.smooth_spans.len() { m.smooth_spans[lo].smooth } else { m.smooth }
+}
+pub fn Mesh.add_decal(mut m: sc.Mesh, move d: sc.Decal) {
+    for i in 0..m.decals.len() {
+        if m.decals[i].name == d.name {
+            m.decals[i] = move d
+            return
+        }
+    }
+    m.decals.push(move d)
+}
+
+pub fn Mesh.aabb(m: sc.Mesh) -> sc.Aabb { sc.Aabb.of(m.verts) }
+/// The farthest from zero that a script or a file may put anything. Volumes and squared areas have to stay numbers, and
+/// past this they would not: everything seems to touch everything then, and a cut never ends.
+pub const FARTHEST: f64 = 1e50
+/// Refuse a point that lies `far` from zero when that is past [`FARTHEST`].
+pub fn need_near(far: f64) -> () fails { sc.Error } {
+    if std.f64.is_finite(far) && far > FARTHEST { fail sc.err("a point lies at ${sc.sci(far, 0)}, and nothing past ${sc.sci(FARTHEST, 0)} can be calculated with") }
+}
+/// The same for every point of a mesh.
+pub fn Mesh.need_near(m: sc.Mesh) -> () fails { sc.Error } { for p in m.verts { sc.need_near(p.largest())? } }
+
+/// The exact shading directions, taken out, if they still belong to the geometry.
+priv fn Mesh.take_exact(mut m: sc.Mesh) -> Option<Vec<sc.V3>> {
+    if m.exact is .Some(e) {
+        let now: Option<Vec<sc.V3>> = if e.of == m.fingerprint() { .Some(e.normals.clone()) } else { .None }
+        m.exact = .None
+        return now
+    }
+    .None
+}
+/// Whether the mesh carries shading directions of the true shape that still belong to it.
+pub fn Mesh.has_exact_normals(m: sc.Mesh) -> bool { if m.exact is .Some(e) { e.of == m.fingerprint() } else { false } }
+/// Attach exact shading directions, one per face corner, to the geometry as it is now.
+pub fn Mesh.set_exact(mut m: sc.Mesh, move normals: Vec<sc.V3>) { m.exact = .Some(sc.ExactNormals { of: m.fingerprint(), normals: move normals }) }
+
+/// Whether a rigid motion keeps a sound skin sound. Far from the origin the coordinates lose digits, which could make faces
+/// touch: `reach` is how far the motion went.
+priv fn keeps_digits(bb: sc.Aabb, reach: f64) -> bool {
+    let extent = bb.size().len()
+    extent > 1e-12 && reach <= 1e4 * extent
+}
+/// Move every vertex, keeping proofs that a plain shift cannot break.
+pub fn Mesh.translate(mut m: sc.Mesh, delta: sc.V3) {
+    if delta == sc.ZERO { return }
+    let (clean, manifold) = m.certified()
+    let exact = m.take_exact()
+    let bb = sc.Aabb.empty()
+    let finite = true
+    for v in mut m.verts {
+        v = v.add(delta)
+        finite = finite && v.is_finite()
+        bb.include(v)
+    }
+    for s in mut m.surfaces { s = s.translated(delta) }
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        m.tangent_mode = .Some(.Radial { origin: origin.add(delta), axis })
+    }
+    for d in mut m.decals { d.translate(delta) }
+    if !finite { return }
+    if exact is .Some(n) { m.set_exact(n.clone()) }
+    m.certify(clean && keeps_digits(bb, std.f64.max(std.f64.max(std.f64.abs(delta.x), std.f64.abs(delta.y)), std.f64.abs(delta.z))), manifold)
+}
+
+/// Whether scaling keeps a sound skin sound. No straight stretch makes flat triangles cross, but one that is all but flat loses
+/// digits. Faces with more corners need not be flat, and may be cut into triangles another way once they are stretched.
+priv fn keeps_shape(m: sc.Mesh, k: sc.V3) -> bool {
+    let (x, y, z) = (std.f64.abs(k.x), std.f64.abs(k.y), std.f64.abs(k.z))
+    let (least, most) = (std.f64.min(x, std.f64.min(y, z)), std.f64.max(x, std.f64.max(y, z)))
+    least > 0.0 && most <= 1e3 * least && (x == y && y == z || (m.faces.all { f => f.ring.len() == 3 }))
+}
+/// Scale about the origin. A mirroring scale turns the faces round so they still point outwards.
+pub fn Mesh.scale(mut m: sc.Mesh, k: sc.V3) {
+    let (clean, manifold) = m.certified()
+    let exact = m.take_exact()
+    for v in mut m.verts { v = v.mul(k) }
+    let lost: Vec<bool> = []
+    for s in mut m.surfaces {
+        let next = s.scaled(k)
+        lost.push(next.is_none())
+        s = next ?? s
+    }
+    if lost.contains(true) {
+        for f in mut m.faces {
+            if f.surface is .Some(r) { if lost[r.id.to_u64()] { f.surface = .None } }
+        }
+    }
+    let mirrors = k.x * k.y * k.z < 0.0
+    if mirrors { for f in mut m.faces { f.reverse() } }
+    if exact is .Some(old) {
+        // Flattening a shape turns its directions the other way.
+        let back = sc.v3(k.y * k.z, k.z * k.x, k.x * k.y).scale(if mirrors { -1.0 } else { 1.0 })
+        let normals: Vec<sc.V3> = Vec.with_capacity(old.len())
+        let at: u64 = 0
+        for f in m.faces {
+            let n = f.ring.len()
+            for i in 0..n { normals.push(old[at + (if mirrors { n - 1 - i } else { i })].mul(back).normalized()) }
+            at += n
+        }
+        if k.x != 0.0 && k.y != 0.0 && k.z != 0.0 { m.set_exact(normals) }
+    }
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        let a = axis.mul(k)
+        if a.len_sq() > 1e-18 { m.tangent_mode = .Some(.Radial { origin: origin.mul(k), axis: a.normalized() }) }
+    }
+    for d in mut m.decals { d.scale(k) }
+    let bb = m.aabb()
+    if (clean || manifold) && m.verts.all({ v => v.is_finite() }) { m.certify(clean && keeps_shape(m, k) && keeps_digits(bb, bb.min.neg().max(bb.max).largest()), manifold && keeps_shape(m, k)) }
+}
+
+/// Rotate about the origin by X, then Y, then Z degrees.
+pub fn Mesh.rotate_deg(mut m: sc.Mesh, rx: f64, ry: f64, rz: f64) { m.rotate(sc.M3.euler_xyz_deg(rx, ry, rz)) }
+/// Rotate about the origin by a pure rotation.
+pub fn Mesh.rotate(mut m: sc.Mesh, r: sc.M3) {
+    let (clean, manifold) = m.certified()
+    let exact = m.take_exact()
+    let bb = sc.Aabb.empty()
+    let finite = true
+    for v in mut m.verts {
+        v = v.mul_mat3(r)
+        finite = finite && v.is_finite()
+        bb.include(v)
+    }
+    if exact is .Some(old) { m.set_exact([n.mul_mat3(r) for n in old]) }
+    for s in mut m.surfaces { s = s.rotated_mat3(r) }
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        let a = axis.mul_mat3(r)
+        m.tangent_mode = .Some(.Radial { origin: origin.mul_mat3(r), axis: if a.len_sq() > 1e-18 { a.normalized() } else { axis } })
+    }
+    for d in mut m.decals { d.rotate(r) }
+    if finite { m.certify(clean && keeps_digits(bb, bb.min.neg().max(bb.max).largest()), manifold) }
+}
+
+/// Turn the mesh inside out.
+pub fn Mesh.flip_winding(mut m: sc.Mesh) {
+    for f in mut m.faces {
+        f.reverse()
+        if f.surface is .Some(r) { f.surface = .Some(r.flipped()) }
+    }
+}
+
+/// Drop vertices no face uses and renumber the rest in place order.
+pub fn Mesh.compact_unused_verts(mut m: sc.Mesh) {
+    let used = Vec.filled(m.verts.len(), false)
+    for f in m.faces { for v in f.ring.view() { if v < used.len() { used[v] = true } } }
+    if !used.contains(false) { return }
+    let to: Vec<u64> = Vec.filled(used.len(), 0)
+    let kept: Vec<sc.V3> = []
+    for i in 0..used.len() {
+        if used[i] {
+            to[i] = kept.len()
+            kept.push(m.verts[i])
+        }
+    }
+    m.verts = move kept
+    for f in mut m.faces { for i in 0..f.ring.len() { f.ring.set(i, to[f.ring.at(i)]) } }
+}
+
+/// Give the faces from `from` on, which had no material, one that keeps their look: corner colours are multiplied by the
+/// material's, so those faces need a white one.
+priv fn Mesh.name_bare_looks(mut m: sc.Mesh, from: u64) {
+    let slots: [Option<u16>; 2] = [.None, .None]
+    for i in from..m.faces.len() {
+        let painted = m.faces[i].has_colors()
+        let k: u64 = if painted { 1 } else { 0 }
+        let slot = slots[k] ?? m.add_material(if painted { sc.Material { color: [1.0, 1.0, 1.0, 1.0] } } else { sc.Material.standard() })
+        slots[k] = .Some(slot)
+        m.faces[i].mat_id = slot
+    }
+}
+/// Put another mesh beside this one without cutting either.
+pub fn Mesh.append(mut m: sc.Mesh, other: sc.Mesh) {
+    let base_verts = m.verts.len()
+    let base_faces = m.faces.len()
+    let base_surfaces = m.surfaces.len()
+    // When either side has exact shading, the other side's usual shading is written out next to it.
+    let exact: Option<Vec<sc.V3>> = .None
+    if m.exact.is_some() || other.exact.is_some() {
+        let all = m.corner_normals().normals.clone()
+        all.append_copy(other.corner_normals().normals)
+        exact = .Some(all)
+    }
+    if other.faces.len() > 0 {
+        m.placement_count = 1
+        if base_faces == 0 {
+            m.smooth = other.smooth
+            m.smooth_spans = other.smooth_spans.clone()
+        } else if m.smooth_spans.len() > 0 || other.smooth_spans.len() > 0 || !m.smooth.same(other.smooth) {
+            if m.smooth_spans.is_empty() { m.smooth_spans.push(sc.SmoothSpan { face_end: base_faces, smooth: m.smooth }) }
+            if other.smooth_spans.is_empty() {
+                sc.push_span(mut m.smooth_spans, base_faces + other.faces.len(), other.smooth)
+            }
+            for s in other.smooth_spans { sc.push_span(mut m.smooth_spans, base_faces + s.face_end, s.smooth) }
+        }
+    }
+    m.verts.append_copy(other.verts)
+    m.surfaces.append_copy(other.surfaces)
+    if other.materials.len() > 0 && m.materials.is_empty() && base_faces > 0 { m.name_bare_looks(0) }
+    let slots = [m.add_material(mat.clone()) for mat in other.materials]
+    m.faces.reserve(other.faces.len())
+    for f in other.faces {
+        let g = f.clone()
+        for i in 0..g.ring.len() { g.ring.set(i, g.ring.at(i) + base_verts) }
+        g.lineage = m.alloc_lineage()
+        g.mat_id = if f.mat_id < slots.len() { slots[f.mat_id.to_u64()] } else { 0 }
+        if g.surface is .Some(r) { g.surface = .Some(sc.SurfaceRef { id: r.id + base_surfaces.to_u32(), same_sense: r.same_sense }) }
+        m.faces.push(move g)
+    }
+    if other.materials.is_empty() && m.materials.len() > 0 && other.faces.len() > 0 { m.name_bare_looks(base_faces) }
+    for d in other.decals { m.add_decal(d.clone()) }
+    if m.tangent_mode.is_none() { m.tangent_mode = other.tangent_mode }
+    if exact is .Some(n) { m.set_exact(n.clone()) }
+}
+
+/// Extend a list of smoothing runs, joining a run onto the last one when both use the same rule.
+pub fn push_span(mut spans: Vec<sc.SmoothSpan>, face_end: u64, smooth: sc.Smooth) {
+    let n = spans.len()
+    if n > 0 && spans[n - 1].smooth.same(smooth) { spans[n - 1].face_end = face_end } else { spans.push(sc.SmoothSpan { face_end, smooth }) }
+}
+/// Say what a part is for, so checks judge it fairly.
+pub fn Mesh.add_intent(mut m: sc.Mesh, intent: str) fails { sc.Error } {
+    let key = std.text.ascii_lower_str(intent.trim())
+    let known: Vec<str> = ["seated", "reveal", "display", "sheet"]
+    if !known.contains(key) { fail sc.err("intent: unknown intent '$intent' (accepted: seated, reveal, display, sheet)") }
+    if !m.intents.contains(key) {
+        m.intents.push(move key)
+        m.intents.sort()
+    }
+}

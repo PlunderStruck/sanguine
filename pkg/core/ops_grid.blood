@@ -1,0 +1,131 @@
+namespace sc.ops
+
+/// A grid of bars to lay on faces, for [`grid_on_faces`].
+pub struct FaceGrid {
+    /// Spacing sideways of the bars that run up the face. `.None` for no such bars.
+    pub du: Option<f64> = .Some(1.0)
+    /// Spacing up the face of the bars that run sideways.
+    pub dv: Option<f64> = .Some(1.0)
+    pub width: f64 = 0.05
+    pub depth: f64 = 0.1
+    /// The point the grid counts from, dropped straight onto each face, so that neighbouring faces line up.
+    pub origin: sc.V3 = sc.v3(0.0, 0.0, 0.0)
+    /// Where the bars sit: 1 stands on the face, 0 is half sunk in, -1 is all below it.
+    pub offset: f64 = 1.0
+    /// Fail when the bars have more faces than this. 0 for no limit.
+    pub max_faces: u64 = 0
+}
+
+/// Bars that can't be joined all at once are joined face by face, up to this many faces. More would take minutes.
+priv const MOST_ALONE: u64 = 4096
+
+/// Lay a grid of bars on the chosen flat faces, cut to their outlines and holes. Gives only the bars, as closed solids.
+/// Faces side by side in one plane share one grid, and bars that run into each other at a corner become one.
+pub fn grid_on_faces(m: sc.Mesh, faces: sc.sel.Face, op_id: u32, grid: sc.ops.FaceGrid = sc.ops.FaceGrid {}) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("grid_on: target mesh is empty") }
+    let is_size: fn(f64) -> bool = { x => std.f64.is_finite(x) && x > 1e-6 }
+    if !is_size(grid.depth) { fail sc.err("grid_on: bar depth 'd' must be finite and > 0 (got ${sc.num(grid.depth)})") }
+    if !is_size(grid.width) { fail sc.err("grid_on: bar width 'w' must be finite and > 0 (got ${sc.num(grid.width)})") }
+    if !grid.origin.is_finite() { fail sc.err("grid_on: origin must have finite coordinates") }
+    if !std.f64.is_finite(grid.offset) { fail sc.err("grid_on: offset must be finite (got ${sc.num(grid.offset)})") }
+    if grid.du.is_none() && grid.dv.is_none() { fail sc.err("grid_on: specify at least one spacing ('du' and/or 'dv')") }
+    need_in_reach(m, grid.depth, "grid_on: bar depth", false)?
+    let chosen = faces.select(m)
+    if chosen.is_empty() { fail sc.err("grid_on: face selector matched 0 faces") }
+    let groups = flat_groups(m, [fi for fi in chosen if m.face_normal(fi).len_sq() > 0.5 && m.faces[fi].ring.len() > 2], false)
+    if groups.is_empty() { fail sc.err("grid_on: selected faces have no valid planar geometry") }
+    let sunk = std.f64.clamp(grid.offset, -1.0, 1.0)
+    let parts: Vec<sc.Mesh> = []
+    let drawn = 0u64
+    for i in 0..groups.len() {
+        let group = groups[i]
+        let n = sc.ZERO
+        let mid = sc.ZERO
+        for fi in group {
+            n = n.add(m.face_normal(fi).scale(m.face_area(fi)))
+            mid = mid.add(m.face_centroid(fi).div(group.len().to_f64()))
+        }
+        n = n.normalized()
+        let frame = grid_frame(grid.origin.sub(n.scale(grid.origin.sub(mid).dot(n))), n)
+        let adj = sc.EdgeAdjacency.from_loops([m.faces[fi].ring.clone() for fi in group])
+        let outlines = [[flat_of(frame, m.verts[m.faces[s.face].ring.at(s.at)]) for s in line] for line in outlines_of(m, group, adj)]
+        if outlines.is_empty() { continue }
+        let cut = sc.sketch.clip_grid_on_region(outlines, grid.du, grid.dv, grid.width)?
+        if cut.is_empty() { continue }
+        let bars = sc.sketch.extrude_region(cut, 0.5 * (sunk - 1.0) * grid.depth, 0.5 * (sunk + 1.0) * grid.depth, op_id.wrapping_add(i.to_u32()))?
+        for p in mut bars.verts { p = up_of(frame, sc.v2(p.x, p.y)).add(n.scale(p.z)) }
+        // The flat surfaces that come with the bars were made for bars that lie level.
+        bars.clear_surfaces()
+        bars.tag_all_faces("grid")
+        drawn += bars.faces.len()
+        // Joining very many bars that overlap can take all the memory there is, so they are counted before.
+        if grid.max_faces > 0 && drawn > grid.max_faces { fail sc.err("grid_on exceeded face limit ($drawn > ${grid.max_faces}); use wider spacing or fewer faces") }
+        if bars.faces.len() > 0 { parts.push(move bars) }
+    }
+    if parts.is_empty() { fail sc.err("grid_on: no grid bars intersected the selected face(s) (adjust 'du'/'dv' or 'origin')") }
+    let out = parts[0].clone()
+    for i in 1..parts.len() { out.append(parts[i]) }
+    if !sc.check.has_self_intersections(out) && !sc.check.has_overlapping_components(out) { return out }
+    need_finite(out, "grid_on")?
+    let one = sc.bool.union_components(out, op_id) catch {
+        // Bars on faces that hardly bend can graze each other. A bar may shift by less than anyone can see.
+        sc.Error { msg } => {
+            if parts.len() > MOST_ALONE { fail sc.err("grid_on: ${parts.len()} faces are too many for bars that overlap this much; use narrower bars or fewer faces ($msg)") }
+            sc.bool.batch_report(parts[0], parts[1..], .Union, "", op_id, .IfNeeded)?.mesh
+        }
+    }
+    one.tag_all_faces("grid")
+    one
+}
+/// Sideways and up the slope of a plane. On a level one, along x and y.
+priv fn grid_frame(o: sc.V3, n: sc.V3) -> PlaneFrame {
+    let along: fn(sc.V3, sc.V3) -> sc.V3 = { to, n => to.sub(n.scale(n.dot(to))).normalized() }
+    if std.f64.abs(n.z) < 0.99 {
+        let v = along(sc.AXIS_Z, n)
+        return PlaneFrame { o, u: v.cross(n).normalized(), v, size: 1.0 }
+    }
+    let u = along(sc.AXIS_X, n)
+    PlaneFrame { o, u, v: n.cross(u).normalized(), size: 1.0 }
+}
+
+/// Pick `count` points on the skin, or on some faces of it, spread evenly over its area. The same seed gives the same
+/// points.
+pub fn scatter_points(m: sc.Mesh, count: u64, seed: u64, faces: Option<sc.sel.Face> = .None) -> Vec<sc.V3> fails { sc.Error } {
+    if count == 0 { return [] }
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("scatter: empty mesh") }
+    let chosen = if faces is .Some(which) { which.select(m) } else { [fi for fi in 0..m.faces.len()] }
+    if chosen.is_empty() { fail sc.err("scatter: face selector matched 0 faces") }
+    let tris: Vec<[u64; 3]> = []
+    for fi in chosen { for t in m.triangulate_face(fi) { tris.push(t) } }
+    // The area up to and including each triangle.
+    let upto: Vec<f64> = []
+    let total = 0.0
+    for t in tris {
+        let area = 0.5 * tri_normal(m.verts, t).len()
+        if std.f64.is_finite(area) { total += area }
+        upto.push(total)
+    }
+    if !(total > 0.0) { fail sc.err("scatter: selected faces have zero surface area") }
+    [ {
+        let base = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(i.wrapping_mul(0xBF58476D1CE4E5B9))
+        let place = unit_of(stirred(base ^ 1)) * total
+        let r = std.f64.sqrt(unit_of(stirred(base ^ 2)))
+        let s = unit_of(stirred(base ^ 3))
+        let (lo, hi) = (0u64, tris.len() - 1)
+        while lo < hi {
+            let k = (lo + hi) / 2
+            if upto[k] < place { lo = k + 1 } else { hi = k }
+        }
+        let t = tris[lo]
+        m.verts[t[0]].scale(1.0 - r).add(m.verts[t[1]].scale(r * (1.0 - s))).add(m.verts[t[2]].scale(r * s))
+    } for i in 0..count]
+}
+/// One step of the SplitMix64 generator.
+priv fn stirred(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+/// A number from 0 up to but not including 1.
+priv fn unit_of(bits: u64) -> f64 { (bits >> 11).to_f64() / 9007199254740992.0 }

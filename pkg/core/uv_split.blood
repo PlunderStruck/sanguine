@@ -1,0 +1,220 @@
+namespace sc.uv
+
+/// Cosine of the angle a face may lean away from the first face of its island.
+priv const LEAN: f64 = 0.5
+/// A cut has to bring the boxes round an island down to this share of their size.
+priv const GAIN: f64 = 0.94
+/// What each new piece costs, as a share of the whole surface: more seams, and more edges to keep apart.
+priv const PIECE: f64 = 0.003
+/// Room that is not worth a cut, as a share of the whole surface.
+priv const WASTE: f64 = 0.0025
+
+/// Lengths and areas closer than this count as equal, so that rounding does not choose between the
+/// equal cuts of a regular shape.
+priv const TIE: f64 = 1e-9
+
+priv struct Patch { faces: Vec<u64>, sum: sc.V3, area: f64 }
+
+/// Gather the faces not in `taken` into groups that bend gently. Each group grows from the largest
+/// face left, and stops at bends sharper than `angle_deg` and at faces that lean too far away from
+/// that first face or from the group's mean.
+priv fn smooth_groups(skin: Skin, taken: [bool], angle_deg: f64) -> Vec<Vec<u64>> {
+    let n = taken.len()
+    let smooth = std.f64.cos(sc.radians(std.f64.clamp(angle_deg, 5.0, 179.0)))
+    let home = Vec.filled(n, NOWHERE)
+    let patches: Vec<Patch> = []
+    let seeds = [BigFirst { a: -skin.area[f], b: 0.0, box: f } for f in 0..n if !taken[f]]
+    seeds.sort()
+    for seed in seeds {
+        let start = seed.box
+        if home[start] != NOWHERE { continue }
+        let id = patches.len()
+        home[start] = id
+        let faces: Vec<u64> = [start]
+        let sum = sc.ZERO
+        let area = 0.0
+        let at: u64 = 0
+        while at < faces.len() {
+            let f = faces[at]
+            at += 1
+            area += skin.area[f]
+            sum = sum.add(skin.normal[f].scale(skin.area[f]))
+            let mean = sum.normalized()
+            for l in skin.near[f] {
+                let g = l.face
+                if taken[g] || home[g] != NOWHERE { continue }
+                // A sliver has no direction of its own and goes wherever it is found first.
+                let flat = skin.normal[g] == sc.ZERO || skin.normal[f] == sc.ZERO
+                if flat || (skin.normal[f].dot(skin.normal[g]) >= smooth
+                    && skin.normal[start].dot(skin.normal[g]) >= LEAN && mean.dot(skin.normal[g]) >= 0.9 * LEAN) {
+                    home[g] = id
+                    faces.push(g)
+                }
+            }
+        }
+        patches.push(Patch { faces: move faces, sum, area })
+    }
+    for _ in 0..3u64 { if !tidy_up(skin, mut patches, mut home, smooth) { break } }
+    [p.faces.clone() for p in patches if !p.faces.is_empty()]
+}
+/// Join small patches to the neighbour that faces the same way best, if nothing folds over by that.
+priv fn tidy_up(skin: Skin, mut patches: Vec<Patch>, mut home: Vec<u64>, smooth: f64) -> bool {
+    let any = false
+    for id in 0..patches.len() {
+        if patches[id].faces.is_empty() || (patches[id].faces.len() > 4 && patches[id].area >= 0.015) || patches[id].sum == sc.ZERO { continue }
+        let mine = patches[id].sum.normalized()
+        let best = (NOWHERE, 0.7 * LEAN)
+        for f in patches[id].faces {
+            for l in skin.near[f] {
+                let to = home[l.face]
+                if to == id || to == NOWHERE || skin.normal[f].dot(skin.normal[l.face]) < smooth { continue }
+                let same = mine.dot(patches[to].sum.normalized())
+                if same > best.1 { best = (to, same) }
+            }
+        }
+        let to = best.0
+        if to == NOWHERE { continue }
+        let mean = patches[id].sum.add(patches[to].sum)
+        let front = mean.normalized()
+        if !facing(skin, patches[id].faces, front, 0.25) || !facing(skin, patches[to].faces, front, 0.25) { continue }
+        let gone = std.mem.replace(mut patches[id], Patch { faces: [], sum: sc.ZERO, area: 0.0 })
+        for f in gone.faces {
+            home[f] = to
+            patches[to].faces.push(f)
+        }
+        patches[to].sum = mean
+        patches[to].area += gone.area
+        any = true
+    }
+    any
+}
+
+/// Flatten groups of faces, cutting each up until nothing folds over and little of its box is wasted.
+priv fn cut_to_fit(skin: Skin, move groups: Vec<Vec<u64>>) -> Vec<Island> {
+    let todo: std.VecDeque<(Island, u64)> = std.VecDeque.new()
+    for g in groups { todo.push_back((flatten(skin, g.clone()), 0)) }
+    let out: Vec<Island> = []
+    while todo.pop_front() is .Some(next) {
+        let (island, depth) = move next
+        if island.bad > 0 && island.faces.len() > 1 {
+            for part in mended(skin, island) { todo.push_back((flatten(skin, [island.faces[i] for i in part]), depth)) }
+            continue
+        }
+        if depth < 4 && island.faces.len() > 1 {
+            if snipped(skin, island) is .Some(parts) {
+                for p in parts { todo.push_back((p.clone(), depth + 1)) }
+                continue
+            }
+        }
+        out.push(move island)
+    }
+    out
+}
+/// Take an island apart that did not come out clean: the folded faces from the rest, or in the
+/// middle when that tells nothing. Always gives at least two parts.
+priv fn mended(skin: Skin, i: Island) -> Vec<Vec<u64>> {
+    let folded: Vec<bool> = Vec.with_capacity(i.faces.len())
+    let any = false
+    let clean = false
+    for k in 0..i.faces.len() {
+        let bad = false
+        for t in skin.first[i.faces[k]]..skin.first[i.faces[k] + 1] {
+            let a = 0.5 * flat_twice(skin, i.loops, i.pts, k, t)
+            bad = bad || !(if skin.tri_area[t] <= 1e-12 { a >= -1e-12 } else { a > 1e-6 * skin.tri_area[t] })
+        }
+        folded.push(bad)
+        any = any || bad
+        clean = clean || !bad
+    }
+    if any && clean { return connected(skin, i.faces) { a, b => folded[a] == folded[b] } }
+    let bb = sc.Aabb.of([skin.centre[f] for f in i.faces])
+    let size = bb.size()
+    let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let middle = 0.5 * (bb.min.to_array()[axis] + bb.max.to_array()[axis])
+    let halves = connected(skin, i.faces) { a, b => (skin.centre[i.faces[a]].to_array()[axis] <= middle) == (skin.centre[i.faces[b]].to_array()[axis] <= middle) }
+    if halves.len() > 1 { return halves }
+    let half = i.faces.len() / 2
+    connected(skin, i.faces) { a, b => (a < half) == (b < half) }
+}
+/// The faces of `i` on each side of the line at `at` along `dir`, as parts that hang together.
+priv fn sides_of(i: Island, pairs: [(u64, u64)], dir: sc.V2, at: f64) -> Vec<Vec<u64>> {
+    let left: Vec<bool> = Vec.with_capacity(i.faces.len())
+    for ring in i.loops {
+        let sum = 0.0
+        for p in ring.view() { sum += i.pts[p].dot(dir) }
+        left.push(sum <= (at + TIE) * std.f64.max(ring.len().to_f64(), 1.0))
+    }
+    held(i.faces.len(), pairs) { a, b => left[a] == left[b] }
+}
+/// Cut an island where that saves the most room on the page, if it saves enough.
+priv fn snipped(skin: Skin, i: Island) -> Option<Vec<Island>> {
+    let box = std.f64.max(i.w * i.h, 1e-12)
+    let area = 0.0
+    for f in i.faces { area += skin.area[f] }
+    if box - area <= WASTE || area >= GAIN * box { return .None }
+    let edge = 0.005 * longer(i)
+    let pairs = joints(i)
+    let best: Option<Vec<Island>> = .None
+    let least = GAIN * box
+    let diagonal = std.f64.sqrt(0.5)
+    for dir in [sc.v2(1.0, 0.0), sc.v2(0.0, 1.0), sc.v2(diagonal, diagonal), sc.v2(diagonal, -diagonal)] {
+        let low = std.f64.INFINITY
+        let high = -std.f64.INFINITY
+        for p in i.pts {
+            low = std.f64.min(low, p.dot(dir))
+            high = std.f64.max(high, p.dot(dir))
+        }
+        for share in [0.12f64, 0.22, 0.35, 0.5, 0.65, 0.78, 0.88] {
+            let sides = sides_of(i, pairs, dir, low + share * (high - low))
+            if sides.len() < 2 { continue }
+            let parts = [slice(skin, i, s) for s in sides]
+            let sum = PIECE * (parts.len() - 1).to_f64()
+            for p in parts { sum += (p.w + edge) * (p.h + edge) }
+            if sum < least - TIE {
+                least = sum
+                best = .Some(move parts)
+            }
+        }
+    }
+    let .Some(parts) = best else { return .None }
+    if i.exact { return .Some(move parts) }
+    // A smaller piece of a curved sheet can lie flatter than it did as part of the whole.
+    .Some([flatter(skin, p) for p in parts])
+}
+priv fn flatter(skin: Skin, i: Island) -> Island {
+    let again = flatten(skin, i.faces.clone())
+    if again.bad == 0 && again.w * again.h <= 1.05 * i.w * i.h { again } else { i.clone() }
+}
+
+/// Cut islands across that are so long that the page would have to grow for them.
+priv fn shorten(skin: Skin, move islands: Vec<Island>) -> Vec<Island> {
+    let todo: std.VecDeque<(Island, u64)> = std.VecDeque.new()
+    for i in islands { todo.push_back((i.clone(), 0)) }
+    let out: Vec<Island> = []
+    while todo.pop_front() is .Some(next) {
+        let (island, depth) = move next
+        let long = longer(island)
+        let limit = if island.exact { 1.5 } else { 1.0 }
+        if depth < 5 && island.faces.len() > 1 && long > limit && (!island.exact || long > 2.4 * std.f64.min(island.w, island.h)) {
+            let dir = if island.w >= island.h { sc.v2(1.0, 0.0) } else { sc.v2(0.0, 1.0) }
+            let best: Option<Vec<Island>> = .None
+            let least = 0.92 * long
+            let pairs = joints(island)
+            for share in [0.5f64, 0.4, 0.6, 0.3, 0.7] {
+                let parts = [slice(skin, island, s) for s in sides_of(island, pairs, dir, share * long)]
+                let worst = 0.0
+                for p in parts { worst = std.f64.max(worst, longer(p)) }
+                if worst < least - TIE {
+                    least = worst
+                    best = .Some(move parts)
+                }
+            }
+            if best is .Some(parts) {
+                for p in parts { todo.push_back((p.clone(), depth + 1)) }
+                continue
+            }
+        }
+        out.push(move island)
+    }
+    out
+}

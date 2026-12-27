@@ -1,0 +1,341 @@
+# Command line
+
+`sanguine` makes, checks, draws and converts models. The [other programs](#other-programs) build on it for special work. `sanguine help COMMAND` prints the options of a command.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `eval` | Runs a script, prints the report, and writes the files you ask for |
+| `lint` | Runs a script and reports weak points and contacts between parts |
+| `render` | Runs a script and writes a picture. Needs `--out` |
+| `draw` | Runs a script and writes a drawing with measures as SVG. Needs `--out` |
+| `inspect` | Reports on a mesh file: closed or not, size, planes, bores, walls |
+| `convert` | Changes a file into other formats |
+| `spec` | Prints the language description |
+| `ledger` | Adds up what the calls in a log of `sanguine-mcp` cost |
+| `doctor` | Checks the surroundings: version, Node.js, `SANGUINE_MCP_ROOT` |
+| `version`, `help` | Print the version and the help |
+
+The script is a file, or standard input when you give no file or `-`. Its name ends in `.sang`. Files of Sculta that end in `.sculta` work too. Put `--` before a file whose name starts with a dash.
+
+## Options for scripts
+
+These work with `eval`, `lint`, `render` and `draw`.
+
+| Option | Without it | Meaning |
+| --- | --- | --- |
+| `--out`, `-o FILE` | nothing is written | File to write. The ending chooses the format. `eval` and `lint` take several, with commas or by repeating the option |
+| `--render FILE` | no picture | Also write a PNG or JPG |
+| `--draw FILE` | no drawing | Also write an SVG drawing |
+| `--scene` | only the part that changed last | Write or draw all named parts together |
+| `--unit`, `-u UNIT` | `m` | `m`, `cm`, `mm`, `um`, `in` or `ft`. `units()` in the script wins |
+| `--strict`, `--no-strict` | strict | Refuse parts that are not closed solids |
+| `--dialect`, `-d NAME` | `pipe` | `pipe` or `compact`, see [dialects](language-and-formats.md#dialects) |
+| `--chord-tol LEN` | fixed numbers of corners | Furthest distance between a circle and its corners |
+| `--json` | text | Print the report as JSON |
+| `--critique` | off | Add the warnings of `lint` to the report |
+| `--profile NAME` | `general` | Limits for the warnings: `general`, `mechanical`, `print` or `visual` |
+| `--raw-box` | off | Also mention a scene that is one plain box |
+| `--contact-tolerance LEN` | from the size of the parts | Gap that counts as nearly touching |
+| `--report-disjoint` | off | Also list pairs that do not touch |
+| `--pivot WHERE` | `origin` | Origin of the parts in a GLB file: `origin`, `center` or `base` |
+| `--smooth DEG` | 35 | Edges flatter than this look round. 0 shows all edges |
+| `--callouts` | off | Write bores and hole circles into the drawing |
+| `--fit SPEC` | none | Write a fit next to a bore, as `H7` or `20=H7`. Can be repeated |
+| `--no-fs` | files may be read | Scripts read nothing from the disk |
+| `--fs-root DIR`, `--allow-import-dir DIR` | everywhere | Scripts read only from this folder |
+| `--max-faces N` | 200000 | Most faces of a part and of a loaded file |
+| `--max-import-bytes N` | 33554432 | Largest file to load |
+
+## Options for pictures
+
+| Option | Without it | Meaning |
+| --- | --- | --- |
+| `--view VIEW` | `quad` | `quad` (four pictures in one), `front`, `back`, `right`, `left`, `top`, `iso`, or `camera:NAME` for a `camera()` of the script. `camera` alone is the last one |
+| `--size PX` or `WxH` | 512 | Size in pixels, such as `800` or `1200x800`. Each side from 128 to 2048 |
+| `--mode MODE` | `shaded` | See below |
+| `--paths N` | 64 | Only for photos: paths of light for each pixel. The grain that is left is taken out at the end. With more paths, fine detail in dark and glossy places gets truer |
+| `--aa` | off | Smoother edges in the modes other than `photo` |
+| `--camera FILE` | none | Only `render`: a camera from a JSON file |
+| `--turntable N` | none | Only `render`: N pictures around the model, into the folder `--out` |
+
+| Mode | Shows |
+| --- | --- |
+| `shaded` | the model with its colours and edges |
+| `section` | the model cut open in the middle |
+| `wire` | the mesh |
+| `scale` | a view without perspective, with a ruler |
+| `photo` | the model as in a photo studio, with real light, glass and metal |
+
+A camera file:
+
+```bash
+cat > post.sang <<'END'
+post = cyl(0.4, 2, z0=0) | mat("steel", color=(0.7, 0.72, 0.76), metallic=0.8)
+END
+echo '{"eye":[3,-4,2], "target":[0,0,1], "up":[0,0,1], "width":320, "height":240, "fov_y_degrees":40}' > frame.json
+sanguine render --camera frame.json --out frame.png post.sang
+sanguine render --turntable 4 --size 128 --out turn post.sang > /dev/null
+ls turn
+```
+
+```text output
+OK [0.28ms] parts=1
+- post: V=64 F=34 WT=ok NM=0 B=0 g=0 vol=0.999 bbox=[-0.40,-0.40,0.00]..[0.40,0.40,2.00] size=[0.80,0.80,2.00]
+  tags: bottom(1) side(32) top(1)
+diff: +post (vol=0.999)
+frame_0000.png
+frame_0001.png
+frame_0002.png
+frame_0003.png
+```
+
+Give either `fov_y_degrees` or `ortho_height`, which is the height of the picture in units of the model, without perspective. `width` and `height` can be up to 2048.
+
+## `convert`
+
+`sanguine convert [OPTIONS] INPUT OUTPUT`, or `sanguine convert [OPTIONS] INPUT -o A,B,...`. [Formats](language-and-formats.md#formats) lists what can be read and written. STEP files are read by `sanguine-cad convert`, which takes the same options.
+
+| Option | Meaning |
+| --- | --- |
+| `--from FMT`, `--to FMT` | Formats, when the endings do not say them |
+| `--from-unit UNIT` | Unit of the input. Needed for files that do not say it |
+| `--to-unit`, `--unit`, `-u UNIT` | Unit of the output |
+| `--from-up`, `--to-up` | Which way is up: `auto`, `y` or `z` |
+| `--merge` | Make one mesh of all parts |
+| `--repair` | Join points, close holes, turn faces |
+| `--ascii`, `--binary` | Kind of STL and PLY files. Binary when not given |
+| `--extrude DEPTH` | Thickness for flat drawings (DXF, SVG). 1 when not given |
+| `--section Z` | Write the cut at this height as a flat drawing (DXF, SVG) |
+| `--voxel-res N` | Cubes along the longest side of a VOX file, 4 to 128. 32 when not given |
+| `--pivot`, `--smooth`, `--size`, `--view`, `--dialect`, `--json` | As above |
+
+## `inspect`
+
+`sanguine inspect [--unit UNIT] [--yup|--no-yup] [--json] FILE`. It never fails on a broken mesh, it reports it. Sizes are in metres unless you give `--unit`.
+
+## `spec`
+
+`sanguine spec` prints the language on one page. `sanguine spec TOPIC` or `--topic TOPIC` prints a chapter: `patterns`, `deform`, `curves`, `forms`, `uv`, `remesh`, `scene`, `stdlib` or `limits`. `--dialect compact` prints the short dialect, and `--gbnf` a grammar for [language models whose output can be held to one](../how-to/connect-ai-agents.md#hold-a-local-model-to-the-grammar).
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Everything worked |
+| 1 | A mistake in the script, a file that cannot be read or written |
+| 2 | An unknown option or a missing value |
+| 3 | A part is not a closed solid, and `--strict` is on |
+
+`inspect`, `spec` and `help` never give 3. `sanguine-print check` gives 3 when a check fails.
+
+## Warnings
+
+`sanguine lint`, `eval --critique`, the MCP tool `inspect` with `lint: true`, and `session.lint()` in JavaScript give these. MCP's `eval` adds them by itself.
+
+| Code | When |
+| --- | --- |
+| `INVALID_SOLID` | The part is not a closed solid, or has almost no volume. Its other checks are left out |
+| `FLOATING_SHELL` | The part has more loose pieces than its script explains |
+| `DEGENERATE_FACES` | More than 0.5% of the faces are slivers |
+| `THIN_WALL` | The walls are thin for the size of the part |
+| `EXTREME_ASPECT` | The part is very long and thin |
+| `RAW_BOX` | Only with `--raw-box`: the scene is one plain box |
+| `OVERLAPPING_SHELLS` | Pieces of one part go through each other |
+| `SELF_INTERSECTION` | The skin of a part goes through itself |
+| `PART_INTERSECTION` | Two parts go through each other |
+| `GRAZING_GAP` | Two parts nearly touch |
+| `CONTACT_CHECK_INCOMPLETE` | There are more than 4096 pairs of parts to check |
+| `SANGUINE_BOOLEAN_APPROXIMATE` | A cut or a join worked only after moving the tool a little |
+| `SUBSURF_SEAM_WRINKLE` | `subsurf()` made a wrinkle where parts were joined. Use `crease=true` |
+| `EMPTY_SCENE` | There is nothing to check |
+
+Limits for each profile:
+
+| Profile | Wall, as part of the diagonal | Longest side to shortest | The same for sheets | Gap, as part of the diagonal |
+| --- | ---: | ---: | ---: | ---: |
+| `general` | 0.5% | 45 | 200 | 0.03% |
+| `mechanical` | 0.5% | 25 | 100 | 0.05% |
+| `print` | 1% | 20 | 80 | 0.05% |
+| `visual` | 0.3% | 80 | 300 | 0.03% |
+
+`visual` also lets screws and other small parts sit inside larger ones.
+
+A clean report does not mean that a part can be printed. Use `sanguine-print check` for overhangs and bridges.
+
+## Environment variables
+
+| Variable | Read by | Meaning |
+| --- | --- | --- |
+| `SANGUINE_MAX_FACES` | `sanguine`, `sanguine-mcp` | As `--max-faces` |
+| `SANGUINE_MAX_IMPORT_BYTES` | `sanguine`, `sanguine-mcp` | As `--max-import-bytes` |
+| `SANGUINE_MCP_ROOT` | the MCP servers | Folders they may use, with `:` between them |
+| `SANGUINE_MCP_LOG` | the same servers | File for the log, as `--log` |
+| `SANGUINE_BIND`, `SANGUINE_WORKERS`, `SANGUINE_TIMEOUT_SECS` | `sanguine-server` | As its options |
+| `BLENDER_BIN`, `BLENDER_TIMEOUT_SECS` | `sanguine`, `sanguine-mcp` | Blender for `.blend` files and for writing `.fbx` |
+
+## Scripts from people you do not trust
+
+A script cannot start programs or use the network. It can read files with `load()`, `load_json()`, `load_csv()` and `font=`, and it can use much time and memory. Exporting `.blend` and `.fbx` starts Blender on your machine.
+
+| Program | How to limit it |
+| --- | --- |
+| `sanguine` | `--no-fs` lets scripts read nothing. `--fs-root DIR` lets them read one folder |
+| `sanguine-mcp` and the other MCP servers | `--root DIR` keeps all reading and writing in one folder. Without it they use every file that you may use |
+| `sanguine-server` | Scripts read no files. `--timeout` ends long requests. There is no login and no encryption, so [put a proxy in front](../how-to/deploy-http-server.md#put-it-on-a-network) |
+
+None of the programs limits its memory by itself. Use a container or the limits of your system when strangers can send scripts.
+
+## Other programs
+
+### `sanguine-cad`
+
+Reads STEP files and answers questions of a workshop.
+
+```bash
+cat > plate.sang <<'END'
+units("mm")
+width = 60  # [40..100, step=5] mm: Width of the plate
+plate = box(width, 30, 8, z0=0) | cut(cyl(3, 20), at=[(-20, 0, 0), (20, 0, 0)])
+END
+sanguine eval --out plate.step plate.sang > /dev/null
+sanguine-cad inspect-step plate.step
+sanguine-cad convert plate.step -o plate.glb,plate.3mf
+sanguine-cad params plate.sang --set width=80 --out wide.step
+sanguine-cad probe plate.sang --point 20,3,4
+sanguine-cad fit 20 H7 g6
+sanguine-cad hardware M4
+```
+
+```text output
+STEP AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }  unit=mm  entities=222  solids=1  assembly_links=0  colors=0
+  - plate (faces=8): Cylinder=2, Plane=6
+OK step -> glb (mm -> mm) parts=1 V=104 F=208 WT=ok size=[60.00,30.00,8.00] -> plate.glb (8172 B)
+OK step -> 3mf (mm -> mm) parts=1 V=104 F=208 WT=ok size=[60.00,30.00,8.00] -> plate.3mf (13943 B)
+Evaluated 1 part(s) with 1 override(s)
+  width : 60 -> 80 (+20.000)
+Wrote wide.step (9649 bytes)
+part=plate face=183 dist=0.0000 pt=(20.000,3.000,4.000) surface=Cylinder bore O6.000
+ISO 286 H7/g6 (20.000 mm): Clearance
+  Hole  H7: +0.0 .. +21.0 um (20.0000 .. 20.0210 mm)
+  Shaft g6: -20.0 .. -7.0 um (19.9800 .. 19.9930 mm)
+  Clearance: min +7.0 um .. max +41.0 um
+M4 (pitch 0.70 mm): tap=3.30 mm, clearance(close/norm/loose)=4.3/4.5/4.8 mm, SHCS cbore=O7.6x4.3 mm, hex nut AF=7.0x3.2 mm
+```
+
+| Command | What it does |
+| --- | --- |
+| `inspect-step FILE` | Lists the solids and the kinds of their faces |
+| `import-step FILE [--out FILE]` | Reads a STEP file and checks it. `--no-strict` keeps open parts |
+| `convert INPUT OUTPUT` | As `sanguine convert`, and reads STEP |
+| `cnc-check FILE` | Checks whether a mill can make the part. `--machine 3axis\|5axis\|lathe`, `--material alu6061\|steel304\|brass360\|delrin`, `--min-endmill-r MM`, `--scale N` |
+| `fit SIZE HOLE SHAFT` | Limits of an ISO 286 fit, sizes in mm |
+| `hardware [M2..M12]` | Holes for metric screws |
+| `params SCRIPT [--set NAME=VALUE]...` | Lists and changes the numbers at the top of a script. A comment such as `# [40..100, step=5] mm: text` gives the limits. `--no-bounds` ignores them |
+| `probe FILE --point X,Y,Z` | Which face is nearest to a point |
+| `--mcp` | Starts an [MCP server](apis.md#other-servers) |
+
+Most take `--json`.
+
+### `sanguine-print`
+
+Checks parts for 3D printing. This shelf sticks out too far:
+
+```bash
+cat > shelf.sang <<'END'
+units("mm")
+shelf = box(20, 20, 40, z0=0) | add(box(40, 20, 4, at=(20, 0, 38)))
+END
+sanguine-print check shelf.sang || echo "exit code $?"
+sanguine-print orient shelf.sang --out turned.stl | head -n 1
+sanguine-print export shelf.sang --out shelf.3mf --orient > /dev/null
+```
+
+```text output
+FAIL printer=bambu_p1s material=PLA placement=auto size=50.0x20.0x40.0mm vol=18.40cm3 mass=8.0g time=11.9min swaps=0 purge=0.00g
+  check bed_adhesion: pass
+  check bridges: fail
+  check build_volume: pass
+  check clearance: pass
+  check floating_islands: pass
+  check material_and_swaps: pass
+  check overhangs: pass
+  check wall_thickness: pass
+  check watertight: pass
+  [Critical] bridges: unsupported downward ceiling / cantilever at z=36.00 mm (area 600.00 mm^2) requires supports
+exit code 3
+ORIENT printer=bambu_p1s material=PLA rotated=true source=canon_neg_y score=-36.000 rot_deg=[90.0,0.0,0.0] overhang_mm2=0.00 bed_mm2=920.00 printable=true
+```
+
+| Command | What it does |
+| --- | --- |
+| `check FILE` | Nine checks for a printer and a material. Exit code 3 when one fails |
+| `orient FILE [--out FILE]` | Finds the side to lie on |
+| `export FILE --out FILE` | Writes the part in millimetres, as 3MF with colours, a picture and settings for slicers, or as STEP, STL, OBJ or GLB |
+| `fit --shaft MM --clearance MM --orientation vertical\|horizontal\|angled` | Size of a printed hole for a shaft |
+| `profiles [--tech fdm\|sla\|msla\|sls]` | Lists printers and materials |
+| `--mcp` | Starts an [MCP server](apis.md#other-servers) |
+
+`--printer`, `--material`, `--layer-height`, `--nozzle`, `--unit`, `--scale` and `--json` work with most commands. `--help` prints them all.
+
+What `export` puts into a 3MF file:
+
+- **Layout:** for the slicer that belongs to `--printer`: PrusaSlicer for printers from Prusa, Bambu Studio and OrcaSlicer for the others.
+- **Filaments:** one for each material. A material on some faces of a solid is painted on. A closed solid of its own, such as an inlay, becomes a part of the object. Colours from `paint()` do not choose a filament.
+- **Modifiers:** a modifier acts on the parts that it overlaps.
+- **Other programs:** Bambu Studio and OrcaSlicer read painted faces from an attribute that is not in the 3MF standard, and strict programs refuse it. For those, write the file with `sanguine eval --out part.3mf`.
+
+### `sanguine-fem`
+
+Finds out how far a part bends and whether it holds. It works on a grid of cubes, so the result is an estimate.
+
+```bash
+printf 'units("mm")\nbeam = box(100, 20, 10)\n' | sanguine eval --out beam.stl - > /dev/null
+sanguine-fem check beam.stl alu6061 min_x max_x 0 0 -100 | grep summary
+```
+
+```text output
+  "summary": "Aluminum 6061-T6: max disp=0.2880 mm, max von Mises=29.39 MPa (yield 276 MPa), SF=9.39 (target 2.00) -> PASS"
+```
+
+`sanguine-fem check MESH MATERIAL FIXED LOAD FX FY FZ`: the face `FIXED` is held, the force in newtons pulls on the face `LOAD`. Faces are `min_x`, `max_x`, `min_y`, `max_y`, `min_z` and `max_z`. Sizes are in mm. `sanguine-fem materials` lists the materials. `sanguine-fem mcp [--root DIR]` serves [the same to AI agents](apis.md#other-servers).
+
+### `sanguine-sheet`
+
+Unfolds and folds sheet metal.
+
+```bash
+cat > bracket.json <<'END'
+{"name": "u_bracket", "width": 60, "depth": 30, "thickness": 2, "bend_radius": 2, "material": "alu5052",
+ "flanges": [{"edge": "east", "length": 20}, {"edge": "west", "length": 20, "angle_deg": -90}],
+ "holes": [{"x": -10, "y": 0, "diameter": 5}, {"x": 10, "y": 0, "diameter": 5}]}
+END
+sanguine-sheet unfold bracket.json flat.dxf | head -n 7
+sanguine-sheet fold bracket.json bracket.step
+sanguine-sheet bend 2 2 90 | grep bend_allowance
+```
+
+```text output
+{
+  "name": "u_bracket",
+  "thickness": 2.0,
+  "k_factor": 0.4,
+  "flat_width": 92.79645943005141,
+  "flat_depth": 30.0,
+  "cut_perimeter": 277.00884539600077,
+{"analytic_cylinders":6,"analytic_planes":10,"volume_mm3":5526.933014767518,"watertight":true}
+  "bend_allowance": 4.461061568097506,
+```
+
+| Command | What it does |
+| --- | --- |
+| `unfold SPEC [FILE.dxf]` | Flat shape with cuts and bend lines |
+| `fold SPEC [FILE.step]` | The bent part as a solid |
+| `bend THICKNESS RADIUS ANGLE [K]` | Numbers for one bend |
+| `materials` | Lists the materials |
+| `mcp [--root DIR]` | The same [for AI agents](apis.md#other-servers) |
+
+### `sanguine-mcp` and `sanguine-server`
+
+See [MCP](apis.md#mcp) and [HTTP server](apis.md#http-server).

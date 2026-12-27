@@ -1,0 +1,174 @@
+namespace sc.cad
+
+/// The kind of surface found at a point, with its exact measures.
+@derive(Copy, Eq, Show, std.Json) @std.Json(tag: "kind", rename_all: "snake_case")
+pub enum ProbedSurface {
+    Plane { normal: sc.cad.Xyz }
+    /// `concave_bore` is true for the wall of a hole.
+    Cylinder { diameter: f64, radius: f64, axis: sc.cad.Xyz, origin: sc.cad.Xyz, concave_bore: bool }
+    Cone { apex: sc.cad.Xyz, axis: sc.cad.Xyz, half_angle_deg: f64, concave: bool }
+    Sphere { center: sc.cad.Xyz, diameter: f64, radius: f64, concave: bool }
+    Torus { center: sc.cad.Xyz, axis: sc.cad.Xyz, major_diameter: f64, minor_diameter: f64, concave: bool }
+    /// The fillet of a ball that rolled along two other faces.
+    Fillet { radius: f64, concave: bool }
+    /// A face that does not know an exact surface.
+    Freeform { normal: sc.cad.Xyz }
+}
+
+/// The surface point nearest to where someone pointed.
+@derive(Eq, Show, std.Json) pub struct Probe {
+    pub part: str
+    pub face_index: u64
+    @std.Json(omit_empty) pub face_tag: Option<str>
+    pub query_point: sc.cad.Xyz
+    pub closest_point: sc.cad.Xyz
+    pub distance: f64
+    pub normal: sc.cad.Xyz
+    pub surface: sc.cad.ProbedSurface
+}
+
+fn bad_geometry(msg: str) -> sc.Error { sc.err("invalid or empty geometry: $msg") }
+
+priv fn surface_kind(m: sc.Mesh, fi: u64, flat_normal: sc.V3) -> sc.cad.ProbedSurface {
+    if m.faces[fi].surface is .Some(r) {
+        if r.id < m.surfaces.len() {
+            let s = m.surfaces[r.id.to_u64()]
+            let at = xyz_of(s.origin)
+            let axis = xyz_of(s.axis)
+            let concave = !r.same_sense
+            return match s.shape {
+                .Plane => .Plane { normal: xyz_of(if r.same_sense { s.axis } else { s.axis.neg() }) }
+                .Cylinder(radius) => .Cylinder { diameter: 2.0 * radius, radius, axis, origin: at, concave_bore: concave }
+                .Cone { base_radius, semi_angle } => .Cone {
+                    apex: xyz_of(s.origin.sub(s.axis.scale(base_radius / std.f64.tan(semi_angle))))
+                    axis, half_angle_deg: sc.degrees(semi_angle), concave
+                }
+                .Sphere(radius) => .Sphere { center: at, diameter: 2.0 * radius, radius, concave }
+                .Torus { major, minor } => .Torus { center: at, axis, major_diameter: 2.0 * std.f64.abs(major), minor_diameter: 2.0 * minor, concave }
+                .Rolled { radius, .. } => .Fillet { radius, concave }
+            }
+        }
+    }
+    .Freeform { normal: xyz_of(flat_normal) }
+}
+
+/// The nearest face to a point, the nearest spot on it and the squared distance to that.
+@derive(Copy) struct Nearest { face: u64, spot: sc.V3, sq: f64 }
+
+/// Squared distance is infinite when no face has any area. The first face wins a tie.
+fn nearest_face(m: sc.Mesh, q: sc.V3) -> sc.cad.Nearest {
+    let best = sc.cad.Nearest { face: 0, spot: sc.ZERO, sq: std.f64.INFINITY }
+    for fi in 0..m.faces.len() {
+        // The real corners of a face with a notch, not a fan, which would cover the notch.
+        for t in m.triangulate_face(fi) {
+            let c = sc.closest_on_triangle(q, m.verts[t[0]], m.verts[t[1]], m.verts[t[2]])
+            let sq = q.sub(c).len_sq()
+            if sq < best.sq { best = sc.cad.Nearest { face: fi, spot: c, sq } }
+        }
+    }
+    best
+}
+priv fn describe(part: str, m: sc.Mesh, q: sc.V3, at: sc.cad.Nearest) -> sc.cad.Probe {
+    let raw = m.face_normal(at.face)
+    let n = if raw == sc.ZERO { sc.AXIS_Z } else { raw }
+    let tags = m.faces[at.face].tags
+    sc.cad.Probe {
+        part: part.clone()
+        face_index: at.face
+        face_tag: if tags.is_empty() { .None } else { .Some(tags.at(0).to_owned()) }
+        query_point: xyz_of(q)
+        closest_point: xyz_of(at.spot)
+        distance: std.f64.sqrt(at.sq)
+        normal: xyz_of(n)
+        surface: surface_kind(m, at.face, n)
+    }
+}
+
+/// The surface of one mesh nearest to `q`.
+pub fn probe_mesh_surface(part: str, m: sc.Mesh, q: sc.V3) -> sc.cad.Probe fails { sc.Error } {
+    if m.faces.is_empty() { fail bad_geometry("part '$part' has no faces") }
+    let at = nearest_face(m, q)
+    if !std.f64.is_finite(at.sq) { fail bad_geometry("part '$part' contains only degenerate faces") }
+    describe(part, m, q, at)
+}
+
+/// The surface nearest to `q` among all parts, or only the part called `only`.
+pub fn probe_parts(parts: [sc.cad.PartView], q: sc.V3, only: Option<str>) -> sc.cad.Probe fails { sc.Error } {
+    let best = sc.cad.Nearest { face: 0, spot: sc.ZERO, sq: std.f64.INFINITY }
+    let owner: u64 = 0
+    for i in 0..parts.len() {
+        if only is .Some(name) { if parts[i].name != name { continue } }
+        let at = nearest_face(parts[i].mesh, q)
+        if at.sq < best.sq {
+            best = at
+            owner = i
+        }
+    }
+    if std.f64.is_finite(best.sq) { return describe(parts[owner].name, parts[owner].mesh, q, best) }
+    if only is .Some(name) { fail bad_geometry("part '$name' not found or has no faces") }
+    fail bad_geometry("scene has no faces to probe")
+}
+
+/// A spot marked on a model, so that a rebuild can tell whether its surface is still there.
+@derive(Eq, Show, std.Json) pub struct NamedAnchor {
+    pub name: str
+    pub part: Option<str> = .None
+    pub point: sc.cad.Xyz
+    pub expected_normal: Option<sc.cad.Xyz> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum AnchorStatus {
+    OnSurface
+    /// A surface is still near, but it moved or tilted too far.
+    Drifted
+    /// The part is gone or its nearest surface is far away.
+    Detached
+}
+
+@derive(Eq, Show, std.Json) pub struct AnchorCheck {
+    pub name: str
+    pub status: sc.cad.AnchorStatus
+    pub part: Option<str>
+    /// Infinite when there is no surface at all.
+    pub displacement: f64
+    @std.Json(omit_empty) pub normal_angle_deg: Option<f64> = .None
+    @std.Json(omit_empty) pub closest_point: Option<sc.cad.Xyz> = .None
+    @std.Json(omit_empty) pub surface: Option<sc.cad.ProbedSurface> = .None
+    pub message: str
+}
+
+/// Angle between two directions in degrees.
+fn angle_deg(a: sc.V3, b: sc.V3) -> f64 { sc.degrees(std.f64.atan2(a.cross(b).len(), a.dot(b))) }
+
+/// Check marked spots against rebuilt parts. Up to `pos_tol` and `normal_tol_deg` a spot is still on its
+/// surface; beyond `detach_tol` it has come off.
+pub fn verify_anchors(parts: [sc.cad.PartView], anchors: [sc.cad.NamedAnchor], pos_tol: f64, detach_tol: f64, normal_tol_deg: f64) -> Vec<sc.cad.AnchorCheck> {
+    let out: Vec<sc.cad.AnchorCheck> = []
+    for a in anchors {
+        let hit = probe_parts(parts, a.point.at, a.part) catch { e => {
+            out.push(sc.cad.AnchorCheck {
+                name: a.name.clone(), status: .Detached, part: a.part.clone(), displacement: std.f64.INFINITY
+                message: "anchor '${a.name}' detached: ${e.msg}"
+            })
+            continue
+        } }
+        let tilt: Option<f64> = if a.expected_normal is .Some(n) { .Some(angle_deg(n.at, hit.normal.at)) } else { .None }
+        let tilted = (tilt ?? 0.0) > normal_tol_deg
+        let far = sc.fixed(hit.distance, 2)
+        let status: sc.cad.AnchorStatus = if hit.distance > detach_tol { .Detached } else if hit.distance > pos_tol || tilted { .Drifted } else { .OnSurface }
+        let message = match status {
+            .Detached => "anchor '${a.name}' is $far units away from nearest surface on '${hit.part}'"
+            .Drifted => {
+                let how = if tilt is .Some(d) { " (normal tilt ${sc.fixed(d, 1)}°)" } else { "" }
+                "anchor '${a.name}' drifted $far units$how on '${hit.part}'"
+            }
+            .OnSurface => "anchor '${a.name}' remains attached to '${hit.part}'"
+        }
+        out.push(sc.cad.AnchorCheck {
+            name: a.name.clone(), status, part: .Some(hit.part.clone()), displacement: hit.distance
+            normal_angle_deg: tilt, closest_point: .Some(hit.closest_point), surface: .Some(hit.surface), message: move message
+        })
+    }
+    out
+}

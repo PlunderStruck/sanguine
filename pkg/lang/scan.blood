@@ -1,0 +1,179 @@
+namespace sc.lang
+
+/// Where an expression ends when it is skipped, not read: at a closing bracket, comma, colon, line end,
+/// or one of the words in `stops`.
+priv fn skip_expression(toks: [sc.lang.Token], from: u64, stops: [str]) -> u64 {
+    let depth: u64 = 0
+    for i in from..toks.len() {
+        match toks[i].tok {
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { return i }
+                depth -= 1
+            }
+            .Comma | .Colon | .Newline | .End if depth == 0 => { return i }
+            .Name(s) if depth == 0 => { for word in stops { if s == word { return i } } }
+            _ => {}
+        }
+    }
+    toks.len() - 1
+}
+
+/// The `if` and `else` of a conditional expression that starts at `from`; `else` is `NONE` when missing.
+priv fn find_conditional(toks: [sc.lang.Token], from: u64) -> Option<(u64, u64)> {
+    let depth: u64 = 0
+    let at = NONE
+    for i in from..toks.len() {
+        match toks[i].tok {
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            .Comma | .Colon | .Newline | .End if depth == 0 => { break }
+            .Name(s) if depth == 0 => {
+                if s == "for" { break }
+                if s == "if" && at == NONE {
+                    if i == from { break }
+                    at = i
+                }
+                if s == "else" {
+                    if at != NONE { return .Some((at, i)) }
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    if at == NONE { .None } else { .Some((at, NONE)) }
+}
+
+/// Open round and square brackets, counted apart and never below zero.
+@derive(Copy, Default) priv struct Open { round: u64 = 0, square: u64 = 0 }
+
+priv fn all_closed(o: sc.lang.Open) -> bool { o.round == 0 && o.square == 0 }
+
+/// The state after `tok`.
+priv fn opened(o: sc.lang.Open, tok: sc.lang.Tok) -> sc.lang.Open {
+    let n = o
+    match tok {
+        .LParen => { n.round += 1 }
+        .LBracket => { n.square += 1 }
+        .RParen if n.round > 0 => { n.round -= 1 }
+        .RBracket if n.square > 0 => { n.square -= 1 }
+        _ => {}
+    }
+    n
+}
+
+/// The first `for` of a comprehension whose `[` is just before `from`, or nothing for a plain list.
+priv fn find_comprehension(toks: [sc.lang.Token], from: u64) -> Option<u64> {
+    let open: sc.lang.Open = .{}
+    for i in from..toks.len() {
+        if all_closed(open) {
+            if toks[i].tok is .RBracket | .Comma { return .None }
+            if toks[i].tok.is_name("for") { return .Some(i) }
+        }
+        open = opened(open, toks[i].tok)
+    }
+    .None
+}
+
+/// Where the iterable of a comprehension clause ends: at `]`, `for` or `if`.
+priv fn iterable_end(toks: [sc.lang.Token], from: u64) -> Option<u64> {
+    let open: sc.lang.Open = .{}
+    for i in from..toks.len() {
+        if all_closed(open) {
+            let word = toks[i].tok.is_name("for") || toks[i].tok.is_name("if")
+            if word || toks[i].tok is .RBracket { return .Some(i) }
+        }
+        open = opened(open, toks[i].tok)
+    }
+    .None
+}
+
+/// Where a comprehension filter ends. `line` is that of its `if`.
+priv fn filter_end(toks: [sc.lang.Token], from: u64, line: u64) -> u64 fails { sc.lang.Error } {
+    let open: sc.lang.Open = .{}
+    let end = NONE
+    for i in from..toks.len() {
+        let tok: view sc.lang.Tok = toks[i].tok
+        if tok is .End { fail bad("line $line: unclosed '[' in list comprehension") }
+        if tok is .RParen && open.round == 0 {
+            fail bad("line ${toks[i].line}: unexpected ')' in list comprehension")
+        }
+        let stops = if open.round == 0 { tok is .RBracket || tok.is_name("if") || tok.is_name("for") } else { tok is .RBracket }
+        if open.square == 0 && stops {
+            end = i
+            break
+        }
+        open = opened(open, tok)
+    }
+    if !all_closed(open) { fail bad("line $line: unclosed delimiter in comprehension filter") }
+    if end == from { fail bad("line $line: list comprehension: missing condition after 'if'") }
+    end
+}
+
+/// Where a lambda body ends: at a comma, pipe, line end or closing bracket.
+priv fn lambda_end(toks: [sc.lang.Token], from: u64) -> u64 {
+    let depth: u64 = 0
+    for i in from..toks.len() {
+        match toks[i].tok {
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { return i }
+                depth -= 1
+            }
+            .Comma | .Pipe | .Newline if depth == 0 => { return i }
+            _ => {}
+        }
+    }
+    toks.len() - 1
+}
+
+/// The names of `p, n) ->`, when that is what follows `from`.
+priv fn lambda_params(toks: [sc.lang.Token], from: u64) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let i = from
+    while i + 1 < toks.len() {
+        if toks[i].tok is .RParen { return if toks[i + 1].tok is .Arrow { .Some(names) } else { .None } }
+        let .Name(s) = toks[i].tok else { return .None }
+        names.push(s.clone())
+        i += 1
+        if toks[i].tok is .Comma { i += 1 } else if !(toks[i].tok is .RParen) { return .None }
+    }
+    .None
+}
+
+/// Whether the tokens at `i` read `for x in`, a loop other languages have.
+priv fn starts_for(toks: [sc.lang.Token], i: u64) -> bool {
+    i + 2 < toks.len() && toks[i].tok.is_name("for") && toks[i + 1].tok is .Name(_) && toks[i + 2].tok.is_name("in")
+}
+
+/// The first operand of the call whose brackets are `toks[start..end]`, in short, such as `cyl(...)`.
+priv fn first_operand(toks: [sc.lang.Token], start: u64, end: u64) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let i = if toks[start].tok is .LParen { start + 1 } else { start }
+    while i < end {
+        let tok = toks[i].tok
+        i += 1
+        if depth == 0 && tok is .Comma | .RParen { break }
+        match tok {
+            .LParen | .LBracket => {
+                if depth == 0 { out.push(if tok is .LParen { "(...)" } else { "[...]" }) }
+                depth += 1
+            }
+            .RParen | .RBracket => if depth > 0 { depth -= 1 }
+            _ if depth > 0 => {}
+            .Name(s) => out.push(s)
+            .Num(v) => out.push(sc.num(v))
+            .Text(s) => out.push("\"$s\"")
+            .Pipe => out.push(" | ")
+            .Assign | .Plus | .Minus | .Star | .Slash => out.push(tok.symbol())
+            _ => {}
+        }
+        if out.len() >= 48 { return "${out[..out.floor_char_boundary(45)]}...".trim() }
+    }
+    out.trim()
+}

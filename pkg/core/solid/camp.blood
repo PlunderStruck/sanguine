@@ -1,0 +1,226 @@
+namespace sc.solid
+
+// What is known about where the balls of fillets lie. Where fillets lie on fillets, the search for the ball of one asks for
+// the others over and over, always in the same small parts of space.
+
+/// What is known about one fillet in one cube of space, small against its ball. The cubes lie side by side from the origin
+/// on, whatever is drawn, so a place always gets the same answer. `steps` are those of the two shapes that matter there, and
+/// `idle` has a bit for each eighth of the cube, set where the fillet changes nothing. Shared camps have no steps when that is
+/// so everywhere: hardly anyone asks for the ball there. `used` is when it was last asked.
+struct Camp { in: Spot3, steps: Vec<Step>, to: (u64, u64, u64), basins: Vec<Basins>, idle: u64, used: u64 = 0 }
+/// The number of a fillet's step in the whole recipe, and which cube.
+@derive(Copy, Eq) struct Spot3 { id: u32, x: i32, y: i32, z: i32 }
+/// The side of such a cube, against the radius of the ball.
+const CAMP: f64 = 0.23
+/// A search that goes farther than so many cubes would find out about more of them than it asks about again. There only those
+/// count that it has asked about so often before.
+const ASTRAY: f64 = 3.0
+priv const OFTEN: u64 = 2
+const NO_SPOT: Spot3 = Spot3 { id: NONE, x: 0, y: 0, z: 0 }
+priv fn no_camp(used: u64) -> Camp { Camp { in: NO_SPOT, steps: [], to: (0, 0, 0), basins: [], idle: 0, used } }
+priv fn Camp.knows(c: Camp, of: Of) -> Option<u64> {
+    for i in 0..c.basins.len() { if c.basins[i].of == of { return .Some(i) } }
+    .None
+}
+@overflow(wrap) priv fn Spot3.mixed(p: Spot3) -> u64 {
+    let k = p.id.to_u64()
+    for i in [p.x, p.y, p.z] { k = (k ^ (i.to_i64() + 0x40000000).to_u64()) * 0x9E3779B97F4A7C15 ^ k >> 29 }
+    k * 0x9E3779B97F4A7C15
+}
+
+/// The camps that all threads share while a shape is drawn. `seats` leads to them, 0 where there is none.
+struct Camps { all: Vec<Camp>, seats: Vec<u32> }
+/// So many are enough for anything but a shape that never repeats itself.
+const MOST_CAMPS: u64 = 1 << 18
+priv fn Camps.place(c: Camps, p: Spot3) -> u64 {
+    let k = p.mixed() & (c.seats.len() - 1)
+    while c.seats[k] != 0 && c.all[c.seats[k].to_u64() - 1].in != p { k = (k + 1) & (c.seats.len() - 1) }
+    k
+}
+priv fn Camps.find(c: Camps, p: Spot3) -> Option<u64> {
+    if c.all.is_empty() { return .None }
+    let n = c.seats[c.place(p)]
+    if n == 0 { .None } else { .Some(n.to_u64() - 1) }
+}
+/// Lead to all of them, where `seats` lead nowhere yet.
+priv fn Camps.seat_all(mut c: Camps) {
+    for i in 0..c.all.len() {
+        let k = c.place(c.all[i].in)
+        c.seats[k] = i.to_u32() + 1
+    }
+}
+/// How far from a place the fillets of these steps may be asked about others below them.
+priv fn farthest_asked(steps: [Step]) -> f64 {
+    // Of every result that waits: whether there are any fillets in it, and how far they ask.
+    let st: Vec<(bool, f64)> = []
+    for step in steps {
+        let below: (bool, f64) = if step.op is .Leaf { .. } { (false, 0.0) } else { st.try_pop() ?? (false, 0.0) }
+        if step.op is .Join { with } | .Meet { with } {
+            let other = st.try_pop() ?? (false, 0.0)
+            below = (below.0 || other.0, sc.greater(below.1, other.1))
+            if with.leans() && with.kind is .Bevel { by } && below.0 { below.1 += 1.02 * EDGE_FAR * by }
+            if with.rolls() && with.kind is .Round { r } { below = (true, if below.0 { below.1 + with.follows(r) + 2.0 * CAMP * r } else { 0.0 }) }
+        }
+        st.push(below)
+    }
+    (st.try_pop() ?? (false, 0.0)).1
+}
+/// Those that questions about places in a box may lead to, which others need not carry along.
+fn Camps.in_box(c: Camps, steps: [Step], b: sc.Aabb) -> Camps {
+    let few: Vec<Camp> = []
+    let far = farthest_asked(steps)
+    for one in c.all {
+        let r = match steps[one.in.id.to_u64()].op { .Join { with } | .Meet { with } => with.size(), _ => 0.0 }
+        let low = sc.v3(one.in.x.to_f64(), one.in.y.to_f64(), one.in.z.to_f64()).scale(CAMP * r)
+        if sc.Aabb.of([low, low.add(sc.V3.splat(CAMP * r))]).overlaps(b, far) { few.push(one.clone()) }
+    }
+    if few.is_empty() { return Camps { all: [], seats: [] } }
+    let size: u64 = 4
+    while size < 2 * few.len() { size *= 2 }
+    let out = Camps { all: move few, seats: Vec.filled(size, 0u32) }
+    out.seat_all()
+    out
+}
+/// Take what one thread found out off its slate.
+fn Slate.found(mut st: Slate) -> Vec<Camp> {
+    let out: Vec<Camp> = []
+    for one in mut st.camps { if one.in != NO_SPOT { out.push(std.mem.replace(mut one, no_camp(0))) } }
+    out
+}
+fn Camps.learn_all(mut c: Camps, move found: Vec<Camp>) {
+    for new in move found {
+        if c.seats.len() < 2 * MOST_CAMPS {
+            c.seats = Vec.filled(2 * MOST_CAMPS, 0u32)
+            c.seat_all()
+        }
+        let k = c.place(new.in)
+        if c.seats[k] != 0 {
+            let n = c.seats[k].to_u64() - 1
+            for b in move new.basins { if c.all[n].knows(b.of).is_none() { c.all[n].basins.push(b) } }
+        } else if c.all.len() < MOST_CAMPS {
+            if new.idle == ALL_IDLE { new.steps = [] }
+            c.all.push(new)
+            c.seats[k] = c.all.len().to_u32()
+        }
+    }
+}
+
+/// Every thread keeps some for itself, too: so many groups of `CAMP_ROW`, as a power of two. A new one takes the place in its
+/// group that was not used for the longest time.
+priv const CAMP_BITS: u64 = 8
+priv const CAMP_ROW: u64 = 4
+/// Which cube `p` is in, its middle, and how far that is from its corners. .None when the camps are of no use there.
+fn Solid.spot_of(s: sc.solid.Solid, id: u32, r: f64, p: sc.V3, mut st: Slate) -> Option<(Spot3, sc.V3, f64)> {
+    let side = CAMP * r
+    if id.to_u64() >= s.steps.len() { return .None }
+    let (u, v, w) = (std.f64.floor(p.x / side), std.f64.floor(p.y / side), std.f64.floor(p.z / side))
+    if !(sc.v3(u, v, w).largest() < 1e9) { return .None }
+    let spot = Spot3 { id, x: u.to_i32(), y: v.to_i32(), z: w.to_i32() }
+    if st.astray > ASTRAY * side && !st.asks_often(spot) { return .None }
+    .Some((spot, sc.v3((u + 0.5) * side, (v + 0.5) * side, (w + 0.5) * side), DIAG * 0.5 * side))
+}
+/// Set out on a search that goes `far`. What comes out is how far the one goes that this is a part of.
+fn Slate.stray(mut st: Slate, far: f64) -> f64 {
+    let before = st.astray
+    if before == 0.0 { st.often.clear() }
+    st.astray = sc.greater(before, far)
+    before
+}
+/// Leave the search that is going on while a camp is made, which must not hang on who asks for it first. Give the result back
+/// to `resume`.
+priv fn Slate.pause(mut st: Slate) -> (f64, Vec<(Spot3, u64)>, u64) {
+    let astray = st.astray
+    st.astray = 0.0
+    (astray, std.mem.take(mut st.often), st.work)
+}
+priv fn Slate.resume(mut st: Slate, move from: (f64, Vec<(Spot3, u64)>, u64)) {
+    st.astray = from.0
+    st.often = from.1
+    st.work = from.2
+}
+/// Whether this search has asked about a cube so often that it pays to find out all about it.
+priv fn Slate.asks_often(mut st: Slate, spot: Spot3) -> bool {
+    if st.often.is_empty() { for _ in 0..1u64 << OFTEN_BITS { st.often.push((NO_SPOT, 0)) } }
+    let k = spot.mixed() >> (64 - OFTEN_BITS)
+    let n = if st.often[k].0 == spot { st.often[k].1 + 1 } else { 1u64 }
+    st.often[k] = (spot, n)
+    n > OFTEN
+}
+priv const OFTEN_BITS: u64 = 9
+/// Where in `st.camps` the camp of this cube is. It is made when it is not there yet.
+priv fn Solid.own_camp(s: sc.solid.Solid, spot: Spot3, mid: sc.V3, wide: f64, r: f64, turned: bool, far: f64, mut st: Slate) -> u64 {
+    if st.camps.is_empty() { for _ in 0..CAMP_ROW << CAMP_BITS { st.camps.push(no_camp(0)) } }
+    let row = (spot.mixed() >> (64 - CAMP_BITS)) * CAMP_ROW
+    let k = row
+    st.asked += 1
+    for i in row..row + CAMP_ROW {
+        if st.camps[i].in == spot {
+            st.camps[i].used = st.asked
+            return i
+        }
+        if st.camps[i].used < st.camps[k].used { k = i }
+    }
+    let used = st.asked
+    let known = s.camps.find(spot)
+    let camp = if known is .Some(n) && !s.camps.all[n].steps.is_empty() { s.camps.all[n].clone() } else {
+        let search = st.pause()
+        // Its place is taken meanwhile, because this may lead to other fillets.
+        let steps: Vec<Step> = std.mem.replace(mut st.camps[k], no_camp(NOWHERE)).steps
+        let reach = far + 2.0 * wide
+        let to = s.close_by(s.steps, sides_of(s.steps, spot.id.to_u64()), r, turned, reach, mid, mut steps)
+        if s.crisp_idle(mut steps, mid, reach, mut st) {
+            // More of the shapes may drop out now.
+            let few: Vec<Step> = []
+            to = s.close_by(steps, to, r, turned, reach, mid, mut few)
+            steps = few
+        }
+        let until = st.enough(to.2 - to.0)
+        let idle = if known.is_some() || s.adds_nothing(steps, to, r, turned, far, mid, wide, until, mut st) { ALL_IDLE } else { 0u64 }
+        // Where that takes too long for the whole cube, it mostly does for its eighths too.
+        until = st.enough(to.2 - to.0)
+        if idle == 0 { for i in 0..8u64 {
+            let h = 0.25 * CAMP * r
+            let c = mid.add(sc.v3(if i & 1 == 0 { -h } else { h }, if i & 2 == 0 { -h } else { h }, if i & 4 == 0 { -h } else { h }))
+            if s.adds_nothing(steps, to, r, turned, far, c, 0.5 * wide, until, mut st) { idle |= 1u64 << i }
+        } }
+        st.resume(move search)
+        Camp { in: spot, steps, to, basins: [], idle }
+    }
+    camp.used = used
+    st.camps[k] = camp
+    k
+}
+const ALL_IDLE: u64 = 255
+/// Whether the fillet is known to change nothing in the eighth of a cube that `p` is in.
+fn Solid.idle_at_camp(s: sc.solid.Solid, id: u32, r: f64, turned: bool, far: f64, p: sc.V3, mut st: Slate) -> bool {
+    let .Some((spot, mid, wide)) = s.spot_of(id, r, p, mut st) else { return false }
+    let eighth = (if p.x < mid.x { 0u64 } else { 1 }) + (if p.y < mid.y { 0u64 } else { 2 }) + (if p.z < mid.z { 0u64 } else { 4 })
+    let idle = if s.camps.find(spot) is .Some(n) { s.camps.all[n].idle } else {
+        let k = s.own_camp(spot, mid, wide, r, turned, far, mut st)
+        st.camps[k].idle
+    }
+    idle >> eighth & 1 == 1
+}
+/// The ball nearest to `p` in one of those cubes. It is .None when that is not known, and .Some(.None) when there is no such
+/// ball.
+fn Solid.ball_at_camp(s: sc.solid.Solid, id: u32, of: Of, r: f64, turned: bool, far: f64, p: sc.V3, mut st: Slate) -> Option<Option<Ball>> {
+    let (spot, mid, wide) = s.spot_of(id, r, p, mut st)?
+    if s.camps.find(spot) is .Some(n) && !s.camps.all[n].steps.is_empty() && s.camps.all[n].knows(of) is .Some(i) {
+        return s.ball_from(s.camps.all[n].basins[i], s.camps.all[n].steps, s.camps.all[n].to, r, turned, far, p, mut st)
+    }
+    let k = s.own_camp(spot, mid, wide, r, turned, far, mut st)
+    // It is out of its place while it is asked, because that may lead to other fillets.
+    let camp = std.mem.replace(mut st.camps[k], no_camp(NOWHERE))
+    let i = match camp.knows(of) {
+        .Some(i) => i
+        .None => {
+            let search = st.pause()
+            camp.basins.push(s.find_basins(camp.steps, camp.to, of, r, turned, far, mid, wide, id.to_u64(), mut st))
+            st.resume(move search)
+            camp.basins.len() - 1
+        }
+    }
+    let out = s.ball_from(camp.basins[i], camp.steps, camp.to, r, turned, far, p, mut st)
+    st.camps[k] = camp
+    out
+}

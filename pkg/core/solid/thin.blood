@@ -1,0 +1,268 @@
+namespace sc.solid
+
+// Walls and rims thinner than the cubes. Which side of the skin the cubes' corners are on would then show only scraps
+// of them, with holes between. So where a part is too thin, the corners next to it count as inside as well, as if it were
+// thick enough. That only settles how the triangles hang together: their corners still go to the true skin.
+// The same goes for cuts and grooves that are too thin, seen from within the material.
+
+/// Corners of the smallest cubes that count as on the other side of the skin, and all cubes that have one, of any size.
+struct Thin { corners: Set<u64>, cubes: Set<u64> }
+fn no_thin() -> Thin { Thin { corners: Set.new(), cubes: Set.new() } }
+fn Thin.has_corner(t: Thin, x: u32, y: u32, z: u32) -> bool { t.corners.contains(corner_key(x, y, z)) }
+fn Thin.touches(t: Thin, at: Spot) -> bool { t.cubes.contains(at.key()) }
+fn Spot.key(p: Spot) -> u64 { (p.level.to_u64() << 58) | (p.x.to_u64() << 38) | (p.y.to_u64() << 19) | p.z.to_u64() }
+/// In order, the corners of one block follow each other. A block is 8 cubes long each way.
+priv fn corner_key(x: u32, y: u32, z: u32) -> u64 { (triple(x >> 3, y >> 3, z >> 3, 17) << 9) | triple(x & 7, y & 7, z & 7, 3) }
+priv fn triple(x: u32, y: u32, z: u32, bits: u64) -> u64 { (x.to_u64() << (2 * bits)) | (y.to_u64() << bits) | z.to_u64() }
+priv fn corner_of(key: u64) -> Spot { Spot { x: unpacked(key, 2), y: unpacked(key, 1), z: unpacked(key, 0), level: 0 } }
+priv fn unpacked(key: u64, nth: u64) -> u32 { ((((key >> (9 + 17 * nth)) & 0x1FFFF) << 3) | ((key >> (3 * nth)) & 7)).to_u32() }
+
+/// How thick a part has to be, in cubes, for their corners to show all of it.
+priv const ENOUGH: f64 = 2.0
+
+/// What was found in one block: the corners looked at, those that count as on the other side, and corners of the blocks
+/// around it that a thin part runs on to.
+priv struct Look { seen: Vec<u64>, turned: Vec<u64>, beyond: Vec<u64> }
+
+/// Find the corners around parts that are too thin. `touched` are the smallest cubes that may have skin in them. From
+/// there every thin part is followed as far as it goes, also through larger cubes.
+fn Solid.too_thin(s: sc.solid.Solid, g: Grid, touched: [Spot]) -> Thin needs { std.tasks.Tasks } {
+    let out = no_thin()
+    let next: Vec<u64> = Vec.with_capacity(8 * touched.len())
+    for p in touched { for i in 0..8u32 { next.push(corner_key(p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2))) } }
+    // What earlier rounds looked at. Hardly anything needs a second one.
+    let seen: Set<u64> = Set.new()
+    while !next.is_empty() {
+        next.sort_u64()
+        // Where each block begins.
+        let starts: Vec<u64> = []
+        for i in 0..next.len() { if i == 0 || next[i] >> 9 != next[i - 1] >> 9 { starts.push(i) } }
+        starts.push(next.len())
+        let looks = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 4) { i => s.look_in_block(g, next[starts[i]..starts[i + 1]], seen) }
+        next = []
+        for l in looks { next.append_copy(l.beyond) }
+        for l in looks {
+            if !next.is_empty() { for k in l.seen { seen.insert(k) } }
+            for k in l.turned {
+                out.corners.insert(k)
+                let c = corner_of(k)
+                for i in 0..8u32 {
+                    let at = Spot { x: c.x.wrapping_sub(i & 1), y: c.y.wrapping_sub((i >> 1) & 1), z: c.z.wrapping_sub(i >> 2), level: 0 }
+                    while at.level < 40 && !out.touches(at) {
+                        out.cubes.insert(at.key())
+                        at = Spot { x: at.x / 2, y: at.y / 2, z: at.z / 2, level: at.level + 1 }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+/// Look at these corners of one block, and at all others in it that they lead to.
+priv fn Solid.look_in_block(s: sc.solid.Solid, g: Grid, keys: [u64], known: Set<u64>) -> Look {
+    let out = Look { seen: [], turned: [], beyond: [] }
+    let block = keys[0] >> 9
+    let paper = pad()
+    let middle = g.corner(corner_of(block << 9), 0).add(sc.V3.splat(4.0 * g.step))
+    let local = s.narrow(s.steps, Cell { at: middle, h: g.step * (4.0 + 2.0 * ENOUGH) }, mut paper)
+    // One smooth skin has nothing thin behind it.
+    if !local.form.kink && local.faces < 2 { return out }
+    let seen: [u8; 512] = [0u8; 512]
+    let st = slate()
+    let todo = keys.to_vec()
+    while todo.try_pop() is .Some(k) {
+        if seen[k & 511] != 0 || known.contains(k) { continue }
+        seen[k & 511] = 1
+        out.seen.push(k)
+        let c = corner_of(k)
+        let .Some(turns) = s.beside_thin(local.steps, g.corner(c, 0), ENOUGH * g.step, mut st) else { continue }
+        if turns { out.turned.push(k) }
+        for i in 0..27u32 {
+            let n = corner_key((c.x + i % 3).wrapping_sub(1), (c.y + i / 3 % 3).wrapping_sub(1), (c.z + i / 9).wrapping_sub(1))
+            if n >> 9 == block { todo.push(n) } else { out.beyond.push(n) }
+        }
+    }
+    out
+}
+
+/// Shares of `enough` below which a gap is shut and a wall is gone. Beside a line where a round part touches a flat one the
+/// gap gets as thin as one likes. Between shapes that lie flat against each other, or beyond a hole that ends level with a
+/// face, there is nothing at all, though the distance is 0 there.
+priv const SHUT: f64 = 0.01
+priv const GONE_WALL: f64 = 1e-5
+/// None unless `p` is next to a part thinner than `enough`. Then whether it is so close to it that it has to count as in
+/// it. The part is material when `p` is outside, and a gap when it is inside.
+priv fn Solid.beside_thin(s: sc.solid.Solid, steps: [Step], p: sc.V3, enough: f64, mut st: Slate) -> Option<bool> {
+    let d = s.run(steps, p, mut st).d
+    let most = 0.5 * enough
+    if std.f64.abs(d) >= most { return .None }
+    let foot = s.drop_to_skin(steps, p, mut st, 3)
+    if foot.off > 0.01 * enough { return .None }
+    let away = p.sub(foot.p)
+    let n = if away.len() > 1e-6 * enough { away.normalized() } else { foot.n.scale(if d < 0.0 { -1.0 } else { 1.0 }) }
+    let inside_out = d < 0.0
+    let own = (if inside_out { GONE_WALL } else { SHUT }) * enough
+    if std.f64.abs(d) <= own && s.depth(steps, foot.p, n, enough, !inside_out, mut st) <= own { return .Some(true) }
+    let deep = s.depth(steps, foot.p, n.neg(), enough, inside_out, mut st)
+    if deep >= 0.97 * most || deep <= (if inside_out { SHUT } else { GONE_WALL }) * enough { return .None }
+    // The gap on this side must stay open, and the thinner of the two gets more.
+    let open = s.depth(steps, foot.p, n, enough, !inside_out, mut st)
+    .Some(std.f64.abs(d) < (if open >= most { most - deep } else { sc.lesser(most - deep, 0.5 * (open - deep)) }))
+}
+/// How deep the material goes near a place on the skin, seen from up to `enough` away, or the gap when `inside_out`. At
+/// most half of `enough`, or a little more: that is plenty.
+priv fn Solid.depth(s: sc.solid.Solid, steps: [Step], foot: sc.V3, way: sc.V3, enough: f64, inside_out: bool, mut st: Slate) -> f64 {
+    let sign = if inside_out { 1.0 } else { -1.0 }
+    let p = foot.add(way.scale(0.501 * enough))
+    let best = 0.0
+    // Uphill, with ever shorter steps, as between two slanted sides the way up turns back and forth.
+    for stride in [0.4f64, 0.3, 0.2, 0.15, 0.1, 0.07, 0.05, 0.0] {
+        let r = s.run(steps, p, mut st)
+        best = sc.greater(best, sign * r.d)
+        if best >= 0.5 * enough { break }
+        p = p.add(r.g.scale(sign * stride * enough))
+        let off = p.sub(foot)
+        if off.len() > enough { p = foot.add(off.scale(enough / off.len())) }
+    }
+    best
+}
+
+/// The triangle corner for a piece of skin in one of the smallest cubes, whose corners do not all count as on the side
+/// they are on. `signs` says which count as inside, and `edges` which edges the piece crosses.
+fn Solid.settle_thin(s: sc.solid.Solid, g: Grid, at: Spot, c: Cell, signs: u64, edges: [u64], mut d: Desk) -> Knot {
+    let around = Cell { at: c.at, h: 2.0 * c.h }
+    let wide = s.narrow(s.steps, Cell { at: c.at, h: 4.0 * c.h }, mut d.pad)
+    d.hits.clear()
+    d.way = sc.ZERO
+    for e in edges {
+        let (a, b) = edge_ends(e)
+        let (i, o) = if (signs >> a) & 1 == 1 { (a, b) } else { (b, a) }
+        let (p, q) = (g.corner(at, i), g.corner(at, o))
+        let (dp, dq) = (s.run(wide.steps, p, mut d.st).d, s.run(wide.steps, q, mut d.st).d)
+        if dp < 0.0 && dq >= 0.0 {
+            let h = s.crossing(wide.steps, p, q, dp, dq, mut d.st)
+            d.way = d.way.add(h.n)
+            d.hits.push(h)
+            continue
+        }
+        for (x, off) in [(p, dp), (q, dq)] {
+            if (off < 0.0) == (x.x == p.x && x.y == p.y && x.z == p.z) { continue }
+            let h = s.drop_to_rim(wide.steps, x, mut d.st)
+            let out = x.sub(h.p)
+            if out.len() > 1e-6 * c.h { h.n = out.scale((if off < 0.0 { -1.0 } else { 1.0 }) / out.len()) }
+            d.way = d.way.add(h.n)
+            d.hits.push(h)
+        }
+    }
+    d.way = d.way.normalized()
+    let k = s.settle_either_way(wide.steps, g, around, mut d)
+    d.way = sc.ZERO
+    if k.k == 1 {
+        // A corner just short of the rim would stick out between two that are on it, so it goes there too.
+        d.hits.clear()
+        d.hits.push(Hit { p: k.p, n: k.n[0], leaf: k.leaf[0] })
+        let close = s.settle_either_way(wide.steps, g, Cell { at: k.p, h: 1.2 * c.h }, mut d)
+        if close.k > 1 { k = close }
+    }
+    if k.k == 2 { if s.on_station(wide.steps, g, k, mut d) is .Some(p) { k.p = p } }
+    k.rim = k.k > 1
+    d.pad.back(wide.steps)
+    k
+}
+/// Walk to the skin where it may end in a sharp rim. Beyond that the walk goes to and fro between the two sides, a little
+/// closer to the rim each time. Only where it comes no closer does the distance jump.
+priv fn Solid.drop_to_rim(s: sc.solid.Solid, steps: [Step], p: sc.V3, mut st: Slate) -> Hit {
+    let h = s.drop_to_skin(steps, p, mut st, 5)
+    for _ in 0..8u64 {
+        if h.off <= 1e-9 * (1.0 + h.p.len()) { break }
+        let far = h.off
+        h = s.drop_to_skin(steps, h.p, mut st, 6)
+        if h.off >= 0.7 * far { return h }
+    }
+    h.off = 0.0
+    h
+}
+/// Several cubes in a row around a thin rim have their corners on it. So that they agree on where, each goes to the closest
+/// place that the rim has in common with the sides of the cubes.
+priv fn Solid.on_station(s: sc.solid.Solid, steps: [Step], g: Grid, k: Knot, mut d: Desk) -> Option<sc.V3> {
+    let on: Vec<Sheet> = []
+    for h in d.near {
+        let .Some(x) = s.sheet_in(steps, h.p) else { return .None }
+        if !on.any({ y => same_sheet(.Some(x), .Some(y), h.p) }) { on.push(x) }
+    }
+    if on.len() != 2 { return .None }
+    let along_rim = on[0].normal(k.p).cross(on[1].normal(k.p))
+    let x = if std.f64.abs(along_rim.x) >= std.f64.abs(along_rim.y) && std.f64.abs(along_rim.x) >= std.f64.abs(along_rim.z) { 0u64 } else if std.f64.abs(along_rim.y) >= std.f64.abs(along_rim.z) { 1 } else { 2 }
+    let low = along(g.from, x)
+    let axis = [sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z][x]
+    let side = flat_sheet(axis.scale(low + g.step * std.f64.round((along(k.p, x) - low) / g.step)), axis)
+    let .Some(p) = meet_sheets([on[0], on[1], side], k.p, g.step) else { return .None }
+    if p.sub(k.p).len() < 2.0 * g.step && std.f64.abs(s.run(steps, p, mut d.st).d) <= hair(p) { .Some(p) } else { .None }
+}
+priv fn Solid.settle_either_way(s: sc.solid.Solid, steps: [Step], g: Grid, c: Cell, mut d: Desk) -> Knot {
+    // Not every way to settle fills it, and what was found at another cube says nothing about this one.
+    d.near.clear()
+    if g.borders { if s.settle_on_border(steps, c, true, true, false, g.tol, mut d) is .Some(k) { return k } }
+    s.settle(steps, c, true, false, mut d)
+}
+
+/// Several cubes around a thin rim or tip have their corners in one place. Make one of them, wherever the skin stays closed
+/// and whole that way.
+fn join_twins(knots: [Knot], mut tris: Vec<sc.solid.Tri>) {
+    let around: Map<u32, Vec<u32>> = Map.new()
+    let todo: Vec<u32> = []
+    for i in 0..tris.len() {
+        let v = tris[i].v
+        if !v.any({ x => knots[x].rim }) { continue }
+        for x in v { if knots[x].rim { if around.index_of_opt(x) is .Some(at) { around.push_at(at, i.to_u32()) } else { around.insert(x, [i.to_u32()]) } } }
+        todo.push(i.to_u32())
+    }
+    while !todo.is_empty() {
+        let left: Vec<u32> = []
+        let some = false
+        for i in todo {
+            let v = tris[i].v
+            let twins = false
+            for c in 0..3u64 {
+                let (a, b) = (v[c], v[(c + 1) % 3])
+                if a == b || !knots[a].rim || !knots[b].rim || !one_spot(knots[a].p, knots[b].p) { continue }
+                twins = true
+                if !joins(tris, around, a, b) { continue }
+                for j in around.lookup(a).unwrap_or([]) {
+                    let t = tris[j]
+                    if t.v.any({ x => x == b }) { t.v = [b, b, b] } else {
+                        for e in 0..3u64 { if t.v[e] == a { t.v[e] = b } }
+                        if around.index_of_opt(b) is .Some(at) { around.push_at(at, j) }
+                    }
+                    tris[j] = t
+                }
+                around.insert(a, [])
+                some = true
+                break
+            }
+            if twins { left.push(i) }
+        }
+        if !some { break }
+        todo = left
+    }
+    tris = [t for t in tris if t.v[0] != t.v[1]]
+}
+/// Whether the skin stays closed and whole when corner `a` becomes `b`: only the two triangles on the side between them go.
+priv fn joins(tris: [sc.solid.Tri], around: Map<u32, Vec<u32>>, a: u32, b: u32) -> bool {
+    let near: Vec<u32> = []
+    let shared: u64 = 0
+    for j in around.lookup(a).unwrap_or([]) {
+        let v = tris[j].v
+        if !v.any({ x => x == a }) { continue }
+        if v.any({ x => x == b }) { shared += 1 }
+        for x in v { if x != a && x != b && !near.contains(x) { near.push(x) } }
+    }
+    if shared != 2 || near.len() < 3 { return false }
+    let common: Vec<u32> = []
+    for j in around.lookup(b).unwrap_or([]) {
+        let v = tris[j].v
+        if !v.any({ x => x == b }) { continue }
+        for x in v { if x != a && x != b && near.contains(x) && !common.contains(x) { common.push(x) } }
+    }
+    common.len() == 2
+}

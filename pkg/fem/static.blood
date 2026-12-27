@@ -1,0 +1,125 @@
+namespace sc.fem
+
+/// How much of the force may be left over when the solver stops.
+priv const TOLERANCE: f64 = 1e-8
+
+/// Hold one side of a part, push or pull the other, and say how far it bends and how hard its material works.
+///
+/// The part must be a closed solid. It is cut into a grid of cells with 27 points each, exactly along its surface. Gaps
+/// and slots narrower than a cell are bridged, so a part with fine gaps needs more cells.
+pub fn solve_static(mesh: sc.Mesh, o: sc.fem.Options) -> sc.fem.Report needs { std.tasks.Tasks } fails { sc.Error } {
+    let r = sc.fem.solve_static_with(mesh, sc.fem.material(o.material)?, o)?
+    move r.report
+}
+/// An answer, and what to know about how it was found.
+pub struct Checked { pub report: sc.fem.Report, pub notes: Vec<str> }
+/// The same for any material, with notes. `material` of the options is not looked at.
+pub fn solve_static_with(mesh: sc.Mesh, m: sc.fem.Material, o: sc.fem.Options) -> sc.fem.Checked needs { std.tasks.Tasks } fails { sc.Error } {
+    m.check()?
+    let s = Setup.new(mesh, m.poissons_ratio, o)?
+    let solved = s.solver.solve(s.force, TOLERANCE)?
+    let w = worst(s.solver.top(), solved.u, s.skin, s.held, s.frame.held_axis)
+
+    let newtons = o.force_n.v3().len()
+    let per_length = newtons / (m.youngs_modulus_mpa * s.frame.unit_mm)
+    let stress = w.stress * newtons / (s.frame.unit_mm * s.frame.unit_mm)
+    let moved = s.frame.outward(w.moved)
+    let safety = if stress > 1e-12 { m.yield_strength_mpa / stress } else { std.f64.INFINITY }
+    let pass = safety >= o.target_safety_factor
+    let far = w.far * per_length
+    let cells: u64 = 0
+    for k in s.solver.top().fill.kind { if k != EMPTY { cells += 1 } }
+    let points = s.points
+    let dims = std.Vec.filled<u64>(3, 0)
+    for a in 0..3 { dims[s.frame.axis[a]] = s.frame.grid.n[a] }
+    let report = sc.fem.Report {
+        material: m.id.clone(), grid_dims: move dims, active_elements: cells, active_nodes: points, dof_count: 3 * points
+        pcg_iterations: solved.steps, relative_residual: solved.left, max_displacement_mm: far
+        max_displacement_xyz_mm: sc.check.Triple { x: moved[0] * per_length, y: moved[1] * per_length, z: moved[2] * per_length }
+        max_von_mises_mpa: stress, yield_strength_mpa: m.yield_strength_mpa, safety_factor: safety, target_safety_factor: o.target_safety_factor, pass
+        summary: "${m.name}: max disp=${sc.fixed(far, 4)} mm, max von Mises=${sc.fixed(stress, 2)} MPa (yield ${sc.fixed(m.yield_strength_mpa, 0)} MPa), SF=${sc.fixed(safety, 2)} (target ${sc.fixed(o.target_safety_factor, 2)}) -> ${if pass { "PASS" } else { "FAIL" }}"
+    }
+    sc.fem.Checked { report: move report, notes: move s.notes }
+}
+
+/// A part ready to be solved, for a force of 1 and a modulus of 1.
+struct Setup { frame: Frame, skin: Vec<[[f64; 3]; 3]>, held: Vec<bool>, force: Vec<f64>, solver: Solver, points: u64, notes: Vec<str> }
+fn Setup.new(mesh: sc.Mesh, poisson: f64, o: sc.fem.Options) -> Setup needs { std.tasks.Tasks } fails { sc.Error } {
+    if mesh.faces.is_empty() { fail invalid("mesh has no faces") }
+    if o.fixed == o.load_face { fail invalid("fixed support face and load face must be different") }
+    if !(std.f64.is_finite(o.scale_to_mm) && o.scale_to_mm > 1e-9) { fail invalid("scale_to_mm must be > 0") }
+    if !std.f64.is_finite(o.target_safety_factor) { fail invalid("target_safety_factor must be finite") }
+    let force = o.force_n.v3()
+    if !force.is_finite() || !std.f64.is_finite(force.len()) { fail invalid("force_n must be finite") }
+    if force.len() < 1e-12 { fail invalid("applied force cannot be zero") }
+    if mesh.verts.any({ v => !v.is_finite() }) { fail invalid("mesh has invalid bounding box") }
+    let topology = sc.check.topology(mesh)
+    if topology.invalid_faces > 0 { fail invalid("the mesh has ${topology.invalid_faces} broken faces") }
+    if !topology.is_sealed(mesh) { fail invalid("the mesh is not a closed solid, ${topology.boundary} of its edges are open") }
+    let frame = Frame.new(mesh.aabb(), o)?
+
+    let corners: Vec<[u64; 3]> = []
+    for fi in 0..mesh.faces.len() { for t in mesh.triangulate_face(fi) { corners.push(t) } }
+    let turned = frame.mirrored != (mesh.signed_volume() < 0.0)
+    let skin: Vec<[[f64; 3]; 3]> = [{
+        let (a, b, c) = (frame.place(mesh.verts[t[0]]), frame.place(mesh.verts[t[1]]), frame.place(mesh.verts[t[2]]))
+        if turned { [a, c, b] } else { [a, b, c] }
+    } for t in corners]
+    let filled = fill(frame.grid, [Facet.triangle(t[0], t[1], t[2]) for t in skin])?
+    let side = contact(skin, filled, frame.held_axis, false)
+    let held = side.cells()
+    filled.check_held(held, frame.held_axis, o.fixed)?
+    let load = contact(skin, filled, frame.load_axis, frame.load_far)
+    let way = frame.inward(force.scale(1.0 / force.len()).to_array())
+    let spread = load.spread(frame.grid, way)
+    let solver = Solver.new(move filled, held.clone(), frame.held_axis, Stiffness.of(poisson))?
+
+    let notes: Vec<str> = []
+    for (flat, side, what) in [(side.flat, o.fixed.label(), "held"), (load.flat, o.load_face.label(), "loaded")] {
+        if !flat { notes.push("nothing of the part lies flat on its $what side $side, so the first layer of cells there is $what") }
+    }
+    let bodies: u64 = 0
+    if topology.components > 1 { for x in sc.check.shells(mesh) { if x.facing == (if mesh.signed_volume() < 0.0 { -1 } else { 1 }) { bodies += 1 } } }
+    if bodies > 1 { notes.push("the mesh has $bodies bodies. Where they are closer than a cell of the grid they count as joined") }
+    let level = solver.top()
+    let points: u64 = 0
+    let used = std.Vec.filled<bool>(frame.grid.point_count(), false)
+    for c in 0..frame.grid.cell_count() { if level.fill.kind[c] != EMPTY { for p in points_of(frame.grid, frame.grid.cell_at(c)) { used[p] = true } } }
+    for x in used { if x { points += 1 } }
+    for p in 0..level.free.len() { if !level.free[p] { for d in 0..4 { spread[4 * p + d] = 0.0 } } }
+    if spread.all({ x => x == 0.0 }) { fail unsolved("the whole force acts where the part is held") }
+    Setup { frame: move frame, skin: move skin, held: move held, force: move spread, solver: move solver, points, notes: move notes }
+}
+
+/// Every body must be held, or it would fly away. Crumbs that rounding leaves in cells of their own are dropped.
+fn Fill.check_held(mut f: Fill, held: Vec<bool>, axis: u64, side: sc.fem.BoundaryPlane) fails { sc.Error } {
+    let g = f.grid
+    if f.kind.all({ k => k == EMPTY }) { fail unsolved("voxelization produced 0 solid elements (the mesh encloses nothing)") }
+    let seen = std.Vec.filled<bool>(g.cell_count(), false)
+    let loose: u64 = 0
+    for start in 0..g.cell_count() {
+        if f.kind[start] == EMPTY || seen[start] { continue }
+        seen[start] = true
+        let body: Vec<u64> = [start]
+        let next: u64 = 0
+        let is_held = false
+        let share = 0.0
+        while next < body.len() {
+            let at = g.cell_at(body[next])
+            share += f.share[body[next]]
+            if at[axis] == 0 && held[g.cell_at_side(at, axis)] { is_held = true }
+            next += 1
+            for a in 0..3 { for up in [false, true] {
+                if (if up { at[a] + 1 == g.n[a] } else { at[a] == 0 }) { continue }
+                let to = at
+                to[a] = if up { at[a] + 1 } else { at[a] - 1 }
+                let c = g.cell(to[0], to[1], to[2])
+                if f.kind[c] != EMPTY && !seen[c] { seen[c] = true; body.push(c) }
+            } }
+        }
+        if is_held { continue }
+        if share < 1e-3 { for c in body { f.kind[c] = EMPTY; f.share[c] = 0.0 } } else { loose += 1 }
+    }
+    if loose == 1 { fail unsolved("a part of the mesh is not connected to the held side ${side.label()}, nothing would keep it in place") }
+    if loose > 1 { fail unsolved("$loose parts of the mesh are not connected to the held side ${side.label()}, nothing would keep them in place") }
+}

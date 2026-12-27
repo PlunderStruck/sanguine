@@ -1,0 +1,533 @@
+namespace sc.solid
+
+/// What a shape says about one point: distance to the skin (negative inside), the way out, and which simple shape decides.
+@derive(Copy) pub struct Probe { pub d: f64, pub g: sc.V3, leaf: u32 }
+
+@inline(always) fn Leaf.local(l: Leaf, p: sc.V3) -> sc.V3 {
+    let q = p.sub(l.at)
+    sc.v3(q.dot(l.x), q.dot(l.y), q.dot(l.z))
+}
+@inline(always) fn Leaf.outward(l: Leaf, g: sc.V3) -> sc.V3 { l.x.scale(g.x).add(l.y.scale(g.y)).add(l.z.scale(g.z)) }
+
+fn Leaf.probe(l: Leaf, flats: [sc.solid.Profile], p: sc.V3) -> (f64, sc.V3) {
+    let q = l.local(p)
+    let (d, g) = match l.shape {
+        .Box { core, r } => probe_box(q, core, r)
+        .Ball { r } => {
+            let len = q.len()
+            (len - r, if len > 0.0 { q.scale(1.0 / len) } else { sc.AXIS_Z })
+        }
+        .Egg { radii } => probe_egg(q, radii)
+        .Limb { r0, r1, len, tilt } => probe_limb(q, r0, r1, len, tilt)
+        .Below { .. } => { return (q.z, l.z) }
+        .Prism { flat, .. } => {
+            let f = flats[flat.to_u64()].at(q.xy())
+            (f.d, f.g.at_z(0.0))
+        }
+        .Lathe { flat } => {
+            let rho = q.xy().len()
+            let f = flats[flat.to_u64()].at(sc.v2(rho, q.z))
+            let out = if rho > 0.0 { q.xy().scale(1.0 / rho) } else { sc.v2(1.0, 0.0) }
+            (f.d, sc.v3(out.x * f.g.x, out.y * f.g.x, f.g.y))
+        }
+    }
+    (d, l.outward(g))
+}
+@inline(always) fn sign_of(x: f64) -> f64 { if x < 0.0 { -1.0 } else { 1.0 } }
+priv fn probe_box(q: sc.V3, core: sc.V3, r: f64) -> (f64, sc.V3) {
+    let w = sc.v3(std.f64.abs(q.x) - core.x, std.f64.abs(q.y) - core.y, std.f64.abs(q.z) - core.z)
+    if w.x <= 0.0 && w.y <= 0.0 && w.z <= 0.0 {
+        if w.x >= w.y && w.x >= w.z { return (w.x - r, sc.v3(sign_of(q.x), 0.0, 0.0)) }
+        if w.y >= w.z { return (w.y - r, sc.v3(0.0, sign_of(q.y), 0.0)) }
+        return (w.z - r, sc.v3(0.0, 0.0, sign_of(q.z)))
+    }
+    let o = w.max(sc.ZERO)
+    let len = o.len()
+    (len - r, sc.v3(o.x * sign_of(q.x), o.y * sign_of(q.y), o.z * sign_of(q.z)).scale(1.0 / len))
+}
+priv fn probe_limb(q: sc.V3, r0: f64, r1: f64, len: f64, tilt: f64) -> (f64, sc.V3) {
+    let rho = q.xy().len()
+    let lean = std.f64.sqrt(1.0 - tilt * tilt)
+    let along = lean * q.z - tilt * rho
+    if along < 0.0 || along > lean * len {
+        let c = if along < 0.0 { q } else { sc.v3(q.x, q.y, q.z - len) }
+        let l = c.len()
+        return (l - (if along < 0.0 { r0 } else { r1 }), if l > 0.0 { c.scale(1.0 / l) } else { sc.AXIS_Z })
+    }
+    let out = if rho > 0.0 { q.xy().scale(1.0 / rho) } else { sc.v2(1.0, 0.0) }
+    (rho * lean + q.z * tilt - r0, sc.v3(out.x * lean, out.y * lean, tilt))
+}
+/// Exact distance to an ellipsoid. The nearest skin point is radii^2 * q / (t + radii^2) for the one `t` that puts
+/// it on the skin. Counting `t` from where the shortest radius would divide by zero keeps every digit near the middle.
+/// Starting left of the answer, Newton's method walks towards it without ever passing it.
+priv fn probe_egg(q: sc.V3, e: sc.V3) -> (f64, sc.V3) {
+    let least = sc.lesser(e.x, sc.lesser(e.y, e.z))
+    let tiny = 1e-12 * least
+    let p = sc.v3(sc.greater(std.f64.abs(q.x), tiny), sc.greater(std.f64.abs(q.y), tiny), sc.greater(std.f64.abs(q.z), tiny))
+    let e2 = e.mul(e)
+    let k = e2.sub(sc.V3.splat(least * least))
+    let ep = e.mul(p)
+    let t = sc.greater(ep.x - k.x, sc.greater(ep.y - k.y, ep.z - k.z))
+    for _ in 0..60u64 {
+        let a = ep.x / (t + k.x)
+        let b = ep.y / (t + k.y)
+        let c = ep.z / (t + k.z)
+        let f = a * a + b * b + c * c - 1.0
+        if f <= 1e-15 { break }
+        let step = 0.5 * f / (a * a / (t + k.x) + b * b / (t + k.y) + c * c / (t + k.z))
+        t += step
+        if step <= 1e-16 * t { break }
+    }
+    let foot = sc.v3(e2.x * p.x / (t + k.x), e2.y * p.y / (t + k.y), e2.z * p.z / (t + k.z))
+    let n = sc.v3(p.x / (t + k.x), p.y / (t + k.y), p.z / (t + k.z)).normalized()
+    // p - foot runs along n, so their product is the signed distance without losing digits near the skin.
+    (p.sub(foot).dot(n), sc.v3(n.x * sign_of(q.x), n.y * sign_of(q.y), n.z * sign_of(q.z)))
+}
+
+/// The cosine of the angle between two directions, which bumps and soft blends make longer or shorter than 1. As one of
+/// them shrinks away to nothing it can swing right round, so there the answer fades to 0 to keep the shape in one piece.
+@inline(always) fn cos_between(a: sc.V3, b: sc.V3) -> f64 {
+    let c = a.dot(b)
+    let l = a.len_sq() * b.len_sq()
+    if std.f64.abs(l - 1.0) < 1e-12 { c } else { c / sc.greater(std.f64.sqrt(l), FADE) }
+}
+/// Directions shorter than this (the product of the two) no longer count in full.
+const FADE: f64 = 0.2
+/// The sharpest angle a fillet or bevel is worked out for: the cosine between two skins that almost lie back to back.
+const SHARPEST: f64 = -0.98
+
+/// Two skins meeting in a join. Every rule gives exactly the smaller distance away from the blend,
+/// so leaving out a shape that is too far to matter never changes an answer. A fillet or bevel is made of what the first
+/// of them is made of, all the way across.
+@inline(always) fn blend(with: Edge, a: Probe, b: Probe) -> Probe {
+    let low = lower(a, b)
+    match with.kind {
+        .Sharp => low
+        .Soft { by } => {
+            let t = std.f64.abs(a.d - b.d)
+            if t >= by { return low }
+            let high = if low.leaf == a.leaf && low.d == a.d { b } else { a }
+            let h = 1.0 - t / by
+            let w = 0.5 * h * h
+            Probe { d: low.d - h * h * h * by / 6.0, g: low.g.scale(1.0 - w).add(high.g.scale(w)), leaf: low.leaf }
+        }
+        .Round { r } => {
+            let c = if with.square { 0.0 } else { sc.greater(cos_between(a.g, b.g), SHARPEST) }
+            if c > 0.9999 { return low }
+            // Position measured from the middle of the rolling ball, in the plane across the edge.
+            let det = 1.0 - c * c
+            let x = ((a.d - r) - c * (b.d - r)) / det
+            let y = ((b.d - r) - c * (a.d - r)) / det
+            if x >= 0.0 || y >= 0.0 { return low }
+            let len = std.f64.sqrt(x * x + y * y + 2.0 * c * x * y)
+            if len < 1e-300 { return low }
+            Probe { d: r - len, g: a.g.scale(-x / len).add(b.g.scale(-y / len)), leaf: a.leaf }
+        }
+        .Bevel { by } => {
+            let c = if with.square { 0.0 } else { sc.greater(cos_between(a.g, b.g), SHARPEST) }
+            let w = std.f64.sqrt(2.0 + 2.0 * c)
+            let d = (a.d + b.d - by * std.f64.sqrt(sc.greater(1.0 - c * c, 0.0))) / w
+            if d >= low.d { low } else { Probe { d, g: a.g.add(b.g).scale(1.0 / w), leaf: a.leaf } }
+        }
+    }
+}
+@inline(always) fn flip(p: Probe) -> Probe { Probe { d: -p.d, g: p.g.neg(), leaf: p.leaf } }
+
+/// Scratch space, kept from one question to the next. While a search all around for the ball of one
+/// fillet asks for others, `astray` is how far it goes. It asks in many places, and in most of them only once: `often`
+/// counts how often in each camp. `work` counts the steps that were gone through for fillets. `steep` is set when a fillet
+/// answers with something that can change faster than the way that `p` goes: beside a gap that one of its shapes has.
+struct Slate { st: Vec<Probe>, guess: Vec<Guess>, home: Home, basins: Vec<Basins>, camps: Vec<Camp>, asked: u64, astray: f64, often: Vec<(Spot3, u64)>, work: u64, steep: bool }
+fn slate() -> Slate { Slate { st: [], guess: [], home: AWAY, basins: [], camps: [], asked: 0, astray: 0.0, often: [], work: 0, steep: false } }
+/// A small cube that many questions are about, `far` from its middle at most, and how many steps make the shape there.
+@derive(Copy) struct Home { at: sc.V3, far: f64, steps: u64 }
+const AWAY: Home = Home { at: sc.ZERO, far: -1.0, steps: 0 }
+/// Say that the next questions are about this cube, with the steps that matter there. For each fillet it is then found out
+/// only once where its ball may lie.
+fn Slate.settle_in(mut st: Slate, c: Cell, steps: [Step]) {
+    st.home = if steps[steps.len() - 1].even { AWAY } else { Home { at: c.at, far: 1.9 * c.h, steps: steps.len() } }
+    st.basins.clear()
+}
+fn Slate.leave(mut st: Slate) { st.home = AWAY }
+/// Leave for a while: give the result back to `st.home` to go on.
+fn Slate.go_out(mut st: Slate) -> Home {
+    let home = st.home
+    st.home = AWAY
+    home
+}
+/// What is known of the answer before any fillet is followed: it is between `lo` and `hi`, and `p` is what it would be with
+/// crisp edges. When the two are the same, `p` is the answer.
+@derive(Copy) priv struct Guess { p: Probe, lo: f64, hi: f64 }
+const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+@inline(always) priv fn sure(p: Probe) -> Guess { Guess { p, lo: p.d, hi: p.d } }
+@inline(always) priv fn Guess.flipped(g: Guess) -> Guess { Guess { p: flip(g.p), lo: -g.hi, hi: -g.lo } }
+
+/// Work through the steps at one point.
+fn Solid.run(s: sc.solid.Solid, steps: [Step], p: sc.V3, mut st: Slate) -> Probe {
+    if steps[steps.len() - 1].even { return s.walk(steps, 0, steps.len(), p, mut st.st) }
+    let home = steps.len() == st.home.steps && p.sub(st.home.at).len() <= st.home.far
+    s.follow_few(steps, 0, steps.len(), p, -std.f64.INFINITY, std.f64.INFINITY, home, mut st)
+}
+/// What the steps `from..to`, which make one shape, say about one point.
+@inline(always) fn Solid.of_steps(s: sc.solid.Solid, steps: [Step], from: u64, to: u64, p: sc.V3, mut st: Slate) -> Probe {
+    s.of_steps_within(steps, from, to, p, -std.f64.INFINITY, std.f64.INFINITY, mut st)
+}
+/// The same where only distances between `lo` and `hi` matter: any other comes out no nearer than the limit it is beyond.
+@inline(always) fn Solid.of_steps_within(s: sc.solid.Solid, steps: [Step], from: u64, to: u64, p: sc.V3, lo: f64, hi: f64, mut st: Slate) -> Probe {
+    st.work += to - from
+    if steps[to - 1].even { s.walk(steps, from, to, p, mut st.st) } else { s.follow_few(steps, from, to, p, lo, hi, false, mut st) }
+}
+/// To follow the ball of a fillet takes long, and where several shapes are put together crisply mostly one of them decides.
+/// So all are looked at without that first.
+priv fn Solid.follow_few(s: sc.solid.Solid, steps: [Step], from: u64, to: u64, p: sc.V3, lo: f64, hi: f64, home: bool, mut st: Slate) -> Probe {
+    let base = st.guess.len()
+    for i in from..to {
+        let g = match steps[i].op {
+            .Leaf { at, inside_out } => {
+                let (d, g) = s.leaves[at.to_u64()].probe(s.flats, p)
+                let r = Probe { d, g, leaf: at }
+                sure(if inside_out { flip(r) } else { r })
+            }
+            .Join { with } => with.guess(st.guess[base + sides_of(steps, i).1 - 1 - from], st.guess[base + i - 1 - from])
+            .Meet { with } => with.guess(st.guess[base + sides_of(steps, i).1 - 1 - from].flipped(), st.guess[base + i - 1 - from].flipped()).flipped()
+            .Grow { by } => { let g = st.guess[base + i - 1 - from]; Guess { p: g.p.after(steps[i].op, p), lo: g.lo - by, hi: g.hi - by } }
+            op => {
+                let g = st.guess[base + i - 1 - from]
+                let r = g.p.after(op, p)
+                if g.lo == g.hi { sure(r) } else { Guess { p: r, lo: -std.f64.INFINITY, hi: std.f64.INFINITY } }
+            }
+        }
+        st.guess.push(g)
+    }
+    let r = s.seek(steps, base, from, from, to, p, lo, hi, home, mut st)
+    st.guess.truncate(base)
+    r
+}
+/// The guess for a joint of two skins.
+priv fn Edge.guess(e: Edge, a: Guess, b: Guess) -> Guess {
+    let low = lower(a.p, b.p)
+    let (lo, hi) = (sc.lesser(a.lo, b.lo), sc.lesser(a.hi, b.hi))
+    if e.kind is .Sharp { return Guess { p: low, lo, hi } }
+    let known = a.lo == a.hi && b.lo == b.hi
+    if e.rolls() && e.kind is .Round { r } {
+        let floor = r - e.follows(r)
+        if known && (low.d >= r || low.d < floor || a.p.d + b.p.d >= 2.0 * r) { return sure(low) }
+        return Guess { p: low, lo: sc.lesser(floor, lo), hi }
+    }
+    if e.leans() && e.kind is .Bevel { by } {
+        return if known && low.d >= by { sure(low) } else { Guess { p: low, lo: lo - by, hi } }
+    }
+    let r = blend(e, a.p, b.p)
+    if known { sure(r) } else { Guess { p: r, lo: -std.f64.INFINITY, hi } }
+}
+/// The answer of the steps `from..to`, where only distances between `lo` and `hi` matter: any other comes out no nearer than
+/// the limit it is beyond. The guesses for the steps from `first` on begin at `base`.
+priv fn Solid.seek(s: sc.solid.Solid, steps: [Step], base: u64, first: u64, from: u64, to: u64, p: sc.V3, lo: f64, hi: f64, home: bool, mut st: Slate) -> Probe {
+    let last = to - 1
+    let g = st.guess[base + last - first]
+    if g.lo == g.hi { return g.p }
+    // Where this is just as far as something else, the other one is the answer.
+    if g.lo >= hi { return Probe { d: g.lo, g: g.p.g, leaf: NONE } }
+    if g.hi <= lo { return Probe { d: g.hi, g: g.p.g, leaf: NONE } }
+    let none = std.f64.INFINITY
+    match steps[last].op {
+        .Join { with } | .Meet { with } => {
+            let meet = steps[last].op is .Meet { .. }
+            let at = sides_of(steps, last)
+            if with.kind is .Sharp {
+                // The one that most likely decides goes first.
+                let (x, y) = (st.guess[base + at.1 - 1 - first].p.d, st.guess[base + last - 1 - first].p.d)
+                let (one, two) = if (x <= y) != meet { ((at.0, at.1), (at.1, at.2)) } else { ((at.1, at.2), (at.0, at.1)) }
+                let a = s.seek(steps, base, first, one.0, one.1, p, lo, hi, home, mut st)
+                if meet {
+                    if a.d >= hi { return a }
+                    return flip(lower(flip(a), flip(s.seek(steps, base, first, two.0, two.1, p, sc.greater(lo, a.d), hi, home, mut st))))
+                }
+                if a.d <= lo { return a }
+                return lower(a, s.seek(steps, base, first, two.0, two.1, p, lo, sc.lesser(hi, a.d), home, mut st))
+            }
+            let (a, b) = (s.seek(steps, base, first, at.0, at.1, p, -none, none, home, mut st), s.seek(steps, base, first, at.1, at.2, p, -none, none, home, mut st))
+            if !meet {
+                if with.leans() { return s.leaned(steps, at, with, false, p, a, b, mut st) }
+                if !with.rolls() { return blend(with, a, b) }
+                // A fillet only ever takes away from the distance.
+                let low = lower(a, b)
+                return if low.d <= lo { low } else { s.rolled_by(steps, at, with, false, hi, p, a, b, steps[last].id, if home { last } else { NOWHERE }, mut st).it }
+            }
+            let (a, b) = (flip(a), flip(b))
+            if with.leans() { return flip(s.leaned(steps, at, with, true, p, a, b, mut st)) }
+            if !with.rolls() { return flip(blend(with, a, b)) }
+            let low = lower(a, b)
+            flip(if low.d <= -hi { low } else { s.rolled_by(steps, at, with, true, -lo, p, a, b, steps[last].id, if home { last } else { NOWHERE }, mut st).it })
+        }
+        .Grow { by } => {
+            let r = s.seek(steps, base, first, from, last, p, lo + by, hi + by, home, mut st)
+            Probe { d: r.d - by, ..r }
+        }
+        op => s.seek(steps, base, first, from, last, p, -none, none, home, mut st).after(op, p)
+    }
+}
+/// What a step that changes one shape makes of its answer.
+priv fn Probe.after(r: Probe, op: Op, p: sc.V3) -> Probe {
+    match op {
+        .Grow { by } => Probe { d: r.d - by, ..r }
+        .Wall { thick, inside_out } => {
+            let h = thick * 0.5
+            if inside_out {
+                if r.d >= h { Probe { d: thick - r.d, g: r.g.neg(), leaf: r.leaf } } else { r }
+            } else if r.d >= -h { r } else { Probe { d: -thick - r.d, g: r.g.neg(), leaf: r.leaf } }
+        }
+        .Rough { amp, size, seed } => {
+            let (v, slope) = bumps(p.scale(1.0 / size), seed)
+            Probe { d: r.d - amp * v, g: r.g.sub(slope.scale(amp / size)), leaf: r.leaf }
+        }
+        _ => r
+    }
+}
+/// Work through steps without any fillet that has to be followed.
+priv fn Solid.walk(s: sc.solid.Solid, steps: [Step], from: u64, to: u64, p: sc.V3, mut st: Vec<Probe>) -> Probe {
+    let base = st.len()
+    for i in from..to {
+        match steps[i].op {
+            .Leaf { at, inside_out } => {
+                let (d, g) = s.leaves[at.to_u64()].probe(s.flats, p)
+                let r = Probe { d, g, leaf: at }
+                st.push(if inside_out { flip(r) } else { r })
+            }
+            .Join { with } => {
+                let n = st.len()
+                st[n - 2] = blend(with, st[n - 2], st[n - 1])
+                st.truncate(n - 1)
+            }
+            .Meet { with } => {
+                let n = st.len()
+                st[n - 2] = flip(blend(with, flip(st[n - 2]), flip(st[n - 1])))
+                st.truncate(n - 1)
+            }
+            op => {
+                let n = st.len() - 1
+                st[n] = st[n].after(op, p)
+            }
+        }
+    }
+    let r = st[base]
+    st.truncate(base)
+    r
+}
+/// Where the steps of the two shapes that step `i` puts together begin and end: the first one's start, the start of the
+/// second, and its end.
+@inline(always) fn sides_of(steps: [Step], i: u64) -> (u64, u64, u64) {
+    let mid = i - steps[i - 1].span.to_u64()
+    (mid - steps[mid - 1].span.to_u64(), mid, i)
+}
+
+/// How far from a place a bevel looks for its edge, in widths of the bevel.
+const EDGE_FAR: f64 = 2.0
+/// A bevel between skins that cross at an angle which changes from place to place. It starts from the edge where they
+/// cross: its sides are the same way from there along both. Where they only touch, or do not meet at all, there is none.
+fn Solid.leaned(s: sc.solid.Solid, steps: [Step], at: (u64, u64, u64), with: Edge, turned: bool, p: sc.V3, a: Probe, b: Probe, mut st: Slate) -> Probe {
+    let low = lower(a, b)
+    let .Bevel { by } = with.kind else { return low }
+    if a.d >= by + std.f64.abs(b.d) || b.d >= by + std.f64.abs(a.d) || low.d >= by || low.d < -2.0 * by { return low }
+    let (q, x, y) = (p, a, b)
+    let found = false
+    for _ in 0..12u64 {
+        let c = x.g.dot(y.g)
+        let det = 1.0 - c * c
+        if !(det > 1e-9) { return low }
+        let step = x.g.scale((c * y.d - x.d) / det).add_scaled(y.g, (c * x.d - y.d) / det)
+        q = q.add(step)
+        if q.sub(p).len() > EDGE_FAR * by { return low }
+        let here = s.look(steps, at, turned, q, mut st)
+        x = here.a
+        y = here.b
+        if step.len() <= 1e-9 * by {
+            found = true
+            break
+        }
+    }
+    let c = x.g.dot(y.g)
+    if !found || 1.0 - c < 1e-9 || c < SHARPEST { return low }
+    // The sides of the bevel, `by` away from the edge along each skin.
+    let sin = std.f64.sqrt(1.0 - c * c)
+    let sides = [q, q]
+    for second in [false, true] {
+        let (own, other) = if second { (y.g, x.g) } else { (x.g, y.g) }
+        let to = other.add_scaled(own, -c).scale(by / sin)
+        for _ in 0..3u64 {
+            let r = s.side(steps, at, second, turned, q.add(to), mut st)
+            let foot = to.add_scaled(r.g, -r.d)
+            to = foot.scale(by / sc.greater(foot.len(), 0.1 * by))
+            if std.f64.abs(r.d) <= 1e-9 * by { break }
+        }
+        sides[if second { 1u64 } else { 0 }] = q.add(to)
+    }
+    let g = sides[1].sub(sides[0]).cross(x.g.cross(y.g)).normalized()
+    if g.dot(x.g.add(y.g)) < 0.0 { g = g.neg() }
+    let d = p.sub(sides[0]).dot(g)
+    if d >= low.d || d < 0.0 && p.sub(q).len() > by { low } else { Probe { d: sc.greater(d, low.d - by), g, leaf: a.leaf } }
+}
+
+/// The ball of a fillet where it is nearest to one place: its middle, the directions of two skins it touches there, and
+/// how far the search strayed from where the middle would be if both skins were flat. In a corner there is a `third`.
+@derive(Copy) struct Ball { mid: sc.V3, a: sc.V3, b: sc.V3, on: Rests, off: f64, third: sc.V3 = sc.ZERO }
+/// What a ball rests on: once on each of the two shapes, or on three places, or only on one of the shapes.
+@derive(Copy) enum Rests { Seam, Corner, Face }
+/// A fillet between two skins of any shape. `turned` says that both are seen from their inside. A distance of `most` or
+/// more does not matter, and what comes out then is only not less than that.
+fn Solid.rolled(s: sc.solid.Solid, steps: [Step], at: (u64, u64, u64), with: Edge, turned: bool, most: f64, p: sc.V3, a: Probe, b: Probe, mut st: Slate) -> Probe {
+    s.rolled_by(steps, at, with, turned, most, p, a, b, NONE, NOWHERE, mut st).it
+}
+/// What a fillet gives at one place, and the ball that made it when there was one. `plain` promises that neither shape has
+/// a gap or a corner of its own there that is too narrow for the ball. `idle` says that one of them has, and that the fillet
+/// changes nothing beside it.
+@derive(Copy) struct Rolled { it: Probe, ball: Option<Ball> = .None, plain: bool = false, idle: bool = false }
+/// The same, and how it came about. `id` is the number of the step in the whole recipe, if known. `mark` is the number of the step when `p` is in the cube that the slate has settled in,
+/// and `NOWHERE` when it is not.
+///
+/// What a ball of radius `r` cannot reach from outside is filled. But a gap or a corner that one of the two has by
+/// itself stays as it is, and close to one, only what the other shape adds to it counts.
+fn Solid.rolled_by(s: sc.solid.Solid, steps: [Step], at: (u64, u64, u64), with: Edge, turned: bool, most: f64, p: sc.V3, a: Probe, b: Probe, id: u32, mark: u64, mut st: Slate) -> Rolled {
+    let .Round { r } = with.kind else { return Rolled { it: blend(with, a, b) } }
+    let low = lower(a, b)
+    let far = with.follows(r)
+    if low.d >= r { return Rolled { it: low, plain: true } }
+    if low.d < r - far || a.d + b.d >= 2.0 * r { return Rolled { it: low } }
+    if at.2 - at.0 <= FEW_STEPS { return s.ball_under(steps, at, r, far, turned, most, p, a, b, low, id, mark, mut st) }
+    let near: Vec<Step> = []
+    let to = s.close_by(steps, at, r, turned, if mark == NOWHERE { far } else { far + 2.0 * st.home.far }, p, mut near)
+    s.ball_under(near, to, r, far, turned, most, p, a, b, low, id, mark, mut st)
+}
+/// So many steps are not worth sorting.
+const FEW_STEPS: u64 = 5
+priv fn Solid.ball_under(s: sc.solid.Solid, steps: [Step], at: (u64, u64, u64), r: f64, far: f64, turned: bool, most: f64, p: sc.V3, a: Probe, b: Probe, low: Probe, id: u32, mark: u64, mut st: Slate) -> Rolled {
+    // A ball that touches one skin right above `p` and stays clear of the other rests there, not in the fillet.
+    let on_a = s.look(steps, at, turned, rest(p, a, r), mut st)
+    let fits_a = on_a.a.d >= r * FITS
+    if fits_a && on_a.b.d >= r { return Rolled { it: low, plain: on_a.a.d >= r * ROOMY } }
+    let on_b = s.look(steps, at, turned, rest(p, b, r), mut st)
+    let fits_b = on_b.b.d >= r * FITS
+    if fits_b && on_b.a.d >= r { return Rolled { it: low, plain: on_b.b.d >= r * ROOMY } }
+    // Mostly the first ball that comes to rest shows by itself that there is none nearer.
+    let first: [Option<Ball>; 2] = [.None, .None]
+    let sure = true
+    for second in [false, true] {
+        if if second { fits_b } else { fits_a } { continue }
+        let one = s.sure_ball(steps, at, if second { .Second } else { .First }, r, turned, far, p, if second { on_b.at } else { on_a.at }, mut st)
+        if one.is_none() { sure = false }
+        first[if second { 1u64 } else { 0 }] = one
+    }
+    if !sure && mark == NOWHERE && s.idle_at_camp(id, r, turned, far, p, mut st) { return Rolled { it: low, idle: true } }
+    // Where one of them is too narrow for the ball by itself, its own ball mostly has room beside the other shape too. Then
+    // the two together leave no more out than that one does alone.
+    let own: [Probe; 2] = [a, b]
+    for second in if a.d <= b.d { [false, true] } else { [true, false] } {
+        if if second { fits_b } else { fits_a } { continue }
+        let of: Of = if second { .Second } else { .First }
+        let x = if second { b } else { a }
+        let ball = first[if second { 1u64 } else { 0 }]
+        if ball.is_none() { ball = match s.ball_at_home(steps, at, of, r, turned, far, p, mark, mut st) { .Some(b) => b, .None => s.own_ball(steps, at, id, of, r, turned, far, p, x, [on_a.at, on_b.at], mut st) } }
+        let clear = if ball is .Some(one) { s.side(steps, at, !second, turned, one.mid, mut st).d >= r } else { true }
+        if clear { return Rolled { it: low, idle: true } }
+        own[if second { 1u64 } else { 0 }] = under_ball(ball, r, far, p, x.leaf)
+    }
+    let from = Facing { at: p, a, b }.next(p, r)
+    let found = s.roll(steps, at, r, turned, far, p, from, mut st)
+    let sure = found is .Some(x) && s.is_nearest(steps, at, .Both, r, turned, p, x, mut st)
+    if !sure && (!fits_a || !fits_b) {
+        // In a corner of one of them the ball rests on that at two places.
+        let own = if fits_a { first[1] } else { first[0] }
+        if own is .Some(x) {
+            let one = s.sure_ball(steps, at, .Both, r, turned, far, p, x.mid, mut st)
+            if one.is_some() {
+                found = one
+                sure = true
+            }
+        }
+    }
+    if !sure {
+        found = match s.ball_at_home(steps, at, .Both, r, turned, far, p, mark, mut st) { .Some(b) => b, .None => s.ball(steps, at, id, r, turned, far, r - most, p, a, b, found, on_a, on_b, mut st) }
+    }
+    let deep = under_ball(found, r, far, p, a.leaf)
+    // The fillet is nowhere deeper than under any ball that fits.
+    if deep.d > most { return Rolled { it: deep } }
+    if fits_a && fits_b { return Rolled { it: if deep.d < low.d { deep } else { low }, ball: found, plain: on_a.a.d >= r * ROOMY && on_b.b.d >= r * ROOMY } }
+    let (own_a, own_b) = (own[0], own[1])
+    let own = lower(own_a, own_b)
+    if deep.d >= own.d { return Rolled { it: low } }
+    // A shape alone fills nothing here, but for a hair by which its ball may miss.
+    if own.d >= low.d { return Rolled { it: deep } }
+    st.steep = true
+    Rolled { it: Probe { d: low.d - own.d + deep.d, g: low.g.sub(own.g).add(deep.g), leaf: a.leaf } }
+}
+/// How much of its radius a ball may lack where it rests on a skin.
+const FITS: f64 = 0.999
+/// With less room than this, whether a ball is found hangs on where the search began.
+const ROOMY: f64 = 1.0 - 1e-7
+/// The distance to what a ball leaves, where the ball nearest to `p` is this one, or where there is none.
+priv fn under_ball(ball: Option<Ball>, r: f64, far: f64, p: sc.V3, leaf: u32) -> Probe {
+    let .Some(ball) = ball else { return Probe { d: r - far, g: sc.ZERO, leaf } }
+    let w = p.sub(ball.mid)
+    let len = w.len()
+    if len >= far { return Probe { d: r - far, g: sc.ZERO, leaf } }
+    Probe { d: r - len, g: w.scale(-1.0 / sc.greater(len, 1e-300)), leaf }
+}
+/// The first of two skins that `p` is under. Ties go to the shape that was added first.
+@inline(always) fn lower(a: Probe, b: Probe) -> Probe { if a.d < b.d || (a.d == b.d && a.leaf < b.leaf) { a } else { b } }
+/// The middle of a ball that touches the skin `a` straight above `p`.
+@inline(always) fn rest(p: sc.V3, a: Probe, r: f64) -> sc.V3 { p.add(a.g.scale(sc.greater(r - a.d, 0.0))) }
+/// How the way of a ball's middle bends at `mid`: towards the middle of the bend, one over its radius long.
+fn Solid.way(s: sc.solid.Solid, steps: [Step], at: (u64, u64, u64), r: f64, turned: bool, mid: sc.V3, mut st: Slate) -> sc.V3 {
+    let far = 1e-4 * r
+    let (i, j) = (s.of_steps(steps, at.0, at.1, mid, mut st), s.of_steps(steps, at.1, at.2, mid, mut st))
+    let (a, b) = if turned { (i.g.neg(), j.g.neg()) } else { (i.g, j.g) }
+    let c = a.dot(b)
+    let det = 1.0 - c * c
+    if det < 1e-9 { return sc.V3.splat(std.f64.INFINITY) }
+    let along = a.cross(b).normalized()
+    let next = mid.add(along.scale(far))
+    // Both skins turn their way out by this much for every step along the way.
+    let k = if turned { 1.0 / far } else { -1.0 / far }
+    let (i, j) = (s.of_steps(steps, at.0, at.1, next, mut st).g.dot(along) * k, s.of_steps(steps, at.1, at.2, next, mut st).g.dot(along) * k)
+    a.scale((i - c * j) / det).add(b.scale((j - c * i) / det))
+}
+/// Distance and direction at one point.
+pub fn Solid.at(s: sc.solid.Solid, p: sc.V3) -> sc.solid.Probe { s.run(s.steps, p, mut slate()) }
+pub fn Solid.inside(s: sc.solid.Solid, p: sc.V3) -> bool { s.at(p).d < 0.0 }
+
+/// Smooth random bumps between -1 and 1, about one unit across, with their exact slope.
+fn bumps(p: sc.V3, seed: u32) -> (f64, sc.V3) {
+    let c = sc.v3(std.f64.floor(p.x), std.f64.floor(p.y), std.f64.floor(p.z))
+    let f = p.sub(c)
+    let (ux, dx) = ease(f.x)
+    let (uy, dy) = ease(f.y)
+    let (uz, dz) = ease(f.z)
+    let v = 0.0
+    let g = sc.ZERO
+    for k in 0..8u64 {
+        let (i, j, l) = ((k & 1).to_f64(), ((k >> 1) & 1).to_f64(), (k >> 2).to_f64())
+        let n = lean(c.x + i, c.y + j, c.z + l, seed)
+        let q = sc.v3(f.x - i, f.y - j, f.z - l)
+        let (wx, sx) = if i > 0.0 { (ux, dx) } else { (1.0 - ux, -dx) }
+        let (wy, sy) = if j > 0.0 { (uy, dy) } else { (1.0 - uy, -dy) }
+        let (wz, sz) = if l > 0.0 { (uz, dz) } else { (1.0 - uz, -dz) }
+        let h = n.dot(q)
+        v += wx * wy * wz * h
+        g = g.add(n.scale(wx * wy * wz)).add(sc.v3(sx * wy * wz, wx * sy * wz, wx * wy * sz).scale(h))
+    }
+    (v, g)
+}
+/// 0 to 1 with no jump in slope or bend at either end, and its slope.
+@inline(always) priv fn ease(t: f64) -> (f64, f64) { (t * t * t * (t * (t * 6.0 - 15.0) + 10.0), 30.0 * t * t * (t - 1.0) * (t - 1.0)) }
+/// A random direction for one grid point.
+@overflow(wrap) priv fn lean(x: f64, y: f64, z: f64, seed: u32) -> sc.V3 {
+    let h = seed.to_u64() * 0x9E3779B97F4A7C15 + whole(x) * 0xBF58476D1CE4E5B9 + whole(y) * 0x94D049BB133111EB + whole(z) * 0xD6E8FEB86659FD93
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EB
+    h = h ^ (h >> 31)
+    let u = (h & 0xFFFFFFFF).to_f64() / 2147483648.0 - 1.0
+    let a = (h >> 32).to_f64() / 4294967296.0 * 2.0 * std.f64.PI
+    let r = std.f64.sqrt(sc.greater(1.0 - u * u, 0.0))
+    sc.v3(r * std.f64.cos(a), r * std.f64.sin(a), u)
+}
+@overflow(wrap) priv fn whole(x: f64) -> u64 { (sc.within(x, -4e15, 4e15) + 4503599627370496.0).to_u64() }

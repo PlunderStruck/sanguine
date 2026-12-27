@@ -1,0 +1,380 @@
+namespace sc.solid
+
+// Turning the tree into triangles. Every shortest cube edge that the skin crosses gives one patch between the
+// (up to four) cubes around it. Walking the tree by cubes, faces and edges finds each such edge exactly once.
+
+/// Work left for one thread: a cube, two cubes sharing a face, or four sharing an edge.
+@derive(Copy) priv enum Task { Inside { a: u32 }, Face { a: u32, b: u32, axis: u32 }, Edge { q: [u32; 4], axis: u32 } }
+/// Triangles `from..to`, made by the cubes `q`, whose middles have yet to be measured.
+@derive(Copy) priv struct Doubt { from: u32, to: u32, q: [u32; 4] }
+/// Triangle corners numbered below `measured` were there when middles were measured last, those below `crossed` when
+/// crossings were last looked for. A patch between old corners only is the one it was, and needs no second look.
+@derive(Copy) struct Known { measured: u32 = 0, crossed: u32 = 0 }
+/// `cut` is the level at which the first walk hands branches out to threads. `fresh` are triangles not yet looked at for
+/// crossings.
+priv struct Walk { tris: Vec<sc.solid.Tri>, tasks: Vec<Task>, torn: Vec<u32>, coarse: Vec<u32>, cut: u32, how: Grid, known: Known, doubts: Vec<Doubt>, fresh: Vec<u32> }
+priv fn walk_with(how: Grid, known: Known, cut: u32) -> Walk { Walk { tris: [], tasks: [], torn: [], coarse: [], cut, how, known, doubts: [], fresh: [] } }
+/// All triangles; cubes of the smallest size that disagree with a neighbour, so that a patch is missing; and the cubes that turned out too
+/// large: a smaller cube next door found skin on their common side that they did not know of, or a triangle strays too far.
+/// `asks` are cubes whose corner should be on one more surface.
+struct Seams { tris: Vec<sc.solid.Tri>, torn: Vec<u32>, coarse: Vec<u32>, fresh: Vec<u32>, asks: Vec<Ask> }
+/// A place on a surface that a neighbour of this cube found on their common side. The cube's own edges miss it.
+@derive(Copy) struct Ask { cube: u32, hit: Hit, on: Sheet }
+
+fn Solid.stitch(s: sc.solid.Solid, g: Grid, t: Pieces, tree: Twig, known: Known) -> Seams needs { std.tasks.Tasks } {
+    let top = tree.cubes[0].level.to_u32()
+    let w = walk_with(g, known, if top > 5 { top - 5 } else { 0 })
+    inside(s, t, tree, 0, mut w)
+    let parts = std.tasks.par_map_dynamic(w.tasks, 4) { job =>
+        let p = walk_with(g, known, 0)
+        match job {
+            .Inside { a } => inside(s, t, tree, a, mut p)
+            .Face { a, b, axis } => across_face(s, t, tree, a, b, axis.to_u64(), mut p)
+            .Edge { q, axis } => around_edge(s, t, tree, q, axis.to_u64(), mut p)
+        }
+        p
+    }
+    let total = w.tris.len()
+    for p in parts { total += p.tris.len() }
+    let tris: Vec<sc.solid.Tri> = Vec.with_capacity(total)
+    let torn = w.torn.clone()
+    let coarse = w.coarse.clone()
+    let doubts = w.doubts.clone()
+    let fresh = w.fresh.clone()
+    tris.append_copy(w.tris)
+    for p in parts {
+        let shift = tris.len().to_u32()
+        for d in p.doubts { doubts.push(Doubt { from: d.from + shift, to: d.to + shift, q: d.q }) }
+        for i in p.fresh { fresh.push(i + shift) }
+        tris.append_copy(p.tris)
+        coarse.append_copy(p.coarse)
+        torn.append_copy(p.torn)
+    }
+    let asks: Vec<Ask> = []
+    s.settle_doubts(g, tree, tris, doubts, mut coarse, mut asks)
+    Seams { tris, torn, coarse, fresh, asks }
+}
+
+/// The smaller cube at corner `i`, or the cube itself when it is whole.
+@inline(always) priv fn kid(tree: Twig, a: u32, i: u64) -> u32 {
+    let k = tree.cubes[a.to_u64()].kids
+    if k == 0 { a } else { k + i.to_u32() }
+}
+priv fn inside(s: sc.solid.Solid, t: Pieces, tree: Twig, a: u32, mut w: Walk) {
+    let c = tree.cubes[a.to_u64()]
+    if c.kids == 0 { return }
+    if w.cut > 0 && c.level.to_u32() <= w.cut {
+        w.tasks.push(.Inside { a })
+        return
+    }
+    for i in 0..8u64 { inside(s, t, tree, c.kids + i.to_u32(), mut w) }
+    for axis in 0..3u64 {
+        let bit = 1u64 << axis
+        for i in 0..8u64 { if i & bit == 0 { across_face(s, t, tree, c.kids + i.to_u32(), c.kids + (i | bit).to_u32(), axis, mut w) } }
+        let (u, v) = (1u64 << ((axis + 1) % 3), 1u64 << ((axis + 2) % 3))
+        for half in [0u64, bit] {
+            let k = c.kids.to_u64() + half
+            around_edge(s, t, tree, [k.to_u32(), (k + u).to_u32(), (k + v).to_u32(), (k + u + v).to_u32()], axis, mut w)
+        }
+    }
+}
+/// Still to be opened by the first walk.
+@inline(always) priv fn tall(c: Cube, cut: u32) -> bool { c.kids != 0 && c.level.to_u32() > cut }
+/// `a` lies below `b` along `axis`.
+priv fn across_face(s: sc.solid.Solid, t: Pieces, tree: Twig, a: u32, b: u32, axis: u64, mut w: Walk) {
+    let (ca, cb) = (tree.cubes[a.to_u64()], tree.cubes[b.to_u64()])
+    if ca.kids == 0 && cb.kids == 0 { return }
+    if w.cut > 0 && !tall(ca, w.cut) && !tall(cb, w.cut) {
+        w.tasks.push(.Face { a, b, axis: axis.to_u32() })
+        return
+    }
+    let bit = 1u64 << axis
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+    let (bu, bv) = (1u64 << u, 1u64 << v)
+    for i in [0u64, bu, bv, bu | bv] { across_face(s, t, tree, kid(tree, a, i | bit), kid(tree, b, i), axis, mut w) }
+    for half in 0..2u64 {
+        // Along u the neighbours are ordered by (v, axis); along v by (axis, u).
+        let i = half * bu
+        around_edge(s, t, tree, [kid(tree, a, i | bit), kid(tree, a, i | bit | bv), kid(tree, b, i), kid(tree, b, i | bv)], u, mut w)
+        let j = half * bv
+        around_edge(s, t, tree, [kid(tree, a, j | bit), kid(tree, b, j), kid(tree, a, j | bit | bu), kid(tree, b, j | bu)], v, mut w)
+    }
+}
+/// `q` holds the cubes around an edge along `axis`, ordered by the next axis (first bit) and the one after (second bit).
+priv fn around_edge(s: sc.solid.Solid, t: Pieces, tree: Twig, q: [u32; 4], axis: u64, mut w: Walk) {
+    let whole = true
+    let low = true
+    for a in q {
+        let c = tree.cubes[a.to_u64()]
+        if c.kids != 0 { whole = false }
+        if tall(c, w.cut) { low = false }
+    }
+    if whole {
+        patch(s, t, tree, q, axis, mut w)
+        return
+    }
+    if w.cut > 0 && low {
+        w.tasks.push(.Edge { q, axis: axis.to_u32() })
+        return
+    }
+    let (bu, bv) = (1u64 << ((axis + 1) % 3), 1u64 << ((axis + 2) % 3))
+    for half in [0u64, 1u64 << axis] {
+        around_edge(s, t, tree, [kid(tree, q[0], half | bu | bv), kid(tree, q[1], half | bv), kid(tree, q[2], half | bu), kid(tree, q[3], half)], axis, mut w)
+    }
+}
+priv fn patch(s: sc.solid.Solid, t: Pieces, tree: Twig, q: [u32; 4], axis: u64, mut w: Walk) {
+    // The smallest cube's own edge is the one all of them share.
+    let small: u64 = 0
+    for i in 1..4u64 { if tree.cubes[q[i].to_u64()].level < tree.cubes[q[small].to_u64()].level { small = i } }
+    let c = tree.cubes[q[small].to_u64()]
+    let (a, b) = edge_ends(axis * 4 + (3 - small))
+    let (sa, sb) = ((c.signs.to_u64() >> a) & 1, (c.signs.to_u64() >> b) & 1)
+    for i in 0..4u64 {
+        let k = tree.cubes[q[i].to_u64()]
+        if k.level != c.level { continue }
+        let (e, f) = edge_ends(axis * 4 + (3 - i))
+        if ((k.signs.to_u64() >> e) & 1, (k.signs.to_u64() >> f) & 1) != (sa, sb) {
+            if c.level > 0 { w.coarse.append_copy([q[i], q[small]]) } else { w.torn.append_copy([q[i], q[small]]) }
+            return
+        }
+    }
+    if sa == sb { return }
+    let v: [u32; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 {
+        let k = tree.cubes[q[i].to_u64()]
+        if k.knot == NONE {
+            // A whole cube without skin next to a small one with some: look closer. Among the smallest it is a true quarrel.
+            if k.level > 0 { w.coarse.push(q[i]) } else { w.torn.push(q[i]) }
+            return
+        }
+        let piece: u32 = 0
+        if k.level == 0 && t.count[k.signs.to_u64()] > 1 {
+            let p = t.of_edge[k.signs.to_u64() * 12 + axis * 4 + (3 - i)]
+            if p == 15 {
+                w.torn.push(q[i])
+                return
+            }
+            piece = p.to_u32()
+        }
+        v[i] = k.knot + piece
+    }
+    for i in 0..4u64 {
+        if tree.cubes[q[i].to_u64()].level > c.level && !same_skin(tree.knots[v[i].to_u64()], tree.knots[v[small].to_u64()], w.how) { w.coarse.push(q[i]) }
+    }
+    // Going round 0, 1, 3, 2 turns left seen from the far end of the axis, which is outside when the near end is inside.
+    let ring = if sa == 1 { [v[0], v[1], v[3], v[2]] } else { [v[0], v[2], v[3], v[1]] }
+    let newest = std.num.max(std.num.max(v[0], v[1]), std.num.max(v[2], v[3]))
+    if ring[0] == ring[1] || ring[1] == ring[2] || ring[2] == ring[3] || ring[3] == ring[0] {
+        let three: Vec<u32> = []
+        for i in 0..4u64 { if ring[i] != ring[(i + 1) % 4] { three.push(ring[i]) } }
+        if three.len() == 3 {
+            w.tris.push(s.triangle(tree.knots, three[0], three[1], three[2]))
+            note_last(tree, q, 1, newest, mut w)
+        }
+        return
+    }
+    if ring[0] == ring[2] || ring[1] == ring[3] { return }
+    if s.split_first(tree.knots, ring) {
+        w.tris.push(s.triangle(tree.knots, ring[0], ring[1], ring[2]))
+        w.tris.push(s.triangle(tree.knots, ring[0], ring[2], ring[3]))
+    } else {
+        w.tris.push(s.triangle(tree.knots, ring[1], ring[2], ring[3]))
+        w.tris.push(s.triangle(tree.knots, ring[1], ring[3], ring[0]))
+    }
+    note_last(tree, q, 2, newest, mut w)
+}
+/// Remember to look at the last `n` triangles if they are new. Measuring them would be no use between cubes of the
+/// smallest size, where nothing could be done about them.
+priv fn note_last(tree: Twig, q: [u32; 4], n: u64, newest: u32, mut w: Walk) {
+    if newest >= w.known.crossed { for i in w.tris.len() - n..w.tris.len() { w.fresh.push(i.to_u32()) } }
+    if newest >= w.known.measured && q.any({ a => tree.cubes[a.to_u64()].level > 0 }) { w.doubts.push(Doubt { from: (w.tris.len() - n).to_u32(), to: w.tris.len().to_u32(), q }) }
+}
+/// Measure how far the middle of each triangle in doubt is from the true skin, and the middles of sides along which the
+/// skin turns much. On a saddle a triangle's middle can be on the skin while its sides are above and below. If too far,
+/// the largest cubes that made it have to be split. Where borders count, also see that all its corners lie on one surface, and ask the cubes of others
+/// to look again.
+priv fn Solid.settle_doubts(s: sc.solid.Solid, g: Grid, tree: Twig, tris: [sc.solid.Tri], doubts: [Doubt], mut coarse: Vec<u32>, mut asks: Vec<Ask>) -> () needs { std.tasks.Tasks } {
+    let mids: Vec<sc.V3> = Vec.with_capacity(doubts.len() * 2)
+    for d in doubts { for i in d.from.to_u64()..d.to.to_u64() {
+        let v = tris[i].v
+        mids.push(tree.knots[v[0].to_u64()].p.add(tree.knots[v[1].to_u64()].p).add(tree.knots[v[2].to_u64()].p).scale(1.0 / 3.0))
+    } }
+    let off = s.distances(mids)
+    let on: Vec<Option<Sheet>> = if g.borders { s.sheets(mids) } else { [] }
+    let sides: Vec<sc.V3> = []
+    // The doubt that each of them belongs to.
+    let whose: Vec<u32> = []
+    for i in 0..doubts.len() { for k in doubts[i].from.to_u64()..doubts[i].to.to_u64() { for j in 0..3u64 {
+        let (a, b) = (tree.knots[tris[k].v[j].to_u64()].p, tree.knots[tris[k].v[(j + 1) % 3].to_u64()].p)
+        if std.f64.abs(b.sub(a).dot(tris[k].n[(j + 1) % 3].sub(tris[k].n[j]))) <= 7.0 * g.tol { continue }
+        sides.push(a.lerp(b, 0.5))
+        whose.push(i.to_u32())
+    } } }
+    let bent = Vec.filled(doubts.len(), false)
+    let far = s.distances(sides)
+    for i in 0..far.len() { if std.f64.abs(far[i]) > g.tol { bent[whose[i].to_u64()] = true } }
+    let at: u64 = 0
+    let nth: u64 = 0
+    for d in doubts {
+        let n = (d.to - d.from).to_u64()
+        let bad = bent[nth] || off[at..at + n].any { x => std.f64.abs(x) > g.tol }
+        nth += 1
+        if g.borders && !bad { for i in 0..n { if on[at + i] is .Some(x) && leaves(tree, tris[d.from.to_u64() + i], x) {
+            for v in tris[d.from.to_u64() + i].v { if !x.holds(tree.knots[v.to_u64()].p) { for a in d.q {
+                let c = tree.cubes[a.to_u64()]
+                if c.level > 0 && c.knot == v { asks.push(Ask { cube: a, hit: Hit { p: mids[at + i], n: x.normal(mids[at + i]), leaf: 0 }, on: x }) }
+            } } }
+        } } }
+        at += n
+        if !bad { continue }
+        let level: u8 = 0
+        for a in d.q { level = std.num.max(level, tree.cubes[a.to_u64()].level) }
+        for a in d.q { if tree.cubes[a.to_u64()].level == level { coarse.push(a) } }
+    }
+}
+
+/// Whether a triangle between named surfaces only has a corner off this one.
+priv fn leaves(tree: Twig, t: sc.solid.Tri, on: Sheet) -> bool {
+    if t.v.any({ v => tree.knots[v.to_u64()].free }) { return false }
+    t.v.any({ v => !on.holds(tree.knots[v.to_u64()].p) })
+}
+
+/// The triangles `fresh` and all others that come near one of them.
+priv fn with_neighbours(tree: Twig, tris: [sc.solid.Tri], fresh: [u32]) -> Vec<sc.solid.Tri> needs { std.tasks.Tasks } {
+    let slack = 1e-9 * sc.Aabb.of([k.p for k in tree.knots]).size().len()
+    let new = sc.bvh.build([box_of(tree, tris[i.to_u64()]) for i in fresh])
+    let parts = std.tasks.par_map_dynamic([i for i in 0..(tris.len() + 4095) / 4096], 4) { part =>
+        [t for t in tris[part * 4096..std.num.min((part + 1) * 4096, tris.len())] if new.any_near_box(box_of(tree, t), slack) { _ => true }]
+    }
+    let out: Vec<sc.solid.Tri> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+priv fn box_of(tree: Twig, t: sc.solid.Tri) -> sc.Aabb { sc.tri_box([tree.knots[t.v[0].to_u64()].p, tree.knots[t.v[1].to_u64()].p, tree.knots[t.v[2].to_u64()].p]) }
+
+/// The cubes with something wrong on them that smaller ones may avoid: triangles that pass through others or share a side
+/// with too many, the largest cubes of each pair, and corners where patches only touch. Also how many such places are
+/// left that only involve cubes of the smallest size. Only places where a triangle of `w.fresh` takes part count.
+fn crossed(t: Pieces, tree: Twig, w: Seams) -> (Vec<u32>, u64) needs { std.tasks.Tasks } {
+    if w.fresh.is_empty() { return ([], 0) }
+    let some = w.fresh.len() < w.tris.len() / 2
+    let near: Vec<sc.solid.Tri> = if some { with_neighbours(tree, w.tris, w.fresh) } else { [] }
+    let tris: [sc.solid.Tri] = if some { near } else { w.tris }
+    let pairs = sc.check.weave([k.p for k in tree.knots], [t.v for t in tris]).crossings()
+    for on in shared_sides(tris).values_view() { for i in 1..on.len() { pairs.push((on[0], on[i])) } }
+    // Around the corners of a neighbour some triangles may be missing.
+    let whole: Vec<bool> = Vec.filled(tree.knots.len(), !some)
+    if some { for i in w.fresh { for v in w.tris[i.to_u64()].v { whole[v.to_u64()] = true } } }
+    let points = [v for (v, _) in pinches(tree.knots.len(), tris) if whole[v.to_u64()]]
+    if pairs.is_empty() && points.is_empty() { return ([], 0) }
+    let home = homes(t, tree)
+    let coarse: Vec<u32> = []
+    let stuck: u64 = 0
+    for (a, b) in pairs {
+        let level: u8 = 0
+        for i in [a, b] { for v in tris[i].v { level = std.num.max(level, tree.cubes[home[v].to_u64()].level) } }
+        if level == 0 {
+            stuck += 1
+            continue
+        }
+        for i in [a, b] { for v in tris[i].v { if tree.cubes[home[v].to_u64()].level == level { coarse.push(home[v]) } } }
+    }
+    for v in points { if tree.cubes[home[v].to_u64()].level > 0 { coarse.push(home[v]) } else { stuck += 1 } }
+    (coarse, stuck)
+}
+
+/// The cube of each knot.
+fn homes(t: Pieces, tree: Twig) -> Vec<u32> {
+    let home: Vec<u32> = Vec.filled(tree.knots.len(), 0)
+    for c in 0..tree.cubes.len() {
+        let q = tree.cubes[c]
+        if q.kids == 0 && q.knot != NONE { for i in 0..t.count[q.signs.to_u64()].to_u64() { home[q.knot.to_u64() + i] = c.to_u32() } }
+    }
+    home
+}
+/// Add to `coarse` those cubes no smaller than one of them that are up to `steps` triangles away from it, over triangles
+/// that do not lie flat on the skin.
+fn go_ahead(t: Pieces, tree: Twig, tris: [sc.solid.Tri], g: Grid, steps: u64, mut coarse: Vec<u32>) {
+    let home = homes(t, tree)
+    // The level at which each cube was reached; no larger cube than that needs to follow.
+    let reached: Vec<u8> = Vec.filled(tree.cubes.len(), 255)
+    for c in coarse { reached[c.to_u64()] = tree.cubes[c.to_u64()].level }
+    let edges: Vec<(u32, u32)> = []
+    for f in tris { for i in 0..3u64 {
+        let (a, b) = (f.v[i], f.v[(i + 1) % 3])
+        if a < b && strays(tree.knots[a.to_u64()], tree.knots[b.to_u64()]) > 0.25 * g.tol { edges.push((home[a.to_u64()], home[b.to_u64()])) }
+    } }
+    for _ in 0..steps {
+        let more: Vec<u32> = []
+        for (a, b) in edges { for (x, y) in [(a, b), (b, a)] {
+            if reached[x.to_u64()] != 255 && reached[y.to_u64()] == 255 && tree.cubes[y.to_u64()].level >= reached[x.to_u64()] && tree.cubes[y.to_u64()].level > 0 { more.push(y) }
+        } }
+        if more.is_empty() { break }
+        for y in more { if reached[y.to_u64()] == 255 {
+            reached[y.to_u64()] = tree.cubes[y.to_u64()].level
+            coarse.push(y)
+        } }
+    }
+}
+
+/// Whether two neighbouring knots can sit on one piece of skin. On a round skin the line between two places is square
+/// to the middle of their directions, however far apart they are.
+priv fn same_skin(a: Knot, b: Knot, g: Grid) -> bool {
+    let e = b.p.sub(a.p)
+    // Two and a half times the allowed turn.
+    let least = std.f64.cos(2.5 * std.f64.acos(g.turn))
+    for i in 0..a.k.to_u64() { for j in 0..b.k.to_u64() {
+        if a.n[i].dot(b.n[j]) >= least && std.f64.abs(a.n[i].add(b.n[j]).dot(e)) <= 5.0 * g.tol { return true }
+    } }
+    false
+}
+/// How far the line between two knots leaves the surfaces that meet at them.
+priv fn strays(a: Knot, b: Knot) -> f64 {
+    let e = b.p.sub(a.p)
+    let (oa, ob) = (std.f64.INFINITY, std.f64.INFINITY)
+    for i in 0..a.k.to_u64() { oa = sc.lesser(oa, std.f64.abs(a.n[i].dot(e))) }
+    for i in 0..b.k.to_u64() { ob = sc.lesser(ob, std.f64.abs(b.n[i].dot(e))) }
+    oa + ob
+}
+/// Whether the patch is better cut from corner 0 to 2 than from 1 to 3.
+priv fn Solid.split_first(s: sc.solid.Solid, knots: [Knot], q: [u32; 4]) -> bool {
+    let k = [knots[q[0].to_u64()], knots[q[1].to_u64()], knots[q[2].to_u64()], knots[q[3].to_u64()]]
+    let (a, b) = (strays(k[0], k[2]), strays(k[1], k[3]))
+    let (la, lb) = (k[2].p.sub(k[0].p).len(), k[3].p.sub(k[1].p).len())
+    // Never fold the patch over when the other cut would not.
+    let fa = folds(k[0], k[1], k[2]) + folds(k[0], k[2], k[3])
+    let fb = folds(k[1], k[2], k[3]) + folds(k[1], k[3], k[0])
+    if fa != fb { return fa < fb }
+    let eps = 1e-6 * (la + lb)
+    if std.f64.abs(a - b) > eps { a < b } else { la <= lb }
+}
+priv fn folds(a: Knot, b: Knot, c: Knot) -> u64 {
+    let n = b.p.sub(a.p).cross(c.p.sub(a.p))
+    let bad: u64 = 0
+    for k in [a, b, c] {
+        let best = -std.f64.INFINITY
+        for i in 0..k.k.to_u64() { best = sc.greater(best, k.n[i].dot(n)) }
+        if best < 0.0 { bad += 1 }
+    }
+    bad
+}
+fn Solid.triangle(s: sc.solid.Solid, knots: [Knot], a: u32, b: u32, c: u32) -> sc.solid.Tri {
+    let k = [knots[a.to_u64()], knots[b.to_u64()], knots[c.to_u64()]]
+    let face = k[1].p.sub(k[0].p).cross(k[2].p.sub(k[0].p))
+    let n = [sc.AXIS_Z, sc.AXIS_Z, sc.AXIS_Z]
+    // Corners inside one surface tell best whose triangle this is, the one that faces its way most of all.
+    let (leaf, most, clear): (u32, f64, bool) = (0, -std.f64.INFINITY, false)
+    for i in 0..3u64 {
+        // On a crease each triangle takes the direction of the surface it belongs to.
+        let best: u64 = 0
+        for j in 1..k[i].k.to_u64() { if k[i].n[j].dot(face) > k[i].n[best].dot(face) { best = j } }
+        n[i] = k[i].n[best]
+        let (alone, faces) = (k[i].k == 1, n[i].dot(face))
+        if (alone && !clear) || (alone == clear && faces > most) {
+            leaf = k[i].leaf[best]
+            most = faces
+            clear = alone
+        }
+    }
+    Tri { v: [a, b, c], n, mat: s.leaves[leaf.to_u64()].mat }
+}

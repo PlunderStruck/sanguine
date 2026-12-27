@@ -1,0 +1,151 @@
+namespace sc.scene
+
+fn strict_scene() -> Scene {
+    let s = Scene.new()
+    s.strict_manifold = true
+    s
+}
+fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+test "a strict scene refuses a cut with a moved tool and changes nothing" {
+    provide { std.tasks.PoolTasks } {
+        let tool = sc.prim.box(1.0, 1.0, 1.0, 2)
+        tool.rotate_deg(0.0, 0.0, 1e-7)
+        tool.translate(sc.v3(1.499999, 1.0, 1.5))
+        for strict in [true, false] {
+            let s = Scene.new()
+            s.strict_manifold = strict
+            let _ = s.add_box("a", 2.0, 2.0, 2.0, sc.ZERO)?
+            let _ = s.set_part("b", tool.clone())?
+            let rev = s.revision()
+            let report = "SANGUINE_BOOLEAN_APPROXIMATE: Boolean used a shifted tool."
+            let r = try s.boolean_parts("a", "b", .Union, false, .Always)
+            if strict {
+                let text = why(move r)
+                assert text.starts_with("invariant violation on 'a': $report") && text.ends_with(" [operands: a add b] (auto-rolled back)")
+                assert s.revision() == rev && s.part_names() == ["a", "b"] && s.get_part("a")?.faces.len() == 6 && s.warnings.is_empty()
+                assert !s.observe(0.0).boolean_approximate
+            } else {
+                assert r.is_ok() && s.part_names() == ["a"] && s.warnings.len() == 1
+                assert s.warnings[0].starts_with("a: $report") && s.warnings[0].ends_with(" [operands: a add b]")
+                assert s.observe(0.0).boolean_approximate
+                // Switched to strict, the scene refuses to go on from there.
+                s.strict_manifold = true
+                assert why(try s.add_box("c", 1.0, 1.0, 1.0, sc.ZERO)).contains("scene history contains a shifted Boolean")
+            }
+            // Left to itself, the kernel has an exact answer for the same shapes.
+            let e = strict_scene()
+            let _ = e.add_box("a", 2.0, 2.0, 2.0, sc.ZERO)?
+            let _ = e.set_part("b", tool.clone())?
+            assert near(e.boolean_parts("a", "b", .Union, true)?.volume, 9.0, 1e-9) && e.part_names() == ["a", "b"] && !e.observe(0.0).boolean_approximate
+        }
+    }
+}
+
+test "reports of cuts made elsewhere are taken over the same way" {
+    let n = sc.bool.ToolNudge { kind: .Difference, op_id: 1, attempt: 0, displacement: 1e-5, near: sc.ZERO, plane: .Some((2, 0.5)), suggested_delta: 0.01 }
+    let s = Scene.new()
+    s.accept_boolean_nudges("line 3", "p", [])?
+    assert s.warnings.is_empty() && !s.now.boolean_approximate
+    s.accept_boolean_nudges("line 3", "p", [n], "p cut q")?
+    assert s.warnings.len() == 1 && s.now.boolean_approximate
+    assert s.warnings[0] == "line 3: ${sc.bool.tool_nudge_warning([n]) ?? ""} [operands: p cut q]"
+    let t = strict_scene()
+    assert why(try t.accept_boolean_nudges("line 3", "p", [n])) == "invariant violation on 'p': ${sc.bool.tool_nudge_warning([n]) ?? ""} (auto-rolled back)"
+    assert t.warnings.is_empty() && !t.now.boolean_approximate
+}
+
+test "the tool of a cut goes with its group, and undo brings it back" {
+    provide { std.tasks.PoolTasks } {
+        let s = strict_scene()
+        let _ = s.add_box("body", 2.0, 2.0, 2.0, sc.ZERO)?
+        let _ = s.add_cyl("pin", 0.5, 4.0, 24, sc.ZERO)?
+        s.set_part_group("pin", "tools")?
+        s.push_undo()
+        let cut = s.boolean_parts("body", "pin", .Difference, false)?
+        assert cut.genus == 1 && cut.tags.contains("bool:pin") && !s.has_part("pin") && s.part_group("pin") is .None
+        // A later part of that name starts without a group.
+        let _ = s.add_box("pin", 1.0, 1.0, 1.0, sc.ZERO)?
+        assert s.part_group("pin") is .None
+        s.undo()?
+        assert s.part_group("pin") == .Some("tools") && s.get_invariants("body")?.genus == 0
+        assert why(try s.boolean_parts("body", "nail", .Union, false)) == "unknown part 'nail' (existing parts: body, pin)"
+        // A part combined with itself stays.
+        assert s.boolean_parts("body", "body", .Union, false)?.volume == 8.0 && s.has_part("body")
+        assert why(try s.boolean_parts("body", "body", .Difference, false)).starts_with("invariant violation on 'body': empty result: no geometry is left")
+    }
+}
+
+test "an edit that is refused leaves the part and says why in one line" {
+    provide { std.tasks.PoolTasks } {
+        let s = strict_scene()
+        let _ = s.add_box("p", 2.0, 2.0, 1.0, sc.ZERO)?
+        let rev = s.revision()
+        let none = "unknown part 'q' (existing parts: p)"
+        assert why(try s.extrude("q", .Top, 1.0)) == none && why(try s.inset("q", .Top, 0.1, 0.0)) == none && why(try s.bevel("q", .All, 0.1, 1)) == none
+        assert why(try s.subsurf("q", 1)) == none && why(try s.shell("q", 0.1, true)) == none && why(try s.mirror("q", "x", true)) == none
+        assert why(try s.array_linear("q", 2, at_x(1.0), true)) == none && why(try s.array_radial("q", 2, true)) == none
+        assert why(try s.mirror("p", "w", true)) == "operation failed: invalid mirror axis 'w' (use x, y, z)"
+        assert why(try s.shell("p", 0.6, false)) == "operation failed: shell thickness exceeds part height"
+        assert why(try s.extrude("p", .Top, 0.0)).starts_with("operation failed: ") && why(try s.bevel("p", .All, -1.0, 1)).starts_with("operation failed: ")
+        // Copies that overlap are fine as one solid, but not as loose shells.
+        assert why(try s.array_linear("p", 3, at_x(1.0), false)).contains("overlapping/self-intersecting multi-shell result")
+        s.max_faces_per_part = 20
+        assert why(try s.array_linear("p", 8, at_x(5.0), false)) == "operation failed: array exceeded face limit (48 > 20); reduce count or simplify input"
+        assert why(try s.subsurf("p", 2)).contains("part 'p' has 96 faces, exceeding safety budget (20)")
+        s.max_faces_per_part = 0
+        assert s.revision() == rev && s.get_part("p")?.faces.len() == 6 && s.warnings.is_empty()
+        assert near(s.array_linear("p", 3, at_x(1.0), true)?.volume, 8.0, 1e-9)
+    }
+}
+
+test "parts are extruded, inset, rounded, mirrored and repeated in place" {
+    provide { std.tasks.PoolTasks } {
+        let s = strict_scene()
+        let _ = s.add_box("p", 2.0, 2.0, 1.0, sc.v3(0.0, 0.0, 0.5))?
+        assert near(s.extrude("p", .Top, 1.0)?.volume, 8.0, 1e-9)
+        // The border slopes down to the smaller outline.
+        assert near(s.inset("p", .Top, 0.2, -0.2)?.volume, 8.0 - 0.2 / 3.0 * (4.0 + 2.56 + 3.2), 1e-9)
+        assert s.subsurf("p", 2)?.is_valid_solid() && s.warnings.is_empty()
+        let _ = s.add_box("q", 1.0, 1.0, 1.0, at_x(1.0))?
+        assert near(s.extrude("q", .Top, 1.0, .Some(sc.v3(0.0, 1.0, 1.0)))?.volume, 1.0 + std.f64.sqrt(0.5), 1e-9)
+        assert near(s.mirror("q", "x", false)?.bbox_max.x, -0.5, 1e-12)
+        assert s.mirror("q", "x", true)?.components == 2 && s.array_radial("q", 2, true)?.is_valid_solid()
+        let _ = s.add_box("r", 1.0, 1.0, 1.0, sc.ZERO)?
+        assert s.subsurf("r", 9)?.faces == 6 * 256 && s.warnings == ["subsurf: levels=9 clamped to 4 (supported range 0..=4)"]
+    }
+}
+
+test "a bevel or shell that is too wide is made to fit or refused" {
+    provide { std.tasks.PoolTasks } {
+        let s = strict_scene()
+        let _ = s.add_box("bar", 0.2, 4.0, 4.0, sc.ZERO)?
+        assert s.bevel("bar", .TopRim, 0.5, 3)?.is_valid_solid() && !sc.check.has_self_intersections(s.get_part("bar")?) && s.warnings.len() == 1
+        let _ = s.add_cyl("rod", 0.5, 4.0, 24, sc.ZERO)?
+        assert s.bevel("rod", .OuterRim, 0.9, 3)?.is_valid_solid() && !sc.check.has_self_intersections(s.get_part("rod")?) && s.warnings.len() == 2
+        let _ = s.add_box("tiny", 0.002, 0.002, 0.001, sc.ZERO)?
+        assert s.bevel("tiny", .OuterRim, 0.0002, 2)?.is_valid_solid() && s.shell("tiny", 0.0002, true)?.is_valid_solid()
+        let m = sc.ops.extrude_faces(sc.prim.box(2.0, 2.0, 2.0, 3), .Top, 1.0, .None, 4)?
+        assert !sc.check.has_self_intersections(m)
+        for v in mut m.verts { if v.z > 1.5 { v.z = -2.0 } }
+        assert why(try s.set_part("plunged", move m)).contains("self-intersecting surface on result")
+    }
+}
+
+test "a hair-thin hole goes through a big block, and walls between close holes must fit" {
+    provide { std.tasks.PoolTasks } {
+        let s = strict_scene()
+        let _ = s.add_box("plate", 5.0, 5.0, 5.0, sc.ZERO)?
+        let _ = s.add_cyl("pinhole", 0.0005, 10.0, 16, sc.ZERO)?
+        let inv = s.boolean_parts("plate", "pinhole", .Difference, false)?
+        assert inv.is_valid_solid() && inv.genus == 1
+        let _ = s.add_box("blk", 4.0, 4.0, 1.0, sc.ZERO)?
+        for x in [-0.5f64, 0.5] {
+            let _ = s.add_cyl("h", 0.4, 2.0, 24, at_x(x))?
+            let _ = s.boolean_parts("blk", "h", .Difference, false)?
+        }
+        // 0.2 is left between the holes, and two walls of 0.15 do not fit there.
+        assert why(try s.shell("blk", 0.15, true)) == "operation failed: shell thickness exceeds clearance between adjacent holes"
+        assert s.shell("blk", 0.05, true)?.is_valid_solid()
+    }
+}

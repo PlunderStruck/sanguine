@@ -1,0 +1,331 @@
+namespace sc.prim
+
+/// Corners sharper than this multiple of the wall thickness are cut short, so a fold cannot grow a spike.
+priv const MAX_MITER: f64 = 2.5
+
+/// How far to move a corner so that every face around it moves by 1. `normals` are the different
+/// directions of those faces, `average` their weighted sum.
+priv fn miter_dir(normals: [sc.V3], average: sc.V3) -> sc.V3 {
+    if normals.len() == 1 { return normals[0] }
+    let mean = average.normalized()
+    if mean.len_sq() < 0.5 { return sc.AXIS_Z }
+    // The exact corner is where the moved planes meet. Nearly flat corners can put that point far off
+    // to the side, so it only counts when it lies within the spread of the normals.
+    let spread = 1.0
+    for n in normals { spread = std.f64.min(spread, mean.dot(n)) }
+    let exact = if normals.len() == 2 { halfway(normals[0], normals[1]) } else { meeting_point(normals) }
+    if exact is .Some(d) {
+        let len = d.len()
+        if normals.len() == 2 && len > MAX_MITER { return d.scale(MAX_MITER / len) }
+        if len <= MAX_MITER && (normals.all { n => d.dot(n) > 0.25 }) && d.dot(mean) >= len * (spread - 1e-9) { return d }
+    }
+    let least = 1.0
+    for n in normals { if mean.dot(n) > 0.1 { least = std.f64.min(least, mean.dot(n)) } }
+    mean.scale(std.f64.min(1.0 / std.f64.max(least, 0.4), MAX_MITER))
+}
+priv fn halfway(a: sc.V3, b: sc.V3) -> Option<sc.V3> {
+    let d = 1.0 + a.dot(b)
+    if d > 0.2 { .Some(a.add(b).div(d)) } else { .None }
+}
+/// The point `d` with `d . n = 1` for every normal, as near as can be.
+priv fn meeting_point(normals: [sc.V3]) -> Option<sc.V3> {
+    let x = sc.ZERO
+    let y = sc.ZERO
+    let z = sc.ZERO
+    let sum = sc.ZERO
+    for n in normals {
+        x = x.add(n.scale(n.x))
+        y = y.add(n.scale(n.y))
+        z = z.add(n.scale(n.z))
+        sum = sum.add(n)
+    }
+    let det = x.dot(y.cross(z))
+    if std.f64.abs(det) < 1e-9 { return .None }
+    let d = y.cross(z).scale(sum.x).add(z.cross(x).scale(sum.y)).add(x.cross(y).scale(sum.z)).div(det)
+    if d.is_finite() { .Some(d) } else { .None }
+}
+
+/// Where the two skins of a wall lie, as multiples of the outward direction, and what its faces are called.
+priv struct Skins { front: f64, back: f64, front_tag: str, back_tag: str, first_rim: str, last_rim: str }
+
+/// A closed wall over a grid of points. With `wrap` the last column joins the first.
+priv fn add_wall(mut m: sc.Mesh, grid: [Vec<sc.V3>], wrap: bool, s: Skins, op_id: u32) {
+    let rows = grid.len()
+    let cols = grid[0].len()
+    let across = if wrap { cols } else { cols - 1 }
+    let dirs = offset_dirs(grid, wrap)
+    for r in 0..rows { for c in 0..cols {
+        m.verts.push(grid[r][c].add(dirs[r * cols + c].scale(s.front)))
+        m.verts.push(grid[r][c].add(dirs[r * cols + c].scale(s.back)))
+    } }
+    // Each grid point has its front vertex first and its back vertex right after.
+    for r in 0..rows - 1 { for c in 0..across {
+        let a = 2 * (r * cols + c)
+        let b = 2 * (r * cols + (c + 1) % cols)
+        let up = 2 * cols
+        add_panel(mut m, [a, b, b + up, a + up], op_id, s)
+    } }
+    let last = 2 * (rows - 1) * cols
+    for c in 0..across {
+        let a = 2 * c
+        let b = 2 * ((c + 1) % cols)
+        let _ = m.add_face([a, a + 1, b + 1, b], op_id, s.first_rim)
+        let _ = m.add_face([last + a, last + b, last + b + 1, last + a + 1], op_id, s.last_rim)
+    }
+    if wrap { return }
+    for r in 0..rows - 1 {
+        let a = 2 * r * cols
+        let b = a + 2 * cols
+        let _ = m.add_face([a, b, b + 1, a + 1], op_id, s.first_rim)
+        let _ = m.add_face([b - 2, b - 1, b + 2 * cols - 1, b + 2 * cols - 2], op_id, s.last_rim)
+    }
+}
+
+/// The front and back of one grid cell. A bent cell is later cut in two along its better diagonal. If front
+/// and back chose differently they could cross each other, so a cell that bends enough to matter and has no
+/// clear better diagonal is cut here, both sides alike.
+priv fn add_panel(mut m: sc.Mesh, front: [u64; 4], op_id: u32, s: Skins) {
+    let back = [front[0] + 1, front[3] + 1, front[2] + 1, front[1] + 1]
+    let along = splits_02(m, front)
+    let sure = along == splits_02(m, back) && !undecided(m, front) && !undecided(m, back)
+    if sure || std.f64.max(bend(m, front), bend(m, back)) < 0.01 * m.verts[front[0]].sub(m.verts[back[0]]).len() {
+        let _ = m.add_face(front, op_id, s.front_tag)
+        let _ = m.add_face(back, op_id, s.back_tag)
+        return
+    }
+    let first: u64 = if along { 0 } else { 1 }
+    for k in [first, first + 2] {
+        let t = [front[k], front[(k + 1) % 4], front[(k + 2) % 4]]
+        let _ = m.add_face(t, op_id, s.front_tag)
+        let _ = m.add_face([t[0] + 1, t[2] + 1, t[1] + 1], op_id, s.back_tag)
+    }
+}
+priv fn splits_02(m: sc.Mesh, q: [u64; 4]) -> bool { sc.quad_split_02(m.verts[q[0]], m.verts[q[1]], m.verts[q[2]], m.verts[q[3]]) }
+/// Two equal diagonals: which one is shorter can change when the mesh is moved.
+priv fn undecided(m: sc.Mesh, q: [u64; 4]) -> bool {
+    let a = m.verts[q[2]].sub(m.verts[q[0]]).len_sq()
+    let b = m.verts[q[3]].sub(m.verts[q[1]]).len_sq()
+    std.f64.abs(a - b) <= 1e-9 * (a + b)
+}
+/// How far apart the two diagonals pass: 0 for a flat cell.
+priv fn bend(m: sc.Mesh, q: [u64; 4]) -> f64 {
+    let out = m.verts[q[2]].sub(m.verts[q[0]]).cross(m.verts[q[3]].sub(m.verts[q[1]])).normalized()
+    std.f64.abs(m.verts[q[1]].sub(m.verts[q[0]]).dot(out))
+}
+
+priv fn same_point(a: sc.V3, b: sc.V3) -> bool { a.sub(b).len_sq() < 1e-24 }
+
+/// The outward direction at every grid point, row by row. Neighbours at the same place share one.
+priv fn offset_dirs(grid: [Vec<sc.V3>], wrap: bool) -> Vec<sc.V3> {
+    let rows = grid.len()
+    let cols = grid[0].len()
+    let across = if wrap { cols } else { cols - 1 }
+    let owner = [i for i in 0..rows * cols]
+    for r in 0..rows { for c in 0..cols {
+        if c < across && same_point(grid[r][c], grid[r][(c + 1) % cols]) { join(mut owner, r * cols + c, r * cols + (c + 1) % cols) }
+        if r + 1 < rows && same_point(grid[r][c], grid[r + 1][c]) { join(mut owner, r * cols + c, (r + 1) * cols + c) }
+    } }
+    let sums = Vec.filled(rows * cols, sc.ZERO)
+    let normals: Vec<Vec<sc.V3>> = [[] for _ in 0..rows * cols]
+    for r in 0..rows - 1 { for c in 0..across {
+        let k = (c + 1) % cols
+        let n = cell_normal(grid, r, c, k)
+        if n.len_sq() <= 1e-24 { continue }
+        for at in [r * cols + c, r * cols + k, (r + 1) * cols + k, (r + 1) * cols + c] {
+            let v = owner_of(owner, at)
+            sums[v] = sums[v].add(n)
+            add_normal(mut normals[v], n.normalized())
+        }
+    } }
+    let any = sc.AXIS_Z
+    for s in sums { if s.len_sq() > 1e-24 { any = s.normalized(); break } }
+    // A place with only flat cells around it leans the way its neighbours do.
+    let near = Vec.filled(rows * cols, sc.ZERO)
+    for r in 0..rows { for c in 0..cols {
+        let at = r * cols + c
+        let v = owner_of(owner, at)
+        if normals[v].len() > 0 { continue }
+        if r > 0 { near[v] = near[v].add(sums[owner_of(owner, at - cols)].normalized()) }
+        if r + 1 < rows { near[v] = near[v].add(sums[owner_of(owner, at + cols)].normalized()) }
+        if c > 0 { near[v] = near[v].add(sums[owner_of(owner, at - 1)].normalized()) }
+        if c + 1 < cols { near[v] = near[v].add(sums[owner_of(owner, at + 1)].normalized()) }
+    } }
+    let out: Vec<sc.V3> = []
+    for at in 0..rows * cols {
+        let v = owner_of(owner, at)
+        out.push(if normals[v].len() > 0 { miter_dir(normals[v], sums[v]) } else if near[v].len_sq() > 1e-24 { near[v].normalized() } else { any })
+    }
+    out
+}
+/// The normal of the cell between rows `r` and `r + 1` and columns `c` and `k`, as long as twice its area.
+priv fn cell_normal(grid: [Vec<sc.V3>], r: u64, c: u64, k: u64) -> sc.V3 { grid[r + 1][k].sub(grid[r][c]).cross(grid[r + 1][c].sub(grid[r][k])) }
+priv fn has_area(grid: [Vec<sc.V3>], wrap: bool) -> bool {
+    let cols = grid[0].len()
+    for r in 0..grid.len() - 1 { for c in 0..if wrap { cols } else { cols - 1 } {
+        if cell_normal(grid, r, c, (c + 1) % cols).len_sq() > 1e-24 { return true }
+    } }
+    false
+}
+priv fn add_normal(mut all: Vec<sc.V3>, n: sc.V3) { if !(all.any { o => o.dot(n) > 1.0 - 1e-6 }) { all.push(n) } }
+priv fn owner_of(owner: [u64], at: u64) -> u64 {
+    let i = at
+    while owner[i] != i { i = owner[i] }
+    i
+}
+priv fn join(mut owner: Vec<u64>, a: u64, b: u64) {
+    let x = owner_of(owner, a)
+    let y = owner_of(owner, b)
+    owner[std.num.max(x, y)] = std.num.min(x, y)
+}
+
+priv fn check_grid(grid: [Vec<sc.V3>], wrap: bool) fails { sc.Error } {
+    if grid.len() < 2 { fail sc.err("sheet requires at least 2 rows of 3D points") }
+    let cols = grid[0].len()
+    let least: u64 = if wrap { 3 } else { 2 }
+    if cols < least { fail sc.err("sheet requires at least ${least} columns per row (got ${cols})") }
+    if grid.len() * cols > 65_536 { fail sc.err("sheet grid too large (${grid.len()}x${cols} > 65536 vertices)") }
+    for r in 0..grid.len() {
+        if grid[r].len() != cols { fail sc.err("sheet row ${r} has ${grid[r].len()} points, expected uniform ${cols}") }
+        if !(grid[r].all { p => p.is_finite() }) { fail sc.err("sheet grid contains non-finite coordinates") }
+    }
+}
+
+/// A thin wall over a grid of points, half its thickness to each side. With `wrap` the last column joins
+/// the first, as for a skirt; without it the wall is a patch with four rims.
+pub fn sheet(grid: [Vec<sc.V3>], thickness: f64, wrap: bool, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    check_grid(grid, wrap)?
+    if !std.f64.is_finite(thickness) || thickness <= 1e-6 { fail sc.err("sheet thickness must be finite and > 0 (got ${sc.num(thickness)})") }
+    if !has_area(grid, wrap) { fail sc.err("sheet: the points lie on one line or in one place, so there is no surface to give a thickness") }
+    let m = sc.Mesh.new()
+    add_wall(mut m, grid, wrap, Skins { front: 0.5 * thickness, back: -0.5 * thickness, front_tag: "front", back_tag: "back", first_rim: "rim", last_rim: "rim" }, op_id)
+    // A triangle is passed as a grid with a repeated point, which leaves flat slivers at the tip.
+    if has_repeats(grid, wrap) { m.weld_and_clean(std.f64.min(thickness * 1e-6, 1e-9)) }
+    m.ensure_outward_winding()
+    m
+}
+priv fn has_repeats(grid: [Vec<sc.V3>], wrap: bool) -> bool {
+    let cols = grid[0].len()
+    for r in 0..grid.len() { for c in 0..cols {
+        if (wrap || c + 1 < cols) && same_point(grid[r][c], grid[r][(c + 1) % cols]) { return true }
+        if r + 1 < grid.len() && same_point(grid[r][c], grid[r + 1][c]) { return true }
+    } }
+    false
+}
+
+/// A single-sided open surface over a grid of points: no back and no rims.
+pub fn sheet_open(grid: [Vec<sc.V3>], wrap: bool, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    check_grid(grid, wrap)?
+    let cols = grid[0].len()
+    let m = sc.Mesh.new()
+    for row in grid { m.verts.append_copy(row) }
+    for r in 0..grid.len() - 1 { for c in 0..if wrap { cols } else { cols - 1 } {
+        let k = (c + 1) % cols
+        let ids: Vec<u64> = []
+        for v in [r * cols + c, r * cols + k, (r + 1) * cols + k, (r + 1) * cols + c] {
+            if ids.is_empty() || !same_point(m.verts[ids[ids.len() - 1]], m.verts[v]) { ids.push(v) }
+        }
+        if ids.len() >= 3 && same_point(m.verts[ids[0]], m.verts[ids[ids.len() - 1]]) { let _ = ids.try_pop() }
+        if ids.len() >= 3 { let _ = m.add_face(ids, op_id, "front") }
+    } }
+    if m.faces.is_empty() { fail sc.err("open sheet produced no non-degenerate faces") }
+    m
+}
+
+/// What [`facets`] should do besides joining the faces.
+pub struct FacetOptions {
+    /// Turn the faces into a wall this thick. Without it they must already enclose a solid.
+    pub thickness: Option<f64> = .None,
+    /// Where the faces lie in the wall: -1 on its outside, 0 in the middle, 1 on its inside.
+    pub offset: f64 = 0.0,
+    /// One tag for each face, on both sides of the wall. Empty for none.
+    pub tags: Vec<str> = [],
+}
+
+/// A solid or a folded wall from corner points and faces that list them. Corners of a wall are mitred,
+/// so every panel keeps its thickness.
+pub fn facets(points: [sc.V3], faces: [Vec<u64>], op_id: u32, move how: sc.prim.FacetOptions) -> sc.Mesh fails { sc.Error } {
+    if points.len() < 3 { fail sc.err("facets requires at least 3 corner points (got ${points.len()})") }
+    if faces.is_empty() { fail sc.err("facets requires at least 1 face") }
+    if faces.len() > 65_536 { fail sc.err("facets has too many faces (${faces.len()} > 65536)") }
+    let tagged = how.tags.len() > 0
+    if tagged && how.tags.len() != faces.len() { fail sc.err("facets: tags length (${how.tags.len()}) must match faces length (${faces.len()})") }
+    for i in 0..points.len() { if !points[i].is_finite() { fail sc.err("facets: point ${i} contains non-finite coordinates") } }
+    if how.thickness is .Some(t) && (!std.f64.is_finite(t) || t <= 1e-6) { fail sc.err("facets: thickness 't' must be finite and > 0 (got ${sc.num(t)})") }
+    if !std.f64.is_finite(how.offset) { fail sc.err("facets: offset must be finite (got ${sc.num(how.offset)})") }
+    let normals = [facet_normal(points, faces[fi], fi)? for fi in 0..faces.len()]
+    let rims = facet_rims(faces)?
+
+    let m = sc.Mesh.new()
+    let used = Vec.filled(points.len(), u64.MAX)
+    if how.thickness is .Some(t) {
+        let sums = Vec.filled(points.len(), sc.ZERO)
+        let around: Vec<Vec<sc.V3>> = [[] for _ in points]
+        for fi in 0..faces.len() {
+            let f = faces[fi]
+            for k in 0..f.len() {
+                let a = points[f[(k + f.len() - 1) % f.len()]].sub(points[f[k]])
+                let b = points[f[(k + 1) % f.len()]].sub(points[f[k]])
+                sums[f[k]] = sums[f[k]].add(normals[fi].scale(std.f64.max(std.f64.atan2(a.cross(b).len(), a.dot(b)), 1e-4)))
+                add_normal(mut around[f[k]], normals[fi])
+            }
+        }
+        let off = std.f64.clamp(how.offset, -1.0, 1.0)
+        for f in faces { for v in f {
+            if used[v] != u64.MAX { continue }
+            let d = miter_dir(around[v], sums[v]).scale(t)
+            used[v] = m.add_vert(points[v].add(d.scale(0.5 * (off + 1.0))))
+            m.verts.push(points[v].add(d.scale(0.5 * (off - 1.0))))
+        } }
+        for fi in 0..faces.len() {
+            let outer = m.add_face([used[v] for v in faces[fi]], op_id, "outer")
+            let ids = [used[v] + 1 for v in faces[fi]]
+            ids.reverse()
+            let inner = m.add_face(ids, op_id, "inner")
+            if tagged && how.tags[fi] != "" { for k in [outer, inner] { m.faces[k].tags.add(how.tags[fi]) } }
+        }
+        for e in rims { let _ = m.add_face([used[e.1], used[e.0], used[e.0] + 1, used[e.1] + 1], op_id, "rim") }
+    } else {
+        if rims.len() > 0 { fail sc.err("facets: open surface with ${rims.len()} boundary edge(s) requires thickness 't' (e.g. t=0.2)") }
+        for fi in 0..faces.len() {
+            for v in faces[fi] { if used[v] == u64.MAX { used[v] = m.add_vert(points[v]) } }
+            let _ = m.add_face([used[v] for v in faces[fi]], op_id, if tagged { how.tags[fi] } else { "" })
+        }
+    }
+    m.ensure_outward_winding()
+    m
+}
+priv fn facet_normal(points: [sc.V3], f: [u64], fi: u64) -> sc.V3 fails { sc.Error } {
+    if f.len() < 3 { fail sc.err("facets: face ${fi} has ${f.len()} vertices (need at least 3)") }
+    for k in 0..f.len() {
+        if f[k] >= points.len() { fail sc.err("facets: face ${fi} references point index ${f[k]}, but only ${points.len()} points were provided") }
+        if (f[0..k].any { v => v == f[k] }) { fail sc.err("facets: face ${fi} repeats vertex index ${f[k]}") }
+    }
+    let n = sc.loop_normal(points, f)
+    if n.len_sq() < 1e-20 { fail sc.err("facets: face ${fi} is degenerate (zero area or collinear vertices)") }
+    n.normalized()
+}
+/// The edges that belong to one face only, in order. Fails when faces do not fit together.
+priv fn facet_rims(faces: [Vec<u64>]) -> Vec<(u64, u64)> fails { sc.Error } {
+    let used_by: Map<(u64, u64), u64> = Map.new()
+    let sharing: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        for k in 0..f.len() {
+            let u = f[k]
+            let v = f[(k + 1) % f.len()]
+            let edge = (std.num.min(u, v), std.num.max(u, v))
+            let all = sharing.get(edge) ?? []
+            all.push(fi)
+            if all.len() > 2 { fail sc.err("facets: non-manifold edge (${edge.0}, ${edge.1}) shared by faces [${all[0]}, ${all[1]}, ${all[2]}]") }
+            let _ = sharing.insert(edge, move all)
+            if used_by.lookup((u, v)) is .Some(other) {
+                fail sc.err("facets: face ${fi} has inconsistent winding relative to face ${other} across shared edge (${u}, ${v}); reverse face ${fi}'s vertex order")
+            }
+            let _ = used_by.insert((u, v), fi)
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for e in used_by.keys_view() { if !used_by.contains((e.1, e.0)) { out.push(e) } }
+    out.sort()
+    out
+}

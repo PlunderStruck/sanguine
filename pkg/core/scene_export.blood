@@ -1,0 +1,134 @@
+namespace sc.scene
+
+/// The options for writing what this scene holds: its own unit, pivot and smoothing in place of those given.
+priv fn Scene.glb_options(s: Scene, o: sc.export.GlbOptions) -> sc.export.GlbOptions { sc.export.GlbOptions { unit: s.now.unit, settings: s.now.settings, ..o } }
+priv fn Scene.write_options(s: Scene, o: sc.io.WriteOptions) -> sc.io.WriteOptions {
+    sc.io.WriteOptions { unit: s.now.unit, settings: s.now.settings, yup: o.yup, ascii: o.ascii, voxel_res: o.voxel_res, section_z: o.section_z, name: o.name.clone(), size: o.size, view: o.view.clone() }
+}
+/// What a GLB file says about the scene beyond its parts.
+priv fn Scene.furnish(s: Scene, mut w: sc.export.GlbWriter) {
+    for c in s.now.cameras { w.add_camera(c) }
+    for l in s.now.lights { w.add_light(l) }
+    if s.now.boolean_approximate { w.mark_approximate() }
+}
+
+/// The whole scene as a GLB file, with its groups, copies, cameras and lights. Every part is written round its own
+/// origin and carries its measures. The unit, pivot and smoothing of the options are those of the scene.
+pub fn Scene.glb(s: Scene, options: sc.export.GlbOptions = sc.export.GlbOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    if s.now.parts.is_empty() && s.now.copies.is_empty() { fail .EmptyScene }
+    let o = s.glb_options(options)
+    // Finding copies gives a part the origin of its twin, which must not happen where an origin was asked for.
+    let own_origins = o.settings.pivot != .Origin || s.now.parts.any({ p => s.stored(p.mesh).mesh.pivot.is_some() || !s.stored(p.mesh).mesh.decals.is_empty() })
+    if own_origins { o.deduplicate = false }
+    let ready = [sc.export.prepared(s.stored(p.mesh).mesh, o.settings) for p in s.now.parts]
+    // Copies turn round the origin of the mesh they were made from, so only their smoothing is filled in.
+    let smoothed = [sc.export.smoothed(s.stored(c.mesh).mesh, o.settings) for c in s.now.copies]
+    let meshes: Vec<view sc.Mesh> = []
+    let nodes: Vec<sc.inst.Node> = []
+    for i in 0..s.now.parts.len() {
+        let item: view Stored = s.stored(s.now.parts[i].mesh)
+        let v: view sc.Mesh = if ready[i] is .Some(r) { r.0 } else { item.mesh }
+        let at = if ready[i] is .Some(r) { r.1 } else { sc.ZERO }
+        let extras = done(try sc.export.part_extras(v, item.inv, o))?
+        nodes.push(sc.inst.Node { name: s.now.parts[i].name.clone(), mesh: meshes.len(), trs: sc.inst.Trs.from_translation(at), group: s.now.parts[i].group.clone(), extras })
+        meshes.push(v)
+    }
+    for i in 0..s.now.copies.len() {
+        let c = s.now.copies[i]
+        for k in 0..c.places.len() { nodes.push(sc.inst.Node { name: c.node_name(k), mesh: meshes.len(), trs: c.places[k], group: c.group.clone() }) }
+        let item: view Stored = s.stored(s.now.copies[i].mesh)
+        let v: view sc.Mesh = if smoothed[i] is .Some(m) { m } else { item.mesh }
+        meshes.push(v)
+    }
+    let w = sc.export.GlbWriter.new(o)
+    for f in s.group_frames() { w.set_frame(f.0, f.1) }
+    done(try w.add_scene(meshes, nodes))?
+    for p in s.now.parts { w.add_decals(s.stored(p.mesh).mesh, p.name) }
+    s.furnish(mut w)
+    done(try w.finish())?
+}
+/// The whole scene in the format `ext` names. Formats that can only hold one mesh get all parts as one. A `.blend`
+/// file needs [`Scene.export_scene_file`].
+pub fn Scene.export_scene(s: Scene, ext: str, options: sc.io.WriteOptions = sc.io.WriteOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    let formats = [f.clone() for f in sc.export.SCENE_FORMATS if f != "blend"]
+    let .Some(format) = sc.io.Format.of(ext) else { fail .OpFailed(sc.export.unsupported_extension("scene export", ext, formats).msg.clone()) }
+    if !formats.contains(sc.export.extension_key(ext)) { fail .OpFailed(sc.export.unsupported_extension("scene export", ext, formats).msg.clone()) }
+    s.write_as(format, options)?
+}
+/// The same in a format that is already known. It may be JPEG too.
+pub fn Scene.write_as(s: Scene, format: sc.io.Format, options: sc.io.WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    if format == .Glb || format == .Gltf {
+        let glb = s.glb(yup: options.yup ?? true)?
+        return if format == .Glb { glb } else { done(try sc.fmt.gltf.from_glb(glb))? }
+    }
+    let x = s.pick(.All)?
+    done(try sc.io.write_parts(x.parts(s), format, s.write_options(options)))?
+}
+/// Write the whole scene to a file and say how many bytes it has. `.blend` files are made by Blender.
+pub fn Scene.export_scene_file(s: Scene, path: str, options: sc.io.WriteOptions = sc.io.WriteOptions {}, blender: sc.export.Blender = sc.export.Blender {}) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    done(try sc.export.check_path(path, true))?
+    let ext = std.path.extension(path) ?? ""
+    if sc.io.Format.of(ext) == .Some(.Blend) {
+        done(try sc.export.write_blend(s.glb(yup: options.yup ?? true)?, path, blender))?
+        return size_of(path)
+    }
+    let bytes = s.export_scene(ext, options)?
+    done(try sc.render.save(path, bytes))?
+    bytes.len()
+}
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    info.len
+}
+
+/// One part or copy as a file in the format `ext` names, under its own name where the format has names. A scene of
+/// copies only gives them all as one mesh.
+pub fn Scene.export_part(s: Scene, part: Option<str>, ext: str, options: sc.io.WriteOptions = sc.io.WriteOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let what: Pick = if part is .Some(n) { .One { name: n.clone() } } else { .Newest }
+    let x = s.pick(what)?
+    let name = if x.nodes.len() == 1 { x.nodes[0].name.clone() } else { "" }
+    if x.nodes.len() == 1 { return s.write_named(x.mesh(s, 0), name, ext, options)? }
+    s.write_named(done(try sc.io.merged(x.meshes(s)))?, name, ext, options)?
+}
+/// Write one part to a file and say how many bytes it has. `.blend` files are made by Blender.
+pub fn Scene.export_part_file(s: Scene, part: Option<str>, path: str, options: sc.io.WriteOptions = sc.io.WriteOptions {}, blender: sc.export.Blender = sc.export.Blender {}) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    done(try sc.export.check_path(path, false))?
+    let ext = std.path.extension(path) ?? ""
+    if sc.io.Format.of(ext) == .Some(.Blend) {
+        done(try sc.export.write_blend(s.export_part(part, "glb", options)?, path, blender))?
+        return size_of(path)
+    }
+    let bytes = s.export_part(part, ext, options)?
+    done(try sc.render.save(path, bytes))?
+    bytes.len()
+}
+/// A mesh from outside as a file, in the unit and with the finish of this scene.
+pub fn Scene.export_mesh(s: Scene, m: sc.Mesh, ext: str, options: sc.io.WriteOptions = sc.io.WriteOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } { s.write_named(m, "", ext, options)? }
+priv fn Scene.write_named(s: Scene, m: sc.Mesh, name: str, ext: str, options: sc.io.WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    let o = s.write_options(options)
+    if !name.is_empty() { o.name = name.clone() }
+    let format = sc.io.Format.of(ext)
+    if format != .Some(.Glb) && format != .Some(.Gltf) { return done(try sc.io.write_mesh(m, ext, o))? }
+    let w = sc.export.GlbWriter.new(s.glb_options(sc.export.GlbOptions { yup: o.yup ?? true }))
+    done(try w.add_part(m, if o.name.is_empty() { "sanguine_mesh" } else { o.name }))?
+    s.furnish(mut w)
+    let glb = done(try w.finish())?
+    if format == .Some(.Glb) { glb } else { done(try sc.fmt.gltf.from_glb(glb))? }
+}
+
+/// When only the part set last is written, the parts and copies that are left out: that part, the first six
+/// names and how many there are.
+pub fn Scene.implicit_single_export_omitted(s: Scene) -> Option<(str, Vec<str>, u64)> {
+    let .Some(last) = s.last_part_name() else { return .None }
+    let others = [x.name.clone() for x in s.now.placed() if x.name != last]
+    if others.is_empty() { return .None }
+    let count = others.len()
+    others.truncate(6)
+    .Some((last, others, count))
+}

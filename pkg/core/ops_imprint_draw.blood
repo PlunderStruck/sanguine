@@ -1,0 +1,166 @@
+namespace sc.ops
+
+/// A plane to draw on. `user` is where the middle lies in the coordinates that curves are given in. Points get back onto
+/// a face along `drop`.
+@derive(Copy) priv struct Sheet { mid: sc.V3, u: sc.V3, v: sc.V3, user: sc.V2, drop: sc.V3 }
+
+/// Curves on a level face use the x and y of the world, seen from below with y turned round. On any other face they
+/// count from its middle, sideways and up the slope.
+priv fn sheet_of(mid: sc.V3, n: sc.V3) -> Sheet {
+    if std.f64.abs(n.z) > 0.99 {
+        let v = if n.z > 0.0 { sc.AXIS_Y } else { sc.AXIS_Y.neg() }
+        return Sheet { mid, u: sc.AXIS_X, v, user: sc.v2(mid.x, mid.dot(v)), drop: sc.AXIS_Z }
+    }
+    let f = plane_frame(mid, n, 1.0)
+    Sheet { mid, u: f.u, v: f.v, user: sc.v2(0.0, 0.0), drop: n }
+}
+priv fn on_sheet(s: Sheet, p: sc.V3) -> sc.V2 {
+    let d = p.sub(s.mid)
+    sc.v2(d.dot(s.u), d.dot(s.v))
+}
+/// The point of the plane through `on` across `n` that is drawn at `q`.
+priv fn off_sheet(s: Sheet, q: sc.V2, on: sc.V3, n: sc.V3) -> sc.V3 {
+    let p = s.mid.add(s.u.scale(q.x)).add(s.v.scale(q.y))
+    p.add(s.drop.scale(on.sub(p).dot(n) / s.drop.dot(n)))
+}
+
+/// A straight piece of a curve. Closed curves have an inside.
+@derive(Copy) priv struct Stroke { a: sc.V2, b: sc.V2, closed: bool }
+
+@inline priv fn near_segment(p: sc.V2, a: sc.V2, b: sc.V2, near: f64) -> bool { sc.sketch.closest_on_segment(p, a, b).sub(p).len_sq() <= near * near }
+/// How far along `a` to `b` the line from `c` to `d` crosses it.
+priv fn crossing_at(a: sc.V2, b: sc.V2, c: sc.V2, d: sc.V2) -> Option<f64> {
+    let (s0, s1) = (sc.orient2d(a, b, c), sc.orient2d(a, b, d))
+    let (s2, s3) = (sc.orient2d(c, d, a), sc.orient2d(c, d, b))
+    if (s0 > 0.0) == (s1 > 0.0) || (s2 > 0.0) == (s3 > 0.0) || s2 == s3 { return .None }
+    .Some(std.f64.clamp(s2 / (s2 - s3), 0.0, 1.0))
+}
+priv fn is_reached(s: Stroke, lo: sc.V2, hi: sc.V2, near: f64) -> bool {
+    std.f64.min(s.a.x, s.b.x) <= hi.x + near && std.f64.max(s.a.x, s.b.x) >= lo.x - near && std.f64.min(s.a.y, s.b.y) <= hi.y + near && std.f64.max(s.a.y, s.b.y) >= lo.y - near
+}
+priv fn box_of(points: [sc.V2]) -> (sc.V2, sc.V2) {
+    let (lo, hi) = (points[0], points[0])
+    for p in points {
+        lo = sc.v2(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+        hi = sc.v2(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+    }
+    (lo, hi)
+}
+/// Whether `p` is inside the closed curves. A curve inside another cuts a hole into it.
+priv fn is_enclosed(p: sc.V2, strokes: [Stroke]) -> bool {
+    let odd = false
+    for s in strokes {
+        if s.closed && (s.a.y > p.y) != (s.b.y > p.y) && p.x < s.a.x + (p.y - s.a.y) * (s.b.x - s.a.x) / (s.b.y - s.a.y) { odd = !odd }
+    }
+    odd
+}
+
+/// A patch of a face between curves.
+priv struct Patch { tris: Vec<[u64; 3]>, area: f64, marked: bool, touched: Vec<bool> }
+/// A face cut along curves. Corners below the length of the outline are its corners, the others are `extra` ones.
+priv struct Drawing {
+    extra: Vec<sc.V2>
+    patches: Vec<Patch>
+    /// Sides of the outline that a curve runs along, by their first corner.
+    along: Vec<u64>
+}
+
+/// Cut the area inside `ring` along the strokes. Without any stroke inside, it stays one patch without triangles.
+priv fn drawing_of(ring: [sc.V2], strokes: [Stroke], near: f64) -> Option<Drawing> {
+    let (lo, hi) = box_of(ring)
+    let mine = [s for s in strokes if is_reached(s, lo, hi, 2.0 * near)]
+    // Two points that round to one place can still get in each other's way. Then a coarser grid settles it.
+    for grow in [1.0f64, 10.0, 100.0] { if cut_along(ring, mine, strokes, near, grow * near) is .Some(d) { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn cut_along(ring: [sc.V2], mine: [Stroke], strokes: [Stroke], near: f64, merge: f64) -> Option<Drawing> {
+    let n = ring.len()
+    let nodes = ring.to_vec()
+    for s in mine { for p in [s.a, s.b] { add_node(mut nodes, n, p, near, merge) } }
+    for i in 0..mine.len() {
+        let s = mine[i]
+        let (lo, hi) = box_of([s.a, s.b])
+        for t in mine[i + 1..] {
+            if !is_reached(t, lo, hi, 0.0) { continue }
+            if crossing_at(s.a, s.b, t.a, t.b) is .Some(at) { add_node(mut nodes, n, s.a.lerp(s.b, at), near, merge) }
+        }
+    }
+    let along: Vec<u64> = []
+    let inner: Vec<(u64, u64)> = []
+    let on: Vec<(f64, u64)> = []
+    for s in mine {
+        on.clear()
+        let d = s.b.sub(s.a)
+        for i in 0..nodes.len() {
+            // The ends of a stroke may have moved to a node that is a little off.
+            let reach = if i < n { 2.0 * near } else { 1.01 * merge }
+            if near_segment(nodes[i], s.a, s.b, reach) { on.push((nodes[i].sub(s.a).dot(d), i)) }
+        }
+        on.sort()
+        for k in 1..on.len() {
+            let (x, y) = (on[k - 1].1, on[k].1)
+            let is_side: fn(u64, u64, u64) -> bool = { x, y, n => x < n && y < n && (x + 1) % n == y }
+            if is_side(x, y, n) { along.push(x); continue }
+            if is_side(y, x, n) { along.push(y); continue }
+            if sc.sketch.point_in_loop(nodes[x].lerp(nodes[y], 0.5), ring) { inner.push((x, y)) }
+        }
+    }
+    let extra = nodes[n..].to_vec()
+    if inner.is_empty() { return .Some(Drawing { extra: [], patches: [], along }) }
+    let (lo, hi) = box_of(ring)
+    let d = sc.cdt.Cdt.new(sc.v2(0.0, 0.0), sc.v2(1.0, 0.0), sc.v2(0.0, 1.0))
+    d.reset_around(lo, hi)
+    let ids: Vec<u32> = []
+    let node_of: Vec<u64> = [0, 0, 0]
+    for i in 0..nodes.len() {
+        let v = d.insert(nodes[i])?
+        // Two corners in one place: which one a triangle means cannot be told.
+        if v.to_u64() != node_of.len() { return .None }
+        ids.push(v)
+        node_of.push(i)
+    }
+    for i in 0..n { if (try d.constrain(ids[i], ids[(i + 1) % n], 1)).is_err() { return .None } }
+    let drawn: Set<(u64, u64)> = Set.new()
+    for e in inner {
+        if (try d.constrain(ids[e.0], ids[e.1], 2)).is_err() { return .None }
+        let _ = drawn.insert(sc.edge_key(e.0, e.1))
+    }
+    .Some(Drawing { extra, patches: patches_of(d, node_of, ring, strokes, drawn), along })
+}
+/// Add a point to the nodes, unless it is outside or there is one already.
+priv fn add_node(mut nodes: Vec<sc.V2>, n: u64, p: sc.V2, near: f64, merge: f64) {
+    for i in 0..nodes.len() {
+        let reach = if i < n { 2.0 * near } else { merge }
+        if nodes[i].sub(p).len_sq() <= reach * reach { return }
+    }
+    if sc.sketch.point_in_loop(p, nodes[..n]) { nodes.push(p) }
+}
+priv fn patches_of(d: sc.cdt.Cdt, node_of: [u64], ring: [sc.V2], strokes: [Stroke], drawn: Set<(u64, u64)>) -> Vec<Patch> {
+    let (label, count) = d.regions()
+    let largest: Vec<(f64, u64)> = Vec.filled(count, (-1.0, 0))
+    let corner: fn(sc.cdt.Cdt, u64, u64) -> sc.V2 = { d, t, k => d.p[d.t[t][k].to_u64()] }
+    for t in 0..d.t.len() {
+        if d.t[t][0] < 3 || d.t[t][1] < 3 || d.t[t][2] < 3 { continue }
+        let twice = sc.sketch.turn(corner(d, t, 0), corner(d, t, 1), corner(d, t, 2))
+        if twice > largest[label[t].to_u64()].0 { largest[label[t].to_u64()] = (twice, t) }
+    }
+    let place: Vec<Option<u64>> = Vec.filled(count, .None)
+    let out: Vec<Patch> = []
+    for r in 0..count {
+        if largest[r].0 < 0.0 { continue }
+        let t = largest[r].1
+        let mid = corner(d, t, 0).add(corner(d, t, 1)).add(corner(d, t, 2)).scale(1.0 / 3.0)
+        if !sc.sketch.point_in_loop(mid, ring) { continue }
+        place[r] = .Some(out.len())
+        out.push(Patch { tris: [], area: 0.0, marked: is_enclosed(mid, strokes), touched: [] })
+    }
+    for t in 0..d.t.len() {
+        let .Some(p) = place[label[t].to_u64()] else { continue }
+        let ids = [node_of[d.t[t][0].to_u64()], node_of[d.t[t][1].to_u64()], node_of[d.t[t][2].to_u64()]]
+        out[p].tris.push(ids)
+        out[p].area += 0.5 * sc.sketch.turn(corner(d, t, 0), corner(d, t, 1), corner(d, t, 2))
+        out[p].touched.push(drawn.contains(sc.edge_key(ids[0], ids[1])) || drawn.contains(sc.edge_key(ids[1], ids[2])) || drawn.contains(sc.edge_key(ids[2], ids[0])))
+    }
+    out
+}

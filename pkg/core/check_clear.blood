@@ -1,0 +1,238 @@
+namespace sc.check
+
+// Nearly every mesh is clean, and most pairs of its triangles whose boxes touch are neighbours. This proves that nothing
+// passes through anything else without looking closely at most of them. Where it cannot, the slower search decides.
+
+/// Eight triangles, side by side: corners, and four planes that touch each from outside. One is its own plane, the others
+/// stand square to it on its sides. In single precision, so `far` lies further out by what rounding may do.
+@derive(Copy) priv struct EightTris {
+    ids: [[u32; 8]; 3]
+    p: [[[f32; 8]; 3]; 3]
+    out: [[[f32; 8]; 3]; 4]
+    far: [[f32; 8]; 4]
+    /// How far down the first plane may be moved until it touches from the other side.
+    low: [f32; 8]
+}
+priv const NO_TRIS: EightTris = EightTris { ids: [[sc.bvh.NOBODY; 8]; 3], p: [[[0.0; 8]; 3]; 3], out: [[[0.0; 8]; 3]; 4], far: [[0.0; 8]; 4], low: [0.0; 8] }
+/// Three coordinates, eight at a time.
+@derive(Copy) priv struct V8 { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+@inline(always) priv fn v8(a: [[f32; 8]; 3]) -> V8 { V8 { x: std.simd.f32x8.from_array(a[0]), y: std.simd.f32x8.from_array(a[1]), z: std.simd.f32x8.from_array(a[2]) } }
+/// One of eight points, eight times.
+@inline(always) priv fn all_of(a: [[f32; 8]; 3], k: u64) -> V8 { V8 { x: std.simd.f32x8.splat(a[0][k]), y: std.simd.f32x8.splat(a[1][k]), z: std.simd.f32x8.splat(a[2][k]) } }
+@inline(always) priv fn V8.sub(a: V8, b: V8) -> V8 { V8 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) priv fn V8.dot(a: V8, b: V8) -> simd<f32, 8> { std.simd.f32x8.fma(a.x, b.x, std.simd.f32x8.fma(a.y, b.y, a.z * b.z)) }
+@inline(always) priv fn V8.cross(a: V8, b: V8) -> V8 {
+    V8 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+@inline(always) priv fn least8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    let d = std.simd.f32x8.select(a < b, a, b)
+    std.simd.f32x8.select(d < c, d, c)
+}
+@inline(always) priv fn most8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    let d = std.simd.f32x8.select(a > b, a, b)
+    std.simd.f32x8.select(d > c, d, c)
+}
+/// Work out the planes. `gap` is how far apart two triangles must be, with what rounding may add to it.
+priv fn EightTris.set_planes(mut e: EightTris, gap: f32) {
+    let p = [v8(e.p[0]), v8(e.p[1]), v8(e.p[2])]
+    let n = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+    let outs = [n, p[1].sub(p[0]).cross(n), p[2].sub(p[1]).cross(n), p[0].sub(p[2]).cross(n)]
+    for s in 0..4u64 {
+        let o = outs[s]
+        let size = std.simd.f32x8.abs(o.x) + std.simd.f32x8.abs(o.y) + std.simd.f32x8.abs(o.z)
+        // Products of the tiniest numbers are lost altogether.
+        let room = std.simd.f32x8.fma(size, std.simd.f32x8.splat(gap), std.simd.f32x8.splat(1.0e-36))
+        let (a, b, c) = (p[0].dot(o), p[1].dot(o), p[2].dot(o))
+        e.out[s] = [std.simd.f32x8.to_array(o.x), std.simd.f32x8.to_array(o.y), std.simd.f32x8.to_array(o.z)]
+        e.far[s] = std.simd.f32x8.to_array(most8(a, b, c) + room)
+        if s == 0 { e.low = std.simd.f32x8.to_array(least8(a, b, c) - room) }
+    }
+}
+/// Which of the eight have none of these corners, a bit for each.
+@inline(always) priv fn EightTris.strangers(e: EightTris, ids: [u32; 3]) -> u32 {
+    let same: u32 = 0
+    for k in 0..3u64 {
+        let v = std.simd.u32x8.from_array(e.ids[k])
+        for id in ids { same = same | std.simd.boolx8.bitmask(v == std.simd.u32x8.splat(id)) }
+    }
+    ~same & 255
+}
+/// Which of the eight a plane shows to be apart from triangle `i` of `a`, a bit for each.
+@inline(always) priv fn EightTris.apart_from(e: EightTris, a: EightTris, i: u64) -> u32 {
+    let (p, q) = ([all_of(a.p[0], i), all_of(a.p[1], i), all_of(a.p[2], i)], [v8(e.p[0]), v8(e.p[1]), v8(e.p[2])])
+    let out: u32 = 0
+    for s in 0..4u64 {
+        let mine = all_of(a.out[s], i)
+        let (x, y, z) = (q[0].dot(mine), q[1].dot(mine), q[2].dot(mine))
+        out = out | std.simd.boolx8.bitmask(least8(x, y, z) > std.simd.f32x8.splat(a.far[s][i]))
+        let theirs = v8(e.out[s])
+        let (u, v, w) = (p[0].dot(theirs), p[1].dot(theirs), p[2].dot(theirs))
+        out = out | std.simd.boolx8.bitmask(least8(u, v, w) > std.simd.f32x8.from_array(e.far[s]))
+        if s == 0 {
+            out = out | std.simd.boolx8.bitmask(most8(x, y, z) < std.simd.f32x8.splat(a.low[i])) | std.simd.boolx8.bitmask(most8(u, v, w) < std.simd.f32x8.from_array(e.low))
+        }
+    }
+    out
+}
+
+/// A triangle seen from its first corner, and how the corners of another one, `at`, lie to its plane. `n` is not of unit length.
+@derive(Copy) priv struct View {
+    e: sc.V3
+    f: sc.V3
+    n: sc.V3
+    at: [sc.V3; 3]
+    /// The other triangle is wholly on one side, by more than two times `touch`.
+    beyond: bool
+    /// It stays on the outside; lies in the plane; surely does not. All false when rounding leaves it open.
+    rests: bool
+    is_flat: bool
+    is_steep: bool
+}
+@inline(always) priv fn view_of(p: [sc.V3; 3], q: [sc.V3; 3], touch: f64, slack: f64) -> View {
+    let e = p[1].sub(p[0])
+    let f = p[2].sub(p[0])
+    let n = e.cross(f)
+    let at = [q[0].sub(p[0]), q[1].sub(p[0]), q[2].sub(p[0])]
+    let (own, lo, hi) = heights_over(n, e, f, at)
+    let under = sc.lesser(sc.lesser(e.dot(n), f.dot(n)), 0.0)
+    let far = sc.greater(at[0].largest(), sc.greater(at[1].largest(), at[2].largest()))
+    // The length of `n` lies between these two. A thin triangle has none that could be trusted.
+    let (least, most) = (touch * n.largest(), touch * taxi(n))
+    let sure = 3e-15 * e.largest() * f.largest() * far < 0.25 * least
+    let off = sc.greater(-lo, hi)
+    View { e, f, n, at, beyond: sc.greater(lo - own, under - hi) > 2.0 * most + slack * taxi(n), rests: sure && lo >= -0.5 * least, is_flat: sure && off < 0.5 * least, is_steep: sure && off > 1.5 * most }
+}
+/// Whether one of the sides of a triangle has the other one wholly beyond it, by more than `need`.
+@inline(always) priv fn View.is_past_side(v: View, need: f64) -> bool {
+    for out in [v.e.cross(v.n), v.f.sub(v.e).cross(v.n), v.n.cross(v.f)] {
+        let (own, lo, _) = heights_over(out, v.e, v.f, v.at)
+        if lo - own > need * taxi(out) { return true }
+    }
+    false
+}
+/// Whether two triangles surely do not pass through each other as [`crosses`] sees it, told without exact sums.
+priv fn is_clear_pair(p: [sc.V3; 3], q: [sc.V3; 3], l: Limits, extent: f64) -> bool {
+    // Heights are sums of products of lengths no greater than `extent`, so rounding does not move them by more than this.
+    let slack = 1e-14 * extent
+    let v = view_of(p, q, l.touch, slack)
+    if v.beyond { return true }
+    let w = view_of(q, p, l.touch, slack)
+    if w.beyond || ((v.rests || w.rests) && v.is_steep && w.is_steep) { return true }
+    // In one plane, a strip this wide between two sides holds far less than `l.area`.
+    let need = if v.is_flat && w.is_flat { -1e-12 * extent } else { l.touch + slack }
+    v.is_past_side(need) || w.is_past_side(need)
+}
+@inline(always) priv fn taxi(n: sc.V3) -> f64 { std.f64.abs(n.x) + std.f64.abs(n.y) + std.f64.abs(n.z) }
+/// The greatest height along `n` of a triangle that has sides `e` and `f` from the origin, and the least and the
+/// greatest of the points `at`.
+@inline(always) priv fn heights_over(n: sc.V3, e: sc.V3, f: sc.V3, at: [sc.V3; 3]) -> (f64, f64, f64) {
+    let (a, b, c) = (at[0].dot(n), at[1].dot(n), at[2].dot(n))
+    (sc.greater(sc.greater(e.dot(n), f.dot(n)), 0.0), sc.lesser(sc.lesser(a, b), c), sc.greater(sc.greater(a, b), c))
+}
+
+/// Triangles of one skin in groups of neighbours, for proving that none pass through each other.
+pub struct Shoal {
+    verts: Vec<sc.V3>
+    corners: Vec<[u32; 3]>
+    flocks: sc.bvh.Flocks
+    eights: Vec<EightTris>
+    limits: Limits
+    extent: f64
+    room: simd<f32, 4>
+}
+/// Flocks that one thread takes at a time, and blocks of eight.
+priv const FLOCKS_AT_ONCE: u64 = 32
+priv const BLOCKS_AT_ONCE: u64 = 128
+/// `verts` are scaled to about one unit. `.None` when nothing could be proven with them.
+priv fn shoal_of(move verts: Vec<sc.V3>, move corners: Vec<[u32; 3]>, l: Limits, extent: f64) -> Option<Shoal> needs { std.tasks.Tasks } {
+    let bb = sc.Aabb.of(verts)
+    let middle = bb.center()
+    let (near, blur) = (4.0 * l.touch, 1e-15 * sc.greater(bb.min.largest(), bb.max.largest()))
+    // So far from the origin that rounding brings everything near everything else.
+    if !middle.is_finite() || !(near + blur < 1e-3 * extent) { return .None }
+    let boxes = std.tasks.par_map_dynamic(corners, FACES_AT_ONCE) { c => sc.bvh.coarse_of(sc.tri_box([verts[c[0]], verts[c[1]], verts[c[2]]]), middle) }
+    let flocks = sc.bvh.flocks(boxes)
+    // Coordinates seen from the middle are at most half of `extent`; the last places of a few of them add up to less than this.
+    let gap = (2.0 * l.touch + 1e-6 * extent).to_f32()
+    let (items, tris, points) = (flocks.items.view_of(), corners.view_of(), verts.view_of())
+    // The blocks take megabytes, so each thread makes its own ones and none are written twice.
+    let eights = std.tasks.par_map_dynamic([8 * b for b in 0..items.len / 8], BLOCKS_AT_ONCE) { from =>
+        let e = NO_TRIS
+        for k in 0..8u64 {
+            let item = items[from + k]
+            if item == sc.bvh.NOBODY { break }
+            for c in 0..3u64 {
+                let id = tris[item][c]
+                let v = points[id].sub(middle)
+                e.ids[c][k] = id
+                e.p[c][0][k] = v.x.to_f32()
+                e.p[c][1][k] = v.y.to_f32()
+                e.p[c][2][k] = v.z.to_f32()
+            }
+        }
+        e.set_planes(gap)
+        e
+    }
+    .Some(Shoal { verts: move verts, corners: move corners, flocks: move flocks, eights: move eights, limits: l, extent, room: sc.bvh.room_for(near, blur) })
+}
+/// For telling which triangles are further than `near` from each other, by rules of one's own for the others. The points
+/// must be scaled so that all of them are about one unit wide.
+pub fn shoal(move verts: Vec<sc.V3>, move corners: Vec<[u32; 3]>, near: f64) -> Option<sc.check.Shoal> needs { std.tasks.Tasks } {
+    shoal_of(move verts, move corners, Limits { touch: near, line: 0.0, area: 0.0 }, 1.0)
+}
+/// Shares of the proof, each worth a thread's while.
+pub fn Shoal.shares(s: sc.check.Shoal) -> Vec<u64> { [k for k in 0..(s.flocks.len() + FLOCKS_AT_ONCE - 1) / FLOCKS_AT_ONCE] }
+/// One share: how many pairs of boxes touch, or `.None` when two triangles may pass through each other. Two that share a
+/// corner are left to `is_bad`, for each triangle that `ask` names.
+pub fn Shoal.prove(s: sc.check.Shoal, share: u64, ask: [bool], is_bad: (u64, u64) -> bool) -> Option<u64> {
+    s.prove_with(share, ask, is_bad) { i, j => s.may_cross(i.to_u32(), j.to_u32()) }
+}
+/// The same, where `is_crossing` decides about two triangles without a common corner that no plane keeps apart.
+pub fn Shoal.prove_with(s: sc.check.Shoal, share: u64, ask: [bool], is_bad: (u64, u64) -> bool, is_crossing: (u64, u64) -> bool) -> Option<u64> {
+    let seen: u64 = 0
+    for k in share * FLOCKS_AT_ONCE..std.num.min((share + 1) * FLOCKS_AT_ONCE, s.flocks.len()) {
+        let found = s.flocks.any_near(k, s.room) { place, block, bits =>
+            seen += std.u32.popcount(bits).to_u64()
+            let me = s.flocks.items[place]
+            let strangers = bits & s.eights[block].strangers(s.corners[me])
+            if ask.len > 0 && ask[me] {
+                let near = bits & ~strangers
+                while near != 0 {
+                    let other = s.flocks.items[8 * block + std.u32.trailing_zeros(near).to_u64()]
+                    near = near & (near - 1)
+                    if is_bad(std.num.min(me, other).to_u64(), std.num.max(me, other).to_u64()) { return true }
+                }
+            }
+            if strangers == 0 { return false }
+            let left = strangers & ~s.eights[block].apart_from(s.eights[place / 8], place % 8)
+            while left != 0 {
+                let other = s.flocks.items[8 * block + std.u32.trailing_zeros(left).to_u64()]
+                left = left & (left - 1)
+                if is_crossing(std.num.min(me, other).to_u64(), std.num.max(me, other).to_u64()) { return true }
+            }
+            false
+        }
+        if found { return .None }
+    }
+    .Some(seen)
+}
+priv fn Shoal.may_cross(s: Shoal, i: u32, j: u32) -> bool {
+    let (a, b) = (s.corners[i], s.corners[j])
+    let (p, q) = ([s.verts[a[0]], s.verts[a[1]], s.verts[a[2]]], [s.verts[b[0]], s.verts[b[1]], s.verts[b[2]]])
+    !is_clear_pair(p, q, s.limits, s.extent) && passes_through(tri_of(p, whole(a)), tri_of(q, whole(b)), s.limits, s.extent)
+}
+@inline priv fn whole(c: [u32; 3]) -> [u64; 3] { [c[0].to_u64(), c[1].to_u64(), c[2].to_u64()] }
+
+/// Proves that no two triangles pass through each other, when fewer than `most` pairs of their boxes touch. False says nothing.
+priv fn is_surely_clear(s: Shoal, most: u64) -> bool needs { std.tasks.Tasks } {
+    let ok = std.sync.Atomic.new(1u64)
+    let seen = std.tasks.par_map_dynamic(s.shares(), 1) { k =>
+        if ok.load(.Relaxed) == 0 { return 0 }
+        let n = s.prove(k, []) { _, _ => false }
+        if n.is_none() { ok.store(0, .Relaxed) }
+        n ?? 0
+    }
+    let sum: u64 = 0
+    for n in seen { sum += n }
+    ok.load(.Relaxed) == 1 && sum < most
+}

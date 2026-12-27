@@ -1,0 +1,289 @@
+namespace sc.print
+
+/// A piece of ceiling seen from above: its outline, split into sides a wall holds up and sides that hang free.
+/// Every side keeps the ceiling on its right.
+priv struct Ceiling { faces: Vec<u64>, held: Vec<(u64, u64)>, free: Vec<(u64, u64)>, area: f64, z: f64 }
+
+/// How a ceiling can be printed: laid as threads of this length, or not at all.
+@derive(Copy) priv enum Reach { Hangs, Spans(f64) }
+
+/// Which faces are nearly level and look down onto air?
+priv fn ceiling_faces(s: Skin, on_bed: [bool], bed_z: f64, rules: Rules) -> Vec<bool> {
+    let lowest = bed_z + bed_reach(rules.layer_mm)
+    let is_level: Vec<bool> = [!on_bed[f] && s.normals[f].z < -0.98 for f in 0..s.normals.len()]
+    // A flat side that starts on the bed leans up from there, all of it, also where its triangles do not reach the bed.
+    let stack = [f for f in 0..is_level.len() if is_level[f] && s.low(f) <= lowest]
+    for f in stack { is_level[f] = false }
+    while stack.try_pop() is .Some(f) {
+        for side in s.first_side[f]..s.first_side[f + 1] {
+            let .Some(g) = s.across(f, side) else { continue }
+            if !is_level[g] || s.normals[f].cross(s.normals[g]).len() > 1e-6 { continue }
+            is_level[g] = false
+            stack.push(g)
+        }
+    }
+    is_level
+}
+
+/// Check how every ceiling can be printed. Answers the faces that need props.
+priv fn check_bridges(m: sc.Mesh, s: Skin, is_ceiling: [bool], rules: Rules, mut r: sc.print.Report) -> Vec<u64> {
+    r.checks.bridges = .Pass
+    let props: Vec<u64> = []
+    for c in ceilings_of(m, s, is_ceiling, rules) {
+        let n = c.faces.len()
+        let reach = if rules.tech == .Sls { Reach.Spans(0.0) } else { reach_of(m, s, c, rules) }
+        let severity = match reach {
+            .Hangs => if c.area > 4.0 * rules.nozzle_mm * rules.nozzle_mm { sc.print.Severity.Critical } else { sc.print.Severity.Warning }
+            .Spans(d) => if d <= rules.max_bridge_mm + 1e-4 { sc.print.Severity.Bridge }
+                else if d > 1.5 * rules.max_bridge_mm || rules.tech == .Msla { sc.print.Severity.Critical } else { sc.print.Severity.Warning }
+        }
+        r.mark_all(c.faces, severity)
+        r.checks.bridges = r.checks.bridges.or(severity.status())
+        if severity == .Bridge {
+            r.stats.bridge_face_count += n
+            continue
+        }
+        props.append_copy(c.faces)
+        let z = sc.fixed(c.z, 2)
+        let (message, measured, limit): (str, f64, f64) = match reach {
+            .Hangs => ("unsupported downward ceiling / cantilever at z=$z mm (area ${sc.fixed(c.area, 2)} mm^2) requires supports", c.area, 0.0)
+            .Spans(d) => ("bridge span ${sc.fixed(d, 2)} mm exceeds safe limit ${sc.fixed(rules.max_bridge_mm, 2)} mm at z=$z mm", d, rules.max_bridge_mm)
+        }
+        if reach is .Hangs { r.stats.unsupported_ceiling_count += n }
+        r.issues.push(sc.print.Issue {
+            check: "bridges", severity, message: move message, count: n, affected_faces: c.faces.clone()
+            location_mm: .Some(numbers(m.face_middle(c.faces[0]))), measured_value: .Some(measured), threshold_value: .Some(limit)
+        })
+    }
+    props
+}
+
+/// Group ceiling faces that share an edge, and sort their outline by whether a wall stands under it.
+priv fn ceilings_of(m: sc.Mesh, s: Skin, is_ceiling: [bool], rules: Rules) -> Vec<Ceiling> {
+    let group = Vec.filled(is_ceiling.len(), NO_EDGE)
+    let out: Vec<Ceiling> = []
+    let tree: Option<sc.bvh.Tree> = .None
+    for start in 0..is_ceiling.len() {
+        if !is_ceiling[start] || group[start] != NO_EDGE { continue }
+        let c = Ceiling { faces: [], held: [], free: [], area: 0.0, z: 0.0 }
+        group[start] = start
+        let stack: Vec<u64> = [start]
+        while stack.try_pop() is .Some(f) {
+            c.faces.push(f)
+            c.area += s.areas[f]
+            c.z += s.areas[f] * m.face_middle(f).z
+            for side in s.first_side[f]..s.first_side[f + 1] {
+                if s.side_edge[side] == NO_EDGE { continue }
+                for g in s.faces_of(s.side_edge[side]) {
+                    if is_ceiling[g] && group[g] == NO_EDGE {
+                        group[g] = start
+                        stack.push(g)
+                    }
+                }
+            }
+        }
+        if c.area < 1e-4 { continue }
+        c.z /= c.area
+        for f in c.faces {
+            let ring = m.faces[f].ring
+            for i in 0..ring.len() {
+                let id = s.side_edge[s.first_side[f] + i]
+                if id == NO_EDGE || inside_count(s.faces_of(id), group, start) != 1 { continue }
+                let a = ring.at(i)
+                let b = ring.after(i)
+                if s.faces_of(id).any({ g => group[g] != start && stands_under(m, s, g, a, b, rules.layer_mm) }) { c.held.push((a, b)) } else { c.free.push((a, b)) }
+            }
+        }
+        if c.free.len() > 0 {
+            if tree.is_none() { tree = .Some(sc.bvh.of_faces(m)) }
+            if tree is .Some(t) { if lies_on_solid(m, s, t, c, rules) { continue } }
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn inside_count(faces: [u64], group: [u64], id: u64) -> u64 {
+    let n: u64 = 0
+    for f in faces { if group[f] == id { n += 1 } }
+    n
+}
+
+/// Does face `g`, which shares the edge `ab`, run down from it as a wall would?
+priv fn stands_under(m: sc.Mesh, s: Skin, g: u64, a: u64, b: u64, layer_mm: f64) -> bool {
+    let pa = m.verts[a]
+    let pb = m.verts[b]
+    let n = s.normals[g]
+    if s.low(g) >= std.f64.min(pa.z, pb.z) - 0.5 * layer_mm || n.len_sq() < 0.5 { return false }
+    let ring = m.faces[g].ring
+    let along = pb.sub(pa)
+    for i in 0..ring.len() { if ring.at(i) == b && ring.after(i) == a { along = pa.sub(pb) } }
+    let into = n.cross(along).normalized()
+    if along.len_sq() < 1e-12 || into.z >= -0.1 { return false }
+    // Half a layer down the wall must still be on the wall.
+    let step = std.f64.min(0.5 * layer_mm / -into.z, 2.0 * layer_mm)
+    let q = pa.lerp(pb, 0.5).add_scaled(into, step)
+    let slack = 0.05 * step + 1e-3
+    s.tris_of(g).any { t => sc.closest_on_triangle(q, m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]).sub(q).len_sq() <= slack * slack }
+}
+
+/// Threads are laid from wall to wall, and a straight free side can be laid first between its two ends.
+/// A free corner that sticks out beyond the walls, or a hole, leaves threads that end in the air.
+priv fn reach_of(m: sc.Mesh, s: Skin, c: Ceiling, rules: Rules) -> Reach {
+    if c.held.is_empty() { return .Hangs }
+    let half_line = 0.5 * rules.nozzle_mm
+    let walls: Vec<(sc.V2, sc.V2)> = [(m.verts[h.0].xy(), m.verts[h.1].xy()) for h in c.held]
+    if c.free.is_empty() {
+        let hull = hull_of([w.0 for w in walls])
+        let flat = 0.0
+        for f in c.faces { flat -= s.areas[f] * s.normals[f].z }
+        if outline_area(hull) <= 1.001 * flat { return .Spans(hull_width(hull)) }
+    }
+    let farthest = farthest_from_walls(m, s, c, walls)
+    // The layer below still holds a line that sticks out by half its width.
+    if farthest <= half_line { return .Spans(2.0 * farthest) }
+    let corners = [w.0 for w in walls]
+    for w in walls { corners.push(w.1) }
+    let hull = hull_of(corners)
+    let widest = 2.0 * farthest
+    for chain in chains_of(c.free) {
+        let a = m.verts[chain[0]].xy()
+        let b = m.verts[chain[chain.len() - 1]].xy()
+        if chain[0] == chain[chain.len() - 1] || chain.any({ v => !hull_holds(hull, m.verts[v].xy(), half_line) }) { return .Hangs }
+        widest = std.f64.max(widest, b.sub(a).len())
+    }
+    .Spans(widest)
+}
+
+/// Join sides end to end into runs of vertices. A closed run repeats its first vertex.
+priv fn chains_of(sides: [(u64, u64)]) -> Vec<Vec<u64>> {
+    let next: Map<u64, Vec<u64>> = Map.new()
+    let ends: Map<u64, u64> = Map.new()
+    for i in 0..sides.len() {
+        let (a, b) = sides[i]
+        let from = next.get(a) ?? []
+        from.push(i)
+        next.insert(a, move from)
+        ends.insert(b, (ends.get(b) ?? 0) + 1)
+    }
+    let used = Vec.filled(sides.len(), false)
+    let out: Vec<Vec<u64>> = []
+    // Open runs first, from where nothing leads in, so that what is left is closed.
+    for closed in [false, true] {
+        for i in 0..sides.len() {
+            if used[i] || (!closed && ends.contains(sides[i].0)) { continue }
+            let chain: Vec<u64> = [sides[i].0]
+            let at = i
+            while at != NO_EDGE {
+                used[at] = true
+                chain.push(sides[at].1)
+                let more = if sides[at].1 == chain[0] { [] } else { next.get(sides[at].1) ?? [] }
+                at = NO_EDGE
+                for k in more { if !used[k] { at = k; break } }
+            }
+            out.push(move chain)
+        }
+    }
+    out
+}
+
+/// Distance from the walls to the ceiling point farthest from them.
+priv fn farthest_from_walls(m: sc.Mesh, s: Skin, c: Ceiling, walls: [(sc.V2, sc.V2)]) -> f64 {
+    let far = 0.0
+    for f in c.faces {
+        for t in s.tris_of(f) { far = std.f64.max(far, to_walls(walls, m.verts[t[0]].add(m.verts[t[1]]).add(m.verts[t[2]]).scale(1.0 / 3.0).xy())) }
+    }
+    for (u, v) in c.free {
+        let a = m.verts[u].xy()
+        let b = m.verts[v].xy()
+        let n = std.f64.clamp(std.f64.ceil(b.sub(a).len() / 2.0), 2.0, 16.0).to_u64()
+        for i in 0..n + 1 { far = std.f64.max(far, to_walls(walls, a.lerp(b, i.to_f64() / n.to_f64()))) }
+    }
+    // Blow a circle up from each wall until it meets another: its middle is as far from the walls as points near it get.
+    let every = 1 + walls.len() * walls.len() / 4_000_000
+    for i in 0..walls.len() {
+        if i % every != 0 { continue }
+        let (a, b) = walls[i]
+        let along = b.sub(a)
+        let len = along.len()
+        if len < 1e-9 { continue }
+        let inward = sc.v2(along.y / len, -along.x / len)
+        let n = std.f64.clamp(std.f64.ceil(len / 2.0), 1.0, 16.0).to_u64()
+        for k in 0..n {
+            let p = a.lerp(b, (k.to_f64() + 0.5) / n.to_f64())
+            let r = std.f64.INFINITY
+            for w in walls { r = std.f64.min(r, touching_radius(p, inward, w.0, w.1)) }
+            if r > far && std.f64.is_finite(r) && is_under(m, c, p.add(inward.scale(r))) { far = r }
+        }
+    }
+    far
+}
+priv fn to_walls(walls: [(sc.V2, sc.V2)], q: sc.V2) -> f64 {
+    let d = std.f64.INFINITY
+    for w in walls { d = std.f64.min(d, to_segment(q, w.0, w.1)) }
+    d
+}
+/// Radius at which a circle that grows from `p` along the unit direction `n` first touches the segment `ab`.
+priv fn touching_radius(p: sc.V2, n: sc.V2, a: sc.V2, b: sc.V2) -> f64 {
+    let best = std.f64.INFINITY
+    for e in [a, b] {
+        let ahead = n.dot(e.sub(p))
+        if ahead > 1e-9 { best = std.f64.min(best, e.sub(p).len_sq() / (2.0 * ahead)) }
+    }
+    let along = b.sub(a)
+    let len = along.len()
+    if len < 1e-9 { return best }
+    let side = along.cross(p.sub(a)) / len
+    let up = if side < 0.0 { sc.v2(along.y / len, -along.x / len) } else { sc.v2(-along.y / len, along.x / len) }
+    let closing = 1.0 - n.dot(up)
+    if std.f64.abs(side) < 1e-9 || closing < 1e-9 { return best }
+    let r = std.f64.abs(side) / closing
+    let t = p.add(n.scale(r)).sub(a).dot(along) / (len * len)
+    if t >= 0.0 && t <= 1.0 { std.f64.min(best, r) } else { best }
+}
+/// Is `q` within the ceiling's own outline?
+priv fn is_under(m: sc.Mesh, c: Ceiling, q: sc.V2) -> bool {
+    let n: i64 = 0
+    for (u, v) in c.held { n += turns_around(m.verts[u].xy(), m.verts[v].xy(), q) }
+    for (u, v) in c.free { n += turns_around(m.verts[u].xy(), m.verts[v].xy(), q) }
+    n != 0
+}
+
+/// Check faces that lean out further than the printer can lay without support. Answers those faces.
+priv fn check_overhangs(s: Skin, on_bed: [bool], is_ceiling: [bool], rules: Rules, mut r: sc.print.Report) -> Vec<u64> {
+    r.checks.overhangs = .Pass
+    if !rules.needs_props() { return [] }
+    let faces: Vec<u64> = []
+    let area = 0.0
+    let severe_area = 0.0
+    let worst = 0.0
+    for f in 0..s.normals.len() {
+        let down = -s.normals[f].z
+        if on_bed[f] || is_ceiling[f] || down <= rules.steepest() { continue }
+        faces.push(f)
+        area += s.areas[f]
+        worst = std.f64.max(worst, down)
+        if down > rules.hopeless() { severe_area += s.areas[f] }
+        r.mark(f, if down > rules.hopeless() { .Critical } else { .Warning })
+    }
+    r.stats.overhang_face_count = faces.len()
+    r.stats.overhang_area_mm2 = area
+    if faces.is_empty() || area < rules.crumb() { return [] }
+    let lean = sc.degrees(std.f64.asin(std.f64.min(worst, 1.0)))
+    let is_severe = severe_area >= 4.0
+    let what = "overhangs up to ${sc.fixed(lean, 1)} deg from vertical (limit ${sc.fixed(rules.overhang_deg, 1)} deg, ${sc.fixed(area, 2)} mm^2"
+    r.checks.overhangs = if is_severe { .Fail } else { .Warn }
+    r.issues.push(sc.print.Issue {
+        check: "overhangs", severity: if is_severe { .Critical } else { .Warning }, count: faces.len()
+        message: if is_severe { "severe $what across ${faces.len()} faces)" } else { "moderate $what)" }
+        affected_faces: faces.clone(), measured_value: .Some(lean), threshold_value: .Some(rules.overhang_deg)
+    })
+    faces
+}
+
+/// Plastic that props would take, roughly: the space straight below every face that needs one.
+priv fn prop_volume(m: sc.Mesh, s: Skin, faces: [u64]) -> f64 {
+    let sum = 0.0
+    for f in faces { sum -= s.areas[f] * s.normals[f].z * (m.face_middle(f).z - s.bounds.min.z) }
+    sum
+}

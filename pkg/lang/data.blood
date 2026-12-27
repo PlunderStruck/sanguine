@@ -1,0 +1,158 @@
+namespace sc.lang
+
+/// The bytes of an asset as text.
+priv fn read_asset(path: str, ctx: str) -> Vec<u8> needs { sc.lang.Host } fails { sc.lang.Error } {
+    sc.lang.Host.asset(path) catch { e => fail placed(ctx, e) }
+}
+
+/// `load_csv`: a list of rows. A cell that reads as a number is one.
+priv fn load_csv(a: sc.lang.Args) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let path = a.text("path")?.to_owned()
+    let bytes = read_asset(path, a.ctx)?
+    let text = std.text.from_utf8(bytes) catch { _ => fail bad("${a.ctx}: '$path' is not valid UTF-8") }
+    let sep = ","
+    for c in char_texts(a.text("sep")?) { sep = c.clone(); break }
+    let skip = a.flag("header")?
+    let rows: Vec<sc.lang.Val> = []
+    // Spreadsheets put a byte order mark in front.
+    if text.starts_with("\u{feff}") { text = text[3..].clone() }
+    for raw_line in text.split("\n") {
+        let line = trimmed(raw_line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if skip {
+            skip = false
+            continue
+        }
+        rows.push(.List([cell(c) for c in cells(line, sep)]))
+    }
+    .List(move rows)
+}
+
+/// The cells of a line. In a cell that starts with a quote, `sep` and blanks are text and two quotes are
+/// one, up to the closing quote. A quote that nothing closes is dropped.
+priv fn cells(line: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let quoted = false
+    let kept = false
+    let chars = char_texts(line)
+    chars.push(sep.clone())
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        if c == sep && (!quoted || i == chars.len()) {
+            out.push(if kept { now } else { trimmed(now) })
+            now = ""
+            kept = false
+        } else if quoted && c == "\"" {
+            if chars[i] == "\"" { now.push(c); i += 1 } else { quoted = false }
+        } else if !kept && c == "\"" && trimmed(now).is_empty() {
+            now = ""
+            quoted = chars[i..].any({ q => q == "\"" })
+            kept = quoted
+        } else if quoted || !kept || !is_blank(c) { now.push(c) }
+    }
+    out
+}
+
+priv fn cell(s: str) -> sc.lang.Val {
+    if is_decimal(s) {
+        let v = std.num.parse_f64(s) catch { std.Malformed => return .Str(s.clone()) }
+        if std.f64.is_finite(v) { return .Num(v) }
+    }
+    .Str(s.clone())
+}
+
+/// Whether `s` is a decimal number as programs write it: `-1.5e3`, `.5`, `+2.`.
+priv fn is_decimal(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    let start = i
+    let digits: u64 = 0
+    let dot = false
+    while i < n && (is_digit(s.byte(i)) || (s.byte(i) == '.' && !dot)) {
+        if s.byte(i) == '.' { dot = true } else { digits += 1 }
+        i += 1
+    }
+    if i == start || digits == 0 { return false }
+    if i == n { return true }
+    if s.byte(i) != 'e' && s.byte(i) != 'E' { return false }
+    i += 1
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    if i == n { return false }
+    while i < n { if !is_digit(s.byte(i)) { return false }; i += 1 }
+    true
+}
+
+/// Without the white space of any language at both ends.
+priv fn trimmed(s: str) -> str {
+    let chars = char_texts(s)
+    let lo: u64 = 0
+    let hi = chars.len()
+    while lo < hi && is_blank(chars[lo]) { lo += 1 }
+    while hi > lo && is_blank(chars[hi - 1]) { hi -= 1 }
+    let out = ""
+    for i in lo..hi { out.push(chars[i]) }
+    out
+}
+
+/// `load_json`: the value in a file, or the one its `key` leads to.
+priv fn load_json(a: sc.lang.Args) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let path = a.text("path")?.to_owned()
+    let bytes = read_asset(path, a.ctx)?
+    let root = parse_json(bytes) catch { e => fail bad("${a.ctx}: invalid JSON in '$path': ${e.text()}") }
+    if !a.has("key") { return json_value(root) }
+    let key = a.text("key")?.to_owned()
+    let at = root
+    for seg in key.split(".") {
+        if seg.is_empty() { continue }
+        at = match at {
+            .Object(fields) => {
+                let found: Option<Json> = .None
+                for f in fields { if f.name == seg { found = .Some(f.value.clone()) } }
+                let .Some(v) = found else { fail bad("${a.ctx}: key '$seg' not found in JSON path '$key'") }
+                v
+            }
+            .Array(items) => {
+                let .Some(i) = array_index(seg) else { fail bad("${a.ctx}: expected array index for '$seg' in '$key'") }
+                if i >= items.len() { fail bad("${a.ctx}: index $i out of bounds in '$key'") }
+                items[i].clone()
+            }
+            _ => fail bad("${a.ctx}: cannot traverse '$seg' into non-container JSON value")
+        }
+    }
+    json_value(at)
+}
+
+priv fn array_index(s: str) -> Option<u64> {
+    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() { if !is_digit(digits.byte(i)) { return .None } }
+    .Some(std.num.parse_u64(digits) catch { std.Malformed | std.Overflow => return .None })
+}
+
+priv fn json_value(j: Json) -> sc.lang.Val {
+    match j {
+        .Null => .Num(0.0)
+        .Bool(b) => .Bool(b)
+        .Num(n) => .Num(n)
+        .Str(s) => .Str(s.clone())
+        .Array(items) => .List([json_value(it) for it in items])
+        .Object(fields) => {
+            let out: Vec<sc.lang.Val> = []
+            for f in fields { out.push(.List([.Str(f.name.clone()), json_value(f.value)])) }
+            .List(move out)
+        }
+    }
+}
+
+/// White space in the sense of Unicode, as one character.
+priv fn is_blank(c: str) -> bool {
+    let code: u32 = if c.len() == 0 { 0 } else { std.text.decode_char(c, 0).c }
+    match code {
+        9 | 10 | 11 | 12 | 13 | 32 | 0x85 | 0xA0 | 0x1680 | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true
+        u => u >= 0x2000 && u <= 0x200A
+    }
+}

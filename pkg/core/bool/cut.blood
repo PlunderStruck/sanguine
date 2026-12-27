@@ -1,0 +1,263 @@
+namespace sc.bool
+
+/// Part of a patch between seams. Its sides run with the region on their left.
+priv struct Region {
+    piece: u64
+    sides: Vec<(u64, u64)>
+    /// A point well inside, and twice the area of the triangle it is the middle of.
+    spot: sc.V3
+    room: f64
+    /// The same for two regions with the same outline, and its negative when the outlines run opposite ways.
+    print: u64
+}
+
+/// What came of cutting one patch: its regions, or the seams that ran across each other.
+priv enum Cut { Regions(Vec<Region>), Crossed(Vec<(Link, Link)>), Failed }
+
+/// An edge of the drawing of one patch. `net` counts how often the outline runs from `a` to `b`, less the other way.
+@derive(Copy) priv struct Link { a: u64, b: u64, net: i64 }
+
+@overflow(wrap) priv fn scramble(x: u64) -> u64 {
+    let k = (x ^ (x >> 31)) * 0x9E3779B97F4A7C15
+    k = (k ^ (k >> 29)) * 0xBF58476D1CE4E5B9
+    k ^ (k >> 32)
+}
+/// Add up the outline so that a side and its opposite cancel, whatever the order.
+@overflow(wrap) priv fn print_of(sides: [(u64, u64)]) -> u64 {
+    let sum: u64 = 0
+    for s in sides { if s.0 < s.1 { sum += scramble(pack(s.0, s.1)) } else { sum -= scramble(pack(s.1, s.0)) } }
+    sum
+}
+
+/// The outline of a patch with every point found on it, as links sorted by their points.
+priv fn outline(w: Parts, c: Contacts, piece: u64, cuts: Map<u64, Vec<u64>>, seams: [Seam]) -> Vec<Link> {
+    let raw: Vec<(u64, u64, i64)> = []
+    let add: fn(mut Vec<(u64, u64, i64)>, u64, u64, i64) -> () = { mut raw, u, v, n =>
+        if u < v { raw.push((u, v, n)) } else if v < u { raw.push((v, u, -n)) }
+    }
+    for fi in items_of(w.members, piece) {
+        let f = w.facets[fi]
+        for p in f.first..f.first + f.count {
+            let e = w.edges[w.edge_at[p]]
+            if e.inner { continue }
+            let on = items_of(c.on, w.edge_at[p])
+            let sign: i64 = if e.a == w.corners[p] { 1 } else { -1 }
+            let u = e.a
+            for v in on {
+                split_link(cuts, u, v) { x, y => add(mut raw, x, y, sign) }
+                u = v
+            }
+            split_link(cuts, u, e.b) { x, y => add(mut raw, x, y, sign) }
+        }
+    }
+    for s in seams { split_link(cuts, s.u, s.v) { x, y => add(mut raw, x, y, 0) } }
+    raw.sort_unstable()
+    let out: Vec<Link> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let net: i64 = 0
+        let seam = false
+        let j = i
+        while j < raw.len() && raw[j].0 == raw[i].0 && raw[j].1 == raw[i].1 {
+            net += raw[j].2
+            if raw[j].2 == 0 { seam = true }
+            j += 1
+        }
+        // An outline that runs back over itself bounds nothing there.
+        if net != 0 || seam { out.push(Link { a: raw[i].0, b: raw[i].1, net }) }
+        i = j
+    }
+    out
+}
+/// Call `each` for every stretch of the edge from `u` to `v` between the points where seams cross it.
+priv fn split_link(cuts: Map<u64, Vec<u64>>, u: u64, v: u64, each: (u64, u64) -> ()) {
+    if cuts.len() > 0 {
+        if cuts.get_view(pack(std.num.min(u, v), std.num.max(u, v))) is .Some(mid) {
+            let from = u
+            for i in 0..mid.len() {
+                let x = mid[if u < v { i } else { mid.len() - 1 - i }]
+                each(from, x)
+                from = x
+            }
+            each(from, v)
+            return
+        }
+    }
+    each(u, v)
+}
+
+/// Cut one patch along its links.
+priv fn cut_piece(w: Parts, piece: u64, links: [Link], mut d: sc.cdt.Cdt) -> Cut {
+    let plane = w.pieces[piece]
+    let names: Vec<u64> = []
+    for l in links {
+        names.push(l.a)
+        names.push(l.b)
+    }
+    tidy_set(mut names)
+    let spots = [flat(w.pts[v], plane) for v in names]
+    let lo = spots[0]
+    let hi = spots[0]
+    for p in spots {
+        lo = sc.v2(lesser(lo.x, p.x), lesser(lo.y, p.y))
+        hi = sc.v2(larger(hi.x, p.x), larger(hi.y, p.y))
+    }
+    d.reset_around(lo, hi)
+    // The start triangle takes the first three numbers.
+    for i in 0..spots.len() { if d.insert(spots[i]) != .Some((i + 3).to_u32()) { return .Failed } }
+    let crossed: Vec<(Link, Link)> = []
+    for i in 0..links.len() {
+        let l = links[i]
+        let a = (names.binary_search(l.a) ?? 0) + 3
+        let b = (names.binary_search(l.b) ?? 0) + 3
+        let hit: Option<u32> = try { d.constrain(a.to_u32(), b.to_u32(), i.to_u32() + 1)?; .None } catch { sc.cdt.Crossing { mark, .. } => .Some(mark) }
+        if hit is .Some(m) { crossed.push((l, links[(m - 1).to_u64()])) }
+    }
+    if crossed.len() > 0 { return .Crossed(move crossed) }
+    regions_of(w, piece, links, names, d)
+}
+/// Read the regions with something in them off a finished drawing.
+priv fn regions_of(w: Parts, piece: u64, links: [Link], names: [u64], d: sc.cdt.Cdt) -> Cut {
+    let (patch, n) = d.regions()
+    // How many times the outline runs round each region, spreading in from the outside.
+    let cover: Vec<i64> = Vec.filled(n, 0)
+    let known = Vec.filled(n, false)
+    let steps: Vec<(u64, u64, i64)> = []
+    for t in 0..d.t.len() {
+        for k in 0..3u64 {
+            let u = d.nb[t][k]
+            if u == sc.cdt.NONE {
+                known[patch[t]] = true
+                continue
+            }
+            let m = d.mark[t][k]
+            if m == 0 || patch[t] == patch[u.to_u64()] { continue }
+            let l = links[(m - 1).to_u64()]
+            let forward = names[d.t[t][if k == 2 { 0 } else { k + 1 }].to_u64() - 3] == l.a
+            steps.push((patch[t].to_u64(), patch[u.to_u64()].to_u64(), if forward { l.net } else { -l.net }))
+        }
+    }
+    let next = collect(n, [(steps[i].0, i) for i in 0..steps.len()])
+    let todo = [i for i in 0..n if known[i]]
+    while todo.try_pop() is .Some(r) {
+        for i in items_of(next, r) {
+            let s = steps[i]
+            let there = cover[r] - s.2
+            if known[s.1] {
+                if cover[s.1] != there { return .Failed }
+                continue
+            }
+            known[s.1] = true
+            cover[s.1] = there
+            todo.push(s.1)
+        }
+    }
+    let slot = Vec.filled(n, NONE)
+    let out: Vec<Region> = []
+    for r in 0..n {
+        if cover[r] < 0 { return .Failed }
+        if cover[r] > 0 {
+            slot[r] = out.len()
+            out.push(Region { piece, sides: [], spot: sc.ZERO, room: 0.0, print: 0 })
+        }
+    }
+    for t in 0..d.t.len() {
+        let at = slot[patch[t]]
+        if at == NONE { continue }
+        let c = d.t[t]
+        let a = w.pts[names[c[0].to_u64() - 3]]
+        let b = w.pts[names[c[1].to_u64() - 3]]
+        let e = w.pts[names[c[2].to_u64() - 3]]
+        let room = b.sub(a).cross(e.sub(a)).len()
+        if room > out[at].room {
+            out[at].room = room
+            out[at].spot = a.add(b).add(e).div(3.0)
+        }
+        for k in 0..3u64 {
+            if d.mark[t][k] == 0 { continue }
+            out[at].sides.push((names[c[if k == 2 { 0 } else { k + 1 }].to_u64() - 3], names[c[if k == 0 { 2 } else { k - 1 }].to_u64() - 3]))
+        }
+    }
+    for r in mut out { r.print = print_of(r.sides) }
+    .Regions(move out)
+}
+
+/// Cut every patch that has seams. The others come back as one region with all of their outline.
+/// Seams that cross get a common point and the patches they lie in are cut again.
+priv fn cut_all(mut w: Parts, c: Contacts, seams: [Seam], mut cuts: Map<u64, Vec<u64>>) -> Option<Vec<Region>> needs { std.tasks.Tasks } {
+    let by_piece = collect(w.pieces.len(), [(seams[i].piece, i) for i in 0..seams.len()])
+    let all = [p for p in 0..w.pieces.len()]
+    for _ in 0..12u64 {
+        let done = std.tasks.par_map_dynamic(all, 64) { p =>
+            let mine = [seams[i] for i in items_of(by_piece, p)]
+            let links = outline(w, c, p, cuts, mine)
+            if links.is_empty() { return Cut.Regions([]) }
+            // Without a seam inside there is nothing to cut.
+            let whole = !w.pieces[p].thin
+            for l in links { if l.net != 1 && l.net != -1 { whole = false } }
+            if whole { return Cut.Regions([whole_region(w, p, links)]) }
+            if w.pieces[p].thin { return Cut.Failed }
+            let d = sc.cdt.Cdt.new(sc.v2(0.0, 0.0), sc.v2(1.0, 0.0), sc.v2(0.0, 1.0))
+            cut_piece(w, p, links, mut d)
+        }
+        let clear = true
+        let out: Vec<Region> = []
+        let fresh: Vec<(Link, Link)> = []
+        for r in move done {
+            match move r {
+                .Regions(rs) => out.append_move(move rs)
+                .Crossed(ls) => {
+                    clear = false
+                    fresh.append_move(move ls)
+                }
+                .Failed => { return .None }
+            }
+        }
+        if clear { return .Some(move out) }
+        if !split_crossed(mut w, mut cuts, fresh) { return .None }
+    }
+    .None
+}
+priv fn whole_region(w: Parts, piece: u64, links: [Link]) -> Region {
+    let sides = [if l.net > 0 { (l.a, l.b) } else { (l.b, l.a) } for l in links]
+    Region { piece, print: print_of(sides), sides: move sides, spot: sc.ZERO, room: 0.0 }
+}
+/// Give every pair of crossing links the point they share.
+priv fn split_crossed(mut w: Parts, mut cuts: Map<u64, Vec<u64>>, crossed: [(Link, Link)]) -> bool {
+    let seen: std.Set<(u64, u64)> = Set.new()
+    let made = false
+    for (l, m) in crossed {
+        let x = pack(l.a, l.b)
+        let y = pack(m.a, m.b)
+        if !seen.insert((std.num.min(x, y), std.num.max(x, y))) { continue }
+        let a = w.pts[l.a]
+        let u = w.pts[l.b].sub(a)
+        let c = w.pts[m.a]
+        let v = w.pts[m.b].sub(c)
+        let n = u.cross(v)
+        if n.len_sq() == 0.0 { return false }
+        let s = std.f64.clamp(c.sub(a).cross(v).dot(n) / n.len_sq(), 0.0, 1.0)
+        let t = std.f64.clamp(c.sub(a).cross(u).dot(n) / n.len_sq(), 0.0, 1.0)
+        let at = a.add_scaled(u, s).lerp(c.add_scaled(v, t), 0.5)
+        // A crossing at an end point joins the other line to that point.
+        let id = NONE
+        for e in [l.a, l.b, m.a, m.b] { if w.pts[e].sub(at).len() <= w.eps { id = e } }
+        if id == NONE {
+            id = w.pts.len()
+            w.pts.push(at)
+            w.rep.push(id)
+        }
+        for k in [l, m] {
+            if id == k.a || id == k.b { continue }
+            let from = w.pts[k.a]
+            let dir = w.pts[k.b].sub(from)
+            let row = cuts.get(pack(k.a, k.b)) ?? []
+            if row.contains(id) { continue }
+            row.push(id)
+            row.sort_by { p, q => if w.pts[p].sub(from).dot(dir) < w.pts[q].sub(from).dot(dir) { .Less } else { .Greater } }
+            cuts.insert(pack(k.a, k.b), move row)
+            made = true
+        }
+    }
+    made
+}

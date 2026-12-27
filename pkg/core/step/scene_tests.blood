@@ -1,0 +1,224 @@
+namespace sc.step
+
+priv fn times(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+priv fn part(name: view str, mesh: view sc.Mesh) -> sc.step.Part { sc.step.Part { name, mesh } }
+priv fn failure(m: sc.Mesh) -> str needs { std.tasks.Tasks } {
+    match try sc.step.write(m) {
+        .Ok(_) => "none"
+        .Err(e) => match e { sc.Error { msg } => msg.clone() }
+    }
+}
+priv fn painted(name: str, r: f32, g: f32, b: f32) -> sc.Material { sc.Material { name: name.clone(), color: [r, g, b, 1.0], ..sc.Material {} } }
+
+test "colours and assemblies" {
+    provide { std.tasks.PoolTasks } {
+        let base = box_of(40.0, 20.0, 4.0)
+        let steel = base.add_material(painted("steel", 0.55, 0.68, 0.85))
+        let red = base.add_material(painted("red_top", 0.85, 0.20, 0.20))
+        for i in 0..base.faces.len() { base.faces[i].mat_id = if base.face_normal(i).z > 0.5 { red } else { steel } }
+        let pin = rod(4.0, 12.0, 32)
+        let brass = pin.add_material(painted("brass", 0.86, 0.67, 0.25))
+        for f in mut pin.faces { f.mat_id = brass }
+
+        let text = sc.step.write_scene([part("base_plate", base), part("brass_pin", pin)], meters_per_unit: 0.001)?
+        let r = examine(text)
+        assert r.problems == []
+        assert [s.0.clone() for s in r.solids] == ["base_plate", "brass_pin"]
+        assert text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('base_plate'")
+        assert text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('brass_pin'")
+        assert times(text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(") == 2
+        assert text.contains("COLOUR_RGB('steel',0.550000,0.680000,0.850000)")
+        assert text.contains("COLOUR_RGB('red_top',0.850000,0.200000,0.200000)")
+        assert text.contains("COLOUR_RGB('brass',0.860000,0.670000,0.250000)")
+        assert times(text, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(") == 1
+        // The plate is coloured face by face, the pin as a whole.
+        assert times(text, "=STYLED_ITEM(") == 7
+        assert times(text, "COLOUR_RGB(") == 3
+    }
+}
+
+test "groups become assemblies inside assemblies" {
+    provide { std.tasks.PoolTasks } {
+        let a = box_of(1.0, 1.0, 1.0)
+        let text = sc.step.write_scene([
+            sc.step.Part { name: "case", mesh: a }
+            sc.step.Part { name: "shaft", mesh: a, group: "gears / drive" }
+            sc.step.Part { name: "wheel", mesh: a, group: "gears/drive" }
+            sc.step.Part { name: "stop", mesh: a, group: "gears" }
+        ])?
+        let r = records(text)
+        assert r.problems == []
+        let names: Map<u64, str> = Map.new()
+        for i in 1..r.all.len() {
+            if r.all[i].name != "PRODUCT_DEFINITION" { continue }
+            let formation = r.named(r.all[i].items[2].id(), "PRODUCT_DEFINITION_FORMATION")
+            names.insert(i, r.named(formation[2].id(), "PRODUCT")[0].said())
+        }
+        let uses: Vec<str> = []
+        for e in r.all {
+            if e.name == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" { uses.push("${names.get(e.items[3].id())?} > ${names.get(e.items[4].id())?}") }
+        }
+        assert uses == ["sanguine_scene > case", "sanguine_scene > gears", "gears > drive", "drive > shaft", "drive > wheel", "gears > stop"]
+    }
+}
+
+test "a colour border inside a cylinder stays, and both halves are exact" {
+    provide { std.tasks.PoolTasks } {
+        let m = rod(5.0, 10.0, 32)
+        let red = m.add_material(painted("red", 1.0, 0.0, 0.0))
+        let blue = m.add_material(painted("blue", 0.0, 0.0, 1.0))
+        for i in 0..m.faces.len() { m.faces[i].mat_id = if m.face_centroid(i).x > 0.0 { red } else { blue } }
+        let text = sc.step.write(m)?
+        let r = examine(text)
+        assert r.problems == []
+        assert close(r.volume(), 250.0 * std.f64.PI)
+        assert r.cylinders == [(5.0, true), (5.0, true)]
+        assert times(text, "=STYLED_ITEM(") == r.faces
+    }
+}
+
+test "units" {
+    provide { std.tasks.PoolTasks } {
+        let m = box_of(1.0, 1.0, 1.0)
+        assert sc.step.write(m, meters_per_unit: 1.0)?.contains("SI_UNIT($,.METRE.)")
+        assert sc.step.write(m, meters_per_unit: 0.01)?.contains("SI_UNIT(.CENTI.,.METRE.)")
+        assert sc.step.write(m, meters_per_unit: 1e-6)?.contains("SI_UNIT(.MICRO.,.METRE.)")
+        assert sc.step.write(m, meters_per_unit: 0.3048)?.contains("CONVERSION_BASED_UNIT('FOOT',#14)") && sc.step.write(m, meters_per_unit: 0.3048)?.contains("LENGTH_MEASURE(304.8)")
+        assert sc.step.write(m, meters_per_unit: 0.0254)?.contains("LENGTH_MEASURE(25.4)")
+        assert sc.step.write(m, meters_per_unit: 0.9144)?.contains("CONVERSION_BASED_UNIT('MODEL_UNIT',#14)") && sc.step.write(m, meters_per_unit: 0.9144)?.contains("LENGTH_MEASURE(914.4)")
+        assert sc.step.write(m, meters_per_unit: 0.001)?.contains("LENGTH_MEASURE(1.0E-7),#9,'distance_accuracy_value'")
+    }
+}
+
+test "names, many holes, and a face without a surface" {
+    provide { std.tasks.PoolTasks } {
+        assert quoted("flange_01") == "flange_01"
+        assert quoted("a'b\nc\x7fd") == "a_b_c_d"
+
+        let holes: Vec<Hole> = []
+        let strips: Vec<Strip> = []
+        for i in 0..5u64 {
+            strips.push(Strip { to: -12.0 + 8.0 * i.to_f64(), ys: [0.0] })
+            for y in [-9.0f64, 9.0] { holes.push(Hole { at: sc.v2(-16.0 + 8.0 * i.to_f64(), y), r: 1.5, depth: 4.0, n: 16 }) }
+        }
+        let plate = drilled(sc.v3(40.0, 40.0, 4.0), strips, holes)
+        let r = sound(plate, 6400.0 - 90.0 * std.f64.PI)?
+        assert (r.planes, r.cylinders.len(), r.lines) == (6, 10, 12)
+        assert sc.step.write(plate)? == sc.step.write(plate)?
+
+        let ball = swept(sc.v2(0.0, -1.0), [Leg { to: sc.v2(0.0, 1.0), bow: .Some((sc.v2(0.0, 0.0), 10)) }], 16)
+        let text = sc.step.write_scene([part("sp'1", ball)])?
+        assert text.contains("MANIFOLD_SOLID_BREP('sp_1',")
+
+        let open = box_of(2.0, 2.0, 2.0)
+        open.faces[0].surface = .None
+        let s = sound(open, 8.0)?
+        assert s.planes == 6
+    }
+}
+
+test "names beyond plain letters are coded" {
+    provide { std.tasks.PoolTasks } {
+        assert quoted("C:\\part") == "C:\\\\part"
+        assert quoted("Größe 5") == "Gr\\X2\\00F600DF\\X0\\e 5"
+        assert quoted("ボルト") == "\\X2\\30DC30EB30C8\\X0\\"
+        assert quoted("é🔩") == "\\X2\\00E9\\X0\\\\X4\\0001F529\\X0\\"
+        let m = box_of(1.0, 1.0, 1.0)
+        let text = sc.step.write_scene([part("Größe", m)])?
+        for i in 0..text.len() { assert text.byte(i) < 127 }
+    }
+}
+
+test "open sheets are written as sheets, and do not disturb what follows" {
+    provide { std.tasks.PoolTasks } {
+        let ball = swept(sc.v2(0.0, -1.0), [Leg { to: sc.v2(0.0, 1.0), bow: .Some((sc.v2(0.0, 0.0), 10)) }], 16)
+        let before = sc.step.write(ball)?
+        let open = ball.clone()
+        let _ = open.faces.pop()?
+        let text = sc.step.write(open)?
+        let r = records(text)
+        assert r.problems == []
+        assert (r.count("OPEN_SHELL"), r.count("SHELL_BASED_SURFACE_MODEL"), r.count("CLOSED_SHELL")) == (1, 1, 0)
+        assert r.count("ADVANCED_FACE") == open.faces.len()
+        assert text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION(")
+        assert sc.step.write(ball)? == before
+    }
+}
+
+test "separate bodies become separate solids" {
+    provide { std.tasks.PoolTasks } {
+        let two = box_of(1.0, 1.0, 1.0)
+        let far = box_of(1.0, 1.0, 1.0)
+        far.translate(sc.v3(5.0, 0.0, 0.0))
+        two.append(far)
+        let r = examine(sc.step.write(two)?)
+        assert r.problems == []
+        assert [s.0.clone() for s in r.solids] == ["sanguine_solid_0", "sanguine_solid_1"]
+        assert r.solids.all { s => close(s.1, 1.0) && close(s.2, 6.0) }
+        // A lone triangle and two of them have no inside, but are still something to see.
+        let flat = sc.Mesh.new()
+        for i in 0..6u64 { let _ = flat.add_vert(sc.v3((i % 3 / 2 + i / 3 * 3).to_f64(), (i % 3 % 2).to_f64(), 0.0)) }
+        let _ = flat.add_face([0, 1, 2], 1, "")
+        assert records(sc.step.write(flat)?).count("OPEN_SHELL") == 1
+        let _ = flat.add_face([3, 4, 5], 1, "")
+        assert records(sc.step.write(flat)?).count("OPEN_SHELL") == 2
+    }
+}
+
+test "four faces on one edge are told apart, and files repeat exactly" {
+    provide { std.tasks.PoolTasks } {
+        // Two boxes that touch along one edge share its two corners.
+        let two = box_of(2.0, 2.0, 2.0)
+        let other = box_of(2.0, 2.0, 2.0)
+        other.translate(sc.v3(2.0, 2.0, 0.0))
+        two.append(other)
+        let _ = two.weld_and_clean(1e-9)
+        assert two.verts.len() == 14
+        let r = examine(sc.step.write(two)?)
+        assert r.problems == []
+        assert (r.solids.len(), r.lines) == (2, 24)
+        assert close(r.volume(), 16.0)
+
+        let plate = drilled(sc.v3(4.0, 2.0, 0.4), [Strip { to: 0.55 }, Strip { to: 2.0 }], [Hole { at: sc.v2(0.0, 0.0), r: 0.35, depth: 0.4, n: 16 }, Hole { at: sc.v2(1.1, 0.0), r: 0.35, depth: 0.4, n: 16 }])
+        let s = sound(plate, 3.2 - 0.098 * std.f64.PI)?
+        assert (s.planes, s.cylinders.len()) == (6, 2)
+        for m in [plate, two, rod(1.0, 2.0, 24)] { assert sc.step.write(m)? == sc.step.write(m)? }
+    }
+}
+
+test "hollows stay exact, also one inside another" {
+    provide { std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        let ball: fn(f64) -> sc.Mesh = { r => swept(sc.v2(0.0, -r), [Leg { to: sc.v2(0.0, r), bow: .Some((sc.v2(0.0, 0.0), 12)) }], 24) }
+        let m = box_of(20.0, 20.0, 20.0)
+        let gap = ball(8.0)
+        gap.flip_winding()
+        m.append(gap)
+        m.append(ball(5.0))
+        let core = box_of(4.0, 4.0, 4.0)
+        core.flip_winding()
+        m.append(core)
+        let text = sc.step.write(m)?
+        let r = examine(text)
+        assert r.problems == []
+        assert times(text, "=BREP_WITH_VOIDS(") == 2
+        assert close(r.solids[0].1, 8000.0 - 2048.0 / 3.0 * pi)
+        assert close(r.solids[1].1, 500.0 / 3.0 * pi - 64.0)
+        assert r.spheres.len() == 4
+    }
+}
+
+test "what cannot be written says why" {
+    provide { std.tasks.PoolTasks } {
+        assert failure(sc.Mesh.new()) == "cannot export empty mesh to STEP"
+        let inside_out = box_of(1.0, 1.0, 1.0)
+        inside_out.flip_winding()
+        assert failure(inside_out) == "orphan inward STEP shell in 'sanguine_solid'"
+        // Both sides of one triangle.
+        let thin = sc.Mesh.new()
+        for i in 0..3u64 { let _ = thin.add_vert(sc.v3((i / 2).to_f64(), (i % 2).to_f64(), 0.0)) }
+        let _ = thin.add_face([0, 1, 2], 1, "")
+        let _ = thin.add_face([2, 1, 0], 1, "")
+        assert failure(thin) == "zero-volume STEP shell in 'sanguine_solid'"
+    }
+}

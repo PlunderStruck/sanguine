@@ -1,0 +1,201 @@
+namespace sc.prim
+
+/// One gear tooth's sides: `half` is half the tooth's angle at the base circle.
+@derive(Copy) priv struct Flank { base: f64, half: f64 }
+/// Half the tooth's angle at radius `r`. The sides follow an involute, and run straight in below the base circle.
+priv fn Flank.at(f: Flank, r: f64) -> f64 {
+    if r <= f.base { return f.half }
+    let phi = std.f64.acos(f.base / r)
+    f.half - (std.f64.tan(phi) - phi)
+}
+/// Teeth of width `half` at the pitch circle, as half an angle.
+priv fn flank(pitch: f64, pressure_deg: f64, half: f64) -> Flank {
+    let a = sc.radians(pressure_deg)
+    Flank { base: pitch * std.f64.cos(a), half: half + std.f64.tan(a) - a }
+}
+/// Each gear gives up this part of a module at the pitch circle, so that teeth turn freely.
+priv const BACKLASH: f64 = 0.04
+
+priv fn on_circle(r: f64, a: f64) -> sc.V2 { sc.v2(r * std.f64.cos(a), r * std.f64.sin(a)) }
+
+/// What a [`gear`] may have besides plain straight teeth.
+@derive(Copy) pub struct GearOptions {
+    pub pressure_angle: f64 = 20.0,
+    /// Radius of a round hole through the middle.
+    pub bore: f64 = 0.0,
+    /// Degrees the teeth lean at the pitch circle.
+    pub helix: f64 = 0.0,
+    /// Layers of a leaning gear; by default one for every 4 degrees of twist.
+    pub helix_steps: Option<u64> = .None,
+}
+
+/// A spur or helical gear about the origin along Z, with tooth 0 on +X. Two gears of one module mesh at a
+/// distance of `module * (z1 + z2) / 2`, the second turned by `180 / z2` degrees when `z2` is even.
+pub fn gear(teeth: u64, module: f64, height: f64, op_id: u32, how: sc.prim.GearOptions) -> sc.Mesh fails { sc.Error } {
+    if !std.f64.is_finite(how.helix) || std.f64.abs(how.helix) > 60.0 { fail sc.err("gear: helix angle must be finite and in -60..=60 degrees (got ${sc.num(how.helix)})") }
+    if teeth < 4 || teeth > 200 { fail sc.err("gear: teeth must be in 4..=200 (got ${teeth})") }
+    if !std.f64.is_finite(module) || module <= 1e-6 { fail sc.err("gear: module must be finite and > 0 (got ${sc.num(module)})") }
+    if !std.f64.is_finite(height) || height <= 1e-6 { fail sc.err("gear: height must be finite and > 0 (got ${sc.num(height)})") }
+    if !(how.pressure_angle >= 5.0 && how.pressure_angle <= 45.0) { fail sc.err("gear: pressure_angle must be in 5..=45 degrees (got ${sc.num(how.pressure_angle)})") }
+    if !std.f64.is_finite(how.bore) || how.bore < 0.0 { fail sc.err("gear: bore radius must be finite and >= 0 (got ${sc.num(how.bore)})") }
+    let root = gear_root(teeth, module)
+    if how.bore > 0.0 && how.bore >= root * (1.0 - 1e-6) { fail sc.err("gear: bore radius (${sc.fixed(how.bore, 4)}) must be smaller than root radius (${sc.fixed(root, 4)})") }
+
+    let outline = gear_outline(teeth, module, how.pressure_angle)
+    let holes: Vec<Vec<sc.V2>> = []
+    if how.bore > 0.0 { holes.push(sc.sketch.circle(how.bore, sc.v2(0.0, 0.0), 32)?) }
+    let z = 0.5 * height
+    let straight = if holes.is_empty() { sc.prim.extrude_2d(outline, -z, z, op_id)? } else { sc.curve.extrude_2d_with_holes(outline, holes, -z, z, op_id)? }
+    if std.f64.abs(how.helix) <= 1e-9 { return straight }
+
+    let turn = height * std.f64.tan(sc.radians(how.helix)) / (0.5 * module * teeth.to_f64())
+    let steps = std.num.clamp(how.helix_steps ?? std.num.clamp(std.f64.ceil(std.f64.abs(turn) * 45.0 / std.f64.PI).to_u64(), 4, 32), 2, 64)
+    leaning(outline, holes, height, turn, steps, op_id)
+}
+/// Where the teeth of a gear start.
+priv fn gear_root(teeth: u64, module: f64) -> f64 {
+    let pitch = 0.5 * module * teeth.to_f64()
+    std.f64.max(pitch - 1.25 * module, 0.1 * pitch)
+}
+priv fn gear_outline(teeth: u64, module: f64, pressure_deg: f64) -> Vec<sc.V2> {
+    let half_pitch = std.f64.PI / teeth.to_f64()
+    let pitch = 0.5 * module * teeth.to_f64()
+    let root = gear_root(teeth, module)
+    let f = flank(pitch, pressure_deg, 0.5 * half_pitch - BACKLASH * module / (2.0 * pitch))
+    let least = std.f64.min(half_pitch * 0.06, 0.01)
+    let start = std.f64.max(f.base, root)
+    // Few teeth or a steep pressure angle bring the sides together before the full height: stop there.
+    let tip = pitch + module
+    if f.at(tip) < least {
+        let lo = start
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + tip)
+            if f.at(mid) >= least { lo = mid } else { tip = mid }
+        }
+        tip = lo
+    }
+    let count: u64 = if teeth <= 64 { 4 } else { 3 }
+    let side: Vec<(f64, f64)> = []
+    for j in 0..count {
+        let r = start + j.to_f64() / (count - 1).to_f64() * (tip - start)
+        side.push((r, std.f64.clamp(f.at(r), least, half_pitch * 0.92)))
+    }
+    if root < f.base - 1e-6 * module { side.insert(0, (root, side[0].1)) ?? () }
+    let out: Vec<sc.V2> = []
+    for k in 0..teeth {
+        let a = 2.0 * half_pitch * k.to_f64()
+        // The middles of wide arcs: narrow ones would only add a point that is almost on the line.
+        if half_pitch - side[0].1 > 0.015 { out.push(on_circle(root, a - half_pitch)) }
+        for s in side { out.push(on_circle(s.0, a - s.1)) }
+        if side[side.len() - 1].1 > 0.015 { out.push(on_circle(tip, a)) }
+        for j in 0..side.len() { out.push(on_circle(side[side.len() - 1 - j].0, a + side[side.len() - 1 - j].1)) }
+    }
+    out
+}
+/// An outline turned by `turn` over its height, held at the middle. Its walls are triangles, so each is flat.
+priv fn leaning(outline: [sc.V2], holes: [Vec<sc.V2>], height: f64, turn: f64, steps: u64, op_id: u32) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let loops: Vec<Vec<sc.V2>> = [outline.to_vec()]
+    for h in holes { loops.push(h.clone()) }
+    let bottom: Vec<sc.sketch.Outline> = []
+    let above: Map<u64, u64> = Map.new()
+    for li in 0..loops.len() {
+        let l = loops[li]
+        let n = l.len()
+        let first = m.verts.len()
+        for s in 0..steps + 1 {
+            let u = s.to_f64() / steps.to_f64()
+            let c = std.f64.cos(turn * (u - 0.5))
+            let d = std.f64.sin(turn * (u - 0.5))
+            for p in l { m.verts.push(sc.v3(p.x * c - p.y * d, p.x * d + p.y * c, height * (u - 0.5))) }
+        }
+        for s in 0..steps { for i in 0..n {
+            let a = first + s * n + i
+            let b = first + s * n + (i + 1) % n
+            if li == 0 {
+                let _ = m.add_face([a, b, b + n], op_id, "side")
+                let _ = m.add_face([a, b + n, a + n], op_id, "side")
+            } else {
+                let _ = m.add_face([a, b + n, b], op_id, "bore")
+                let _ = m.add_face([a, a + n, b + n], op_id, "bore")
+            }
+        } }
+        let part = sc.sketch.Outline { points: l.clone(), ids: [first + i for i in 0..n] }
+        for i in 0..n { above.insert(first + i, first + steps * n + i) }
+        if li > 0 { part.points.reverse(); part.ids.reverse() }
+        bottom.push(move part)
+    }
+    let tris = sc.sketch.triangulate_with_holes(bottom[0], bottom[1..bottom.len()])
+    for t in tris { let _ = m.add_face([t[0], t[2], t[1]], op_id, "bottom") }
+    for t in tris { let _ = m.add_face([above.lookup(v) ?? v for v in t], op_id, "top") }
+    m
+}
+
+/// A ring with teeth inside that a gear of the same `module` fits, with a tooth space on +X and `rim` of
+/// material behind the teeth. A gear with `z1` teeth meshes at a distance of `module * (teeth - z1) / 2`.
+pub fn gear_internal(teeth: u64, module: f64, height: f64, pressure_deg: f64, rim: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if teeth < 8 || teeth > 200 { fail sc.err("internal gear: teeth must be in 8..=200 (got ${teeth})") }
+    if !std.f64.is_finite(module) || module <= 1e-6 || !std.f64.is_finite(height) || height <= 1e-6 { fail sc.err("internal gear: module and height must be finite and > 0") }
+    if !std.f64.is_finite(rim) || rim <= 1e-4 { fail sc.err("internal gear: rim thickness must be > 0 (got ${sc.num(rim)})") }
+    let hole = ring_gear_outline(teeth, module, std.f64.clamp(pressure_deg, 5.0, 45.0))
+    let outer = sc.sketch.circle(module * (0.5 * teeth.to_f64() + 1.25) + rim, sc.v2(0.0, 0.0), std.num.clamp(2 * teeth, 32, 128))?
+    sc.curve.extrude_2d_with_holes(outer, [hole], -0.5 * height, 0.5 * height, op_id)?
+}
+/// The opening of a ring gear. Its tooth spaces have the shape of the teeth that enter them, a little wider.
+priv fn ring_gear_outline(teeth: u64, module: f64, pressure_deg: f64) -> Vec<sc.V2> {
+    let half_pitch = std.f64.PI / teeth.to_f64()
+    let pitch = 0.5 * module * teeth.to_f64()
+    let f = flank(pitch, pressure_deg, 0.5 * half_pitch + BACKLASH * module / (2.0 * pitch))
+    let inner = std.f64.max(pitch - module, 0.2 * pitch)
+    let root = pitch + 1.25 * module
+    let side: Vec<(f64, f64)> = []
+    for j in 0..3 {
+        let r = inner + 0.5 * j.to_f64() * (root - inner)
+        side.push((r, std.f64.clamp(f.at(r), 0.005, half_pitch * 0.92)))
+    }
+    let out: Vec<sc.V2> = []
+    for k in 0..teeth {
+        let a = 2.0 * half_pitch * k.to_f64()
+        for j in 0..3 { out.push(on_circle(side[j].0, a - side[j].1)) }
+        for j in 0..3 { out.push(on_circle(side[2 - j].0, a + side[2 - j].1)) }
+    }
+    out
+}
+
+/// A straight bevel gear: teeth that shrink towards the tip of a cone of `cone_deg` (half the opening angle).
+pub fn bevel_gear(teeth: u64, module: f64, cone_deg: f64, face_width: f64, pressure_deg: f64, bore: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if teeth < 6 || teeth > 120 { fail sc.err("bevel_gear: teeth must be in 6..=120 (got ${teeth})") }
+    if !(cone_deg >= 10.0 && cone_deg <= 80.0) { fail sc.err("bevel_gear: cone angle must be in 10..=80 deg (got ${sc.num(cone_deg)})") }
+    if !std.f64.is_finite(module) || module <= 1e-6 { fail sc.err("bevel_gear: module must be > 0") }
+    if !std.f64.is_finite(face_width) { fail sc.err("bevel_gear: face width must be finite (got ${sc.num(face_width)})") }
+    let cone = sc.radians(cone_deg)
+    let slant = 0.5 * module * teeth.to_f64() / std.f64.sin(cone)
+    let width = std.f64.clamp(face_width, 0.1 * slant, 0.45 * slant)
+    let shrink = 1.0 - width / slant
+    let root = std.f64.INFINITY
+    let outline = gear_outline(teeth, module, std.f64.clamp(pressure_deg, 5.0, 45.0))
+    for i in 0..outline.len() {
+        let near = sc.sketch.closest_on_segment(sc.v2(0.0, 0.0), outline[i], outline[(i + 1) % outline.len()])
+        root = std.f64.min(root, near.len() * shrink)
+    }
+    if bore >= root * (1.0 - 1e-6) { fail sc.err("bevel_gear: bore radius (${sc.fixed(bore, 4)}) must be smaller than the root radius at the narrow end (${sc.fixed(root, 4)})") }
+    let height = width * std.f64.cos(cone)
+    let m = sc.prim.gear(teeth, module, height, op_id, sc.prim.GearOptions { pressure_angle: pressure_deg, bore })?
+    m.clear_surfaces()
+    for v in mut m.verts { if v.z > 0.0 && v.xy().len() > 0.5 * (bore + root) { v = sc.v3(v.x * shrink, v.y * shrink, v.z) } }
+    if bore > 0.0 { refill_top(mut m, outline.len()) }
+    m.ensure_outward_winding()
+    m
+}
+/// Cut the top of an extruded ring into triangles again after its outline, the first `n` points, has moved.
+/// The old ones would fold over each other.
+priv fn refill_top(mut m: sc.Mesh, n: u64) {
+    let parts = [sc.sketch.Outline { points: [m.verts[2 * i + 1].xy() for i in r.0..r.1], ids: [2 * i + 1 for i in r.0..r.1] } for r in [(0u64, n), (n, m.verts.len() / 2)]]
+    let tris = sc.sketch.triangulate_with_holes(parts[0], parts[1..2])
+    let next: u64 = 0
+    for f in mut m.faces {
+        if !f.tags.has("top") { continue }
+        f.ring = sc.Ring.tri(tris[next][0], tris[next][1], tris[next][2])
+        next += 1
+    }
+}

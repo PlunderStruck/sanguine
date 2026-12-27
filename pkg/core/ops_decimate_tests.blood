@@ -1,0 +1,290 @@
+namespace sc.ops
+
+fn coarser(m: sc.Mesh, ratio: f64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { sc.ops.decimate_mesh(m, ratio, .None, 2)? }
+fn tri_count(m: sc.Mesh) -> u64 {
+    let n: u64 = 0
+    for f in m.faces { n += f.ring.len() - 2 }
+    n
+}
+/// Make a solid coarser and check what must hold for every one.
+fn checked_coarser(m: sc.Mesh) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let out = coarser(m, 0.25)?
+    assert out.certified().0
+    assert is_ok(if faults(m) == "" { faults(out) } else { cut_faults(out) })
+    assert tri_count(out) * 10 <= tri_count(m) * 9 && out.signed_volume() > 0.0
+    assert sc.check.compute(out).components == sc.check.compute(m).components
+    out
+}
+
+test "a thin pipe keeps its bore" {
+    provide { std.tasks.PoolTasks } {
+        let pipe = sc.prim.pipe(1.0, 0.99, 1.0, 64, 1)?
+        pipe.smooth = sc.Smooth { angle_deg: .Some(29.0), weighted: false }
+        pipe.materials = [sc.Material {}, sc.Material { name: "lining" }]
+        for f in mut pipe.faces { if f.tags.has("bore") { f.mat_id = 1 } }
+        let out = checked_coarser(pipe)?
+        assert out.smooth == pipe.smooth && out.materials[1].name == "lining"
+        assert out.faces.any { f => f.tags.has("bore") }
+        assert out.faces.all { f => f.tags.has("bore") == (f.mat_id == 1) }
+    }
+}
+
+test "a tall pipe with twenty thousand triangles stays clear" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 2500
+        let pipe = sc.Mesh.new()
+        for i in 0..n {
+            let a = std.f64.TAU * i.to_f64() / n.to_f64()
+            for c in [(1.0f64, -5.0f64), (1.0, 5.0), (0.99, 5.0), (0.99, -5.0)] { pipe.verts.push(sc.v3(c.0 * std.f64.cos(a), c.0 * std.f64.sin(a), c.1)) }
+        }
+        for i in 0..n {
+            let a = 4 * i
+            let b = 4 * ((i + 1) % n)
+            for k in 0..4u64 { let _ = pipe.add_face([a + k, b + k, b + (k + 1) % 4, a + (k + 1) % 4], 1, "") }
+        }
+        pipe.rotate_deg(0.0, 2.0, 0.0)
+        assert tri_count(pipe) == 20000
+        let _ = checked_coarser(pipe)?
+    }
+}
+
+test "a thin hollow ball keeps its hollow" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.sphere(1.0, 32, 16, 1)
+        let inner = sc.prim.sphere(0.995, 32, 16, 1)
+        inner.flip_winding()
+        ball.append(inner)
+        let out = checked_coarser(ball)?
+        assert coarser(ball, 0.25)?.fingerprint() == out.fingerprint()
+    }
+}
+
+test "rings close to each other stay apart" {
+    provide { std.tasks.PoolTasks } {
+        let rings = sc.prim.torus(1.0, 0.12, 64, 16, 1)
+        for r in [1.244f64, 1.488] { rings.append(sc.prim.torus(r, 0.12, 64, 16, 1)) }
+        rings.translate(sc.v3(1200.0, -600.0, 75.0))
+        let _ = checked_coarser(rings)?
+    }
+}
+
+test "a mesh that runs through itself can be made coarser too" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.sphere(1.0, 16, 8, 1)
+        m.append(moved(sc.prim.sphere(1.0, 16, 8, 1), 0.83, 0.12, 0.04))
+        assert sc.check.has_self_intersections(m)
+        assert sc.ops.decimate_mesh(m, 1.0, .Some(100), 2)?.faces.len() == 100
+    }
+}
+
+test "decimation refuses bad ratios and leaves small meshes alone" {
+    provide { std.tasks.PoolTasks } {
+        let box = sc.prim.box(1.0, 1.0, 1.0, 1)
+        for bad in [0.0f64, -1.0, 1.01, std.f64.NAN, std.f64.INFINITY] {
+            let r = try sc.ops.decimate_mesh(box, bad, .None, 1)
+            assert told(r) == "decimate: ratio must be finite and in (0, 1] (got ${sc.num(bad)}). Use faces= for an absolute target."
+        }
+        let none = try sc.ops.decimate_mesh(sc.Mesh.new(), 0.5, .None, 1)
+        assert told(none) == "decimate: empty mesh"
+        assert coarser(box, 1.0)?.fingerprint() == box.fingerprint()
+        // Nothing on a box may go. The corners and edges are the shape.
+        let same = coarser(box, 0.05)?
+        assert same.faces.len() == 12 && near(same.signed_volume(), 1.0, 1e-15) && is_ok(faults(same))
+    }
+}
+
+test "flat areas lose everything that does not matter" {
+    provide { std.tasks.PoolTasks } {
+        let grid = sc.prim.box(4.0, 4.0, 1.0, 1)
+        for size in [1e-4f64, 1.0, 1e5] {
+            let m = sc.ops.subsurf_catmull_clark(grid, 3, 1, deg: .Some(30.0))
+            m.scale(sc.v3(size, size, size))
+            let out = sc.ops.decimate_mesh(m, 1.0, .Some(4), 2)?
+            assert is_ok(faults(out)) && out.verts.len() == 8 && out.faces.len() == 12
+            assert near(out.signed_volume() / (size * size * size), 16.0, 1e-9)
+        }
+    }
+}
+
+test "a painted patch keeps its outline and a gradient its colours" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.ops.subsurf_catmull_clark(sc.prim.box(4.0, 4.0, 1.0, 1), 4, 1, deg: .Some(30.0))
+        for fi in 0..m.faces.len() {
+            let c = m.face_centroid(fi)
+            let is_red = c.z > 0.49 && std.f64.abs(c.x) < 1.0 && std.f64.abs(c.y) < 0.5
+            m.faces[fi].colors = [ {
+                let p = m.verts[v]
+                if is_red { [1.0, 0.0, 0.0, 1.0] } else { [0.0, (0.5 + 0.125 * p.x).to_f32(), (0.5 + 0.125 * p.y).to_f32(), 1.0] }
+            } for v in m.faces[fi].ring.view()]
+        }
+        let out = sc.ops.decimate_mesh(m, 1.0, .Some(40), 2)?
+        assert is_ok(faults(out)) && out.faces.len() <= 60
+        let red = 0.0
+        for fi in 0..out.faces.len() {
+            let f = out.faces[fi]
+            assert f.has_colors()
+            if f.colors[0][0] == 1.0 {
+                red += out.face_area(fi)
+                assert f.colors.all { c => c[0] == 1.0 && c[1] == 0.0 }
+                continue
+            }
+            for i in 0..3u64 {
+                let p = out.verts[f.ring.at(i)]
+                assert near(f.colors[i][1].to_f64(), 0.5 + 0.125 * p.x, 1e-5) && near(f.colors[i][2].to_f64(), 0.5 + 0.125 * p.y, 1e-5)
+            }
+        }
+        assert near(red, 2.0, 1e-9)
+    }
+}
+
+test "a spot painted on the corners is not lost" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.ops.subsurf_catmull_clark(sc.prim.box(4.0, 4.0, 1.0, 1), 4, 1, deg: .Some(30.0))
+        let spot: fn(sc.V3) -> f32 = { p => (std.f64.exp(-2.0 * (p.x * p.x + p.y * p.y)) * std.f64.max(p.z, 0.0) * 2.0).to_f32() }
+        for f in mut m.faces { f.colors = [ [spot(m.verts[v]), 0.0, 0.0, 1.0] for v in f.ring.view()] }
+        let out = coarser(m, 0.2)?
+        assert is_ok(faults(out)) && tri_count(out) * 4 <= tri_count(m)
+        let look = sc.spatial.shape(out)
+        let worst = 0.0
+        for f in m.faces {
+            for i in 0..f.ring.len() {
+                let p = m.verts[f.ring.at(i)]
+                if p.z < 0.49 { continue }
+                let .Some((_, t)) = look.nearest(p) else { return }
+                let g = out.faces[t]
+                let .Some((_, w)) = sc.closest_weights(p, look.tris[t]) else { continue }
+                worst = std.f64.max(worst, std.f64.abs(w[0] * g.colors[0][0].to_f64() + w[1] * g.colors[1][0].to_f64() + w[2] * g.colors[2][0].to_f64() - f.colors[i][0].to_f64()))
+            }
+        }
+        assert worst < 0.12
+    }
+}
+
+/// The largest distance from points of `a` to the skin of `b`.
+fn stray(a: sc.Mesh, b: sc.Mesh) -> f64 needs { std.tasks.Tasks } {
+    let look = sc.spatial.shape(b)
+    let worst = 0.0
+    let see: fn(sc.spatial.Shape, sc.V3) -> f64 = { s, p => if s.nearest(p) is .Some((q, _)) { p.sub(q).len() } else { std.f64.INFINITY } }
+    for p in a.verts { worst = std.f64.max(worst, see(look, p)) }
+    for fi in 0..a.faces.len() { worst = std.f64.max(worst, see(look, a.face_centroid(fi))) }
+    worst
+}
+
+test "a coarser skin stays near the old one, whatever the part" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 31, trials: 60) { mut t =>
+            let m = any_part(mut t)
+            let size = m.aabb().size().len()
+            let ratio = [0.05f64, 0.1, 0.25, 0.5, 0.8][t.pick(5)]
+            let out = sc.ops.decimate_mesh(m, ratio, .None, 9)?
+            assert is_ok(faults(out))
+            let (was, now) = (tri_count(m), tri_count(out))
+            assert now <= was
+            if now == was { return true }
+            assert out.faces.all { f => f.ring.len() == 3 && f.op_id == 9 }
+            assert sc.check.compute(out).components == sc.check.compute(m).components
+            // A round of size 1 cut into n flat pieces is about 1/n off.
+            let limit = 8.0 / now.to_f64() * size
+            assert stray(m, out) < limit && stray(out, m) < limit
+            let known: Set<u64> = Set.new()
+            for f in m.faces { let _ = known.insert(f.lineage) }
+            assert out.next_lineage == m.next_lineage && out.faces.all { f => known.contains(f.lineage) }
+            true
+        }
+    }
+}
+/// A round or edged part, turned and moved at random.
+fn any_part(mut t: std.Tape) -> sc.Mesh needs { std.tasks.Tasks } {
+    let n = 8 + t.pick(24)
+    let r = 0.3 + 0.1 * t.pick(20).to_f64()
+    let m = match t.pick(5) {
+        0 => sc.prim.sphere(r, n, 4 + n / 2, 1)
+        1 => sc.prim.torus(r + 0.5, 0.2 + 0.02 * t.pick(14).to_f64(), n, 6 + n / 3, 1)
+        2 => sc.prim.cylinder(r, 1.0 + r, n, 1)
+        3 => sc.ops.subsurf_catmull_clark(sc.prim.box(1.0 + r, 1.0, 0.3 + r, 1), 1 + t.pick(3), 1, deg: if t.pick(2) == 0 { .None } else { .Some(30.0) })
+        _ => sc.prim.cone(r, 0.3 * r, 1.0, n, 1)
+    }
+    turned(m, 7.0 * t.pick(50).to_f64(), 11.0 * t.pick(30).to_f64(), 0.0)
+}
+
+test "names keep their borders and open edges their outline" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 32, trials: 40) { mut t =>
+            let n = 24 + 4 * t.pick(16)
+            let m = turned(sc.prim.cylinder(1.0, 0.5 + 0.1 * t.pick(20).to_f64(), n, 1), 3.0 * t.pick(100).to_f64(), 0.0, 0.0)
+            let is_open = t.pick(2) == 0
+            if is_open { m.faces = [f.clone() for f in m.faces if !f.tags.has("top")] }
+            let fine = sc.ops.subsurf_catmull_clark(m, 1, 1, deg: .Some(30.0))
+            let out = sc.ops.decimate_mesh(fine, 0.3, .None, 2)?
+            if !is_open && !is_ok(faults(out)) { return false }
+            for tag in ["top", "bottom", "side"] {
+                let (was, now) = (tagged_area(fine, tag), tagged_area(out, tag))
+                if !(std.f64.abs(was - now) <= 0.03 * was) { return is_ok("$tag had an area of $was and now $now") }
+            }
+            let rim = sc.EdgeAdjacency.from_loops([f.ring.clone() for f in out.faces])
+            let open: u64 = 0
+            for e in 0..rim.len() {
+                if rim.sides(e).len() != 1 { continue }
+                open += 1
+                let (a, b) = rim.key(e)
+                for v in [a, b] { if !(fine.verts.any { p => p.sub(out.verts[v]).len() < 1e-12 }) { return is_ok("an open edge left its place") } }
+            }
+            (open > 0) == is_open
+        }
+    }
+}
+fn tagged_area(m: sc.Mesh, tag: str) -> f64 {
+    let sum = 0.0
+    for fi in 0..m.faces.len() { if m.faces[fi].tags.has(tag) { sum += m.face_area(fi) } }
+    sum
+}
+
+test "a texture map keeps its seams and is not folded" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 33, trials: 40) { mut t =>
+            let m = any_part(mut t)
+            // Two projections side by side: the seam runs where the part turns from up to down.
+            for fi in 0..m.faces.len() {
+                let up = m.face_normal(fi).z >= 0.0
+                m.faces[fi].uvs = [ {
+                    let p = m.verts[v]
+                    [(if up { p.x } else { 10.0 - p.x }).to_f32(), p.y.to_f32()]
+                } for v in m.faces[fi].ring.view()]
+            }
+            let size = m.aabb().size().len()
+            let out = sc.ops.decimate_mesh(m, 0.4, .None, 2)?
+            if !is_ok(faults(out)) { return false }
+            for fi in 0..out.faces.len() {
+                let f = out.faces[fi]
+                let up = f.uvs[0][0] < 5.0f32
+                for i in 0..3u64 {
+                    let p = out.verts[f.ring.at(i)]
+                    if (f.uvs[i][0] < 5.0f32) != up { return is_ok("face $fi runs across the seam") }
+                    let x = if up { f.uvs[i][0].to_f64() } else { 10.0 - f.uvs[i][0].to_f64() }
+                    let off = std.f64.max(std.f64.abs(x - p.x), std.f64.abs(f.uvs[i][1].to_f64() - p.y))
+                    if off > 0.08 * size { return is_ok("a corner of face $fi has its texture place $off away") }
+                }
+                let n = out.face_normal(fi).z
+                let turn = uv_area([f.uvs[0], f.uvs[1], f.uvs[2]])
+                if std.f64.abs(n) > 0.3 && turn * n * (if up { 1.0 } else { -1.0 }) < 0.0 && up == (n > 0.0) { return is_ok("face $fi is folded over in the texture map") }
+            }
+            true
+        }
+    }
+}
+
+test "shading settings carry over to subdivided and coarser parts" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.sphere(1.0, 24, 16, 1)
+        assert ball.smooth.weighted && coarser(ball, 0.6)?.smooth == ball.smooth
+        let box = sc.prim.box(1.0, 1.0, 1.0, 6)
+        assert sc.ops.subsurf_catmull_clark(box, 1, 7, deg: .Some(35.0)).smooth == box.smooth && box.smooth.weighted
+        // A part with two settings keeps each where it was.
+        let both = sc.prim.sphere(1.0, 24, 16, 1)
+        let sharp = moved(sc.prim.sphere(1.0, 24, 16, 1), 5.0, 0.0, 0.0)
+        sharp.smooth = sc.Smooth { angle_deg: .None, weighted: false }
+        both.append(sharp)
+        let out = coarser(both, 0.4)?
+        for fi in 0..out.faces.len() { assert out.face_smooth(fi) == (if out.face_centroid(fi).x < 2.5 { ball.smooth } else { sharp.smooth }) }
+    }
+}

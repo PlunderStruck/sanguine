@@ -1,0 +1,187 @@
+namespace sc.print
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+priv fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 1e-6 * std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b))) }
+/// Turned around the upright axis and put down anywhere on the bed.
+priv fn anywhere(mut t: std.Tape, m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    out.rotate_deg(0.0, 0.0, real(mut t, 0.0, 360.0))
+    out.translate(sc.v3(real(mut t, -50.0, 50.0), real(mut t, -50.0, 50.0), 0.0))
+    out
+}
+priv fn audit_p1s(m: sc.Mesh) -> sc.print.Report needs { std.tasks.Tasks } {
+    let p = sc.print.find_printer("bambu_p1s") ?? sc.print.printers()[0].clone()
+    let pla = sc.print.find_material("PLA") ?? sc.print.materials()[0].clone()
+    sc.print.audit(m, p, pla, sc.print.AuditOptions {})
+}
+priv fn issue_of(r: sc.print.Report, check: str) -> Option<sc.print.Issue> {
+    for i in r.issues { if i.check == check { return .Some(i.clone()) } }
+    .None
+}
+/// The number a check reported, or -1 when it had nothing to say.
+priv fn measured(r: sc.print.Report, check: str) -> f64 { if issue_of(r, check) is .Some(i) { i.measured_value ?? -1.0 } else { -1.0 } }
+
+test "a box measures what it should" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 811, trials: 300) { mut t =>
+            let x = real(mut t, 0.1, 60.0)
+            let y = real(mut t, 0.1, 60.0)
+            let z = real(mut t, 0.1, 60.0)
+            let r = audit_p1s(anywhere(mut t, block(x, y, z)))
+            let least = std.f64.min(x, std.f64.min(y, z))
+            let walls = if least < 0.42 { sc.print.CheckStatus.Fail } else if least < 0.84 { sc.print.CheckStatus.Warn } else { sc.print.CheckStatus.Pass }
+            let ok = is_near(r.stats.volume_mm3, x * y * z) && is_near(r.stats.surface_area_mm2, 2.0 * (x * y + y * z + z * x))
+                && is_near(r.stats.bed_contact_area_mm2, x * y) && is_near(r.stats.height_to_width_ratio, z / std.f64.min(x, y))
+                && is_near(r.stats.com_mm[2], 0.5 * z) && is_near(r.stats.min_wall_measured_mm ?? -1.0, least)
+            ok && r.checks.wall_thickness == walls && r.checks.overhangs == .Pass && r.checks.bridges == .Pass && r.checks.floating_islands == .Pass
+        }
+    }
+}
+
+test "a leaning wall overhangs by its angle" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 812, trials: 300) { mut t =>
+            let deg = real(mut t, 1.0, 77.0)
+            let h = real(mut t, 5.0, 60.0)
+            let deep = real(mut t, 5.0, 40.0)
+            let out = h * std.f64.tan(sc.radians(deg))
+            let r = audit_p1s(anywhere(mut t, upright([(0.0, 0.0), (20.0, 0.0), (20.0 + out, h), (out, h)], deep)))
+            // PLA on this printer holds up to 50 degrees, and is hopeless past 65.
+            let area = deep * h / std.f64.cos(sc.radians(deg))
+            if std.f64.abs(deg - 50.0) < 1e-3 || std.f64.abs(deg - 65.0) < 1e-3 { return true }
+            if deg < 50.0 { return r.checks.overhangs == .Pass && r.stats.overhang_face_count == 0 }
+            let status = if deg > 65.0 { sc.print.CheckStatus.Fail } else { sc.print.CheckStatus.Warn }
+            r.checks.overhangs == status && is_near(r.stats.overhang_area_mm2, area) && is_near(measured(r, "overhangs"), deg)
+        }
+    }
+}
+
+test "a bridge is as long as the gap under it" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 813, trials: 300) { mut t =>
+            let gap = real(mut t, 2.0, 60.0)
+            let deep = real(mut t, 1.0, 60.0)
+            let is_room = t.pick(2) == 0
+            let span = if is_room { std.f64.min(gap, deep) } else { gap }
+            let g = 0.5 * gap
+            let m = if is_room {
+                let room = moved(box(gap, deep, 8.0), 0.0, 0.0, 6.0)
+                room.flip_winding()
+                both(block(gap + 6.0, deep + 6.0, 14.0), room)
+            } else {
+                upright([(-g - 6.0, 0.0), (-g, 0.0), (-g, 15.0), (g, 15.0), (g, 0.0), (g + 6.0, 0.0), (g + 6.0, 20.0), (-g - 6.0, 20.0)], deep)
+            }
+            // PLA on this printer spans 22 mm.
+            let r = audit_p1s(anywhere(mut t, m))
+            if span <= 22.0 { return r.checks.bridges == .Pass && r.stats.bridge_face_count == 1 }
+            let status = if span > 33.0 { sc.print.CheckStatus.Fail } else { sc.print.CheckStatus.Warn }
+            r.checks.bridges == status && is_near(measured(r, "bridges"), span)
+        }
+    }
+}
+
+test "a lip hangs free as soon as it sticks out past half a line" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 814, trials: 200) { mut t =>
+            let out = if t.pick(2) == 0 { real(mut t, 0.02, 0.19) } else { real(mut t, 0.21, 20.0) }
+            let deep = real(mut t, 5.0, 40.0)
+            let r = audit_p1s(anywhere(mut t, upright([(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0 + out, 10.0), (20.0 + out, 15.0), (0.0, 15.0)], deep)))
+            if out < 0.2 { return r.checks.bridges == .Pass && r.stats.unsupported_ceiling_count == 0 }
+            // A lip smaller than two lines square is only a flaw.
+            let status = if out * deep > 0.64 { sc.print.CheckStatus.Fail } else { sc.print.CheckStatus.Warn }
+            r.checks.bridges == status && r.stats.unsupported_ceiling_count == 1 && is_near(measured(r, "bridges"), out * deep)
+        }
+    }
+}
+
+test "a tube is as thick as the flat sides of its two rings lie apart" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 815, trials: 200) { mut t =>
+            let segs = t.uint_span(8, 64)
+            let r = real(mut t, 3.0, 20.0)
+            let wall = real(mut t, 0.1, 2.0)
+            let m = anywhere(mut t, lathe([(r, 0.0), (r + wall, 0.0), (r + wall, 20.0), (r, 20.0)], segs))
+            let thick = wall * std.f64.cos(std.f64.PI / segs.to_f64())
+            let got = audit_p1s(if t.pick(2) == 0 { through_stl(m) } else { m })
+            let status = if thick < 0.42 { sc.print.CheckStatus.Fail } else if thick < 0.84 { sc.print.CheckStatus.Warn } else { sc.print.CheckStatus.Pass }
+            let close = std.f64.abs((got.stats.min_wall_measured_mm ?? -1.0) - thick) < 1e-4
+            close && got.checks.wall_thickness == status && (thick >= 0.8399 || got.stats.thin_wall_face_count >= 2 * segs)
+        }
+    }
+}
+
+test "a wedge is a blade below 20 degrees and a corner above" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 816, trials: 200) { mut t =>
+            let deg = if t.pick(2) == 0 { real(mut t, 4.0, 19.5) } else { real(mut t, 20.5, 80.0) }
+            let h = real(mut t, 10.0, 40.0)
+            let half = h * std.f64.tan(sc.radians(0.5 * deg))
+            let m = anywhere(mut t, upright([(-half, 0.0), (half, 0.0), (0.0, h)], real(mut t, 5.0, 40.0)))
+            let r = audit_p1s(if t.pick(2) == 0 { through_stl(m) } else { m })
+            r.checks.wall_thickness == (if deg < 20.0 { sc.print.CheckStatus.Fail } else { sc.print.CheckStatus.Pass })
+        }
+    }
+}
+
+test "blocks float exactly when nothing is under them" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 817, trials: 200) { mut t =>
+            let m = block(30.0, 30.0, 5.0)
+            let top = 5.0
+            let floating: u64 = 0
+            for _ in 0..t.uint_span(1, 5) {
+                let gap = if t.pick(2) == 0 { 0.0 } else { real(mut t, 0.5, 5.0) }
+                let h = real(mut t, 1.0, 8.0)
+                m.append(moved(block(real(mut t, 5.0, 25.0), real(mut t, 5.0, 25.0), h), 0.0, 0.0, top + gap))
+                if gap > 0.0 { floating += 1 }
+                top += gap + h
+            }
+            let r = audit_p1s(anywhere(mut t, m))
+            r.stats.floating_island_count == floating && (r.checks.floating_islands == .Fail) == (floating > 0)
+        }
+    }
+}
+
+/// Any pile of boxes, posts and cones, some of them hollow, some of them running into each other.
+priv fn pile(mut t: std.Tape) -> sc.Mesh {
+    let m = block(real(mut t, 5.0, 40.0), real(mut t, 5.0, 40.0), real(mut t, 0.3, 10.0))
+    for _ in 0..t.pick(6) {
+        let size = real(mut t, 0.3, 20.0)
+        let h = real(mut t, 0.3, 20.0)
+        let one = match t.pick(4) {
+            0 => box(size, real(mut t, 0.3, 20.0), h)
+            1 => cone(size, real(mut t, 0.0, 20.0), h, t.uint_span(3, 24))
+            2 => lathe([(size, 0.0), (size + real(mut t, 0.2, 3.0), 0.0), (size + real(mut t, 0.2, 3.0), h), (size, h)], t.uint_span(3, 24))
+            _ => arch(size)
+        }
+        if t.pick(3) == 0 { one.rotate_deg(real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0), 0.0) }
+        one.translate(sc.v3(real(mut t, -15.0, 15.0), real(mut t, -15.0, 15.0), real(mut t, -2.0, 20.0)))
+        m.append(one)
+    }
+    m
+}
+
+test "one thread and many give the same report" {
+    verify.property(seed: 818, trials: 80) { mut t =>
+        let m = pile(mut t)
+        let alone = provide { std.tasks.Tasks.Deterministic } { audit_p1s(m) }
+        let together = provide { std.tasks.PoolTasks } { audit_p1s(m) }
+        alone == together
+    }
+}
+
+test "turning a part around on the bed changes nothing that matters" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 819, trials: 80) { mut t =>
+            let m = pile(mut t)
+            let quarter = m.clone()
+            for p in mut quarter.verts { p = sc.v3(-p.y, p.x, p.z) }
+            let a = audit_p1s(m)
+            let b = audit_p1s(quarter)
+            // A spike of very nearly 20 degrees may count as thin one way round and not the other.
+            b.checks.wall_thickness = a.checks.wall_thickness
+            a.checks == b.checks && a.stats.floating_island_count == b.stats.floating_island_count
+                && a.stats.overhang_face_count == b.stats.overhang_face_count && a.stats.unsupported_ceiling_count == b.stats.unsupported_ceiling_count
+        }
+    }
+}

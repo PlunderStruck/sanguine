@@ -1,0 +1,280 @@
+namespace sc.render
+
+/// Rows packed as one piece. Pieces are packed at once and joined, so more rows give smaller files and fewer give more pieces.
+priv const PIECE: u64 = 64
+
+/// The picture as a PNG file, 8 bits per channel, with alpha only when the picture is see-through.
+pub fn Picture.png(p: sc.render.Picture) -> Vec<u8> needs { std.tasks.Tasks } {
+    let depth: u64 = if p.transparent { 4 } else { 3 }
+    let rows = [(i * PIECE, std.num.min((i + 1) * PIECE, p.h)) for i in 0..(p.h + PIECE - 1) / PIECE]
+    let pieces = std.tasks.par_map_dynamic(rows, 1) { r => packed_rows(p, depth, r.0, r.1) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.w.to_u32())
+    head.push_u32_be(p.h.to_u32())
+    head.push_bytes([8, if p.transparent { 6 } else { 2 }, 0, 0, 0])
+    push_chunk(mut out, "IHDR", head.view_of())
+    push_chunk(mut out, "IDAT", [0x78, 0x01])
+    let sum: u32 = 1
+    for q in pieces {
+        push_chunk(mut out, "IDAT", q.packed)
+        sum = joined_sum(sum, q.sum, q.raw)
+    }
+    // An empty last block, then the checksum of the unpacked rows.
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes([0x03, 0x00])
+    tail.push_u32_be(sum)
+    push_chunk(mut out, "IDAT", tail.view_of())
+    push_chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn push_chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_str(name)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
+}
+/// The Adler-32 sum of two runs of bytes from the sums of each, the second `n` bytes long.
+priv fn joined_sum(a: u32, b: u32, n: u64) -> u32 {
+    let m: u64 = 65521
+    let (a1, a2, b1, b2) = ((a & 0xFFFF).to_u64(), (a >> 16).to_u64(), (b & 0xFFFF).to_u64(), (b >> 16).to_u64())
+    let low = (a1 + b1 + m - 1) % m
+    let high = (a2 + b2 + n % m * (a1 + m - 1)) % m
+    (high << 16 | low).to_u32()
+}
+
+priv struct Packed { packed: Vec<u8>, sum: u32, raw: u64 }
+/// Bytes past the end that whole vectors may touch.
+priv const SPARE: u64 = 32
+
+priv fn packed_rows(p: sc.render.Picture, depth: u64, y0: u64, y1: u64) -> Packed {
+    let raw = filtered(p, depth, y0, y1)
+    let row = 1 + p.w * depth
+    let n = (y1 - y0) * row
+    Packed { packed: deflated(raw, n, row), sum: std.compress.deflate.adler32(raw.view_of()[..n]), raw: n }
+}
+
+/// The rows as PNG stores them: each byte less the one a pixel to the left, or less the one above, whichever leaves less.
+priv fn filtered(p: sc.render.Picture, depth: u64, y0: u64, y1: u64) -> Vec<u8> {
+    let width = p.w * depth
+    // One row of pixels with a blank pixel before it, so the first has a left neighbour.
+    let up: Vec<u8> = Vec.filled(4 + width + SPARE, 0)
+    let cur = up.clone()
+    if y0 > 0 { load_row(p, depth, y0 - 1, mut up) }
+    let out: Vec<u8> = Vec.filled((y1 - y0) * (1 + width) + SPARE, 0)
+    let zero = std.simd.u8x32.splat(0)
+    let ones = std.simd.i8x32.splat(1)
+    for y in y0..y1 {
+        load_row(p, depth, y, mut cur)
+        let by_left = std.simd.i32x8.splat(0)
+        let by_up = std.simd.i32x8.splat(0)
+        let i: u64 = 0
+        while i < width {
+            let c = std.simd.u8x32.load_slice(cur, 4 + i)
+            let l = std.simd.u8x32.wrapping_sub(c, std.simd.u8x32.load_slice(cur, 4 + i - depth))
+            let u = std.simd.u8x32.wrapping_sub(c, std.simd.u8x32.load_slice(up, 4 + i))
+            by_left = std.simd.u8x32.usdot(by_left, std.simd.u8x32.min(l, std.simd.u8x32.wrapping_sub(zero, l)), ones)
+            by_up = std.simd.u8x32.usdot(by_up, std.simd.u8x32.min(u, std.simd.u8x32.wrapping_sub(zero, u)), ones)
+            i += 32
+        }
+        let left = y == 0 || std.simd.i32x8.reduce_add(by_left) <= std.simd.i32x8.reduce_add(by_up)
+        let at = (y - y0) * (1 + width)
+        out[at] = if left { 1 } else { 2 }
+        i = 0
+        while i < width {
+            let c = std.simd.u8x32.load_slice(cur, 4 + i)
+            let before = if left { std.simd.u8x32.load_slice(cur, 4 + i - depth) } else { std.simd.u8x32.load_slice(up, 4 + i) }
+            std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_sub(c, before), mut out, at + 1 + i)
+            i += 32
+        }
+        std.mem.swap(mut up, mut cur)
+    }
+    out
+}
+priv const DROP_ALPHA: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255]
+/// Copy a row of pixels to `out[4..]`, without alpha when `depth` is 3. The bytes after it are zero.
+priv fn load_row(p: sc.render.Picture, depth: u64, y: u64, mut out: [u8]) {
+    let from = p.rgba.view_of()[y * p.w * 4..(y + 1) * p.w * 4]
+    let x: u64 = 0
+    if depth == 3 {
+        let pick = std.simd.u8x16.from_array(DROP_ALPHA)
+        while x + 4 <= p.w {
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(from, x * 4), pick), mut out, 4 + x * 3)
+            x += 4
+        }
+    }
+    for i in x..p.w { for c in 0..depth { out[4 + i * depth + c] = from[i * 4 + c] } }
+    for i in 0..SPARE { out[4 + p.w * depth + i] = 0 }
+}
+
+/// Repeats are written as 256 + length - 3, or 512 + length - 3 when they repeat the row above instead of the last byte.
+priv const TOKENS: u64 = 768
+priv const END: u64 = 256
+
+/// `raw[..n]` in the format of RFC 1951, as one block and an empty one that ends on a whole byte. `raw` has spare bytes after `n`.
+priv fn deflated(raw: [u8], n: u64, row: u64) -> Vec<u8> {
+    let tokens: Vec<u16> = Vec.with_capacity(n)
+    let count: [u32; 768] = [0; 768]
+    // Repeats can reach back 32768 bytes.
+    let far = if row <= 32768 { row } else { 0 }
+    let i: u64 = 0
+    while i < n {
+        let word = std.bytes.load_u32_le(raw, i)
+        let back: u64 = 0
+        if i > 0 && word == std.bytes.load_u32_le(raw, i - 1) { back = 1 } else if far > 0 && i >= far && word == std.bytes.load_u32_le(raw, i - far) { back = far }
+        let token = raw[i].to_u64()
+        let len: u64 = 1
+        if back > 0 && i + 4 <= n {
+            len = same_bytes(raw, i, i - back, std.num.min(n - i, 258))
+            token = (if back == 1 { 256 } else { 512 }) + len - 3
+        }
+        tokens.push(token.to_u16())
+        count[token] += 1
+        i += len
+    }
+    encoded(tokens, count, std.num.max(far, 2))
+}
+@inline priv fn same_bytes(raw: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let len: u64 = 4
+    while len < most {
+        let d = std.bytes.load_u64_le(raw, a + len) ^ std.bytes.load_u64_le(raw, b + len)
+        if d != 0 { return std.num.min(len + std.u64.trailing_zeros(d) / 8, most) }
+        len += 8
+    }
+    most
+}
+
+/// The symbol for a repeat of `len` bytes, and how many extra bits with what value follow it.
+priv fn length_symbol(len: u64) -> (u64, u64, u64) {
+    let l = len - 3
+    if l == 255 { return (285, 0, 0) }
+    if l < 8 { return (257 + l, 0, 0) }
+    let k = 63 - std.u64.leading_zeros(l)
+    (257 + 4 * (k - 1) + ((l >> (k - 2)) & 3), k - 2, l & ((1 << (k - 2)) - 1))
+}
+/// The same for a distance.
+priv fn distance_symbol(back: u64) -> (u64, u64, u64) {
+    let d = back - 1
+    if d < 4 { return (d, 0, 0) }
+    let k = 63 - std.u64.leading_zeros(d)
+    (2 * k + ((d >> (k - 1)) & 1), k - 1, d & ((1 << (k - 1)) - 1))
+}
+
+/// Bits waiting to be written, lowest first.
+priv struct BitsOut { bytes: Vec<u8>, at: u64, wait: u64, n: u64 }
+/// Add up to 34 bits.
+@inline priv fn put_bits(mut b: BitsOut, bits: u64, n: u64) {
+    b.wait |= bits << b.n
+    b.n += n
+    if b.n > 29 {
+        std.bytes.store_u64_le_slice(mut b.bytes, b.at, b.wait)
+        b.at += b.n / 8
+        b.wait >>= b.n / 8 * 8
+        b.n %= 8
+    }
+}
+
+priv fn encoded(tokens: [u16], count: [u32; 768], far: u64) -> Vec<u8> {
+    let use: [u32; 286] = [0; 286]
+    use[END] = 1
+    for t in 0..TOKENS { use[if t < 256 { t } else { length_symbol(t % 256 + 3).0 }] += count[t] }
+    let lengths = code_lengths(use)
+    let codes = codes_of(lengths)
+    // Two distances are ever used, so each takes one bit.
+    let (far_symbol, far_extra, far_value) = distance_symbol(far)
+    let bits: [u64; 768] = [0; 768]
+    let size: [u8; 768] = [0; 768]
+    let total: u64 = 0
+    for t in 0..TOKENS {
+        if t < 256 {
+            bits[t] = codes[t]
+            size[t] = lengths[t]
+        } else {
+            let (s, extra, value) = length_symbol(t % 256 + 3)
+            let n = lengths[s].to_u64()
+            bits[t] = codes[s] | value << n
+            n += extra
+            if t >= 512 {
+                bits[t] |= (1 | far_value << 1) << n
+                n += far_extra
+            }
+            size[t] = (n + 1).to_u8()
+        }
+        total += count[t].to_u64() * size[t].to_u64()
+    }
+    // The table of code lengths below takes under 200 bytes.
+    let b = BitsOut { bytes: Vec.filled(total / 8 + 256, 0), at: 0, wait: 0, n: 0 }
+    // Not the last block, own codes; 286 symbols, distances up to `far_symbol`, 19 lengths of lengths.
+    put_bits(mut b, 4 | 29 << 3 | far_symbol << 8 | 15 << 13, 17)
+    // Lengths 0 to 15 are written with four bits each. The first three symbols, for repeats, are not used.
+    for i in 0..19 { put_bits(mut b, if i < 3 { 0 } else { 4 }, 3) }
+    for l in lengths { put_bits(mut b, reversed(l.to_u64(), 4), 4) }
+    for d in 0..far_symbol + 1 { put_bits(mut b, reversed(if d == 0 || d == far_symbol { 1 } else { 0 }, 4), 4) }
+    for t in tokens { put_bits(mut b, bits[t.to_u64()], size[t.to_u64()].to_u64()) }
+    put_bits(mut b, codes[END], lengths[END].to_u64())
+    // An empty stored block: three zero bits, zeros to a whole byte, then its length twice.
+    put_bits(mut b, 0, 3)
+    put_bits(mut b, 0, (8 - b.n % 8) % 8)
+    put_bits(mut b, 0xFFFF_0000, 32)
+    std.bytes.store_u64_le_slice(mut b.bytes, b.at, b.wait)
+    b.bytes.truncate(b.at + b.n / 8)
+    b.bytes
+}
+priv fn reversed(x: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..n { out |= ((x >> i) & 1) << (n - 1 - i) }
+    out
+}
+/// Huffman code lengths of at most 15 bits for symbols used this often. At least two must be used.
+priv fn code_lengths(use: [u32; 286]) -> [u8; 286] {
+    // (uses, node), rarest first; nodes from 286 on join two others.
+    let leaves = [(use[s].to_u64(), s) for s in 0..286 if use[s] > 0]
+    leaves.sort_unstable()
+    let parent: Vec<u64> = Vec.filled(2 * 286, 0)
+    let joined: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    for _ in 1..leaves.len() {
+        let uses: u64 = 0
+        for _ in 0..2 {
+            let leaf = j >= joined.len() || (i < leaves.len() && leaves[i].0 <= joined[j].0)
+            let node = if leaf { leaves[i] } else { joined[j] }
+            if leaf { i += 1 } else { j += 1 }
+            uses += node.0
+            parent[node.1] = 286 + joined.len()
+        }
+        joined.push((uses, 286 + joined.len()))
+    }
+    let deep: Vec<u8> = Vec.filled(2 * 286, 0)
+    let out: [u8; 286] = [0; 286]
+    let most: u8 = 0
+    for k in 1..joined.len() {
+        let node = 286 + joined.len() - 1 - k
+        deep[node] = deep[parent[node]] + 1
+    }
+    for l in leaves {
+        out[l.1] = deep[parent[l.1]] + 1
+        most = std.num.max(most, out[l.1])
+    }
+    if most <= 15 { return out }
+    // Rare symbols get shorter codes when the counts lie closer together.
+    let closer = use
+    for s in 0..286 { if use[s] > 0 { closer[s] = use[s] / 2 + 1 } }
+    code_lengths(closer)
+}
+/// The codes that go with the lengths, first bit lowest.
+priv fn codes_of(lengths: [u8; 286]) -> [u64; 286] {
+    let out: [u64; 286] = [0; 286]
+    let code: u64 = 0
+    for n in 1..16 {
+        code <<= 1
+        for s in 0..286 {
+            if lengths[s].to_u64() != n { continue }
+            out[s] = reversed(code, n)
+            code += 1
+        }
+    }
+    out
+}

@@ -1,0 +1,190 @@
+namespace sc.step
+
+/// How the exact curve of one future edge is found.
+@derive(Copy) enum Way {
+    /// It is part of a line, circle or ellipse that is already known.
+    Follow(Track)
+    /// It is traced point by point where the two surfaces cross.
+    Trace
+    /// It is where the ball of a rolled fillet touched a wall. Tells whether the left patch is the fillet.
+    Rail(bool)
+    /// It depends on where its ends will be: straight between flat faces, else where the round
+    /// surface is cut by a plane through both ends.
+    Bridge
+}
+/// A stretch of border that becomes one edge.
+@derive(Copy) struct Run { at: Stretch, way: Way }
+
+/// Vertices along a stretch, from its first corner to its last. A closed stretch names its start once.
+fn Skin.path(s: Skin, sides: [u64], closed: bool) -> Vec<u64> {
+    let out = [s.from[h] for h in sides]
+    if !closed { out.push(s.to(sides[sides.len() - 1])) }
+    out
+}
+
+/// Divide every border into runs with one curve each. Marks the vertices where a border changes
+/// from one curve to another as corners, and collects the patches whose borders have no exact curve.
+fn plan(s: Skin, lay: Layout, mut borders: Borders, size: f64, mut corner: Vec<bool>, mut stuck: Vec<Snag>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for i in 0..borders.stretches.len() {
+        let st = borders.stretches[i]
+        if st.count == 1 && !st.closed && !lay.patches[st.left].is_exact() && (st.right == NONE || !lay.patches[st.right].is_exact()) {
+            // One side between two facets is an edge as it is.
+            corner[s.from[borders.sides[st.first]]] = true
+            out.push(Run { at: st, way: .Bridge })
+            continue
+        }
+        let path = s.path(borders.sides[st.first..st.first + st.count], st.closed)
+        let points = [s.verts[v] for v in path]
+        let left = lay.patches[st.left]
+        let right = if st.right == NONE { left } else { lay.patches[st.right] }
+        let a = left.surface
+        let b = right.surface
+        let ways: Vec<Way> = Vec.filled(st.count, Way.Bridge)
+        let breaks: Vec<bool> = Vec.filled(st.count, true)
+        if !left.is_exact() || !right.is_exact() {
+            if !left.is_exact() && !right.is_exact() {
+                for k in 0..st.count { breaks[k] = bend(points, st.closed, k) > 1e-11 * size }
+            }
+        } else if left.on == right.on {
+            mark_off(a, points, st.closed, size, mut breaks, mut ways)
+        } else {
+            let known = tracks(a, b, points[points.len() / 2], size)
+            let rail: Option<bool> = if known.is_empty() { rolls_along(a, b, points, size) } else { .None }
+            if known.is_empty() && rail.is_none() { known = fitted(a, b, points, st.closed, size) }
+            let ok = if rail.is_some() { true } else if known.is_empty() {
+                crosses(a, b, points, st.closed, 1e-3, size)
+            } else {
+                points.all { p => known.any { k => k.gap(p) <= 0.2 * size } }
+            }
+            if !ok {
+                for v in path { stuck.push(Snag { patch: weaker(lay, st), at: v }) }
+                continue
+            }
+            let choice = if known.is_empty() { Vec.filled(st.count, 0u64) } else { nearest_tracks(known, points, st.closed) }
+            for k in 0..st.count {
+                breaks[k] = choice[k] != choice[(k + st.count - 1) % st.count]
+                ways[k] = if rail is .Some(left) { .Rail(left) } else if known.is_empty() { .Trace } else { .Follow(known[choice[k]]) }
+            }
+        }
+        // A border between two corners at one place looks like no border at all, unless it has a
+        // corner on its way. Such places are where a hole touches the wall from inside.
+        let last = path.len() - 1
+        if !st.closed && path[0] != path[last] && points[0].sub(points[last]).len() <= 1e-7 * size { breaks[st.count / 2] = true }
+        cut_up(st, path, breaks, ways, mut borders.sides, mut corner, mut out)
+    }
+    out
+}
+
+/// The patch to give up first when the curve between two of them fails: a round one before a flat
+/// one, then the one with fewer polygons.
+fn weaker(lay: Layout, st: Stretch) -> u64 {
+    if st.right == NONE { return st.left }
+    let a = lay.patches[st.left]
+    let b = lay.patches[st.right]
+    if !a.is_exact() { return st.right }
+    if !b.is_exact() { return st.left }
+    let flat_a = a.surface.shape is .Plane
+    let flat_b = b.surface.shape is .Plane
+    if flat_a != flat_b { return if flat_a { st.right } else { st.left } }
+    if a.count < b.count { st.left } else { st.right }
+}
+
+/// Cut a stretch into runs, a new one at each marked side. A closed stretch that has marks is
+/// turned so that it starts at one.
+priv fn cut_up(st: Stretch, path: [u64], breaks: [bool], ways: [Way], mut sides: Vec<u64>, mut corner: Vec<bool>, mut out: Vec<Run>) {
+    let n = st.count
+    let at: Vec<u64> = [i for i in 0..n if breaks[i] || i == 0 && !st.closed]
+    if at.is_empty() {
+        out.push(Run { at: st, way: ways[0] })
+        return
+    }
+    for i in at { corner[path[i]] = true }
+    if at[0] > 0 {
+        let old = sides[st.first..st.first + n].to_vec()
+        for i in 0..n { sides[st.first + i] = old[(i + at[0]) % n] }
+    }
+    for k in 0..at.len() {
+        let end = if k + 1 < at.len() { at[k + 1] } else { n + (if st.closed { at[0] } else { 0 }) }
+        let part = Stretch { first: st.first + at[k] - at[0], count: end - at[k], closed: false, ..st }
+        out.push(Run { at: part, way: ways[at[k]] })
+    }
+}
+
+/// How far point `i` of a path lies from the straight line between its neighbours, or infinity
+/// where the path has no such point or turns back.
+priv fn bend(points: [sc.V3], closed: bool, i: u64) -> f64 {
+    let n = points.len()
+    if !closed && (i == 0 || i + 1 == n) { return std.f64.INFINITY }
+    let a = points[(i + n - 1) % n]
+    let p = points[i].sub(a)
+    let d = points[(i + 1) % n].sub(a)
+    let l = d.len()
+    if l <= 0.0 || p.dot(d) <= 0.0 || p.dot(d) >= l * l { std.f64.INFINITY } else { p.cross(d).len() / l }
+}
+
+/// Which track each step of a path follows. Changing track costs something, so noise near a
+/// crossing does not make the path jump back and forth.
+priv fn nearest_tracks(known: [Track], points: [sc.V3], closed: bool) -> Vec<u64> {
+    let n = points.len()
+    let steps = if closed { n } else { n - 1 }
+    let m = known.len()
+    let out: Vec<u64> = Vec.filled(steps, 0)
+    if m == 1 { return out }
+    let gaps: Vec<f64> = []
+    for p in points { for k in known { gaps.push(k.gap(p)) } }
+    // cost[i * m + k]: how badly track k fits the step from point i to the next.
+    let cost: Vec<f64> = []
+    for i in 0..steps {
+        for k in 0..m {
+            let a = gaps[i * m + k]
+            let b = gaps[(i + 1) % n * m + k]
+            cost.push(a * a + b * b)
+        }
+    }
+    // A ring starts at the step whose track is the clearest, and must come back to it.
+    let start: u64 = 0
+    let clearest = -1.0
+    for i in 0..steps {
+        let (k, best) = least(cost[i * m..i * m + m])
+        let second = std.f64.INFINITY
+        for j in 0..m { if j != k { second = std.f64.min(second, cost[i * m + j]) } }
+        if second - best > clearest {
+            clearest = second - best
+            start = i
+        }
+    }
+    if !closed { start = 0 }
+    let change = 0.0025 * sc.Aabb.of(points).size().len_sq()
+    let total = cost[start * m..start * m + m].to_vec()
+    if closed {
+        let (k, _) = least(total)
+        for j in 0..m { if j != k { total[j] = std.f64.INFINITY } }
+    }
+    let came: Vec<u64> = Vec.filled(steps * m, 0)
+    for s in 1..steps {
+        let i = (start + s) % steps
+        let (k, best) = least(total)
+        for j in 0..m {
+            let stay = total[j] <= best + change
+            came[s * m + j] = if stay { j } else { k }
+            total[j] = std.f64.min(total[j], best + change) + cost[i * m + j]
+        }
+    }
+    if closed {
+        let (k, _) = least(cost[start * m..start * m + m])
+        for j in 0..m { if j != k { total[j] += change } }
+    }
+    let (k, _) = least(total)
+    for back in 0..steps {
+        let s = steps - 1 - back
+        out[(start + s) % steps] = k
+        k = came[s * m + k]
+    }
+    out
+}
+priv fn least(xs: [f64]) -> (u64, f64) {
+    let at: u64 = 0
+    for i in 1..xs.len() { if xs[i] < xs[at] { at = i } }
+    (at, xs[at])
+}

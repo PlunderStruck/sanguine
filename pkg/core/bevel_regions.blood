@@ -1,0 +1,136 @@
+namespace sc.bevel
+
+priv const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The selected edges. `first` is the side of the lower face; `at` finds a selected edge by its number among all edges.
+priv struct Picked { keys: Vec<(u64, u64)>, first: Vec<sc.Side>, second: Vec<sc.Side>, at: Vec<u64> }
+
+/// `who` starts the message when an edge cannot be bevelled.
+priv fn pick(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)], who: str) -> Picked fails { sc.Error } {
+    let out = Picked { keys: [], first: [], second: [], at: Vec.filled(adj.len(), NONE) }
+    for pair in edges {
+        let (u, v) = pair
+        if u == v || u >= m.verts.len() || v >= m.verts.len() { fail sc.err("$who: invalid edge ($u, $v)") }
+        let .Some(e) = adj.find(u, v) else { fail sc.err("$who: missing edge ($u, $v)") }
+        if out.at[e] != NONE { fail sc.err("$who: duplicate edge ($u, $v)") }
+        let sides = adj.sides(e)
+        if sides.len() != 2 || sides[0].forward == sides[1].forward { fail sc.err("$who: non-manifold edge ($u, $v)") }
+        out.at[e] = out.keys.len()
+        out.keys.push(adj.key(e))
+        out.first.push(sides[0])
+        out.second.push(sides[1])
+    }
+    out
+}
+
+/// Faces in one plane that look alike, joined across edges that stay. They are cut anew together when a
+/// bevel moves their border too far for the old pieces.
+priv struct Regions { of: Vec<u64>, faces: Vec<Vec<u64>>, normal: Vec<sc.V3> }
+
+priv fn is_flat(m: sc.Mesh, r: Option<sc.SurfaceRef>) -> bool {
+    if r is .Some(s) { if s.id.to_u64() < m.surfaces.len() { return m.surfaces[s.id.to_u64()].shape == .Plane } }
+    true
+}
+priv fn looks_alike(m: sc.Mesh, a: u64, b: u64) -> bool {
+    let f = m.faces[a]
+    let g = m.faces[b]
+    if f.mat_id != g.mat_id || f.tags != g.tags || f.op_id != g.op_id || m.face_smooth(a) != m.face_smooth(b) { return false }
+    f.surface == g.surface || (is_flat(m, f.surface) && is_flat(m, g.surface))
+}
+/// Whether texture coordinates and colours are the same on both sides of an edge, given by where it starts and ends in each face.
+priv fn looks_run_on(f: sc.Face, from: u64, to: u64, g: sc.Face, from2: u64, to2: u64) -> bool {
+    if f.has_uvs() != g.has_uvs() || f.has_colors() != g.has_colors() { return false }
+    if f.has_uvs() { if !same_uv(f.uvs[from], g.uvs[from2]) || !same_uv(f.uvs[to], g.uvs[to2]) { return false } }
+    if f.has_colors() { for k in 0..4u64 { if std.f32.abs(f.colors[from][k] - g.colors[from2][k]) > 1e-4 || std.f32.abs(f.colors[to][k] - g.colors[to2][k]) > 1e-4 { return false } } }
+    true
+}
+/// The larger face sets the plane, because a sliver has no direction to speak of.
+priv fn in_one_plane(m: sc.Mesh, a: u64, b: u64, tol: f64) -> bool {
+    let (big, small) = if m.face_area(a) >= m.face_area(b) { (a, b) } else { (b, a) }
+    let n = m.face_normal(big)
+    let p = m.verts[m.faces[big].ring.at(0)]
+    if m.face_area(small) > tol * tol && m.face_normal(small).dot(n) <= 0.0 { return false }
+    m.faces[small].ring.view().all { v => std.f64.abs(m.verts[v].sub(p).dot(n)) <= tol }
+}
+
+/// The regions holding `seeds`.
+priv fn regions_of(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, seeds: [u64], tol: f64) -> Regions {
+    let out = Regions { of: Vec.filled(m.faces.len(), NONE), faces: [], normal: [] }
+    for seed in seeds {
+        if out.of[seed] != NONE { continue }
+        let id = out.faces.len()
+        out.of[seed] = id
+        let found: Vec<u64> = [seed]
+        let next: u64 = 0
+        while next < found.len() {
+            let fi = found[next]
+            next += 1
+            let ring = m.faces[fi].ring.view()
+            for i in 0..ring.len() {
+                let .Some(e) = adj.find(ring[i], m.faces[fi].ring.after(i)) else { continue }
+                let sides = adj.sides(e)
+                if picked.at[e] != NONE || sides.len() != 2 || sides[0].forward == sides[1].forward { continue }
+                let side = if sides[0].face.to_u64() == fi { sides[1] } else { sides[0] }
+                let other = side.face.to_u64()
+                let start = side.pos.to_u64()
+                let stop = if start + 1 == m.faces[other].ring.len() { 0 } else { start + 1 }
+                if !looks_run_on(m.faces[fi], i, if i + 1 == ring.len() { 0 } else { i + 1 }, m.faces[other], stop, start) { continue }
+                if out.of[other] != NONE || !looks_alike(m, fi, other) || !in_one_plane(m, fi, other, tol) { continue }
+                out.of[other] = id
+                found.push(other)
+            }
+        }
+        found.sort()
+        let sum = sc.ZERO
+        for fi in found { sum = sum.add(m.face_normal(fi).scale(m.face_area(fi))) }
+        out.normal.push(sum.normalized())
+        out.faces.push(move found)
+    }
+    out
+}
+
+/// The direction each face round a vertex points in. Where a round wall runs on past the vertex this is the direction
+/// of the exact surface; a facet at the end of such a wall counts as flat.
+priv fn aim(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, regions: Regions, mut fan: Fan, tol: f64) {
+    let n = fan.at.len()
+    // Whether the skin runs on smoothly over the edge at each place.
+    let smooth: Vec<bool> = []
+    for i in 0..n {
+        let far = far_end(fan, m, i)
+        let e = adj.find(fan.v, far) ?? NONE
+        let whole = fan.closed || i > 0
+        smooth.push(whole && e != NONE && picked.at[e] == NONE && is_seam(m, fan.at[place_before(fan, i)].face.to_u64(), fan.at[i].face.to_u64(), fan.v, far, tol))
+    }
+    for i in 0..n {
+        let f = fan.at[i].face.to_u64()
+        let id = regions.of[f]
+        let flat = regions.normal[id]
+        // Go to the first and the last face of the same region next to each other.
+        let first = i
+        while (fan.closed || first > 0) && place_before(fan, first) != i && regions.of[fan.at[place_before(fan, first)].face.to_u64()] == id { first = place_before(fan, first) }
+        let last = i
+        while (fan.closed || last + 1 < n) && place_after(fan, last) != i && regions.of[fan.at[place_after(fan, last)].face.to_u64()] == id { last = place_after(fan, last) }
+        let runs_on = smooth[first] || ((fan.closed || last + 1 < n) && smooth[place_after(fan, last)])
+        let exact: Option<sc.V3> = if runs_on && !is_flat(m, m.faces[f].surface) { exact_normal(m, f, m.verts[fan.v], tol) } else { .None }
+        fan.normal.push(if exact is .Some(x) { if x.dot(flat) > 0.5 { x } else { flat } } else { flat })
+    }
+}
+/// The exact direction of the surface a face is a piece of, at a point on it. A face with no known surface is flat.
+priv fn exact_normal(m: sc.Mesh, fi: u64, p: sc.V3, tol: f64) -> Option<sc.V3> {
+    let .Some(r) = m.faces[fi].surface else { return .Some(m.face_normal(fi)) }
+    if r.id.to_u64() >= m.surfaces.len() { return .None }
+    let s = m.surfaces[r.id.to_u64()]
+    if std.f64.abs(s.signed_distance(p)) > tol { return .None }
+    .Some(s.oriented_normal(p, r.same_sense))
+}
+/// Whether the edge from `u` to `v` between two faces is only a line on a smooth skin: inside one round surface, or
+/// where a round wall runs on into the next wall without a corner.
+priv fn is_seam(m: sc.Mesh, a: u64, b: u64, u: u64, v: u64, tol: f64) -> bool {
+    if is_flat(m, m.faces[a].surface) && is_flat(m, m.faces[b].surface) { return false }
+    if m.faces[a].surface == m.faces[b].surface { return true }
+    [u, v].all { i =>
+        let n = exact_normal(m, a, m.verts[i], tol)
+        let k = exact_normal(m, b, m.verts[i], tol)
+        if n is .Some(x) && k is .Some(y) { x.dot(y) > 1.0 - 1e-6 } else { false }
+    }
+}

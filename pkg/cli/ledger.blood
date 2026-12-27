@@ -1,0 +1,269 @@
+namespace sc.cli
+
+/// What the list of tools costs a model, when nothing else is said.
+const SCHEMA_TOKENS: u64 = 900
+/// What a picture of unknown size costs, the same as one of 512 by 512 pixels.
+const PICTURE_TOKENS: u64 = 350
+
+/// A document the model read, by the name it goes by in the report.
+struct Document { path: str, text: str }
+/// What is known about a session besides its journal.
+struct LedgerOptions {
+    schema_tokens: u64 = SCHEMA_TOKENS
+    /// Skills and documents the model was given.
+    skills: Vec<Document> = []
+    /// Transcripts of the program the model ran in.
+    transcripts: Vec<Document> = []
+    /// What each picture costs, instead of a guess from its size.
+    picture_tokens: Option<u64> = .None
+}
+
+/// About how many tokens a text is: four bytes each.
+fn text_tokens(text: str) -> u64 { (text.len() + 3) / 4 }
+/// About how many tokens a picture is: 750 pixels each, and never fewer than 85.
+fn picture_tokens(width: u64, height: u64) -> u64 {
+    let pixels = width.saturating_mul(height)
+    if pixels == 0 { PICTURE_TOKENS } else { std.num.max(pixels / 750 + (if pixels % 750 > 0 { 1 } else { 0 }), 85) }
+}
+/// Counts come from files, and no file may make a sum overflow.
+priv fn add(mut to: u64, n: u64) { to = to.saturating_add(n) }
+priv fn count(mut in_map: std.Map<str, u64>, name: str) { in_map.insert(name.clone(), (in_map.get_cloned(name) ?? 0) + 1) }
+
+priv fn mentions(text: str, any: [str]) -> bool { any.any({ w => text.contains(w) }) }
+/// The first kind of mistake whose words are in the message of a failed call.
+fn kind_of_error(tool: str, message: str) -> str {
+    let said = std.text.ascii_lower_str(message)
+    if mentions(said, ["exceeded face limit", "exceeding safety budget", "exceeding max_faces_per_part", "exceeds max subdiv", "statement limit"]) || (said.contains("exceeds ") && said.contains("limit")) { return "limit_hit" }
+    if mentions(said, ["invariant violation", "sanguine_boolean_approximate", "non-manifold", "watertight"]) { return "strict_manifold" }
+    if tool is "export" | "print_export" || mentions(said, ["export '", "failed writing", "outside the allowed --root"]) { return "export_error" }
+    if mentions(said, ["line ", "unknown argument", "unknown keyword", "unknown identifier", "expected ", "missing ", "must be ", "parse error"]) { return "syntax_error" }
+    "other_error"
+}
+
+/// What a session spent its tokens on.
+@derive(std.Json) struct Buckets {
+    /// The list of tools, skills, documents and the pages of the language.
+    skill_docs: u64 = 0
+    /// Scripts that ran.
+    script_source: u64 = 0
+    /// Failed calls, and the calls that repaired what lint found.
+    retries_after_errors: u64 = 0
+    /// Reports and pictures.
+    diagnostics_renders: u64 = 0
+    exports: u64 = 0
+}
+fn Buckets.named(b: Buckets) -> [(str, u64); 5] {
+    [("skill_docs", b.skill_docs), ("script_source", b.script_source), ("retries_after_errors", b.retries_after_errors), ("diagnostics_renders", b.diagnostics_renders), ("exports", b.exports)]
+}
+fn Buckets.total(b: Buckets) -> u64 {
+    let sum: u64 = 0
+    for (_, n) in b.named() { add(mut sum, n) }
+    sum
+}
+@derive(std.Json) struct SkillFile { bytes: u64, path: str, tokens: u64 }
+/// What a transcript tells: what the model was really charged, and the files it read.
+@derive(std.Json) struct HostSummary {
+    api_cached_tokens: u64 = 0
+    api_completion_tokens: u64 = 0
+    api_prompt_tokens: u64 = 0
+    doc_read_calls: u64 = 0
+    doc_read_tokens: u64 = 0
+    turns: u64 = 0
+}
+/// The account of one session.
+@derive(std.Json) struct Ledger {
+    buckets: Buckets
+    /// Earlier turns sent again with every call.
+    cached_prefix_replay_tokens: u64 = 0
+    cumulative_tokens_per_verified_result: Option<u64> = .None
+    error_taxonomy: std.Map<str, u64> = std.Map.new()
+    errors: u64 = 0
+    /// The sum when what is sent again costs a tenth.
+    estimated_cached_effective_tokens: u64 = 0
+    /// The sum when every call sends all earlier ones again.
+    estimated_cumulative_tokens: u64 = 0
+    @std.Json(omit_empty) host_transcript: Option<HostSummary> = .None
+    inline_images: u64 = 0
+    largest_bucket: str = "none"
+    largest_bucket_pct: f64 = 0.0
+    lint_fix_turns: u64 = 0
+    records: u64 = 0
+    retries: u64 = 0
+    servers: Vec<str> = []
+    skill_files: Vec<SkillFile> = []
+    stale_export_end: bool = false
+    stale_render_end: bool = false
+    /// The last script ran strictly, its solids are closed, and no picture or file is older than it.
+    strict_verified: bool = false
+    token_estimator: str = "utf8_bytes_div_4_plus_png_area_750"
+    tokens_per_verified_result: Option<u64> = .None
+    tool_counts: std.Map<str, u64> = std.Map.new()
+    total_direct_tokens: u64 = 0
+}
+
+/// What the calls so far say about the ones that follow.
+priv struct Session {
+    strict_ok: bool = false
+    loose: bool = false
+    other_ok: bool = false
+    open_solids: bool = false
+    failed: bool = false
+    lint_warned: bool = false
+    /// Everything said so far.
+    context: u64
+}
+
+/// The account of a session from its journal, one JSON object per line.
+fn tally(journal: str, o: LedgerOptions) -> Ledger fails { sc.Error } {
+    let l = Ledger { buckets: Buckets { skill_docs: o.schema_tokens } }
+    for d in o.skills {
+        let tokens = text_tokens(d.text)
+        add(mut l.buckets.skill_docs, tokens)
+        l.skill_files.push(SkillFile { bytes: d.text.len(), path: d.path.clone(), tokens })
+    }
+    if !o.transcripts.is_empty() {
+        let host = HostSummary {}
+        for d in o.transcripts { host.read(d.text)? }
+        add(mut l.buckets.skill_docs, host.doc_read_tokens)
+        l.host_transcript = .Some(host)
+    }
+    let s = Session { context: l.buckets.skill_docs }
+    l.estimated_cumulative_tokens = s.context
+    let n: u64 = 0
+    for line in std.text.lines_views(journal) {
+        n += 1
+        let text = line.trim_view()
+        if text.is_empty() { continue }
+        let call = std.json.Value.parse(text) catch { e => fail sc.err("invalid JSON on journal line $n: ${sc.stdio.json_text(e, text)}") }
+        l.enter(mut s, call, o.picture_tokens)
+    }
+    l.finish(s)
+    l
+}
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let found = v.get_view(key) ?? { return "" }
+    found.as_str() ?? ""
+}
+priv fn flag_at(v: std.json.Value, key: str, otherwise: bool) -> bool {
+    let found = v.get_view(key) ?? { return otherwise }
+    found.as_bool() ?? otherwise
+}
+priv fn number_at(v: std.json.Value, key: str) -> Option<u64> {
+    let found = v.get_view(key) ?? { return .None }
+    found.as_u64()
+}
+/// A value as text the way it is sent, or nothing when it is not there.
+priv fn sent(v: std.json.Value, key: str) -> str {
+    let found = v.get_view(key) ?? { return "" }
+    found.encode()
+}
+priv fn side_of(size: std.json.Value, i: u64) -> u64 {
+    let side = size.at_view(i) ?? { return 512 }
+    side.as_u64() ?? 512
+}
+priv fn picture_cost(call: std.json.Value, each: Option<u64>) -> u64 {
+    let images = number_at(call, "images") ?? 0
+    if images == 0 || each.is_some() { return images.saturating_mul(each ?? 0) }
+    let guess = images.saturating_mul(PICTURE_TOKENS)
+    let telemetry = call.get_view("telemetry") ?? { return guess }
+    let sizes = telemetry.get_view("image_dims") ?? { return guess }
+    if !sizes.is_array() || sizes.len() == 0 { return guess }
+    let sum: u64 = 0
+    for i in 0..sizes.len() {
+        let size = sizes.at_view(i) ?? { break }
+        add(mut sum, picture_tokens(side_of(size, 0), side_of(size, 1)))
+    }
+    sum
+}
+/// The tokens of the lines of `text` that begin with one of `starts`, and of all others.
+priv fn split_lines(text: str, starts: [str]) -> (u64, u64) {
+    let (those, others): (u64, u64) = (0, 0)
+    for line in std.text.lines_views(text) { if starts.any({ s => line.starts_with(s) }) { those += line.len() + 1 } else { others += line.len() + 1 } }
+    ((those + 3) / 4, (others + 3) / 4)
+}
+
+/// Enter one call into the account.
+priv fn Ledger.enter(mut l: Ledger, mut s: Session, call: std.json.Value, picture: Option<u64>) {
+    l.records += 1
+    let server = if call.get_view("server") is .Some(v) { v.as_str() ?? "sanguine-mcp" } else { "sanguine-mcp" }
+    if !l.servers.contains(server) { l.servers.push(server) }
+    let tool = if call.get_view("tool") is .Some(v) { v.as_str() ?? "unknown" } else { "unknown" }
+    count(mut l.tool_counts, tool)
+    let nothing: std.json.Value = .Null
+    let args: view std.json.Value = if call.get_view("args") is .Some(v) { v } else { nothing }
+    let text = text_at(call, "text")
+    l.stale_render_end = flag_at(call, "stale_render", false)
+    l.stale_export_end = flag_at(call, "stale_export", false)
+    let asked = text_tokens(args.encode())
+    let told = text_tokens(text)
+    let pictures = picture_cost(call, picture)
+    add(mut l.inline_images, number_at(call, "images") ?? 0)
+    let all = asked.saturating_add(told).saturating_add(pictures)
+    add(mut l.cached_prefix_replay_tokens, s.context)
+    add(mut l.estimated_cumulative_tokens, s.context.saturating_add(all))
+    add(mut s.context, all)
+    if !flag_at(call, "ok", true) {
+        l.errors += 1
+        count(mut l.error_taxonomy, kind_of_error(tool, text))
+        add(mut l.buckets.retries_after_errors, all)
+        s.failed = true
+        return
+    }
+    let again = if call.get_view("telemetry") is .Some(t) { flag_at(t, "is_retry", false) } else { false }
+    if s.failed || again { l.retries += 1 }
+    s.failed = false
+    let bad = text.contains("WT=BAD") || text.contains("ERR [")
+    match tool {
+        "eval" => {
+            if flag_at(args, "strict", true) { s.strict_ok = true } else { s.loose = true }
+            s.open_solids = bad
+            let to = text_tokens(sent(args, "out"))
+            let script = std.num.max(asked.saturating_sub(to), text_tokens(text_at(args, "code")))
+            if s.lint_warned {
+                l.lint_fix_turns += 1
+                count(mut l.error_taxonomy, "lint_fix")
+                add(mut l.buckets.retries_after_errors, script)
+            } else { add(mut l.buckets.script_source, script) }
+            s.lint_warned = text.contains("lint[WARN|")
+            let (files, report) = split_lines(text, ["OK exported ", "OK drew ", "NOTE: exported last part", "note: scene includes "])
+            add(mut l.buckets.exports, to + files)
+            add(mut l.buckets.diagnostics_renders, report.saturating_add(pictures))
+        }
+        "inspect" => if !text_at(args, "topic").trim_view().is_empty() { add(mut l.buckets.skill_docs, all) } else {
+            if bad { s.open_solids = true }
+            add(mut l.buckets.diagnostics_renders, all)
+        }
+        "export" | "print_export" => {
+            if tool == "print_export" { s.other_ok = true }
+            let (report, files) = split_lines(text, ["OK rendered "])
+            add(mut l.buckets.exports, asked + files)
+            add(mut l.buckets.diagnostics_renders, report.saturating_add(pictures))
+        }
+        "print_profiles" | "cad_iso_fit" => {
+            s.other_ok = true
+            add(mut l.buckets.skill_docs, all)
+        }
+        "print_check" | "print_prep" | "cad_cnc_check" | "cad_inspect_step" | "cad_import_step" | "cad_params" | "cad_probe" => {
+            s.other_ok = true
+            let to = text_tokens(text_at(args, "out"))
+            add(mut l.buckets.exports, to)
+            add(mut l.buckets.diagnostics_renders, all.saturating_sub(to))
+        }
+        _ => add(mut l.buckets.diagnostics_renders, all)
+    }
+}
+priv fn Ledger.finish(mut l: Ledger, s: Session) {
+    l.servers.sort()
+    l.strict_verified = (s.strict_ok || s.other_ok) && !s.loose && !s.open_solids && !l.stale_render_end && !l.stale_export_end
+    let total = l.buckets.total()
+    l.total_direct_tokens = total
+    l.estimated_cached_effective_tokens = total.saturating_add(l.cached_prefix_replay_tokens.saturating_add(9) / 10)
+    let most: u64 = 0
+    // Of two that are equally large the last one is named.
+    for (name, n) in l.buckets.named() { if n > 0 && n >= most { most = n; l.largest_bucket = name.clone() } }
+    if total > 0 { l.largest_bucket_pct = std.f64.round(most.to_f64() / total.to_f64() * 1000.0) / 10.0 }
+    if l.strict_verified {
+        l.tokens_per_verified_result = .Some(total)
+        l.cumulative_tokens_per_verified_result = .Some(l.estimated_cumulative_tokens)
+    }
+}

@@ -1,0 +1,203 @@
+namespace sc.fem
+
+/// The most points that are solved together.
+priv const MOST_IN_BLOCK: u64 = 25
+
+/// The quick part of the solver: small groups of points solved exactly on their own. A group is one point, or in thin
+/// parts all points through the thickness, because those pull on each other much harder than on the rest.
+struct Blocks {
+    /// Where each point of a group lies, counted from the first one.
+    offsets: Vec<u64>
+    /// The first point of each group, plane by plane.
+    first: Vec<u64>
+    first_at: Vec<u64>
+    /// The inverse matrix of each group, by rows of three numbers per point.
+    inverse: Vec<f64>
+    /// The largest factor this part overshoots by.
+    reach: f64
+}
+
+/// The axes along which the cells are much shorter than along the longest.
+priv fn thin_axes(g: Grid) -> [bool; 3] {
+    let longest = std.f64.max(g.h[0], std.f64.max(g.h[1], g.h[2]))
+    let thin = [false, g.h[1] <= 0.5 * longest, g.h[2] <= 0.5 * longest]
+    if thin[1] && thin[2] && g.points(1) * g.points(2) > MOST_IN_BLOCK { if g.h[1] < g.h[2] { thin[2] = false } else { thin[1] = false } }
+    for a in 1..3 { if thin[a] && g.points(a) > MOST_IN_BLOCK / 2 { thin[a] = false } }
+    thin
+}
+
+fn Blocks.new(l: Level, mut spare: Vec<f64>) -> Blocks needs { std.tasks.Tasks } fails { sc.Error } {
+    let g = l.fill.grid
+    let thin = thin_axes(g)
+    let offsets: Vec<u64> = []
+    for y in 0..(if thin[1] { g.points(1) } else { 1 }) { for z in 0..(if thin[2] { g.points(2) } else { 1 }) { offsets.push(g.point(0, y, z)) } }
+    let first: Vec<u64> = []
+    let first_at: Vec<u64> = [0]
+    for x in 0..g.points(0) {
+        for y in 0..(if thin[1] { 1 } else { g.points(1) }) { for z in 0..(if thin[2] { 1 } else { g.points(2) }) {
+            let p = g.point(x, y, z)
+            if offsets.any({ o => l.free[p + o] }) { first.push(p) }
+        } }
+        first_at.push(first.len())
+    }
+    let size = 3 * offsets.len()
+    let matrices = std.Vec.filled<f64>(first.len() * size * size, 0.0)
+    l.add_cells(offsets, first, thin, mut matrices)
+    l.add_ghosts(offsets, first, thin, mut matrices)
+    let bad = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut matrices, size * size) { b, mut m =>
+        for r in 0..size {
+            if l.free[first[b] + offsets[r / 3]] { continue }
+            for c in 0..size { m[r * size + c] = 0.0; m[c * size + r] = 0.0 }
+            m[r * size + r] = 1.0
+        }
+        if !invert(mut m, size) { bad.store(true, .Relaxed) }
+    }
+    if bad.load(.Relaxed) { fail unsolved("a group of points has no stiffness") }
+    let out = Blocks { offsets: move offsets, first: move first, first_at: move first_at, inverse: move matrices, reach: 1.0 }
+    out.reach = 1.1 * out.largest_factor(l, mut spare)
+    out
+}
+
+/// The group and the place in it of every point, as `group * points in a group + place`.
+priv fn places(g: Grid, offsets: Vec<u64>, first: Vec<u64>) -> Vec<u32> {
+    let out = std.Vec.filled<u32>(g.point_count(), u32.MAX)
+    for b in 0..first.len() { for o in 0..offsets.len() { out[first[b] + offsets[o]] = (b * offsets.len() + o).to_u32() } }
+    out
+}
+priv fn add_block(mut into: [f64], size: u64, a: u32, b: u32, m: [[f64; 3]; 3]) {
+    let each = size / 3
+    let group = a.to_u64() / each
+    let (row, column) = (3 * (a.to_u64() % each), 3 * (b.to_u64() % each))
+    for r in 0..3 { for c in 0..3 { into[(group * size + row + r) * size + column + c] += m[r][c] } }
+}
+/// The pairs of points of a cell that can be in the same group.
+priv fn partners(thin: [bool; 3]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for a in 0..27u64 { for b in 0..27u64 {
+        if a / 9 == b / 9 && (thin[1] || a / 3 % 3 == b / 3 % 3) && (thin[2] || a % 3 == b % 3) { out.push((a, b)) }
+    } }
+    out
+}
+priv fn Level.add_cells(l: Level, offsets: Vec<u64>, first: Vec<u64>, thin: [bool; 3], mut into: Vec<f64>) needs { std.tasks.Tasks } {
+    let g = l.fill.grid
+    let place = places(g, offsets, first)
+    let pairs = partners(thin)
+    let size = 3 * offsets.len()
+    let at = l.slopes_at_points()
+    let cut: Vec<u64> = [c for c in 0..g.cell_count() if l.fill.kind[c] >= CUT]
+    // A cut cell takes a while, so they are worked out side by side and added up in order.
+    let blocks: Vec<Vec<[[f64; 3]; 3]>> = std.tasks.par_map_dynamic(cut, 16) { c =>
+        let w = l.fill.weights_of(l.fill.kind[c])
+        [l.coupling(w, at, p.0, p.1) for p in pairs]
+    }
+    let next: u64 = 0
+    for c in 0..g.cell_count() {
+        let kind = l.fill.kind[c]
+        if kind == EMPTY { continue }
+        let points = points_of(g, g.cell_at(c))
+        for p in 0..pairs.len() {
+            let (a, b) = pairs[p]
+            let m = [[0.0f64; 3]; 3]
+            if kind == FULL {
+                for r in 0..3 { for d in 0..3 { m[r][d] = l.full[12 * (27 * a + b) + 4 * d + r] } }
+            } else { m = blocks[next][p] }
+            if place[points[a]] != u32.MAX { add_block(mut into, size, place[points[a]], place[points[b]], m) }
+        }
+        if kind != FULL { next += 1 }
+    }
+}
+priv fn Level.add_ghosts(l: Level, offsets: Vec<u64>, first: Vec<u64>, thin: [bool; 3], mut into: Vec<f64>) {
+    let g = l.fill.grid
+    let place = places(g, offsets, first)
+    let size = 3 * offsets.len()
+    for f in l.ghosts {
+        let (b, c) = across(f.axis)
+        let (one, two) = jumps(g.h[f.axis])
+        let (mb, mc) = (overlap(g.h[b]), overlap(g.h[c]))
+        for p in 0..45u64 { for q in 0..45u64 {
+            let (pa, pb, pc) = (p / 9, p / 3 % 3, p % 3)
+            let (qa, qb, qc) = (q / 9, q / 3 % 3, q % 3)
+            let here = [0u64; 3]
+            here[f.axis] = pa
+            here[b] = pb
+            here[c] = pc
+            let there = [0u64; 3]
+            there[f.axis] = qa
+            there[b] = qb
+            there[c] = qc
+            if here[0] != there[0] || (!thin[1] && here[1] != there[1]) || (!thin[2] && here[2] != there[2]) { continue }
+            let v = f.pull * (one[pa] * one[qa] + two[pa] * two[qa]) * mb[pb][qb] * mc[pc][qc]
+            let i = place[g.point(2 * f.cell[0] + here[0], 2 * f.cell[1] + here[1], 2 * f.cell[2] + here[2])]
+            let j = place[g.point(2 * f.cell[0] + there[0], 2 * f.cell[1] + there[1], 2 * f.cell[2] + there[2])]
+            if i != u32.MAX { add_block(mut into, size, i, j, [[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]]) }
+        } }
+    }
+}
+
+/// Replace a symmetric positive matrix by its inverse. False when it is not positive.
+priv fn invert(mut m: [f64], n: u64) -> bool {
+    // Gauss-Jordan needs no row swaps here.
+    for p in 0..n {
+        let pivot = m[p * n + p]
+        if !(pivot > 0.0 && pivot < std.f64.INFINITY) { return false }
+        let scale = 1.0 / pivot
+        for c in 0..n { m[p * n + c] *= scale }
+        m[p * n + p] = scale
+        for r in 0..n {
+            if r == p { continue }
+            let factor = m[r * n + p]
+            if factor == 0.0 { continue }
+            for c in 0..n { if c != p { m[r * n + c] -= factor * m[p * n + c] } }
+            m[r * n + p] = -factor * scale
+        }
+    }
+    true
+}
+
+/// Solve every group for the forces `r`, as if nothing else moved.
+fn Blocks.solve(b: Blocks, g: Grid, r: [f64], mut out: [f64]) needs { std.tasks.Tasks } {
+    let plane = 4 * g.points(1) * g.points(2)
+    let each = b.offsets.len()
+    let size = 3 * each
+    std.tasks.par_for_chunks_mut(mut out, plane) { x, mut o =>
+        o.fill(0.0)
+        let from = x * plane
+        let seen = [0.0f64; 75]
+        for i in b.first_at[x]..b.first_at[x + 1] {
+            let at = 4 * b.first[i]
+            for p in 0..each { for d in 0..3 { seen[3 * p + d] = r[at + 4 * b.offsets[p] + d] } }
+            for row in 0..size {
+                let sum = 0.0
+                let line = (i * size + row) * size
+                for c in 0..size { sum += b.inverse[line + c] * seen[c] }
+                o[at - from + 4 * b.offsets[row / 3] + row % 3] = sum
+            }
+        }
+    }
+}
+/// The largest factor by which solving the groups alone stretches a shape, found by doing it again and again.
+priv fn Blocks.largest_factor(b: Blocks, l: Level, mut spare: Vec<f64>) -> f64 needs { std.tasks.Tasks } {
+    let n = 4 * l.free.len()
+    let x = std.Vec.filled<f64>(n, 0.0)
+    let state: u64 = 88_172_645_463_325_252
+    for p in 0..l.free.len() {
+        if !l.free[p] { continue }
+        for d in 0..3 {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            x[4 * p + d] = (state % 2001).to_f64() / 1000.0 - 1.0
+        }
+    }
+    let y = std.Vec.filled<f64>(n, 0.0)
+    let factor = 1.0
+    for _ in 0..15 {
+        l.apply(x, mut y, mut spare)
+        b.solve(l.fill.grid, y, mut x)
+        factor = std.f64.sqrt(dot(x, x))
+        if !(factor > 0.0) { return 1.0 }
+        for i in 0..n { x[i] /= factor }
+    }
+    factor
+}

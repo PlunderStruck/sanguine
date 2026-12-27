@@ -1,0 +1,238 @@
+namespace sc.spatial
+
+@std.Json(rename_all: "snake_case") @derive(Copy, Eq, Show, std.Json) pub enum ClearanceSource {
+    /// From the exact radii of a shaft in a bore.
+    Analytic
+    /// From the triangles.
+    Mesh
+}
+/// `ClearanceReport` with the numbers of the tightest fit, when a shaft of one part sits in a bore of the other.
+@derive(Eq, Show, std.Json) pub struct AnalyticClearanceReport {
+    pub source: sc.spatial.ClearanceSource
+    pub min_distance: f64
+    pub intersecting: bool
+    pub flush_contact: bool = false
+    @std.Json(omit_empty) pub radius_diff: Option<f64> = .None
+    @std.Json(omit_empty) pub axis_offset: Option<f64> = .None
+    @std.Json(omit_empty) pub bore_radius: Option<f64> = .None
+    @std.Json(omit_empty) pub shaft_radius: Option<f64> = .None
+    pub closest_a: sc.check.Triple
+    pub closest_b: sc.check.Triple
+    pub aabb_gap: sc.check.Triple
+}
+pub fn AnalyticClearanceReport.summary(r: sc.spatial.AnalyticClearanceReport, a: str, b: str) -> str {
+    let tag = match r.source { .Analytic => "analytic", .Mesh => "mesh" }
+    let detail = if r.radius_diff is .Some(d) { " radius_diff=${sc.fixed(d, 4)} axis_offset=${sc.fixed(r.axis_offset ?? 0.0, 4)}" } else { "" }
+    let plain = sc.spatial.ClearanceReport {
+        min_distance: r.min_distance, intersecting: r.intersecting, flush_contact: r.flush_contact
+        closest_a: r.closest_a, closest_b: r.closest_b, aabb_gap: r.aabb_gap
+    }
+    verdict("clearance($a, $b) [$tag]", plain, detail)
+}
+
+/// Cylinder wall number `id` of one part, with the radius that its flat sides leave free inside it.
+priv struct Round { wall: sc.feat.RoundWall, free: f64, id: u32 }
+/// Walls that reach around far enough to hold a shaft, or to be one. A rounded edge is neither.
+priv const WRAPS: f64 = 270.0
+priv fn rounds(m: sc.Mesh, size: f64) -> Vec<Round> {
+    let out: Vec<Round> = []
+    if m.surfaces.is_empty() { return out }
+    for w in sc.feat.round_walls(m, size) {
+        if w.arc_deg < WRAPS { continue }
+        let free = w.radius
+        for fi in w.faces {
+            let ring = m.faces[fi].ring.view()
+            for i in 0..ring.len() {
+                let p = m.verts[ring[i]]
+                let q = m.verts[ring[if i + 1 < ring.len() { i + 1 } else { 0 }]]
+                if std.f64.abs(q.sub(p).dot(w.axis)) <= 1e-4 * size { free = std.f64.min(free, off_axis(w, p.lerp(q, 0.5)).len()) }
+            }
+        }
+        out.push(Round { wall: w.clone(), free, id: out.len().to_u32() })
+    }
+    out
+}
+/// From the axis of a wall straight out to `p`.
+@inline priv fn off_axis(w: sc.feat.RoundWall, p: sc.V3) -> sc.V3 {
+    let d = p.sub(w.origin)
+    d.sub(w.axis.scale(d.dot(w.axis)))
+}
+@inline priv fn along(w: sc.feat.RoundWall, p: sc.V3) -> f64 { p.sub(w.origin).dot(w.axis) }
+@inline priv fn on_axis(w: sc.feat.RoundWall, t: f64) -> sc.V3 { w.origin.add_scaled(w.axis, t) }
+
+/// A shaft of one part inside a bore of the other.
+priv struct Fit { bore: Round, shaft: Round, bore_on_a: bool, offset: f64, gap: f64, at_bore: sc.V3, at_shaft: sc.V3 }
+/// Where along the bore the shaft is in it, or `.None` when their axes differ or it is elsewhere.
+priv fn shared_length(bore: sc.feat.RoundWall, shaft: sc.feat.RoundWall) -> Option<(f64, f64)> {
+    if std.f64.abs(bore.axis.dot(shaft.axis)) < 1.0 - 1e-5 { return .None }
+    let s0 = along(bore, on_axis(shaft, shaft.lo))
+    let s1 = along(bore, on_axis(shaft, shaft.hi))
+    let from = std.f64.max(bore.lo, std.f64.min(s0, s1))
+    let to = std.f64.min(bore.hi, std.f64.max(s0, s1))
+    if to - from > 1e-9 * (bore.hi - bore.lo) { .Some((from, to)) } else { .None }
+}
+/// Whether another wall around the same axis stands between a bore and a shaft, so that they never face each other.
+priv fn stands_between(walls: [Round], bore: sc.feat.RoundWall, shaft: sc.feat.RoundWall, from: f64, to: f64) -> bool {
+    let lo = std.f64.min(bore.radius, shaft.radius)
+    let hi = std.f64.max(bore.radius, shaft.radius)
+    walls.any { w =>
+        if !(w.wall.radius > lo + 1e-6 * hi) || !(w.wall.radius < hi - 1e-6 * hi) || off_axis(bore, w.wall.origin).len() >= hi { return false }
+        let .Some(shared) = shared_length(bore, w.wall) else { return false }
+        std.f64.min(shared.1, to) - std.f64.max(shared.0, from) > 1e-9 * (to - from)
+    }
+}
+priv fn fits(bores: [Round], shafts: [Round], bore_on_a: bool, mut out: Vec<Fit>) {
+    for b in bores { for s in shafts {
+        if !b.wall.bore || s.wall.bore { continue }
+        let .Some((from, to)) = shared_length(b.wall, s.wall) else { continue }
+        // Axes that are a hair out of line are furthest apart at one end.
+        let at = 0.5 * (from + to)
+        let across_to: fn(sc.feat.RoundWall, sc.feat.RoundWall, f64) -> sc.V3 = { bore, shaft, t => off_axis(bore, on_axis(shaft, along(shaft, on_axis(bore, t)))) }
+        let apart = across_to(b.wall, s.wall, at)
+        for t in [from, to] {
+            let there = across_to(b.wall, s.wall, t)
+            if there.len() > apart.len() + 1e-9 * b.wall.radius {
+                at = t
+                apart = there
+            }
+        }
+        let offset = apart.len()
+        if offset >= b.wall.radius || stands_between(bores, b.wall, s.wall, from, to) || stands_between(shafts, b.wall, s.wall, from, to) { continue }
+        let out_dir = if offset > 1e-12 * b.wall.radius { apart.div(offset) } else { sc.ortho_ref_dir(b.wall.axis, .None) }
+        let c = on_axis(b.wall, at)
+        out.push(Fit {
+            bore: b.clone(), shaft: s.clone(), bore_on_a, offset, gap: b.wall.radius - s.wall.radius - offset
+            at_bore: c.add(out_dir.scale(b.wall.radius)), at_shaft: c.add(apart).add(out_dir.scale(s.wall.radius))
+        })
+    } }
+}
+
+/// Draw the shafts of one part in, so that the flat sides of the bores around them do not cut into them.
+/// `factor` holds how much for each fit.
+priv fn draw_in(m: sc.Mesh, list: [Fit], factor: [f64], on_a: bool) -> sc.Mesh {
+    let out = m.clone()
+    for p in mut out.verts {
+        let from: Option<u64> = .None
+        for k in 0..list.len() {
+            let w = list[k].shaft.wall
+            if list[k].bore_on_a == on_a || off_axis(w, p).len() > w.radius * (1.0 + 1e-4) { continue }
+            let t = along(w, p)
+            let spare = 1e-4 * (w.hi - w.lo)
+            if t < w.lo - spare || t > w.hi + spare { continue }
+            // The innermost shaft around a corner moves it.
+            if from is .Some(j) { if factor[j] <= factor[k] { continue } }
+            from = .Some(k)
+        }
+        if from is .Some(k) {
+            let d = off_axis(list[k].shaft.wall, p)
+            p = p.sub(d.scale(1.0 - factor[k]))
+        }
+    }
+    out
+}
+/// How much each fit's shaft is drawn in: twice its gap inside the flat sides of its bore, and along with every
+/// shaft around it.
+priv fn factors(list: [Fit]) -> Vec<f64> {
+    let own: Vec<f64> = []
+    for f in list {
+        let room = f.bore.free - f.offset
+        own.push(std.f64.clamp(std.f64.max(std.f64.min(room - 2.0 * std.f64.max(f.gap, 0.0), 0.99 * room), 0.5 * room) / f.shaft.wall.radius, 0.01, 0.999))
+    }
+    let out: Vec<f64> = []
+    for k in 0..list.len() {
+        let inner = list[k].shaft.wall
+        let total = own[k]
+        for j in 0..list.len() {
+            let outer = list[j].shaft.wall
+            if outer.radius > inner.radius && std.f64.abs(outer.axis.dot(inner.axis)) > 1.0 - 1e-5 && off_axis(outer, inner.origin).len() < outer.radius { total *= own[j] }
+        }
+        out.push(total)
+    }
+    out
+}
+/// The number of the round wall each face belongs to, or `u32.MAX`.
+priv fn walls_of(faces: u64, rounds: [Round]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(faces, std.u32.MAX)
+    for r in rounds { for fi in r.wall.faces { out[fi] = r.id } }
+    out
+}
+/// Two triangles, one of part a and one of part b, and the round walls they belong to.
+priv struct Facing { a: [sc.V3; 3], b: [sc.V3; 3], wall_a: u32, wall_b: u32 }
+/// Whether two points on such triangles face each other across the gap of a fit, where flat sides stand in for
+/// round ones.
+priv fn in_fit(list: [Fit], pair: Facing, a: sc.V3, b: sc.V3) -> bool {
+    list.any { f =>
+        let w = f.bore.wall
+        let spare = 1e-6 * w.radius
+        if off_axis(f.shaft.wall, if f.bore_on_a { b } else { a }).len() > f.shaft.wall.radius + spare { return false }
+        // Nothing within the radius of the shaft is nearer to the round wall than the gap. Something else at the
+        // same place, such as a key beside the shaft, is no part of the fit.
+        if (if f.bore_on_a { pair.wall_a } else { pair.wall_b }) == f.bore.id { return true }
+        let p = if f.bore_on_a { a } else { b }
+        let t = along(w, p)
+        let r = off_axis(w, p).len()
+        if std.f64.min(std.f64.abs(t - w.lo), std.f64.abs(t - w.hi)) > spare || r < f.bore.free - spare || r > w.radius + spare { return false }
+        // A face around the mouth of the bore shares its flat sides. So does a floor, but that one reaches inside.
+        let tri = if f.bore_on_a { pair.a } else { pair.b }
+        off_axis(w, sc.closest_on_triangle(on_axis(w, t), tri[0], tri[1], tri[2])).len() >= f.bore.free - spare
+    }
+}
+
+/// Clearance that sees round fits as round. Where shafts of one part sit in bores of the other, the gap comes from the
+/// exact radii and axes, however coarse the triangles are; everything else is measured as `clearance` does.
+pub fn clearance_analytic(a: sc.Mesh, b: sc.Mesh) -> sc.spatial.AnalyticClearanceReport needs { std.tasks.Tasks } {
+    let both = sc.spatial.shapes([a, b])
+    let sa = both[0]
+    let sb = both[1]
+    let list: Vec<Fit> = []
+    let ra = rounds(a, sa.bounds.size().len())
+    let rb = rounds(b, sb.bounds.size().len())
+    fits(ra, rb, true, mut list)
+    fits(rb, ra, false, mut list)
+    if list.is_empty() {
+        let r = sa.clearance(sb)
+        return sc.spatial.AnalyticClearanceReport {
+            source: .Mesh, min_distance: r.min_distance, intersecting: r.intersecting, flush_contact: r.flush_contact
+            closest_a: r.closest_a, closest_b: r.closest_b, aabb_gap: r.aabb_gap
+        }
+    }
+    let k: u64 = 0
+    for i in 1..list.len() { if list[i].gap < list[k].gap { k = i } }
+    let best = list[k]
+    let touch = 1e-12 * std.f64.max(best.bore.wall.radius, best.shaft.wall.radius) + std.f64.max(rounding(sa), rounding(sb))
+    let found = Meeting {
+        dist: best.gap, a: if best.bore_on_a { best.at_bore } else { best.at_shaft }, b: if best.bore_on_a { best.at_shaft } else { best.at_bore }
+        sunk: best.gap < -touch, touch: std.f64.abs(best.gap) <= touch
+    }
+    if !found.sunk {
+        let factor = factors(list)
+        let drawn = sc.spatial.shapes([draw_in(a, list, factor, true), draw_in(b, list, factor, false)])
+        let rest = meet(drawn[0], drawn[1])
+        if rest.sunk || rest.touch { found = rest } else if elsewhere(sa, sb, list, (walls_of(a.faces.len(), ra), walls_of(b.faces.len(), rb)), found.dist) is .Some(near) { found = near }
+    }
+    let gap = sa.bounds.min.sub(sb.bounds.max).max(sb.bounds.min.sub(sa.bounds.max))
+    sc.spatial.AnalyticClearanceReport {
+        source: .Analytic, min_distance: if found.sunk || found.touch { 0.0 } else { found.dist }, intersecting: found.sunk, flush_contact: found.touch
+        radius_diff: .Some(std.f64.abs(best.bore.wall.radius - best.shaft.wall.radius)), axis_offset: .Some(best.offset)
+        bore_radius: .Some(best.bore.wall.radius), shaft_radius: .Some(best.shaft.wall.radius)
+        closest_a: sc.check.triple(found.a), closest_b: sc.check.triple(found.b), aabb_gap: sc.check.triple(gap)
+    }
+}
+/// How two parts meet closer than `limit` away from their round fits.
+priv fn elsewhere(a: sc.spatial.Shape, b: sc.spatial.Shape, list: [Fit], walls: (Vec<u32>, Vec<u32>), limit: f64) -> Option<Meeting> {
+    let pair: fn(sc.spatial.Shape, sc.spatial.Shape, (Vec<u32>, Vec<u32>), u64, u64) -> Facing = { a, b, walls, i, j =>
+        Facing { a: a.tris[i], b: b.tris[j], wall_a: walls.0[a.face_of[i].to_u64()], wall_b: walls.1[b.face_of[j].to_u64()] }
+    }
+    let near = a.tree.closest_pair(b.tree, limit) { i, j, far =>
+        if sc.surely_apart(a.tris[i], b.tris[j], far) { return std.f64.INFINITY }
+        let (p, q) = sc.closest_between_triangles(a.tris[i], b.tris[j])
+        if in_fit(list, pair(a, b, walls, i, j), p, q) { std.f64.INFINITY } else { p.sub(q).len_sq() }
+    }
+    let .Some(n) = near else { return .None }
+    let (p, q) = sc.closest_between_triangles(a.tris[n.a], b.tris[n.b])
+    let scale = std.f64.max(a.bounds.size().len(), b.bounds.size().len())
+    let dist = p.sub(q).len()
+    let touching = dist <= 1e-12 * scale + std.f64.max(rounding(a), rounding(b))
+    let sunk = touching && (skins_sink(a, b, scale) { i, j, x => in_fit(list, pair(a, b, walls, i, j), x, x) })
+    .Some(Meeting { dist, a: p, b: q, sunk, touch: touching && !sunk })
+}

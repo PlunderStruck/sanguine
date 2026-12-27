@@ -1,0 +1,277 @@
+namespace sc.ops
+
+/// One wall of a sweep: the side `u` to `v` of patch face `face`, the new points `nu` and `nv` that `u` and `v`
+/// move to, and the face of the part on the other side.
+priv struct SweptWall { u: u64, v: u64, nu: u64, nv: u64, face: u64, at: u64, beyond: Option<u64> }
+
+/// A patch of faces about to be moved off the part they belong to.
+priv struct Sweep {
+    faces: Vec<u64>
+    /// Number of the new point under each corner, per face of the patch.
+    corners: Vec<Vec<u64>>
+    /// The old vertex of each new point, lowest first. A vertex where the patch only touches itself has several.
+    from: Vec<u64>
+    /// In order of their vertices.
+    walls: Vec<SweptWall>
+}
+
+priv fn sweep_of(m: sc.Mesh, move faces: Vec<u64>) -> Sweep {
+    let adj = sc.EdgeAdjacency.from_loops([m.faces[fi].ring.clone() for fi in faces])
+    let whole = m.build_adjacency()
+    let vertex: Vec<u64> = []
+    for fi in faces { for v in m.faces[fi].ring.view() { vertex.push(v) } }
+    let fans = sc.Groups.new(vertex.len())
+    for e in 0..adj.len() {
+        let (a, b) = adj.ends(adj.sides(e)[0])
+        for s in adj.sides(e) {
+            let (c, d) = adj.ends(s)
+            fans.join(a, c)
+            fans.join(b, d)
+        }
+    }
+    let heads = [(vertex[c], c) for c in 0..vertex.len() if fans.find(c) == c]
+    heads.sort()
+    let number: Vec<u64> = Vec.filled(vertex.len(), 0)
+    for i in 0..heads.len() { number[heads[i].1] = i }
+    for c in 0..vertex.len() { number[c] = number[fans.find(c)] }
+    let walls: Vec<SweptWall> = []
+    for e in 0..adj.len() {
+        let s = adj.sides(e)[0]
+        let inside = adj.sides(e).any { x => x.forward != s.forward }
+        if inside { continue }
+        let (lo, hi) = adj.key(e)
+        let (cl, ch) = adj.ends(s)
+        let (u, v, nu, nv) = if s.forward { (lo, hi, number[cl], number[ch]) } else { (hi, lo, number[ch], number[cl]) }
+        let beyond: Option<u64> = if whole.side(v, u) is .Some(b) { .Some(b.face.to_u64()) } else { .None }
+        walls.push(SweptWall { u, v, nu, nv, face: faces[s.face.to_u64()], at: s.pos.to_u64(), beyond })
+    }
+    walls.sort_by { a, b => a.u.cmp(b.u).then(a.v.cmp(b.v)) }
+    let corners: Vec<Vec<u64>> = []
+    let at: u64 = 0
+    for fi in faces {
+        let n = m.faces[fi].ring.len()
+        corners.push(number[at..at + n].to_vec())
+        at += n
+    }
+    Sweep { faces: move faces, corners: move corners, from: [h.0 for h in heads], walls: move walls }
+}
+
+/// Copies of exact surfaces moved with a patch, each made once.
+priv struct MovedSurfaces { to: Map<u32, u32>, offset: sc.V3 }
+priv fn MovedSurfaces.of(mut s: MovedSurfaces, r: Option<sc.SurfaceRef>, mut out: sc.Mesh) -> Option<sc.SurfaceRef> {
+    let .Some(old) = r else { return .None }
+    if old.id.to_u64() >= out.surfaces.len() { return .None }
+    let id = s.to.get(old.id) ?? out.add_surface(out.surfaces[old.id.to_u64()].translated(s.offset))
+    s.to.insert(old.id, id)
+    .Some(sc.SurfaceRef { id, same_sense: old.same_sense })
+}
+
+/// Add the wall over `w` between its old points, numbered `u` and `v`, and its new ones. Where the part's face beyond
+/// it goes on in the direction of the sweep, the wall lies on that face's exact surface.
+priv fn add_wall(mut out: sc.Mesh, m: sc.Mesh, w: SweptWall, ids: [u64; 4], offset: sc.V3, op_id: u32, tag: str) {
+    let f = m.faces[w.face]
+    let k = out.add_face(ids, op_id, tag)
+    out.faces[k].mat_id = f.mat_id
+    if f.has_colors() {
+        let a = f.colors[w.at]
+        let b = f.colors[(w.at + 1) % f.colors.len()]
+        out.faces[k].colors = [a, b, b, a]
+    }
+    let .Some(fi) = w.beyond else { return }
+    let .Some(r) = m.faces[fi].surface else { return }
+    if r.id.to_u64() >= m.surfaces.len() { return }
+    let s = m.surfaces[r.id.to_u64()]
+    let goes_on = match s.shape {
+        .Plane => std.f64.abs(s.axis.dot(offset)) <= 1e-12 * offset.len()
+        .Cylinder(_) => s.axis.cross(offset).len() <= 1e-12 * offset.len()
+        _ => false
+    }
+    if goes_on {
+        let same_sense = s.unit_normal(m.verts[w.u].add(m.verts[w.v]).scale(0.5)).dot(out.face_normal(k)) > 0.0
+        out.faces[k].surface = .Some(sc.SurfaceRef { id: r.id, same_sense })
+    }
+}
+
+/// Whether the side of a wall runs along the way the patch moves. Such a side sweeps out a line and no wall.
+priv fn SweptWall.is_line(w: SweptWall, m: sc.Mesh, offset: sc.V3) -> bool {
+    let side = m.verts[w.v].sub(m.verts[w.u])
+    side.cross(offset).len() <= 1e-12 * offset.len() * (side.len() + m.verts[w.u].len())
+}
+
+/// Close the skin where sides swept out lines instead of walls. The faces that meet at such a line get all of its
+/// points, so that they have the same sides there. `lines` holds the ends of each side, before and after.
+priv fn close_lines(mut out: sc.Mesh, lines: Vec<[u64; 4]>, offset: sc.V3) {
+    if lines.is_empty() { return }
+    let line = sc.Groups.new(out.verts.len())
+    for l in lines { for v in l { let _ = line.join(l[0], v) } }
+    let along = offset.normalized()
+    let points: Vec<(u64, f64, u64)> = []
+    for l in lines { for v in l { points.push((line.find(v), out.verts[v].dot(along), v)) } }
+    points.sort()
+    points.dedup()
+    // Points that fall together become one.
+    let near = 1e-12 * out.aabb().size().len()
+    let place: Map<u64, u64> = Map.new()
+    let kept: Vec<(u64, f64, u64)> = []
+    for p in points {
+        let same = kept.len() > 0 && kept[kept.len() - 1].0 == p.0 && p.1 - kept[kept.len() - 1].1 <= near
+        if !same { kept.push(p) }
+        place.insert(p.2, kept.len() - 1)
+    }
+    for f in mut out.faces {
+        // From the last side to the first, so that the positions before it stay the same.
+        let sides = f.ring.len()
+        for back in 1..=sides {
+            let i = sides - back
+            let a = place.get(f.ring.at(i)) catch { std.NotFound => continue }
+            let b = place.get(f.ring.after(i)) catch { std.NotFound => continue }
+            if a == b || kept[a].0 != kept[b].0 { continue }
+            let (from, long) = (kept[a].1, kept[b].1 - kept[a].1)
+            let between = if a < b { [b - 1 - k for k in 0..b - a - 1] } else { [b + 1 + k for k in 0..a - b - 1] }
+            let next = 1.0
+            for k in between {
+                let t = (kept[k].1 - from) / long
+                sc.repair.insert_corner(mut f, i, kept[k].2, t / next)
+                next = t
+            }
+        }
+        for i in 0..f.ring.len() {
+            let k = place.get(f.ring.at(i)) catch { std.NotFound => continue }
+            f.ring.set(i, kept[k].2)
+        }
+    }
+}
+
+/// The closed prism between the patch and its moved copy. With `carry` the moved faces go on as the old ones; else
+/// they are new faces with only the names `cap`.
+priv fn Sweep.prism(s: Sweep, m: sc.Mesh, offset: sc.V3, op_id: u32, cap: [str], wall: [str], carry: bool) -> sc.Mesh {
+    let out = sc.Mesh { materials: m.materials.clone(), smooth: m.smooth, surfaces: m.surfaces.clone(), next_lineage: m.next_lineage }
+    let n = s.from.len()
+    for v in s.from { out.verts.push(m.verts[v]) }
+    for v in s.from { out.verts.push(m.verts[v].add(offset)) }
+    let moved = MovedSurfaces { to: Map.new(), offset }
+    for i in 0..s.faces.len() {
+        let f = m.faces[s.faces[i]]
+        for far in [false, true] {
+            let g = f.clone()
+            for c in 0..g.ring.len() { g.ring.set(c, s.corners[i][c] + (if far { n } else { 0 })) }
+            g.op_id = op_id
+            if !carry { g.tags = sc.Tags.new() }
+            for t in cap { g.tags.add(t) }
+            if !(far && carry) { g.lineage = out.alloc_lineage() }
+            if far { g.surface = moved.of(f.surface, mut out) } else {
+                g.reverse()
+                if f.surface is .Some(r) { g.surface = .Some(r.flipped()) }
+            }
+            out.faces.push(move g)
+        }
+    }
+    for w in s.walls {
+        add_wall(mut out, m, w, [w.nu, w.nv, w.nv + n, w.nu + n], offset, op_id, "")
+        for t in wall { out.faces[out.faces.len() - 1].tags.add(t) }
+    }
+    out
+}
+
+/// Move the chosen faces by `dist` along `dir`, or along their average normal by area, with new walls between them
+/// and the rest of the part. The moved faces keep their names and get `cap`; the walls are called `wall`. Moving faces
+/// into the part cuts a pocket.
+pub fn extrude_faces(m: sc.Mesh, sel: sc.sel.Face, dist: f64, dir: Option<sc.V3>, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let faces = sel.select(m)
+    if faces.is_empty() { fail sc.err("extrude: face selector matched 0 faces") }
+    need_finite(m, "extrude")?
+    // Weighed by area, so that it does not matter into how many pieces a side is cut.
+    let facing = sc.ZERO
+    let area = 0.0
+    for fi in faces {
+        let a = m.face_area(fi)
+        facing = facing.add(m.face_normal(fi).scale(a))
+        area += a
+    }
+    let along = (dir ?? facing).normalized()
+    if (dir is .None && !(facing.len() > 1e-9 * area)) || !(along.len_sq() >= 1e-12) { fail sc.err("extrude: selected faces have zero average normal") }
+    let offset = along.scale(dist)
+    if !offset.is_finite() { fail sc.err("extrude: distance must be finite (got ${sc.num(dist)})") }
+    if dist == 0.0 { fail sc.err("extrude: distance must be non-zero (got ${sc.num(dist)})") }
+    need_in_reach(m, dist, "extrude: distance", true)?
+    let s = sweep_of(m, move faces)
+    // How squarely the patch faces the way it goes. A patch without walls is a whole body, which just moves.
+    let square = facing.dot(offset) / (area * offset.len())
+    let slides: fn(sc.Mesh, sc.V3, u64) -> bool = { m, offset, fi => !(std.f64.abs(m.face_normal(fi).dot(offset)) > 1e-9 * offset.len()) }
+    if s.walls.len() > 0 && s.faces.all({ fi => slides(m, offset, fi) }) {
+        fail sc.err("extrude: distance ${sc.num(dist)} sweeps no volume (selected faces are parallel to the extrusion direction)")
+    }
+    if s.walls.len() > 0 && square < -1e-9 { return pocket(m, s, offset, dist, op_id)? }
+
+    let out = m.clone()
+    out.clear_certs()
+    out.exact = .None
+    let base = out.verts.len()
+    for v in s.from { out.verts.push(m.verts[v].add(offset)) }
+    let moved = MovedSurfaces { to: Map.new(), offset }
+    for i in 0..s.faces.len() {
+        let fi = s.faces[i]
+        for c in 0..s.corners[i].len() { out.faces[fi].ring.set(c, base + s.corners[i][c]) }
+        let on = moved.of(m.faces[fi].surface, mut out)
+        out.faces[fi].surface = on
+        out.faces[fi].tags.add("cap")
+        out.faces[fi].op_id = op_id
+    }
+    let lines: Vec<[u64; 4]> = []
+    for w in s.walls {
+        let ids = [w.u, w.v, base + w.nv, base + w.nu]
+        if w.is_line(m, offset) { lines.push(ids); continue }
+        add_wall(mut out, m, w, ids, offset, op_id, "wall")
+        if out.smooth_spans.len() > 0 { sc.push_span(mut out.smooth_spans, out.faces.len(), m.face_smooth(w.face)) }
+    }
+    close_lines(mut out, lines, offset)
+    out.compact_unused_verts()
+    let _ = out.ensure_outward_winding()
+    let crossed = newly_crossed(mut out, m)
+    let mine: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for fi in s.faces { mine[fi] = true }
+    for _ in m.faces.len()..out.faces.len() { mine.push(true) }
+    if !crossed && !lies_against(out, mine) { return out }
+    // The moved faces met the rest of the part, so join them to it as solids.
+    let why = "the part is not a closed solid"
+    if m.is_closed_solid() {
+        let joined = try swept(m, s, offset, op_id)
+        match joined {
+            .Ok(j) => { return j.clone() }
+            .Err(e) => { why = e.msg.clone() }
+        }
+    }
+    if !crossed { return out }
+    fail sc.err("extrude: distance ${sc.num(dist)} moves the selected faces through other faces of the part ($why)")
+}
+
+/// The part after the patch has moved as a solid piece: with what the faces that look ahead run into, and without
+/// what the ones that look back leave behind. Faces that slide along their own plane do neither.
+priv fn swept(m: sc.Mesh, s: Sweep, offset: sc.V3, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let ahead: Vec<u64> = []
+    let behind: Vec<u64> = []
+    for fi in s.faces {
+        let d = m.face_normal(fi).dot(offset)
+        if d > 1e-9 * offset.len() { ahead.push(fi) } else if d < -1e-9 * offset.len() { behind.push(fi) }
+    }
+    // First add, then cut: a post that moves by less than its own width keeps its shape.
+    let out = m.clone()
+    if ahead.len() > 0 { out = sc.bool.op(out, sweep_of(m, move ahead).prism(m, offset, op_id, ["cap"], ["wall"], true), .Union, "", op_id)? }
+    if behind.len() > 0 {
+        let tool = sweep_of(m, move behind).prism(m, offset, op_id, ["bool:extrude", "cap"], ["bool:extrude", "wall"], false)
+        tool.flip_winding()
+        out = sc.bool.op(out, tool, .Difference, "", op_id)?
+    }
+    out
+}
+
+/// The part after a patch has moved into it.
+priv fn pocket(m: sc.Mesh, s: Sweep, offset: sc.V3, dist: f64, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let out = swept(m, s, offset, op_id) catch { sc.Error { msg } =>
+        fail sc.err("extrude: inward distance ${sc.num(dist)} could not be cut as a pocket ($msg)")
+    }
+    if out.faces.is_empty() {
+        fail sc.err("extrude: inward distance ${sc.num(dist)} pushes the selected faces through the whole part (nothing would remain)")
+    }
+    out
+}

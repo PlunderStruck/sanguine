@@ -1,0 +1,235 @@
+namespace sc.step
+
+/// The loops around every patch, as uses of runs. A walk that comes back to a vertex is split
+/// there, so each loop passes a vertex once.
+fn Skin.loops(s: Skin, lay: Layout, runs: [Run], sides: [u64]) -> Vec<Vec<Vec<sc.step.Use>>> {
+    // The run that begins at a side, seen from that side's patch.
+    let begins: Vec<u64> = Vec.filled(s.from.len(), NONE)
+    for i in 0..runs.len() {
+        let r = runs[i].at
+        begins[sides[r.first]] = i
+        let back = s.twin[sides[r.first + r.count - 1]]
+        if back != NONE { begins[back] = i }
+    }
+    let out: Vec<Vec<Vec<sc.step.Use>>> = []
+    for _ in lay.patches { out.push([]) }
+    let done = Vec.filled(s.from.len(), false)
+    // The last walk that passed each vertex.
+    let stamp: Vec<u64> = Vec.filled(s.verts.len(), NONE)
+    let open: Vec<sc.step.Use> = []
+    let tails: Vec<u64> = []
+    for h in 0..s.from.len() {
+        if !lay.cut[h] || done[h] { continue }
+        let i = lay.of[s.face[h]]
+        open.clear()
+        tails.clear()
+        let g = h
+        while !done[g] {
+            done[g] = true
+            if begins[g] != NONE {
+                let v = s.from[g]
+                if stamp[v] == h {
+                    // Everything since the last visit is a loop of its own.
+                    let at = tails.find_index { t => t == v } ?? tails.len()
+                    if at < open.len() {
+                        out[i].push(open[at..].to_vec())
+                        open.truncate(at)
+                        tails.truncate(at)
+                    }
+                }
+                stamp[v] = h
+                tails.push(v)
+                open.push(sc.step.Use { edge: begins[g], forward: runs[begins[g]].at.left == i })
+            }
+            g = s.onward(lay.cut, g)
+        }
+        if open.len() > 0 { out[i].push(open.clone()) }
+    }
+    out
+}
+
+/// Where the map of every patch starts, and which rings start there. Rings on both sides of a patch
+/// should start on one line along it: programs that read the file draw the seam from start to
+/// start, and have to cut other edges where it would cross them.
+struct Seams {
+    /// Direction from the axis to the seam, for all but flat patches.
+    zero: Vec<Option<sc.V3>>
+    /// Start point and curve of every closed run.
+    rings: Vec<Option<(sc.V3, sc.step.Curve)>>
+}
+
+fn plan_seams(s: Skin, mut lay: Layout, runs: [Run], sides: [u64], loops: [Vec<Vec<sc.step.Use>>], at: [sc.V3], size: f64) -> Seams {
+    let out = Seams { zero: Vec.filled(lay.patches.len(), .None), rings: Vec.filled(runs.len(), .None) }
+    let drawn: Vec<bool> = Vec.filled(runs.len(), false)
+    // A stack. Patches whose seam is best at one certain place go on top, over the ones that can
+    // follow a neighbour.
+    let queue: Vec<u64> = []
+    let pinned: Vec<u64> = []
+    for i in 0..lay.patches.len() {
+        let p = lay.patches[i]
+        if !p.is_exact() || p.surface.shape is .Plane | .Rolled { .. } || loops[i].is_empty() { continue }
+        let walks = [walk(s, runs, sides, l, at) for l in loops[i]]
+        if p.surface.shape is .Sphere(_) {
+            lay.patches[i].surface = aim(p.surface, walks, loops[i].all { l => runs[l[0].edge].at.closed })
+        }
+        let on = lay.patches[i].surface
+        let bends = on.shape is .Torus { .. } && walks.any({ w => goes_round(on, w).1 })
+        let corners: Vec<sc.V3> = []
+        for l in loops[i] {
+            for u in l {
+                let r = runs[u.edge].at
+                if !r.closed { corners.push(at[if u.forward { s.from[sides[r.first]] } else { s.to(sides[r.first + r.count - 1]) }]) }
+            }
+        }
+        out.zero[i] = best_zero(on, corners, walks, [runs[l[0].edge].at.closed for l in loops[i]])
+        if bends || out.zero[i].is_some() { pinned.push(i) } else { queue.push(i) }
+    }
+    queue.append_move(pinned)
+    while queue.try_pop() is .Some(i) {
+        let on = lay.patches[i].surface
+        let zero = out.zero[i] ?? zero_dir(on.axis)
+        out.zero[i] = .Some(zero)
+        for l in loops[i] {
+            let k = l[0].edge
+            let r = runs[k]
+            if !r.at.closed || drawn[k] { continue }
+            let path = walk(s, runs, sides, [sc.step.Use { edge: k, forward: true }], at)
+            let start = start_plane(on, path, zero)
+            if start.is_none() { continue }
+            drawn[k] = true
+            out.rings[k] = draw_ring(s, lay, r, path, start, size)
+            let .Some(ring) = out.rings[k] else { continue }
+            let j = if r.at.left == i { r.at.right } else { r.at.left }
+            let next = lay.patches[j].surface
+            if out.zero[j].is_none() && lay.patches[j].is_exact() && !(next.shape is .Plane | .Rolled { .. }) && goes_round(next, path).0 {
+                out.zero[j] = .Some(sc.ortho_ref_dir(next.axis, .Some(ring.0.sub(next.origin))))
+                queue.push(j)
+            }
+        }
+    }
+    for k in 0..runs.len() {
+        if runs[k].at.closed && !drawn[k] {
+            out.rings[k] = draw_ring(s, lay, runs[k], walk(s, runs, sides, [sc.step.Use { edge: k, forward: true }], at), .None, size)
+        }
+    }
+    out
+}
+priv fn draw_ring(s: Skin, lay: Layout, r: Run, path: [sc.V3], start: Option<sc.Surface>, size: f64) -> Option<(sc.V3, sc.step.Curve)> {
+    let a = lay.patches[r.at.left].surface
+    let b = if r.at.right == NONE { a } else { lay.patches[r.at.right].surface }
+    ring_edge(a, b, r.way, path, start, size)
+}
+
+/// The vertices around a loop, without repeating the first.
+priv fn walk(s: Skin, runs: [Run], sides: [u64], uses: [sc.step.Use], at: [sc.V3]) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    for u in uses {
+        let r = runs[u.edge].at
+        for i in 0..r.count {
+            let h = sides[r.first + (if u.forward { i } else { r.count - 1 - i })]
+            out.push(at[if u.forward { s.from[h] } else { s.to(h) }])
+        }
+    }
+    out
+}
+
+/// The seam direction that suits a patch, or `.None` when any is as good. Where loops with corners
+/// go round, the seam should cross each of them once, through a corner of theirs or well clear of
+/// all corners: a near miss is taken for the corner itself, and spoils it. The same goes for places
+/// where a border turns back just before the seam, or just behind it. Else it only has to stay
+/// clear of the holes. `corners` holds the corners of all loops, `rings` the loops without any.
+priv fn best_zero(on: sc.Surface, corners: [sc.V3], walks: [Vec<sc.V3>], rings: [bool]) -> Option<sc.V3> {
+    let base = sc.Surface { ref_dir: zero_dir(on.axis), ..on }
+    let y = on.axis.cross(base.ref_dir)
+    let maps = [flatten(base, w, true, 0.0) for w in walks]
+    if corners.is_empty() || !maps.any({ f => turns(f, base).0 != 0 }) {
+        let (dir, room) = widest_gap(on, walks)
+        return if room < std.f64.TAU { .Some(dir) } else { .None }
+    }
+    let at = [std.f64.rem_euclid(std.f64.atan2(p.sub(on.origin).dot(y), p.sub(on.origin).dot(base.ref_dir)), std.f64.TAU) for p in corners]
+    // Where the face is pinched off at a corner, its borders pass there twice. Only a seam through that corner leaves the rest whole.
+    let pinched: Vec<f64> = []
+    let passed: Set<(u64, u64, u64)> = Set.new()
+    for i in 0..corners.len() {
+        let c = corners[i]
+        if !passed.insert((c.x.to_bits(), c.y.to_bits(), c.z.to_bits())) { pinched.push(at[i]) }
+    }
+    at.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let bends: Vec<(f64, bool)> = []
+    for i in 0..maps.len() { for x in turning_points(maps[i]) { bends.push((x, rings[i])) } }
+    // On a crowded border a share of the corners is choice enough.
+    let step = at.len() / 40 + 1
+    let best = at[0]
+    let least = std.f64.INFINITY
+    for i in 0..at.len() {
+        if i % step != 0 { continue }
+        let next = if i + 1 < at.len() { at[i + 1] } else { at[0] + std.f64.TAU }
+        for u in [at[i], 0.5 * (at[i] + next)] {
+            let cost = 0.0
+            let through = false
+            for c in at {
+                let off = std.f64.abs(half_turn(c - u))
+                if off < 1e-9 { through = true }
+                if off >= 1e-9 && off < 0.02 { cost += 10.0f64 }
+            }
+            for b in bends {
+                let off = std.f64.abs(half_turn(b.0 - u))
+                // A border that starts back at a corner on the seam is no miss.
+                if off < 0.02 && (b.1 || off >= 1e-9) { cost += 10.0f64 }
+            }
+            if !through { cost += 1.0 }
+            if !pinched.is_empty() && !pinched.any({ c => std.f64.abs(half_turn(c - u)) < 1e-9 }) { cost += 6.0f64 }
+            // Just beside the seam on both sides, so that edges along it count too.
+            for f in maps { for side in [-1e-4f64, 1e-4] { cost += 2.0 * times_across(f, u + side).to_f64() } }
+            if cost < least {
+                least = cost
+                best = u
+            }
+        }
+    }
+    .Some(base.ref_dir.scale(std.f64.cos(best)).add_scaled(y, std.f64.sin(best)))
+}
+/// The angles at which a border stops going one way around the axis and goes back.
+priv fn turning_points(f: Flat) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = f.points.len()
+    if n < 3 { return out }
+    let far = f.points[0].x
+    // The way it goes now, and at first.
+    let way: f64 = 0.0
+    let first: f64 = 0.0
+    for i in 1..n {
+        let step = f.points[i].x - far
+        if std.f64.abs(step) < 1e-9 { continue }
+        if way != 0.0f64 && (step > 0.0f64) != (way > 0.0f64) { out.push(far) }
+        way = step
+        if first == 0.0f64 { first = step }
+        far = f.points[i].x
+    }
+    if way != 0.0f64 && (way > 0.0f64) != (first > 0.0f64) { out.push(f.points[0].x) }
+    out
+}
+/// The same angle within half a turn of zero.
+priv fn half_turn(t: f64) -> f64 { std.f64.rem_euclid(t + std.f64.PI, std.f64.TAU) - std.f64.PI }
+/// How often a border crosses the line at one angle around the axis.
+priv fn times_across(f: Flat, u: f64) -> u64 {
+    let n: u64 = 0
+    for i in 1..f.points.len() {
+        let a = half_turn(f.points[i - 1].x - u)
+        let b = a + f.points[i].x - f.points[i - 1].x
+        if (a < 0.0) != (b < 0.0) { n += 1 }
+    }
+    n
+}
+
+/// A plane that cuts a ring at the point where it should start, looking along the ring's way
+/// round; `.None` when the ring does not go round this surface.
+priv fn start_plane(on: sc.Surface, path: [sc.V3], zero: sc.V3) -> Option<sc.Surface> {
+    let round = goes_round(on, path)
+    if round.0 { return .Some(sc.Surface { origin: on.origin, axis: on.axis.cross(zero), ref_dir: zero, shape: .Plane }) }
+    if !round.1 { return .None }
+    // Around the tube of a torus the seam is fixed: it runs along the outer rim.
+    let mid = sc.ZERO
+    for p in path { mid = mid.add(p.sub(on.origin)) }
+    .Some(sc.Surface { origin: on.origin, axis: on.axis, ref_dir: sc.ortho_ref_dir(on.axis, .Some(mid)), shape: .Plane })
+}

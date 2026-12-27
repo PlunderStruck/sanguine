@@ -1,0 +1,463 @@
+namespace sc.solid
+
+// Fewer triangles for the same accuracy. Cubes halve in size from one level to the next, so on average they are smaller
+// than they have to be, and two skins close to each other need cubes no larger than the gap, however flat they are.
+// Here corners move onto a neighbour wherever the triangles left still follow the true skin. No corner that stays moves.
+//
+// The true skin is known at every corner from the start and in its direction there. A corner that went is kept in mind
+// with the triangle closest to it, which must stay that close.
+
+/// What the triangles that are left have to keep to.
+@derive(Copy) struct Thrift {
+    /// The farthest a triangle may be from the skin.
+    tol: f64
+    /// Cosine of the most the skin may turn within a triangle.
+    turn: f64
+    /// The longest side allowed.
+    longest: f64
+    /// Lengths below this are nothing.
+    hair: f64
+    /// Separate pieces up to this long go when they are nowhere near as thick as the tolerance.
+    speck: f64 = 0.0
+}
+
+/// Some of the corners with all triangles around them, numbered anew. A corner can go when all its neighbours are among
+/// the first `own`: then no other patch touches the same triangles.
+priv struct Plot {
+    own: u64
+    p: Vec<sc.V3>
+    /// The old number of each corner.
+    name: Vec<u32>
+    /// Corners that must stay.
+    held: Vec<bool>
+    /// Corners on a rim as thin as a knife's.
+    knife: Vec<bool>
+    tris: Vec<sc.solid.Tri>
+    on: Vec<u32>
+    /// First triangle corner at each corner, and the next one after each. Corner `i` of triangle `t` is `3 * t + i`.
+    first: Vec<u32>
+    after: Vec<u32>
+    /// Corners that went: where they were and their old numbers, the first at each triangle, and the next one after each.
+    pins: Vec<(sc.V3, u32)>
+    pin: Vec<u32>
+    next_pin: Vec<u32>
+    changed: Vec<bool>
+}
+/// What became of the triangles of a plot, and the triangles that corners which went are close to.
+priv struct Yield { tris: Vec<(u32, sc.solid.Tri)>, pins: Vec<(u32, u32)> }
+
+/// Take corners away while the triangles keep to `how`. `on` has the number of each triangle's surface, if they have one,
+/// and `held` says which corners stay whatever happens. Triangles that go have the same corner three times.
+fn thin_out(verts: [sc.V3], mut tris: Vec<sc.solid.Tri>, on: [u32], held: [bool], how: Thrift) -> () needs { std.tasks.Tasks } {
+    // The triangle that each corner which went is close to.
+    let pinned: Vec<u32> = Vec.filled(verts.len(), NONE)
+    let before = verts.len()
+    let knife = on_knives(verts.len(), tris)
+    for round in 0..8u64 {
+        // Corners in use, in an order that keeps neighbours together. A new one each time, as corners between two plots
+        // have to wait.
+        let used = Vec.filled(verts.len(), false)
+        for t in tris { if t.v[0] != t.v[1] { for v in t.v { used[v.to_u64()] = true } } }
+        let order: Vec<u32> = [v.to_u32() for v in 0..verts.len() if used[v]]
+        // Three times in any case, then for as long as it helps.
+        if order.is_empty() || (round > 2 && order.len() * 20 > before * 19) { return }
+        before = order.len()
+        let each: u64 = 4096
+        if round > 0 {
+            let way = if round % 2 == 1 { sc.v3(0.81, 0.47, 0.35) } else { sc.v3(-0.42, 0.38, 0.82) }
+            let far = [verts[v.to_u64()].dot(way) for v in order]
+            let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+            for x in far {
+                low = sc.lesser(low, x)
+                high = sc.greater(high, x)
+            }
+            // Sorted by the place in the upper half of a number and the corner's own number in the lower.
+            let keys = [(((far[i] - low) / (high - low) * 4e9).to_u64() << 32) | order[i].to_u64() for i in 0..order.len()]
+            keys.sort_u64()
+            order = [(k & 0xFFFF_FFFF).to_u32() for k in keys]
+            each = std.num.max(each, order.len() / 24 + 1)
+        }
+        let plots = (order.len() + each - 1) / each
+        let place: Vec<u32> = Vec.filled(verts.len(), NONE)
+        for i in 0..order.len() { place[order[i].to_u64()] = i.to_u32() }
+        let members: Vec<Vec<u32>> = [Vec.new() for _ in 0..plots]
+        for t in 0..tris.len() {
+            let v = tris[t].v
+            if v[0] == v[1] { continue }
+            let (a, b, c) = (place[v[0].to_u64()].to_u64() / each, place[v[1].to_u64()].to_u64() / each, place[v[2].to_u64()].to_u64() / each)
+            members[a].push(t.to_u32())
+            if b != a { members[b].push(t.to_u32()) }
+            if c != a && c != b { members[c].push(t.to_u32()) }
+        }
+        let hung: Vec<Vec<(u32, u32)>> = [Vec.new() for _ in 0..plots]
+        for p in 0..verts.len() { if pinned[p] != NONE { for v in tris[pinned[p].to_u64()].v {
+            let j = place[v.to_u64()].to_u64() / each
+            if hung[j].is_empty() || hung[j][hung[j].len() - 1].0 != p.to_u32() { hung[j].push((p.to_u32(), pinned[p])) }
+        } } }
+        let yields = std.tasks.par_map_dynamic([i for i in 0..plots], 1) { i =>
+            let from = i * each
+            let w = plot_of(verts, tris, on, held, knife, order[from..std.num.min(from + each, order.len())], place, from, members[i], hung[i])
+            w.reap(how)
+            w.harvest(members[i])
+        }
+        for y in yields {
+            for (t, now) in y.tris { tris[t.to_u64()] = now }
+            for (p, t) in y.pins { pinned[p.to_u64()] = t }
+        }
+        if plots == 1 { return }
+    }
+}
+
+/// The corners where two sides of the skin face almost opposite ways.
+priv fn on_knives(corners: u64, tris: [sc.solid.Tri]) -> Vec<bool> {
+    let out = Vec.filled(corners, false)
+    let first = Vec.filled(corners, sc.ZERO)
+    for t in tris {
+        if t.v[0] == t.v[1] { continue }
+        for i in 0..3u64 {
+            let v = t.v[i].to_u64()
+            if first[v] == sc.ZERO { first[v] = t.n[i] } else if first[v].dot(t.n[i]) < -0.8 { out[v] = true }
+        }
+    }
+    out
+}
+
+priv fn plot_of(verts: [sc.V3], tris: [sc.solid.Tri], on: [u32], held: [bool], knife: [bool], mine: [u32], place: [u32], from: u64, members: [u32], hung: [(u32, u32)]) -> Plot {
+    let w = Plot { own: mine.len(), p: [verts[v.to_u64()] for v in mine], name: mine.to_vec(), held: [!held.is_empty() && held[v.to_u64()] for v in mine], knife: [knife[v.to_u64()] for v in mine], tris: Vec.with_capacity(members.len()), on: [], first: [], after: Vec.filled(3 * members.len(), NONE), pins: [], pin: Vec.filled(members.len(), NONE), next_pin: [], changed: Vec.filled(members.len(), false) }
+    let far: Map<u32, u32> = Map.new()
+    for t in members {
+        let k = tris[t.to_u64()]
+        for i in 0..3u64 {
+            let at = place[k.v[i].to_u64()].to_u64()
+            if at >= from && at < from + mine.len() {
+                k.v[i] = (at - from).to_u32()
+                continue
+            }
+            if far.lookup(k.v[i]) is .Some(x) { k.v[i] = x } else {
+                let x = w.p.len().to_u32()
+                far.insert(k.v[i], x)
+                w.p.push(verts[k.v[i].to_u64()])
+                w.name.push(k.v[i])
+                w.held.push(true)
+                w.knife.push(knife[k.v[i].to_u64()])
+                k.v[i] = x
+            }
+        }
+        w.tris.push(k)
+        w.on.push(if on.is_empty() { NONE } else { on[t.to_u64()] })
+    }
+    w.first = Vec.filled(w.p.len(), NONE)
+    for t in 0..w.tris.len() { for i in 0..3u64 {
+        let v = w.tris[t].v[i].to_u64()
+        w.after[3 * t + i] = w.first[v]
+        w.first[v] = (3 * t + i).to_u32()
+    } }
+    for (p, t) in hung {
+        // The members are in the order of their numbers.
+        let (k, end) = (0u64, members.len())
+        while k + 1 < end {
+            let mid = (k + end) / 2
+            if members[mid] <= t { k = mid } else { end = mid }
+        }
+        w.next_pin.push(w.pin[k])
+        w.pin[k] = w.pins.len().to_u32()
+        w.pins.push((verts[p.to_u64()], p))
+    }
+    w
+}
+
+/// Two directions closer than this are the same.
+const ALIKE: f64 = 1.0 - 1e-6
+
+/// The triangles around a corner, once around. Triangle `j` lies between the neighbours `near[j]` and `near[j + 1]`.
+priv struct Ring {
+    corners: Vec<u32> = []
+    near: Vec<u32> = []
+    /// Which neighbours are at the far end of an edge between two different sides of the skin.
+    ends: Vec<u64> = []
+}
+@inline(always) priv fn Plot.is_gone(w: Plot, t: u64) -> bool { w.tris[t].v[0] == w.tris[t].v[1] }
+/// The two corners after `c`, going around its triangle.
+@inline(always) priv fn after_it(c: u64) -> (u64, u64) { match c % 3 { 0 => (c + 1, c + 2), 1 => (c + 1, c - 1), _ => (c - 2, c - 1) } }
+@inline(always) priv fn Plot.vertex(w: Plot, c: u64) -> u32 { w.tris[c / 3].v[c % 3] }
+@inline(always) priv fn Plot.normal(w: Plot, c: u64) -> sc.V3 { w.tris[c / 3].n[c % 3] }
+
+/// Walk around corner `u`. False when it is open, when several patches of skin touch there, or when some of it belongs
+/// to another plot.
+priv fn Plot.walk(w: Plot, u: u32, mut r: Ring) -> bool {
+    let all: Vec<u32> = []
+    let c = w.first[u.to_u64()]
+    while c != NONE {
+        if !w.is_gone(c.to_u64() / 3) { all.push(c) }
+        c = w.after[c.to_u64()]
+    }
+    r.corners.clear()
+    r.near.clear()
+    r.ends.clear()
+    if all.len() < 3 { return false }
+    let at = all[0]
+    for _ in 0..all.len() {
+        let (a, b) = after_it(at.to_u64())
+        let (va, vb) = (w.vertex(a), w.vertex(b))
+        if va.to_u64() >= w.own || r.near.contains(va) { return false }
+        r.corners.push(at)
+        r.near.push(va)
+        let next = NONE
+        for d in all { if w.vertex(after_it(d.to_u64()).0) == vb {
+            if next != NONE { return false }
+            next = d
+        } }
+        if next == NONE { return false }
+        let (x, y) = (at.to_u64(), next.to_u64())
+        let (t, o) = (x / 3, y / 3)
+        if !(w.tris[t].mat == w.tris[o].mat && w.on[t] == w.on[o] && w.normal(x).dot(w.normal(y)) > ALIKE && w.normal(b).dot(w.normal(after_it(y).0)) > ALIKE) { r.ends.push(r.near.len()) }
+        at = next
+    }
+    // The last triangle lies between the last neighbour and the first.
+    for e in mut r.ends { if e == all.len() { e = 0 } }
+    at == all[0]
+}
+/// The triangles left when the corner in the middle of a ring goes to its neighbour number `to`.
+@derive(Copy) priv struct Way {
+    to: u64
+    /// The worst shape of one: twice the area by the longest side squared.
+    shape: f64
+    /// Whether they all lie in the planes that were there before.
+    flat: bool
+}
+/// None when one of them does not follow the skin.
+priv fn Plot.way(w: Plot, r: Ring, e: u64, how: Thrift) -> Option<Way> {
+    let n = r.near.len()
+    let back = (e + n - 1) % n
+    let to = w.p[r.near[e].to_u64()]
+    // The skin's direction at the neighbour, on either side of an edge.
+    let one = w.normal(after_it(r.corners[e].to_u64()).0)
+    let two = w.normal(after_it(r.corners[back].to_u64()).1)
+    let first = true
+    let way = Way { to: e, shape: 1.0, flat: true }
+    let j = e
+    for _ in 0..n - 1 {
+        j = (j + 1) % n
+        // Past the other end of the edge.
+        if !r.ends.is_empty() && r.ends.contains(j) { first = false }
+        if j == back { break }
+        let (a, b) = after_it(r.corners[j].to_u64())
+        let (na, nb) = (w.normal(a), w.normal(b))
+        let nt = if first { one } else { two }
+        let p = w.p[w.vertex(a).to_u64()].sub(to)
+        let q = w.p[w.vertex(b).to_u64()].sub(to)
+        let side = q.sub(p)
+        let g = p.cross(q)
+        let twice = g.len()
+        let (pp, qq, ss) = (p.len_sq(), q.len_sq(), side.len_sq())
+        let long = sc.greater(pp, sc.greater(qq, ss))
+        if twice * twice <= how.hair * how.hair * long { return .None }
+        let least = how.turn * twice
+        if g.dot(nt) < least || g.dot(na) < least || g.dot(nb) < least || na.dot(nt) < how.turn || nb.dot(nt) < how.turn { return .None }
+        if sc.greater(pp, qq) > how.longest * how.longest { return .None }
+        // How far the skin bulges above the middle of a side, going by how much it turns along the side.
+        let (x, y, z) = (p.dot(na.sub(nt)) * 0.125, q.dot(nb.sub(nt)) * 0.125, side.dot(nb.sub(na)) * 0.125)
+        let most = 0.9 * how.tol
+        if std.f64.abs(x) > most || std.f64.abs(y) > most || std.f64.abs(x + y + z) * 4.0 > 9.0 * most { return .None }
+        // Between three corners on a thin rim, a triangle of a round side would lie flat against the other side.
+        let round = na.dot(nt) < ALIKE || nb.dot(nt) < ALIKE
+        if round && w.knife[r.near[e].to_u64()] && w.knife[w.vertex(a).to_u64()] && w.knife[w.vertex(b).to_u64()] { return .None }
+        way.flat = way.flat && std.f64.abs(p.dot(nt)) <= how.hair && std.f64.abs(q.dot(nt)) <= how.hair && na.dot(nt) > 1.0 - 1e-12 && nb.dot(nt) > 1.0 - 1e-12
+        way.shape = sc.lesser(way.shape, twice / long)
+    }
+    .Some(way)
+}
+/// Whether the two corners have no common neighbours but the two beside the side between them.
+priv fn Plot.stays_closed(w: Plot, r: Ring, to: u32) -> bool {
+    let common: u64 = 0
+    let c = w.first[to.to_u64()]
+    while c != NONE {
+        if !w.is_gone(c.to_u64() / 3) && r.near.contains(w.vertex(after_it(c.to_u64()).0)) { common += 1 }
+        c = w.after[c.to_u64()]
+    }
+    common == 2
+}
+/// Whether moving corner `u` onto `to` would press a whole separate piece flat. Only one with five corners or fewer can
+/// be: `r` is the ring around `u`.
+priv fn Plot.flattens(w: Plot, u: u32, r: Ring, to: u32) -> bool {
+    if r.near.len() > 4 { return false }
+    let piece: Vec<u32> = [u]
+    // Seen from `to`, the triangles that move along with `u` hold nothing.
+    let o = w.p[to.to_u64()]
+    let (before, left) = (0.0f64, 0.0f64)
+    let i: u64 = 0
+    while i < piece.len() {
+        let c = w.first[piece[i].to_u64()]
+        i += 1
+        while c != NONE {
+            let t = c.to_u64() / 3
+            c = w.after[c.to_u64()]
+            if w.is_gone(t) { continue }
+            let v = w.tris[t].v
+            for x in v { if !piece.contains(x) { piece.push(x) } }
+            if piece.len() > 5 { return false }
+            let six = w.p[v[0].to_u64()].sub(o).dot(w.p[v[1].to_u64()].sub(o).cross(w.p[v[2].to_u64()].sub(o)))
+            before += six
+            if v[0] != u && v[1] != u && v[2] != u { left += six }
+        }
+    }
+    std.f64.abs(left) < 0.25 * std.f64.abs(before)
+}
+/// The triangle among those that would be left which is closest to `q`, by its place in the ring, and how far it is.
+priv fn Plot.closest(w: Plot, r: Ring, e: u64, q: sc.V3) -> (u64, f64) {
+    let n = r.near.len()
+    let to = w.p[r.near[e].to_u64()]
+    let best = (0u64, std.f64.INFINITY)
+    for j in 0..n {
+        if j == e || (j + 1) % n == e { continue }
+        let d = sc.closest_on_triangle(q, to, w.p[r.near[j].to_u64()], w.p[r.near[(j + 1) % n].to_u64()]).sub(q).len_sq()
+        if d < best.1 { best = (j, d) }
+    }
+    best
+}
+priv fn Plot.reap(mut w: Plot, how: Thrift) {
+    let r = Ring {}
+    // A corner waits while one next to it has just gone, which keeps the triangles well shaped. One that cannot go is
+    // asked again when something next to it has changed.
+    let asked = Vec.filled(w.own, true)
+    let last: Vec<u32> = Vec.filled(w.p.len(), 0)
+    let now: u32 = 0
+    let todo: Vec<u32> = [v.to_u32() for v in 0..w.own if !w.held[v] && w.first[v] != NONE]
+    while !todo.is_empty() {
+        now += 1
+        let later: Vec<u32> = []
+        let went = false
+        for u in todo {
+            if last[u.to_u64()] == now {
+                later.push(u)
+                continue
+            }
+            asked[u.to_u64()] = false
+            if !w.walk(u, mut r) || (!r.ends.is_empty() && r.ends.len() != 2) { continue }
+            let .Some(to) = w.best_way(u, r, how) else { continue }
+            went = true
+            for v in r.near {
+                last[v.to_u64()] = now
+                if !asked[v.to_u64()] && !w.held[v.to_u64()] {
+                    asked[v.to_u64()] = true
+                    later.push(v)
+                }
+            }
+            w.go(u, r, to)
+        }
+        if !went { break }
+        todo = later
+    }
+}
+/// The neighbour that corner `u` can go to so that the triangles left have the best shapes.
+priv fn Plot.best_way(w: Plot, u: u32, r: Ring, asked: Thrift) -> Option<Way> {
+    let here = w.p[u.to_u64()]
+    let n = r.near.len()
+    let how = asked
+    let ways: Vec<Way> = []
+    let old = 1.0
+    // Where even the smallest cubes were too large for the turn asked for, the skin may turn as much as it does now.
+    for c in r.corners {
+        let (a, b) = after_it(c.to_u64())
+        let (x, y, z) = (w.normal(c.to_u64()), w.normal(a), w.normal(b))
+        how.turn = sc.lesser(how.turn, sc.lesser(x.dot(y), sc.lesser(y.dot(z), z.dot(x))))
+    }
+    for j in 0..n {
+        let (p, q) = (w.p[r.near[j].to_u64()].sub(here), w.p[r.near[(j + 1) % n].to_u64()].sub(here))
+        old = sc.lesser(old, p.cross(q).len() / sc.greater(p.len_sq(), sc.greater(q.len_sq(), q.sub(p).len_sq())))
+    }
+    for e in 0..n {
+        if !r.ends.is_empty() {
+            if !r.ends.contains(e) { continue }
+            // Along an edge, what is left of it must stay close to the corner too.
+            let (a, b) = (w.p[r.near[r.ends[0]].to_u64()], w.p[r.near[r.ends[1]].to_u64()])
+            let t = sc.within(here.sub(a).dot(b.sub(a)) / b.sub(a).len_sq(), 0.0, 1.0)
+            if !(a.lerp(b, t).sub(here).len() <= 0.9 * how.tol) { return .None }
+        }
+        let .Some(way) = w.way(r, e, how) else { continue }
+        if way.shape >= (if way.flat { 1e-5 } else { sc.lesser(0.03, old) }) { ways.push(way) }
+    }
+    while !ways.is_empty() {
+        let k: u64 = 0
+        for i in 1..ways.len() { if ways[i].shape > ways[k].shape { k = i } }
+        let way = ways[k]
+        ways[k] = ways[ways.len() - 1]
+        ways.truncate(ways.len() - 1)
+        let e = way.to
+        if !w.stays_closed(r, r.near[e]) || w.flattens(u, r, r.near[e]) { continue }
+        let far = how.tol * how.tol * 0.9
+        let ok = way.flat || w.closest(r, e, here).1 <= far
+        for c in r.corners {
+            let k = w.pin[c.to_u64() / 3]
+            while ok && k != NONE {
+                ok = w.closest(r, e, w.pins[k.to_u64()].0).1 <= far
+                k = w.next_pin[k.to_u64()]
+            }
+        }
+        if ok { return .Some(way) }
+    }
+    .None
+}
+/// Move corner `u` onto its neighbour number `e`.
+priv fn Plot.go(mut w: Plot, u: u32, r: Ring, way: Way) {
+    let e = way.to
+    let n = r.near.len()
+    let back = (e + n - 1) % n
+    let to = r.near[e]
+    let here = w.p[u.to_u64()]
+    // Corners that went before hang on the triangle closest to them now.
+    let move_to: Vec<(u32, u32)> = []
+    for c in r.corners {
+        let t = c.to_u64() / 3
+        let k = w.pin[t]
+        while k != NONE {
+            move_to.push((k, r.corners[w.closest(r, e, w.pins[k.to_u64()].0).0] / 3))
+            k = w.next_pin[k.to_u64()]
+        }
+        w.pin[t] = NONE
+        w.changed[t] = true
+    }
+    if !way.flat {
+        move_to.push((w.pins.len().to_u32(), r.corners[w.closest(r, e, here).0] / 3))
+        w.pins.push((here, w.name[u.to_u64()]))
+        w.next_pin.push(NONE)
+    }
+    for (k, t) in move_to {
+        w.next_pin[k.to_u64()] = w.pin[t.to_u64()]
+        w.pin[t.to_u64()] = k
+    }
+    let one = w.normal(after_it(r.corners[e].to_u64()).0)
+    let two = w.normal(after_it(r.corners[back].to_u64()).1)
+    let first = true
+    let j = e
+    for _ in 0..n - 1 {
+        j = (j + 1) % n
+        if !r.ends.is_empty() && r.ends.contains(j) { first = false }
+        if j == back { break }
+        let c = r.corners[j].to_u64()
+        w.tris[c / 3].v[c % 3] = to
+        w.tris[c / 3].n[c % 3] = if first { one } else { two }
+        w.after[c] = w.first[to.to_u64()]
+        w.first[to.to_u64()] = c.to_u32()
+    }
+    for x in [e, back] { w.tris[r.corners[x].to_u64() / 3].v = [0, 0, 0] }
+    w.first[u.to_u64()] = NONE
+}
+/// The triangles that changed, with their old numbers.
+priv fn Plot.harvest(w: Plot, members: [u32]) -> Yield {
+    let out = Yield { tris: [], pins: [] }
+    for t in 0..w.tris.len() {
+        if !w.changed[t] { continue }
+        let k = w.tris[t]
+        if !w.is_gone(t) {
+            k.v = [w.name[k.v[0].to_u64()], w.name[k.v[1].to_u64()], w.name[k.v[2].to_u64()]]
+            let p = w.pin[t]
+            while p != NONE {
+                out.pins.push((w.pins[p.to_u64()].1, members[t]))
+                p = w.next_pin[p.to_u64()]
+            }
+        }
+        out.tris.push((members[t], k))
+    }
+    out
+}

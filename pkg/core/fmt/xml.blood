@@ -1,0 +1,198 @@
+namespace sc.fmt.xml
+
+pub enum Event { Open, Close, Text, End }
+@derive(Copy) priv struct Attr { key: u64, key_end: u64, from: u64, to: u64 }
+
+/// Steps through XML one tag or piece of text at a time. It is forgiving, as files from many programs need:
+/// tags do not have to match, and name spaces are ignored. A tag like `<a/>` gives one `Open` and no `Close`.
+pub struct Reader {
+    src: view str
+    at: u64 = 0
+    name_from: u64 = 0
+    name_to: u64 = 0
+    attrs: Vec<Attr> = []
+    /// Whether the tag just opened was `<a/>`.
+    pub empty: bool = false
+    from: u64 = 0
+    to: u64 = 0
+    raw: bool = false
+}
+pub fn Reader.over(text: view str) -> sc.fmt.xml.Reader { sc.fmt.xml.Reader { src: text } }
+
+priv fn Reader.starts(r: sc.fmt.xml.Reader, what: str) -> bool { r.src.matches_at(r.at, what) }
+/// Go past the next `what`, giving where it starts.
+priv fn Reader.pass(mut r: sc.fmt.xml.Reader, from: u64, what: str, kind: str) -> u64 fails { sc.Error } {
+    let b: [u8] = r.src
+    let end = if from <= b.len { std.bytes.find(b, from, b.len, what) } else { b.len }
+    if end >= b.len { fail sc.err("unterminated XML $kind") }
+    r.at = end + what.len()
+    end
+}
+priv fn Reader.skip_space(mut r: sc.fmt.xml.Reader) {
+    let b: [u8] = r.src
+    while r.at < b.len && std.text.is_ascii_space(b[r.at]) { r.at += 1 }
+}
+/// Go past everything up to white space or one of the three bytes.
+priv fn Reader.skip_name(mut r: sc.fmt.xml.Reader, stop: u8) -> u64 {
+    let b: [u8] = r.src
+    while r.at < b.len && !std.text.is_ascii_space(b[r.at]) && b[r.at] != stop && b[r.at] != '>' && b[r.at] != '/' { r.at += 1 }
+    r.at
+}
+priv fn Reader.hold_text(mut r: sc.fmt.xml.Reader, from: u64, to: u64, raw: bool) -> bool {
+    r.from = from
+    r.to = to
+    r.raw = raw
+    !r.src[from..to].trim_view().is_empty()
+}
+
+/// The byte we are at, 0 at the end.
+priv fn Reader.byte(r: sc.fmt.xml.Reader) -> u8 {
+    let b: [u8] = r.src
+    if r.at < b.len { b[r.at] } else { 0 }
+}
+
+/// Go to the next tag or piece of text. Comments, declarations and blank text are left out.
+pub fn Reader.next(mut r: sc.fmt.xml.Reader) -> sc.fmt.xml.Event fails { sc.Error } {
+    loop {
+        if r.at >= r.src.len() { return .End }
+        if r.byte() != '<' {
+            let from = r.at
+            r.at = std.bytes.find_byte(r.src, from, r.src.len(), '<')
+            if r.hold_text(from, r.at, false) { return .Text }
+            continue
+        }
+        r.at += 1
+        if r.at >= r.src.len() { return .End }
+        if r.starts("!--") {
+            let _ = r.pass(r.at + 3, "-->", "comment")?
+        } else if r.starts("![CDATA[") {
+            let from = r.at + 8
+            let end = r.pass(from, "]]>", "CDATA")?
+            if r.hold_text(from, end, true) { return .Text }
+        } else if r.byte() == '?' {
+            let _ = r.pass(r.at + 1, "?>", "processing instruction")?
+        } else if r.byte() == '!' {
+            let _ = r.pass(r.at + 1, ">", "declaration")?
+        } else { return r.tag()? }
+    }
+}
+priv fn Reader.tag(mut r: sc.fmt.xml.Reader) -> sc.fmt.xml.Event fails { sc.Error } {
+    let closes = r.byte() == '/'
+    if closes { r.at += 1 }
+    r.skip_space()
+    r.name_from = r.at
+    r.name_to = r.skip_name('>')
+    if r.name_from == r.name_to { fail sc.err("malformed XML tag with empty name") }
+    r.attrs.clear()
+    r.empty = false
+    loop {
+        r.skip_space()
+        if r.at >= r.src.len() { fail sc.err("unterminated XML tag '<${r.full_name()}'") }
+        if r.byte() == '/' {
+            r.empty = true
+            r.at += 1
+            r.skip_space()
+            if r.byte() != '>' { fail sc.err("malformed self-closing XML tag '<${r.full_name()}'") }
+        }
+        if r.byte() == '>' {
+            r.at += 1
+            return if closes { .Close } else { .Open }
+        }
+        let key = r.at
+        let key_end = r.skip_name('=')
+        let name = "'${r.src[key..key_end]}'"
+        r.skip_space()
+        if r.byte() != '=' { fail sc.err("XML attribute $name missing '=' in '<${r.full_name()}>'") }
+        r.at += 1
+        r.skip_space()
+        if r.byte() != '"' && r.byte() != '\'' { fail sc.err("XML attribute $name missing quote in '<${r.full_name()}>'") }
+        let from = r.at + 1
+        let to = std.bytes.find_byte(r.src, from, r.src.len(), r.byte())
+        if to >= r.src.len() { fail sc.err("unterminated XML attribute $name in '<${r.full_name()}>'") }
+        r.attrs.push(Attr { key, key_end, from, to })
+        r.at = to + 1
+    }
+}
+
+priv fn Reader.full_name(r: sc.fmt.xml.Reader) -> view str { r.src[r.name_from..r.name_to] }
+/// The name of the last tag without its name space.
+pub fn Reader.name(r: sc.fmt.xml.Reader) -> view str { local(r.full_name()) }
+priv fn local(name: view str) -> view str { if std.bytes.rfind_byte(name, ':') is .Some(i) { name[i + 1..] } else { name } }
+
+/// An attribute of the last tag, by name in any letter case, with or without a name space.
+pub fn Reader.attr(r: sc.fmt.xml.Reader, key: str) -> Option<str> {
+    for a in r.attrs {
+        let name = r.src[a.key..a.key_end]
+        if std.text.eq_ignore_ascii_case(name, key) || std.text.eq_ignore_ascii_case(local(name), key) { return .Some(unescape(r.src[a.from..a.to])) }
+    }
+    .None
+}
+/// The last piece of text, without the space around it.
+pub fn Reader.text(r: sc.fmt.xml.Reader) -> str {
+    let text = r.src[r.from..r.to].trim_view()
+    if r.raw { text.to_owned() } else { unescape(text) }
+}
+/// All text inside the tag just opened, and go past its end. Pieces are joined by a space.
+pub fn Reader.content(mut r: sc.fmt.xml.Reader) -> str fails { sc.Error } {
+    let out = ""
+    if r.empty { return out }
+    let name = r.name().to_owned()
+    let depth: u64 = 1
+    loop {
+        match r.next()? {
+            .Text => {
+                if !out.is_empty() { out.push(" ") }
+                out.push(r.text())
+            },
+            .Open => if !r.empty && r.name() == name { depth += 1 },
+            .Close => if r.name() == name {
+                depth -= 1
+                if depth == 0 { return out }
+            },
+            .End => return out,
+        }
+    }
+}
+
+/// Replace `&lt;`, `&#65;` and the like. Anything unknown stays as it is.
+pub fn unescape(text: str) -> str {
+    let b: [u8] = text
+    let at = std.bytes.find_byte(b, 0, b.len, '&')
+    let out = ""
+    out.push(text[..at])
+    while at < b.len {
+        // No entity is longer than this, so a stray `&` cannot start a long search.
+        let limit = std.num.min(at + 40, b.len)
+        let semi = std.bytes.find_byte(b, at, limit, ';')
+        let c: Option<std.text.Char> = if semi < limit { entity(text[at + 1..semi]) } else { .None }
+        let from = at
+        if c is .Some(x) {
+            out.push_char(x)
+            from = semi + 1
+        } else {
+            out.push("&")
+            from = at + 1
+        }
+        at = std.bytes.find_byte(b, from, b.len, '&')
+        out.push(text[from..at])
+    }
+    out
+}
+priv fn entity(name: str) -> Option<std.text.Char> {
+    match name {
+        "amp" => return .Some('&'),
+        "lt" => return .Some('<'),
+        "gt" => return .Some('>'),
+        "quot" => return .Some('"'),
+        "apos" => return .Some('\''),
+        _ => {},
+    }
+    if name.len() < 2 || !name.starts_with("#") { return .None }
+    let hex = name.starts_with("#x") || name.starts_with("#X")
+    let digits: [u8] = name[(if hex { 2u64 } else { 1 })..]
+    if digits.len == 0 { return .None }
+    let at: u64 = 0
+    let code = std.bytes.parse_u64(digits, if hex { 16 } else { 10 }, mut at) ?? { return .None }
+    if at != digits.len || code > 0x10FFFF { return .None }
+    std.text.Char.check(code.to_u32())
+}

@@ -1,0 +1,340 @@
+namespace sc.feat
+
+/// The faces that were made on one exact cylinder, and how much of it they cover.
+pub struct RoundWall {
+    /// A point on the axis, and the axis with its largest part pointing up.
+    pub origin: sc.V3
+    pub axis: sc.V3
+    pub radius: f64
+    /// The wall of a hole rather than the outside of a shaft.
+    pub bore: bool
+    /// Where the wall starts and ends along the axis, measured from `origin`.
+    pub lo: f64
+    pub hi: f64
+    pub arc_deg: f64
+    pub faces: Vec<u64>
+}
+/// The cylinder walls of a mesh that still fit their exact surfaces. Pieces of one bore that a cut left with
+/// surfaces of their own come together. `size` is the diagonal of the mesh.
+pub fn round_walls(m: sc.Mesh, size: f64) -> Vec<sc.feat.RoundWall> {
+    let out: Vec<sc.feat.RoundWall> = []
+    for g in same_cylinder(m, 1e-4 * size) {
+        let .Cylinder(radius) = g.surf.shape else { continue }
+        let axis = canonical_axis(g.surf.axis)
+        let o = g.surf.origin
+        let .Some((lo, hi)) = axial_span(m, g.faces, o, axis, radius, size) else { continue }
+        if radius <= 1e-9 * size || hi - lo <= 1e-9 * size { continue }
+        let (u, v) = across(axis)
+        let angles: Vec<f64> = []
+        for fi in g.faces {
+            let d = m.face_centroid(fi).sub(o)
+            angles.push(std.f64.atan2(d.dot(v), d.dot(u)))
+        }
+        out.push(sc.feat.RoundWall { origin: o, axis, radius, bore: !g.same_sense, lo, hi, arc_deg: arc(move angles).deg, faces: g.faces.clone() })
+    }
+    out
+}
+
+priv struct SameCylinder { surf: sc.Surface, same_sense: bool, faces: Vec<u64> }
+priv fn same_cylinder(m: sc.Mesh, tol: f64) -> Vec<SameCylinder> {
+    let groups: Vec<SameCylinder> = []
+    // Many faces share one surface, so each surface looks for its group only once.
+    let group_of: Map<sc.SurfaceRef, u64> = Map.new()
+    for fi in 0..m.faces.len() {
+        let .Some(r) = m.faces[fi].surface else { continue }
+        if r.id.to_u64() >= m.surfaces.len() || !sc.check.is_sound(m, fi) { continue }
+        let s = m.surfaces[r.id.to_u64()]
+        if !(s.shape is .Cylinder(_)) || !s.is_valid() { continue }
+        let gi = group_of.get(r) ?? {
+            let found = groups.len()
+            for i in 0..groups.len() {
+                if groups[i].surf.same_oriented_quadric(groups[i].same_sense, s, r.same_sense, tol) {
+                    found = i
+                    break
+                }
+            }
+            if found == groups.len() { groups.push(SameCylinder { surf: s, same_sense: r.same_sense, faces: [] }) }
+            group_of.insert(r, found)
+            found
+        }
+        groups[gi].faces.push(fi)
+    }
+    groups
+}
+
+/// Corners may lie this far off a cylinder of this radius, on a part of this size.
+@inline priv fn off_round(radius: f64, size: f64) -> f64 { std.f64.max(0.04 * radius, 1e-4 * size) }
+priv fn corners_of(m: sc.Mesh, faces: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for fi in faces { for v in m.faces[fi].ring.view() { out.push(v) } }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+/// How far `faces` reach along the axis from `origin`, or `.None` when they are too few or a corner has
+/// been moved off the cylinder.
+priv fn axial_span(m: sc.Mesh, faces: [u64], origin: sc.V3, axis: sc.V3, radius: f64, size: f64) -> Option<(f64, f64)> {
+    let corners = corners_of(m, faces)
+    if corners.len() < 6 { return .None }
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for v in corners {
+        let d = m.verts[v].sub(origin)
+        let t = d.dot(axis)
+        if std.f64.abs(d.sub(axis.scale(t)).len() - radius) > off_round(radius, size) { return .None }
+        lo = std.f64.min(lo, t)
+        hi = std.f64.max(hi, t)
+    }
+    .Some((lo, hi))
+}
+
+/// How far around a ring of angles reaches. It is full when no gap stands out.
+@derive(Copy) priv struct Arc { deg: f64, full: bool }
+priv fn arc(move angles: Vec<f64>) -> Arc {
+    let deg = std.f64.PI / 180.0
+    angles.sort()
+    let n = angles.len()
+    let gaps: Vec<f64> = [std.f64.max(if i + 1 < n { angles[i + 1] - angles[i] } else { std.f64.TAU + angles[0] - angles[i] }, 0.0) for i in 0..n]
+    gaps.sort()
+    // One flat alone goes around nothing. The widest gap is never the usual one, not even with only two flats.
+    if n < 2 { return Arc { deg: 0.0, full: false } }
+    let widest = gaps[n - 1]
+    let usual = gaps[std.num.min(n / 2, n - 2)]
+    let full = widest <= 52.0 * deg && widest <= std.f64.max(1.6 * usual, 1e-6)
+    Arc { deg: if full { 360.0 } else { std.f64.clamp(360.0 - (widest - usual) / deg, 0.0, 360.0) }, full }
+}
+/// Less than about half a turn is a rounded edge, not a hole or a shaft.
+priv const LEAST_ARC: f64 = 175.0
+@inline priv fn is_sized(radius: f64, size: f64) -> bool { std.f64.is_finite(radius) && radius > 1e-5 * size && radius <= 100.0 * size }
+priv fn feature(kind: sc.feat.CylinderKind, axis: sc.V3, center: sc.V3, radius: f64, height: f64, arc_deg: f64, face_count: u64) -> sc.feat.CylindricalFeature {
+    let label = orient_label(axis)
+    // A cylinder has no front, so both ways along an axis read the same.
+    let axis_label = if label == "oblique" { label } else { "+${label[1..]}" }
+    sc.feat.CylindricalFeature {
+        kind, axis_label, axis: sc.check.triple(axis), center: sc.check.triple(center), radius, diameter: 2.0 * radius, height, arc_deg, face_count
+    }
+}
+/// Two directions across `axis`.
+priv fn across(axis: sc.V3) -> (sc.V3, sc.V3) {
+    let u = (if std.f64.abs(axis.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_X }).cross(axis).normalized()
+    (u, axis.cross(u))
+}
+
+/// Bores and bosses: first from exact surfaces, then by finding rings of narrow flats. Patches on them are marked in `claimed`.
+priv fn cylinders_of(m: sc.Mesh, f: Facts, p: Patches, links: sc.check.Links, mut claimed: Vec<bool>) -> Vec<sc.feat.CylindricalFeature> {
+    let out: Vec<sc.feat.CylindricalFeature> = []
+    for w in sc.feat.round_walls(m, f.size) {
+        if !is_sized(w.radius, f.size) || w.hi - w.lo <= 1e-5 * f.size || w.arc_deg < LEAST_ARC { continue }
+        for fi in w.faces { if p.of_face[fi] is .Some(id) { claimed[id.to_u64()] = true } }
+        out.push(feature(if w.bore { .Bore } else { .Boss }, w.axis, w.origin.add_scaled(w.axis, 0.5 * (w.lo + w.hi)), w.radius, w.hi - w.lo, w.arc_deg, w.faces.len()))
+    }
+
+    let pairs: Vec<(u32, u32)> = []
+    for fi in 0..m.faces.len() {
+        let .Some(a) = p.of_face[fi] else { continue }
+        for nb in links.of(fi) { if p.of_face[nb.to_u64()] is .Some(b) { if a < b { pairs.push((a, b)) } } }
+    }
+    let near = sc.check.links(p.list.len(), pairs)
+    let ring = Ring { patches: [], stamp: Vec.filled(p.list.len(), 0), now: 0 }
+    // The axes each patch was tried with in vain, and how many cylinders were known then. Trying again gives
+    // the same ring, and a ball would try each of its rings once per patch.
+    let tried: Vec<Vec<(sc.V3, u64)>> = [[] for _ in 0..p.list.len()]
+    for i in 0..p.list.len() {
+        if claimed[i] { continue }
+        for axis in axes_at(p, near, claimed, i) {
+            if (tried[i].any { t => t.1 == out.len() && is_one_axis(t.0, axis) }) { continue }
+            ring.grow(p, near, claimed, i, axis)
+            if fit(m, f, p, near, ring, axis) is .Some(c) {
+                for k in ring.patches { claimed[k.to_u64()] = true }
+                out.push(c)
+                break
+            }
+            for k in ring.patches { tried[k.to_u64()].push((axis, out.len())) }
+        }
+    }
+    absorb_slivers(m, f, p, mut out, mut claimed)
+    out.sort_by { a, b =>
+        (a.kind == .Boss).cmp(b.kind == .Boss).then(b.radius.cmp(a.radius))
+            .then(a.center.x.cmp(b.center.x)).then(a.center.y.cmp(b.center.y)).then(a.center.z.cmp(b.center.z))
+    }
+    out.truncate(32)
+    out
+}
+
+/// Neighbouring flats of one round turn by at least the first and at most the second angle.
+priv const TURN_LEAST: f64 = 1.5
+priv const TURN_MOST: f64 = 50.0
+/// Flats around an axis are square to it, up to this cosine.
+priv const SQUARE: f64 = 0.05
+/// The axes that patch `i` and its smoothly turning neighbours go around. A wall whose end is cut by a ball meets facets
+/// of the ball as well as the next wall, so there may be several.
+priv fn axes_at(p: Patches, near: sc.check.Links, claimed: [bool], i: u64) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    for nb in near.of(i) {
+        if claimed[nb.to_u64()] { continue }
+        let bend = p.list[i].n.dot(p.list[nb.to_u64()].n)
+        if bend < cos_deg(TURN_MOST) || bend > cos_deg(TURN_LEAST) { continue }
+        let axis = canonical_axis(p.list[i].n.cross(p.list[nb.to_u64()].n))
+        if !(out.any { a => is_one_axis(a, axis) }) { out.push(axis) }
+    }
+    out
+}
+/// Whether both lead to the same ring of patches: they are less than 1.5 degrees apart, and `SQUARE` allows twice that.
+@inline priv fn is_one_axis(a: sc.V3, b: sc.V3) -> bool { std.f64.abs(a.dot(b)) > cos_deg(1.5) }
+/// Patches that turn smoothly around one axis. A patch is in it when its stamp is `now`.
+priv struct Ring { patches: Vec<u32>, stamp: Vec<u32>, now: u32 }
+@inline priv fn Ring.has(r: Ring, i: u32) -> bool { r.stamp[i.to_u64()] == r.now }
+priv fn Ring.grow(mut r: Ring, p: Patches, near: sc.check.Links, claimed: [bool], start: u64, axis: sc.V3) {
+    r.now += 1
+    r.patches.clear()
+    r.patches.push(start.to_u32())
+    r.stamp[start] = r.now
+    let smooth = cos_deg(TURN_MOST)
+    let at: u64 = 0
+    while at < r.patches.len() {
+        let cur = r.patches[at].to_u64()
+        at += 1
+        for nb in near.of(cur) {
+            let q = p.list[nb.to_u64()].n
+            if claimed[nb.to_u64()] || r.has(nb) || std.f64.abs(q.dot(axis)) > SQUARE || p.list[cur].n.dot(q) < smooth { continue }
+            r.stamp[nb.to_u64()] = r.now
+            r.patches.push(nb)
+        }
+    }
+}
+
+/// The cylinder that a ring of patches lies on, or `.None` when it is something else.
+priv fn fit(m: sc.Mesh, f: Facts, p: Patches, near: sc.check.Links, ring: Ring, first: sc.V3) -> Option<sc.feat.CylindricalFeature> {
+    if ring.patches.len() < 5 { return .None }
+    // All neighbours together give a better axis than the first two.
+    let sum = sc.ZERO
+    for a in ring.patches { for b in near.of(a.to_u64()) {
+        if b <= a || !ring.has(b) { continue }
+        let c = p.list[a.to_u64()].n.cross(p.list[b.to_u64()].n)
+        sum = if c.dot(first) < 0.0 { sum.sub(c) } else { sum.add(c) }
+    } }
+    let axis = if sum.len() > 1e-6 { canonical_axis(sum) } else { first }
+    if (ring.patches.any { i => std.f64.abs(p.list[i.to_u64()].n.dot(axis)) > 1.2 * SQUARE }) { return .None }
+
+    // A tube that bends both ways along the axis is a slice of a torus.
+    let leaving: u64 = 0
+    let outward: u64 = 0
+    let inward: u64 = 0
+    for i in ring.patches {
+        let a = p.list[i.to_u64()]
+        for nb in near.of(i.to_u64()) {
+            let b = p.list[nb.to_u64()]
+            let lean = b.n.dot(axis)
+            if ring.has(nb) { continue }
+            leaving += 1
+            if std.f64.abs(lean) <= 1.2 * SQUARE || a.n.dot(b.n) < cos_deg(25.0) { continue }
+            if (lean > 0.0) == (b.mid.sub(a.mid).dot(axis) >= 0.0) { outward += 1 } else { inward += 1 }
+        }
+    }
+    if outward >= 2 && inward >= 2 { return .None }
+
+    let faces: Vec<u64> = []
+    for i in ring.patches { for fi in p.list[i.to_u64()].faces { faces.push(fi) } }
+    let corners = corners_of(m, faces)
+    if corners.len() < 6 { return .None }
+    // Where two flats meet they touch the round. Other corners, such as those of a slanting cut, lie on the flats below it.
+    let met: Vec<u64> = []
+    for i in ring.patches { for c in corners_of(m, p.list[i.to_u64()].faces) { met.push(c) } }
+    met.sort_unstable()
+    let seams = [met[k] for k in 1..met.len() if met[k] == met[k - 1]]
+    seams.dedup()
+    if seams.len() < 6 { seams = corners.clone() }
+    // Measured from the middle in units of the part's size, so that nothing is lost far away or on tiny parts.
+    let o = f.bounds.center()
+    let (u, v) = across(axis)
+    let along = [m.verts[i].sub(o).div(f.size).dot(axis) for i in corners]
+    let lo = along.fold(std.f64.INFINITY) { a, b => std.f64.min(a, b) }
+    let hi = along.fold(-std.f64.INFINITY) { a, b => std.f64.max(a, b) }
+    if hi - lo <= 1e-5 { return .None }
+    let across_axis = [seen_along(m.verts[i].sub(o).div(f.size), u, v) for i in seams]
+    let .Some((c, radius)) = fit_circle(across_axis) else { return .None }
+    if !is_sized(radius, 1.0) { return .None }
+    // A short band whose neighbours lean smoothly away is the belt of a ball. It may be several facets high.
+    let soft = outward + inward
+    if soft > 0 && 2 * soft >= leaving && hi - lo < 0.35 * radius { return .None }
+    let off = off_round(radius, 1.0)
+    if (corners.any { i => std.f64.abs(seen_along(m.verts[i].sub(o).div(f.size), u, v).sub(c).len() - radius) > off }) { return .None }
+    let sum_sq = 0.0
+    for q in across_axis {
+        let err = q.sub(c).len() - radius
+        sum_sq += err * err
+    }
+    if std.f64.sqrt(sum_sq / across_axis.len().to_f64()) > 0.5 * off { return .None }
+
+    let mids = [seen_along(p.list[i.to_u64()].mid.sub(o).div(f.size), u, v).sub(c) for i in ring.patches]
+    let turn = arc([std.f64.atan2(q.y, q.x) for q in mids])
+    // Middles of flats lie below the round by the height of the arc.
+    let sag = if turn.full { radius * (1.0 - std.f64.cos(std.f64.PI / mids.len().to_f64())) + 1e-4 } else { 0.0 }
+    if (mids.any { q => std.f64.abs(q.len() - radius) > std.f64.max(off, sag) }) { return .None }
+    if turn.deg < LEAST_ARC { return .None }
+    let out = 0.0
+    for k in 0..mids.len() {
+        let a = p.list[ring.patches[k].to_u64()]
+        out += a.area * (mids[k].x * a.n.dot(u) + mids[k].y * a.n.dot(v))
+    }
+    let center = o.add(u.scale(c.x).add(v.scale(c.y)).add(axis.scale(0.5 * (lo + hi))).scale(f.size))
+    .Some(feature(if out < 0.0 { .Bore } else { .Boss }, axis, center, radius * f.size, (hi - lo) * f.size, turn.deg, faces.len()))
+}
+/// Where `d` is when seen along an axis, with `u` and `v` the directions across it.
+@inline priv fn seen_along(d: sc.V3, u: sc.V3, v: sc.V3) -> sc.V2 { sc.v2(d.dot(u), d.dot(v)) }
+/// Middle and radius of the circle nearest to the points in Kåsa's sense, which needs no guess to start from.
+priv fn fit_circle(pts: [sc.V2]) -> Option<(sc.V2, f64)> {
+    let n = pts.len().to_f64()
+    let mid = sc.v2(0.0, 0.0)
+    for p in pts { mid = mid.add(p) }
+    mid = mid.scale(1.0 / n)
+    let xx = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    let xz = 0.0
+    let yz = 0.0
+    let zz = 0.0
+    for p in pts {
+        let d = p.sub(mid)
+        let z = d.dot(d)
+        xx += d.x * d.x
+        xy += d.x * d.y
+        yy += d.y * d.y
+        xz += d.x * z
+        yz += d.y * z
+        zz += z
+    }
+    // Both sums of the points about their mean are zero, which leaves two equations.
+    let det = 4.0 * (xx * yy - xy * xy)
+    if !(det > 1e-12 * zz * zz) { return .None }
+    let c = sc.v2(2.0 * (xz * yy - yz * xy) / det, 2.0 * (yz * xx - xz * xy) / det)
+    let r = std.f64.sqrt(c.dot(c) + zz / n)
+    if std.f64.is_finite(r) { .Some((mid.add(c), r)) } else { .None }
+}
+
+/// Give narrow leftovers on a found cylinder to it, so that they do not show up as flat sides.
+priv fn absorb_slivers(m: sc.Mesh, f: Facts, p: Patches, mut found: Vec<sc.feat.CylindricalFeature>, mut claimed: Vec<bool>) {
+    for i in 0..p.list.len() {
+        if claimed[i] { continue }
+        let q = p.list[i]
+        for k in 0..found.len() {
+            let c = found[k].center.v3()
+            let axis = found[k].axis.v3()
+            let radius = found[k].radius
+            if std.f64.abs(q.n.dot(axis)) > 1.2 * SQUARE { continue }
+            let from = q.mid.sub(c)
+            let out = from.sub(axis.scale(from.dot(axis))).dot(q.n)
+            if out == 0.0 || (out > 0.0) != (found[k].kind == .Boss) { continue }
+            let reach = 0.5 * found[k].height + 1e-3 * f.size
+            let on: fn(sc.V3, sc.V3, sc.V3, f64, f64, f64) -> bool = { v, c, axis, radius, reach, off =>
+                let d = v.sub(c)
+                let t = d.dot(axis)
+                std.f64.abs(t) <= reach && std.f64.abs(d.sub(axis.scale(t)).len() - radius) <= off
+            }
+            if !(q.faces.all { fi => m.faces[fi].ring.view().all { v => on(m.verts[v], c, axis, radius, reach, off_round(radius, f.size)) } }) { continue }
+            claimed[i] = true
+            found[k].face_count += q.faces.len()
+            break
+        }
+    }
+}

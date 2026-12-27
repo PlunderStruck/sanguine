@@ -1,0 +1,269 @@
+namespace sc.print
+
+/// Sides that lean towards each other by less than this make a blade, not a corner.
+priv const COS_20: f64 = 0.9396926207859084
+priv const SIN_10: f64 = 0.17364817766693033
+
+/// A mesh made ready for measuring through its walls.
+struct Gauge { patches: Vec<Patch>, patch_of: Vec<u64>, at_vert: Uses, tree: sc.bvh.Tree, tri_face: Vec<u64>, min_wall: f64, solid: bool }
+
+/// Thickness found behind one face.
+@derive(Copy) struct Found { face: u64, mm: f64 }
+
+/// Measure through the part from every flat area, and look for anything thinner than the printer can lay.
+priv fn check_walls(m: sc.Mesh, s: Skin, rules: Rules, mut r: sc.print.Report) needs { std.tasks.Tasks } {
+    let g = gauge_of(m, s, rules.min_wall_mm)
+    let ids = [i for i in 0..g.patches.len()]
+    let thinnest = Vec.filled(m.faces.len(), std.f64.INFINITY)
+    let measured = std.tasks.par_map_dynamic(ids, 16) { i => measure_patch(m, s, g, i) }
+    for some in measured { for f in some { thinnest[f.face] = std.f64.min(thinnest[f.face], f.mm) } }
+    let tris = [t for t in 0..s.tris.len()]
+    let facing = std.tasks.par_map_dynamic(tris, 64) { t => facing_wall(m, s, g, t) }
+    for f in facing { thinnest[f.face] = std.f64.min(thinnest[f.face], f.mm) }
+
+    let least = std.f64.INFINITY
+    for t in thinnest { least = std.f64.min(least, t) }
+    let faces = [f for f in 0..thinnest.len() if thinnest[f] < 0.5 * g.min_wall]
+    let is_severe = faces.len() > 0
+    r.mark_all(faces, .Critical)
+    let thin = [f for f in 0..thinnest.len() if thinnest[f] < g.min_wall && thinnest[f] >= 0.5 * g.min_wall]
+    r.mark_all(thin, .Warning)
+    faces.append_copy(thin)
+    r.stats.min_wall_measured_mm = if std.f64.is_finite(least) { .Some(least) } else { .None }
+    r.stats.thin_wall_face_count = faces.len()
+    r.checks.wall_thickness = if faces.is_empty() { .Pass } else if is_severe { .Fail } else { .Warn }
+    if faces.is_empty() { return }
+    let at_least = sc.fixed(g.min_wall, 2)
+    r.issues.push(sc.print.Issue {
+        check: "wall_thickness", severity: if is_severe { .Critical } else { .Warning }, count: faces.len()
+        message: if is_severe {
+            "critically thin walls detected: min ${sc.fixed(least, 3)} mm < $at_least mm limit (${faces.len()} faces)"
+        } else { "thin walls detected: min ${sc.fixed(least, 3)} mm < $at_least mm recommended (${faces.len()} faces)" }
+        affected_faces: move faces, measured_value: .Some(least), threshold_value: .Some(g.min_wall)
+    })
+}
+
+priv fn gauge_of(m: sc.Mesh, s: Skin, min_wall: f64) -> Gauge {
+    let (patches, patch_of) = patches_of(m, s)
+    let tri_face: Vec<u64> = Vec.with_capacity(s.tris.len())
+    for f in 0..m.faces.len() { for _ in s.first_tri[f]..s.first_tri[f + 1] { tri_face.push(f) } }
+    let tree = sc.bvh.build([sc.Aabb.of([m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]]) for t in s.tris])
+    Gauge { patches: move patches, patch_of: move patch_of, at_vert: faces_at_verts(m), tree: move tree, tri_face: move tri_face, min_wall, solid: s.is_solid() }
+}
+
+/// Measure from the middle of a patch and across it, then look closer where it narrows to a point or a blade.
+priv fn measure_patch(m: sc.Mesh, s: Skin, g: Gauge, id: u64) -> Vec<Found> {
+    let p = g.patches[id]
+    let tris = flat_tris(m, s, p)
+    let out: Vec<Found> = []
+    if tris.is_empty() { return out }
+    let spots: Vec<Spot> = [middle_spot(m, g, p, tris)]
+    if p.area > 16.0 * g.min_wall * g.min_wall { add_grid(g, p, tris, mut spots) }
+    add_close_spots(m, s, g, p, tris, mut spots)
+    for spot in spots {
+        let mm = thickness_at(m, s, g, id, spot)
+        if std.f64.is_finite(mm) && (!spot.cornered || mm < g.min_wall) { out.push(Found { face: spot.face, mm }) }
+    }
+    out
+}
+
+/// The middle of the face or triangle that lies farthest from the rim. Past one wall's width the largest wins.
+priv fn middle_spot(m: sc.Mesh, g: Gauge, p: Patch, tris: [FlatTri]) -> Spot {
+    if p.faces.len() == 1 && m.faces[p.faces[0]].ring.len() <= 4 { return Spot { at: m.face_centroid(p.faces[0]), face: p.faces[0] } }
+    let size = [std.f64.abs(turn(t.pa, t.pb, t.pc)) for t in tris]
+    let order = [i for i in 0..tris.len()]
+    order.sort_by { a, b => by_size(size[b], size[a]) }
+    let margin = 1.05 * g.min_wall
+    let best = order[0]
+    let best_d = -1.0
+    for i in order {
+        let d = std.f64.min(to_rim(p, tris[i].pa.add(tris[i].pb).add(tris[i].pc).scale(1.0 / 3.0)), margin)
+        if d > best_d + 1e-9 {
+            best = i
+            best_d = d
+        }
+        if best_d >= margin { break }
+    }
+    let t = tris[best]
+    Spot { at: t.a.add(t.b).add(t.c).scale(1.0 / 3.0), face: t.face }
+}
+
+/// Up to 5 by 5 spots spread over a large patch, none closer to the rim than a wall is wide.
+priv fn add_grid(g: Gauge, p: Patch, tris: [FlatTri], mut out: Vec<Spot>) {
+    let size = p.high.sub(p.low)
+    let nu = rows_across(size.x / g.min_wall)
+    let nv = rows_across(size.y / g.min_wall)
+    for i in 1..nu + 1 {
+        for j in 1..nv + 1 {
+            let q = p.low.add(sc.v2(size.x * i.to_f64() / (nu + 1).to_f64(), size.y * j.to_f64() / (nv + 1).to_f64()))
+            if to_rim(p, q) < 1.05 * g.min_wall { continue }
+            if spot_at(tris, q) is .Some(spot) { out.push(spot) }
+        }
+    }
+}
+
+priv fn rows_across(walls: f64) -> u64 { if walls < 3.0 { 1 } else { std.f64.clamp(std.f64.ceil(walls / 4.0), 2.0, 5.0).to_u64() } }
+
+/// Places where a patch may be thin although its middle is not: every triangle, blades, and narrow tips.
+/// Triangles, not faces: the middle of a face with many corners says nothing about a thin arm of it.
+priv fn add_close_spots(m: sc.Mesh, s: Skin, g: Gauge, p: Patch, tris: [FlatTri], mut out: Vec<Spot>) {
+    if p.faces.len() > 1 || m.faces[p.faces[0]].ring.len() > 4 { for t in tris { out.push(Spot { at: t.a.add(t.b).add(t.c).scale(1.0 / 3.0), face: t.face }) } }
+    for r in p.rim {
+        let .Some(f) = r.face else { continue }
+        if p.normal.dot(s.normals[f]) > -COS_20 { continue }
+        let along = r.b.sub(r.a)
+        let len = along.len()
+        if len < 1e-9 { continue }
+        add_first(tris, r.a.lerp(r.b, 0.5), sc.v2(-along.y / len, along.x / len), [0.5 * g.min_wall, 0.15 * g.min_wall], false, mut out)
+    }
+    // Faces smaller than this are measured closely enough at their middles.
+    let size = p.high.sub(p.low)
+    if std.f64.max(size.x, size.y) <= 2.0 * g.min_wall { return }
+    let next: Map<u64, u64> = Map.new()
+    for i in 0..p.rim.len() { next.insert(p.rim[i].u, i) }
+    for r in p.rim {
+        let .Some(i) = next.get_cloned(r.v) else { continue }
+        let back = r.a.sub(r.b)
+        let on = p.rim[i].b.sub(p.rim[i].a)
+        let la = back.len()
+        let lb = on.len()
+        if la < 1e-9 || lb < 1e-9 || on.cross(back) <= 1e-6 * la * lb { continue }
+        let sharp = on.dot(back) > 0.5 * la * lb || g.at_vert.of(r.v).any { f => p.normal.dot(s.normals[f]) <= -COS_20 }
+        if !sharp && std.f64.min(la, lb) >= 2.0 * g.min_wall { continue }
+        let half = on.scale(1.0 / lb).add(back.scale(1.0 / la))
+        add_first(tris, r.b, half.scale(1.0 / half.len()), [0.15 * g.min_wall, 0.5 * g.min_wall], !sharp, mut out)
+    }
+}
+/// Step from `q` along `dir` and keep the first step that lands on the patch.
+priv fn add_first(tris: [FlatTri], q: sc.V2, dir: sc.V2, steps: [f64], cornered: bool, mut out: Vec<Spot>) {
+    for d in steps {
+        if spot_at(tris, q.add(dir.scale(d))) is .Some(spot) {
+            out.push(Spot { cornered, ..spot })
+            return
+        }
+    }
+}
+
+/// How far a ray runs through the part, and the face it comes out of.
+priv fn through(m: sc.Mesh, s: Skin, g: Gauge, own: u64, o: sc.V3, dir: sc.V3) -> Option<sc.bvh.Hit> {
+    let hit = g.tree.first_hit(o, dir, std.f64.INFINITY) { i, limit =>
+        if g.patch_of[g.tri_face[i]] == own { .None } else {
+            let t = s.tris[i]
+            match sc.ray_triangle(o, dir, m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]) {
+                .Some(h) => if h.t > 1e-7 && h.t < limit { .Some(h.t) } else { .None }
+                .None => .None
+            }
+        }
+    }
+    hit
+}
+
+/// Thickness at a spot: the shortest way through, straight or leaning 12 degrees.
+/// A way out beside a sharp corner of something thick does not count.
+priv fn thickness_at(m: sc.Mesh, s: Skin, g: Gauge, id: u64, spot: Spot) -> f64 {
+    let n = g.patches[id].normal
+    let into = n.neg()
+    let (u, v) = square_to(into)
+    let cos = std.f64.cos(sc.radians(12.0))
+    let sin = std.f64.sin(sc.radians(12.0))
+    let least = std.f64.INFINITY
+    let thin_here: Option<bool> = .None
+    for dir in [into, into.scale(cos).add_scaled(u, sin), into.scale(cos).add_scaled(u, -sin), into.scale(cos).add_scaled(v, sin), into.scale(cos).add_scaled(v, -sin)] {
+        let .Some(hit) = through(m, s, g, id, spot.at, dir) else { continue }
+        let out = s.normals[g.tri_face[hit.item]]
+        if hit.t >= least || dir.dot(out) <= 0.25 || n.dot(out) >= -0.25 { continue }
+        if hit.t < g.min_wall && g.solid && n.dot(out) > -COS_20 {
+            if thin_here.is_none() { thin_here = .Some(is_thin_at(m, s, g, spot.at, into)) }
+            if thin_here == .Some(false) { continue }
+        }
+        least = hit.t
+    }
+    least
+}
+
+/// The nearest wall within `min_wall` that faces this triangle from the other side of solid material.
+/// Spots can miss a thin place; this cannot.
+priv fn facing_wall(m: sc.Mesh, s: Skin, g: Gauge, i: u64) -> Found {
+    let face = g.tri_face[i]
+    let own = g.patch_of[face]
+    let best = Found { face, mm: std.f64.INFINITY }
+    if own == NO_EDGE { return best }
+    let t = s.tris[i]
+    let a = [m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]]
+    let n = s.normals[face]
+    g.tree.each_near_box(g.tree.box_of(i), g.min_wall) { j =>
+        let other = g.tri_face[j]
+        if n.dot(s.normals[other]) <= -COS_20 && g.patch_of[other] != NO_EDGE {
+            let w = s.tris[j]
+            let (p, q) = nearest_between(a, [m.verts[w[0]], m.verts[w[1]], m.verts[w[2]]])
+            let way = q.sub(p)
+            let d = way.len()
+            if d > 1e-7 && d < best.mm && d < g.min_wall && way.dot(n) <= -COS_20 * d {
+                let dir = way.div(d)
+                let blocked = if through(m, s, g, own, p, dir) is .Some(h) { h.t < d * (1.0 - 1e-6) - 1e-9 } else { false }
+                if !blocked { best.mm = d }
+            }
+        }
+    }
+    best
+}
+
+/// Is the part really thin at `p`, or is this only beside a corner of something thicker?
+///
+/// Blow a ball up inside the part, touching the skin at `p`. Then let it roll to where it has more room.
+/// If it ever reaches the least wall thickness, the place is a corner. If it gets stuck first, or gains
+/// room no faster than in a 20 degree wedge, the part is thin.
+priv fn is_thin_at(m: sc.Mesh, s: Skin, g: Gauge, p: sc.V3, into: sc.V3) -> bool {
+    let enough = 0.5 * g.min_wall
+    let r = enough
+    for _ in 0..64u64 {
+        let c = p.add_scaled(into, r)
+        let q = nearest_skin(m, s, g, c, r)
+        let ahead = q.sub(p).dot(into)
+        if q.sub(c).len() >= r * (1.0 - 1e-6) || ahead <= 0.0 { break }
+        r = q.sub(p).len_sq() / (2.0 * ahead)
+    }
+    let c = p.add_scaled(into, r)
+    for _ in 0..200u64 {
+        if r >= enough * (1.0 - 1e-6) { return false }
+        let moved = false
+        for slack in [0.005f64, 0.03, 0.1] {
+            let pull = nearest_to_origin(touches(m, s, g, c, r * (1.0 + slack)))
+            let rate = pull.len()
+            if rate <= SIN_10 { return true }
+            let step = 0.5 * r / rate
+            for _ in 0..5u64 {
+                let c2 = c.add_scaled(pull, -step / rate)
+                let r2 = nearest_skin(m, s, g, c2, 4.0 * enough).sub(c2).len()
+                if r2 >= r + 0.3 * rate * step {
+                    c = c2
+                    r = r2
+                    moved = true
+                    break
+                }
+                step *= 0.5
+            }
+            if moved { break }
+        }
+        if !moved { return true }
+    }
+    true
+}
+priv fn nearest_skin(m: sc.Mesh, s: Skin, g: Gauge, c: sc.V3, limit: f64) -> sc.V3 {
+    let hit = g.tree.nearest(c, limit * 1.001) { i => on_tri(m, s, i, c).sub(c).len_sq() }
+    if hit is .Some(h) { on_tri(m, s, h.item, c) } else { c.add_scaled(sc.AXIS_X, limit * 1.001) }
+}
+@inline priv fn on_tri(m: sc.Mesh, s: Skin, i: u64, c: sc.V3) -> sc.V3 {
+    let t = s.tris[i]
+    sc.closest_on_triangle(c, m.verts[t[0]], m.verts[t[1]], m.verts[t[2]])
+}
+/// Directions from `c` to the skin wherever it comes within `reach`.
+priv fn touches(m: sc.Mesh, s: Skin, g: Gauge, c: sc.V3, reach: f64) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    g.tree.each_near_box(sc.Aabb { min: c, max: c }, reach) { i =>
+        let way = on_tri(m, s, i, c).sub(c)
+        let d = way.len()
+        if d <= reach && d > 0.0 { out.push(way.div(d)) }
+    }
+    out
+}

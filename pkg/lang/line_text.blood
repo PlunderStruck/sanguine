@@ -1,0 +1,169 @@
+namespace sc.lang
+
+/// A call in a line: where its name starts and where its brackets are.
+@derive(Copy) priv struct CallSpan { name: u64, open: u64, close: u64 }
+/// One part of a sum.
+priv struct Term { minus: bool, text: str }
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+priv fn starts_word(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+priv fn is_ascii(s: str) -> bool { std.text.find_byte_from(s, 0, |b| b >= 128) is .None }
+
+/// For each byte whether it is part of a quoted text, quotes included.
+priv fn in_quotes(line: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote == 0 {
+            if b is '"' | '\'' { quote = b }
+            out.push(quote != 0)
+        } else {
+            if b == quote { quote = 0 }
+            out.push(true)
+        }
+    }
+    out
+}
+
+/// The text between `prefix` and the next `'`.
+priv fn quoted_after(s: str, prefix: str) -> Option<str> {
+    let start = std.text.find_sub_in(s, 0, s.len(), prefix)? + prefix.len()
+    let end = std.text.find_byte_from(s, start, |b| b == '\'')?
+    .Some(s[start..end].clone())
+}
+
+/// The operation an error is about: `rotate` in `line 1: | rotate(): expected number`.
+priv fn failed_call(err: str) -> Option<str> {
+    let end = std.text.find_sub_in(err, 0, err.len(), "():")?
+    let start = end
+    while start > 0 && is_word_byte(err.byte(start - 1)) { start -= 1 }
+    .Some(err[start..end].clone())
+}
+
+/// The next place from `from` on where the whole word `name` starts outside quotes.
+priv fn find_word(line: str, quoted: [bool], name: str, from: u64) -> Option<u64> {
+    if name.is_empty() { return .None }
+    let i = from
+    while std.text.find_sub_in(line, i, line.len(), name) is .Some(at) {
+        let end = at + name.len()
+        let joined = (at > 0 && is_word_byte(line.byte(at - 1))) || (end < line.len() && is_word_byte(line.byte(end)))
+        if !quoted[at] && !joined { return .Some(at) }
+        i = at + 1
+    }
+    .None
+}
+
+priv fn skip_spaces(line: str, from: u64) -> u64 { std.text.skip_bytes(line, from, |b| b == ' ') }
+
+/// The first call of `name` that has both brackets.
+priv fn find_call(line: str, name: str) -> Option<sc.lang.CallSpan> {
+    if !is_ascii(line) { return .None }
+    let quoted = in_quotes(line)
+    let from: u64 = 0
+    while find_word(line, quoted, name, from) is .Some(at) {
+        let open = skip_spaces(line, at + name.len())
+        if open < line.len() && line.byte(open) == '(' { return .Some(.{ name: at, open, close: closing_bracket(line, open)? }) }
+        from = at + 1
+    }
+    .None
+}
+
+/// Where `name=` starts, but not `name==`.
+priv fn find_keyword(line: str, name: str) -> Option<u64> {
+    if !is_ascii(line) { return .None }
+    let quoted = in_quotes(line)
+    let from: u64 = 0
+    while find_word(line, quoted, name, from) is .Some(at) {
+        let eq = skip_spaces(line, at + name.len())
+        if eq < line.len() && line.byte(eq) == '=' && !(eq + 1 < line.len() && line.byte(eq + 1) == '=') { return .Some(at) }
+        from = at + 1
+    }
+    .None
+}
+
+/// The change of bracket depth a byte makes.
+priv fn bracket_step(b: u8) -> i64 { match b { '(' | '[' => 1, ')' | ']' => -1, _ => 0 } }
+
+priv fn closing_bracket(line: str, open: u64) -> Option<u64> {
+    let quoted = in_quotes(line)
+    let depth: i64 = 0
+    for i in open..line.len() {
+        if quoted[i] { continue }
+        depth += bracket_step(line.byte(i))
+        if depth == 0 { return .Some(i) }
+    }
+    .None
+}
+
+/// The arguments between commas that are not in brackets or quotes. A comma at the end adds none.
+priv fn split_arguments(s: str) -> Vec<str> {
+    let quoted = in_quotes(s)
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if quoted[i] { continue }
+        depth += bracket_step(s.byte(i))
+        if s.byte(i) == ',' && depth == 0 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    let last = s[start..].clone()
+    if !trimmed(last).is_empty() { out.push(last) }
+    out
+}
+
+/// Where the argument that starts at `at` ends.
+priv fn argument_end(line: str, at: u64) -> u64 {
+    let depth: i64 = 0
+    for i in at..line.len() {
+        let b = line.byte(i)
+        if depth == 0 && b is ',' | ')' | ']' { return i }
+        depth += bracket_step(b)
+    }
+    line.len()
+}
+
+/// The line without the argument at `at` and one comma next to it.
+priv fn without_argument(line: str, at: u64) -> str {
+    let end = argument_end(line, at)
+    let before = std.text.trim_end(line[..at])
+    if before.ends_with(",") { return "${before[..before.len() - 1]}${line[end..]}" }
+    if end < line.len() && line.byte(end) == ',' { end = skip_spaces(line, end + 1) }
+    "${line[..at]}${line[end..]}"
+}
+
+/// The `=` of `name = value`.
+priv fn top_assign(line: str) -> Option<u64> {
+    let i = std.text.find_byte_from(line, 0, |b| b == '=')?
+    let name = trimmed(line[..i])
+    if name.is_empty() || std.text.skip_bytes(name, 0, |b| is_word_byte(b)) < name.len() { return .None }
+    if i + 1 < line.len() && line.byte(i + 1) == '=' { .None } else { .Some(i) }
+}
+
+/// The parts of `a - b + c`. Signs in brackets, in front of a value and in `2e-3` do not split.
+priv fn split_terms(s: str) -> Vec<sc.lang.Term> {
+    let quoted = in_quotes(s)
+    let out: Vec<sc.lang.Term> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let minus = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quoted[i] { continue }
+        depth += bracket_step(b)
+        if depth != 0 || !(b is '+' | '-') { continue }
+        let end = std.text.rskip_bytes(s, i, |c| c == ' ' || c == '\t')
+        if end == 0 { continue }
+        let prev = s.byte(end - 1)
+        let exponent = prev is 'e' | 'E' && i > 1 && std.text.is_ascii_digit(s.byte(i - 2))
+        if exponent || !(is_word_byte(prev) || prev is ')' | ']') { continue }
+        out.push(.{ minus, text: s[start..i].clone() })
+        minus = b == '-'
+        start = i + 1
+    }
+    out.push(.{ minus, text: s[start..].clone() })
+    out
+}

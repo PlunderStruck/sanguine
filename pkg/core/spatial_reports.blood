@@ -1,0 +1,145 @@
+namespace sc.spatial
+
+priv fn point_text(p: sc.check.Triple) -> str { "[${sc.fixed(p.x, 3)},${sc.fixed(p.y, 3)},${sc.fixed(p.z, 3)}]" }
+
+/// The smallest distance between two meshes.
+@derive(Eq, Show, std.Json) pub struct ClearanceReport {
+    pub min_distance: f64
+    /// One is inside the other or they pass through each other.
+    pub intersecting: bool
+    /// They touch without sinking in.
+    pub flush_contact: bool = false
+    pub closest_a: sc.check.Triple
+    pub closest_b: sc.check.Triple
+    /// Space between the bounding boxes along each axis, negative where they overlap.
+    pub aabb_gap: sc.check.Triple
+}
+pub fn ClearanceReport.summary(r: sc.spatial.ClearanceReport, a: str, b: str) -> str { verdict("clearance($a, $b)", r, "") }
+/// `detail` goes after the distance.
+priv fn verdict(what: str, r: sc.spatial.ClearanceReport, detail: str) -> str {
+    if r.intersecting { return "$what: INTERSECTING (min_dist=0.0000$detail, aabb_gap=${point_text(r.aabb_gap)})" }
+    if r.flush_contact { return "$what: CONTACT (min_dist=0.0000$detail, aabb_gap=${point_text(r.aabb_gap)})" }
+    "$what: CLEAR min_dist=${sc.fixed(r.min_distance, 4)}$detail closest_a=${point_text(r.closest_a)} closest_b=${point_text(r.closest_b)}"
+}
+pub fn Shape.clearance(a: sc.spatial.Shape, b: sc.spatial.Shape) -> sc.spatial.ClearanceReport {
+    let m = meet(a, b)
+    sc.spatial.ClearanceReport {
+        min_distance: m.dist, intersecting: m.sunk, flush_contact: m.touch
+        closest_a: sc.check.triple(m.a), closest_b: sc.check.triple(m.b)
+        aabb_gap: sc.check.triple(a.bounds.min.sub(b.bounds.max).max(b.bounds.min.sub(a.bounds.max)))
+    }
+}
+pub fn clearance(a: sc.Mesh, b: sc.Mesh) -> sc.spatial.ClearanceReport needs { std.tasks.Tasks } {
+    let s = sc.spatial.shapes([a, b])
+    s[0].clearance(s[1])
+}
+
+/// The smallest distance to an obstacle while a part turns or slides.
+@derive(Eq, Show, std.Json) pub struct SweepClearanceReport {
+    /// Below zero when they collide.
+    pub min_clearance: f64
+    pub colliding: bool
+    /// Degrees turned or distance moved at the worst place.
+    pub worst_param: f64
+    pub hit_point: sc.check.Triple
+    pub samples_tested: u64
+}
+pub fn SweepClearanceReport.summary(r: sc.spatial.SweepClearanceReport, kind: str, moving: str, obstacle: str, unit: str) -> str {
+    let what = "$kind($moving, $obstacle)"
+    if r.colliding { return "$what: COLLIDING at ${sc.fixed(r.worst_param, 2)}$unit hit=${point_text(r.hit_point)} (samples=${r.samples_tested})" }
+    "$what: CLEAR min_dist=${sc.fixed(r.min_clearance, 4)} at ${sc.fixed(r.worst_param, 2)}$unit (samples=${r.samples_tested})"
+}
+/// How far to go, in how many steps (2 to 256), and how far past both ends.
+pub struct Sweep { pub to: f64, pub steps: u64, pub over: f64 = 0.0 }
+
+priv fn sweep(moving: sc.Mesh, obstacle: sc.Mesh, s: sc.spatial.Sweep, place: (sc.V3, f64) -> sc.V3) -> sc.spatial.SweepClearanceReport needs { std.tasks.Tasks } {
+    let n = std.num.clamp(s.steps, 2, 256)
+    let stops = [s.to * i.to_f64() / n.to_f64() for i in 0..n + 1]
+    if s.over > 0.0 {
+        let past = if s.to >= 0.0 { s.over } else { -s.over }
+        stops.push(-past)
+        stops.push(s.to + past)
+    }
+    let both = sc.spatial.shapes([moving, obstacle])
+    let a = both[0]
+    let b = both[1]
+    let r = sc.spatial.SweepClearanceReport {
+        min_clearance: std.f64.INFINITY, colliding: false, worst_param: 0.0, hit_point: sc.check.triple(sc.ZERO), samples_tested: stops.len()
+    }
+    for at in stops {
+        let m = meet(a.moved({ p => place(p, at) }), b)
+        if m.sunk || m.dist < r.min_clearance {
+            r.min_clearance = if m.sunk { -1e-6 } else { m.dist }
+            r.colliding = m.sunk
+            r.worst_param = at
+            r.hit_point = sc.check.triple(m.a)
+        }
+        if m.sunk { return r }
+    }
+    if !std.f64.is_finite(r.min_clearance) { r.min_clearance = 0.0 }
+    r
+}
+priv fn check_sweep(name: str, travel: str, s: sc.spatial.Sweep, dir_name: str, dir: sc.V3) fails { sc.Error } {
+    if !std.f64.is_finite(s.to) || !std.f64.is_finite(s.over) || s.over < 0.0 { fail sc.err("$name: $travel must be finite and tol >= 0") }
+    if !(dir.len_sq() > 1e-18) || !dir.is_finite() { fail sc.err("$name: $dir_name must be a non-zero finite vector") }
+}
+/// Turn `moving` around an axis from 0 to `s.to` degrees and watch its distance to `obstacle`.
+pub fn swing_clearance(moving: sc.Mesh, obstacle: sc.Mesh, origin: sc.V3, axis: sc.V3, s: sc.spatial.Sweep) -> sc.spatial.SweepClearanceReport needs { std.tasks.Tasks } fails { sc.Error } {
+    check_sweep("swing_clear", "deg", s, "axis", axis)?
+    let k = axis.normalized()
+    sweep(moving, obstacle, s) { p, deg =>
+        let v = p.sub(origin)
+        let c = std.f64.cos(sc.radians(deg))
+        origin.add(v.scale(c)).add(k.cross(v).scale(std.f64.sin(sc.radians(deg)))).add(k.scale(k.dot(v) * (1.0 - c)))
+    }
+}
+/// Slide `moving` along `dir` from 0 to `s.to` and watch its distance to `obstacle`.
+pub fn slide_clearance(moving: sc.Mesh, obstacle: sc.Mesh, dir: sc.V3, s: sc.spatial.Sweep) -> sc.spatial.SweepClearanceReport needs { std.tasks.Tasks } fails { sc.Error } {
+    check_sweep("slide_clear", "dist", s, "dir", dir)?
+    let d = dir.normalized()
+    sweep(moving, obstacle, s) { p, far => p.add(d.scale(far)) }
+}
+
+/// Whether all parts hang together by touching or sinking into each other, and how many separate groups there are.
+pub fn is_assembly_connected(parts: [sc.spatial.Shape], tolerance: Option<f64>) -> (bool, u64) {
+    let group = [i for i in 0..parts.len()]
+    let left = parts.len()
+    // Parts that touch have boxes that touch.
+    sc.bvh.build([p.bounds for p in parts]).each_self_pair(1e-5) { i, j =>
+        if group[i] == group[j] { return }
+        let (kind, _) = sc.spatial.contact(parts[i], parts[j], 1e-3, tolerance, false)
+        if kind != .FlushContact && kind != .Intersecting { return }
+        let kept = group[i]
+        let gone = group[j]
+        for g in mut group { if g == gone { g = kept } }
+        left -= 1
+    }
+    (left <= 1, left)
+}
+
+/// Move a mesh so that its low side, middle or high side along an axis is at `target`.
+pub fn align_mesh(mut m: sc.Mesh, axis: str, mode: str, target: f64) fails { sc.Error } {
+    let bb = m.aabb()
+    if !bb.is_valid() { return }
+    let along = match axis.lower() {
+        "x" => sc.AXIS_X
+        "y" => sc.AXIS_Y
+        "z" => sc.AXIS_Z
+        _ => fail sc.err("invalid align axis '$axis' (use x, y, z)")
+    }
+    let lo = bb.min.dot(along)
+    let hi = bb.max.dot(along)
+    let now = match mode.lower() {
+        "min" | "bottom" | "left" | "front" | "lo" => lo
+        "max" | "top" | "right" | "back" | "hi" => hi
+        "center" | "mid" | "middle" => 0.5 * (lo + hi)
+        _ => fail sc.err("invalid align mode '$mode' (use min, center, max)")
+    }
+    m.translate(along.scale(target - now))
+}
+/// Put a mesh on top of another, `gap` above it.
+pub fn place_on_mesh(mut m: sc.Mesh, base: sc.Mesh, gap: f64) {
+    let own = m.aabb()
+    let under = base.aabb()
+    if own.is_valid() && under.is_valid() { m.translate(sc.v3(0.0, 0.0, under.max.z + gap - own.min.z)) }
+}

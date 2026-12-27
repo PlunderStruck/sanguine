@@ -1,0 +1,139 @@
+namespace sc.mcp
+
+/// An engine in the same process that dies when its dice say so: before the work, or after it and before the answer.
+priv struct Mortal { engine: Engine, dice: std.rand.Rng, percent: u64 = 0, calls: u64 = 0, deaths: u64 = 0 }
+priv layer Here(m: std.sync.Mutex<Mortal>): Motor needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    fn ask(parts: Vec<Vec<u8>>, stop: || -> bool) -> sc.stdio.Outcome {
+        if stop() {
+            m.with { mut x => x.engine = engine() }
+            return .Stopped
+        }
+        m.with { mut x =>
+            x.calls += 1
+            let again = text_of(parts, 0) == "again"
+            // Dying while it is rebuilt loses the scene, which is another test.
+            let fate = x.dice.below(if again { 100_000 } else { 200 })
+            if fate < x.percent {
+                x.engine = engine()
+                x.deaths += 1
+                return .Crashed { why: "signal 11" }
+            }
+            let said = x.engine.reply(parts)
+            if fate < 2 * x.percent {
+                x.engine = engine()
+                x.deaths += 1
+                return .Crashed { why: "exit code 1" }
+            }
+            .Parts { parts: said }
+        }
+    }
+    fn now() -> u64 { std.perf.now_ns() }
+}
+/// The text without the time it took.
+priv fn timeless(text: str) -> str {
+    let out = ""
+    let first = true
+    for piece in text.split("ms]") {
+        if !first { out.push("ms]") }
+        first = false
+        let end = piece.len()
+        while end > 0 && "0123456789.".contains(piece[end - 1..end]) { end -= 1 }
+        out.push(piece[..end])
+    }
+    out
+}
+/// Something a client might ask, among it what fails.
+priv fn some_call(mut r: std.rand.Rng) -> (str, str) {
+    let x = "abc"[r.below(3)..][..1].clone()
+    let y = "abc"[r.below(3)..][..1].clone()
+    let n = r.below(4) + 1
+    match r.below(16) {
+        0 | 1 | 2 => ("eval", "{\"code\":\"$x = box($n,1,1)\"}")
+        3 => ("eval", "{\"code\":\"$x = $y | move($n,0,0)\"}")
+        4 => ("eval", "{\"code\":\"$x = box(1,1,1) | nope()\"}")
+        5 => ("eval", "{\"code\":\"del(\\\"$x\\\")\"}")
+        6 => ("eval", "{\"code\":\"$x = box(1,$n,1)\",\"out\":[\"/$x.stl\",\"/$y.nope\"]}")
+        7 => ("eval", "{\"code\":\"$x = box($n,$n,1)\",\"out\":[\"/$x.png\"],\"size\":64}")
+        8 => ("export", "{\"path\":\"/$x.obj\",\"part\":\"$x\"}")
+        9 => ("export", "{\"paths\":[\"/$x.png\",\"/$x.svg\"],\"size\":64}")
+        10 => ("tx", "{\"action\":\"checkpoint\",\"tag\":\"$x\"}")
+        11 => ("tx", "{\"action\":\"rollback\",\"tag\":\"$x\"}")
+        12 => ("tx", "{\"action\":\"undo\"}")
+        13 => if n == 1 { ("tx", "{\"action\":\"reset\"}") } else { ("tx", "{\"action\":\"rollback\"}") }
+        14 => ("inspect", "{\"part\":\"$x\"}")
+        _ => ("inspect", "{}")
+    }
+}
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn outline(t: Told) -> str { "${t.bad} ${t.rev} ${t.drawn ?? 999} ${t.filed ?? 999}" }
+
+// Dying and calling off at any moment must not show, except in the answer to that very call.
+priv fn same_with_deaths(m: std.sync.Mutex<Mortal>, seed: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let r = std.rand.seeded(seed)
+    let steady = engine()
+    let s = Session {}
+    provide { Here(m) } {
+        for i in 0..40 {
+            let (tool, args) = some_call(mut r)
+            m.with { mut x => x.percent = 0 }
+            let expected = steady.reply(call(tool, args))
+            m.with { mut x => x.percent = 20 }
+            if r.below(10) == 0 && (s.call(tool, json(args)) { true }) is .Some(_) { return "call $i was answered although it was called off" }
+            loop {
+                let said = s.call(tool, json(args)) { false } ?? Said { text: "nothing" }
+                if said.text.starts_with("ERR: internal error") {
+                    if said.text.ends_with("the scene is as it was before this call") || said.text.ends_with("the scene is empty") { continue }
+                    // Too many deaths in a row: the scene is honestly lost, and so is what follows.
+                    return if said.text.contains("could not be built again") { "" } else { said.text }
+                }
+                if said.text.contains("could not be built again") { return "" }
+                if timeless(said.text) != timeless(text_of(expected, 1)) { return "step $i $tool $args\n--- expected\n${text_of(expected, 1)}\n--- got\n${said.text}" }
+                let told = std.json.decode<Told>(text_of(expected, 0)) ?? NOTHING
+                if outline(told) != outline(s.last) || said.pictures.len() != told.pictures.len() { return "step $i $tool $args tells something else" }
+                break
+            }
+        }
+    }
+    ""
+}
+test "an engine that dies at any moment loses nothing" {
+    let died: u64 = 0
+    for seed in 0..16 {
+        provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+            let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(seed + 1000) })
+            let why = same_with_deaths(m, seed)
+            if !why.is_empty() { std.test.fail_msg("seed $seed $why") }
+            died += m.with { mut x => x.deaths }
+            let _ = std.sync.Mutex.into_inner(move m)
+        }
+    }
+    assert died > 100
+}
+
+priv fn with_files(m: std.sync.Mutex<Mortal>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let s = Session {}
+    let out: Vec<str> = []
+    provide { Here(m) } {
+        for args in ["{\"code\":\"a = box(1,1,1)\",\"out\":[\"/a.stl\"]}", "{\"code\":\"b = load(\\\"/a.stl\\\")\"}", "{\"code\":\"a = box(2,2,2)\"}"] { let _ = s.call("eval", json(args)) { false } }
+        let _ = s.call("inspect", .Null) { true }
+        out.push((s.call("inspect", .Null) { false } ?? Said { text: "" }).text.clone())
+        let _ = s.call("export", json("{\"path\":\"/a.stl\",\"part\":\"a\"}")) { false }
+        let _ = s.call("inspect", .Null) { true }
+        for _ in 0..2 { out.push((s.call("inspect", .Null) { false } ?? Said { text: "" }).text.clone()) }
+        let _ = try std.sys.Fs.remove("/a.stl")
+        let _ = s.call("inspect", .Null) { true }
+        for _ in 0..2 { out.push((s.call("inspect", .Null) { false } ?? Said { text: "" }).text.clone()) }
+    }
+    out
+}
+test "a scene that cannot be built again as it was is not passed off as the same" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(1) })
+        let seen = with_files(m)
+        assert seen[0].contains("- b: V=8") && !seen[0].contains("NOTE")
+        assert seen[1].ends_with("\nNOTE: the engine ended and the scene was built again, but it is not the same: a file that it loads has changed") && !seen[2].contains("NOTE")
+        assert seen[3].contains("parts=0") && seen[3].ends_with("\nNOTE: the engine ended and the scene could not be built again, so it is empty now") && !seen[4].contains("NOTE")
+        let _ = std.sync.Mutex.into_inner(move m)
+    }
+}

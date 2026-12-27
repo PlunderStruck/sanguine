@@ -1,0 +1,163 @@
+namespace sc.sheet.cli
+
+/// What the program answers for some arguments: exit code, output and complaints.
+priv fn ran(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = sc.sheet.cli.run(args)
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+priv const BRACKET: str = """
+{"name":"u_bracket","width":60,"depth":30,"thickness":2,"bend_radius":2,"material":"alu5052",
+ "flanges":[{"edge":"east","length":20},{"edge":"west","length":20,"angle_deg":-90}],
+ "holes":[{"x":-10,"y":0,"diameter":5},{"x":10,"y":0,"diameter":5}]}
+"""
+
+test "the program works out bends and lists metals" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        let bend = "{\n  \"thickness\": 2.0,\n  \"inside_radius\": 2.0,\n  \"angle_deg\": 90.0,\n  \"k_factor\": 0.4,\n  \"neutral_radius\": 2.8,\n  \"bend_allowance\": 4.39822971502571,\n  \"outside_setback\": 3.9999999999999996,\n  \"bend_deduction\": 3.6017702849742887\n}\n"
+        assert ran(["bend", "2", "2", "90", "0.4"])? == (0, bend, "")
+        let (code, out, _) = ran(["materials"])?
+        assert code == 0
+        assert out.starts_with("[\n  {\n    \"id\": \"alu5052\",\n    \"name\": \"Aluminum 5052-H32\",\n    \"default_k_factor\": 0.4,\n    \"min_bend_radius_ratio\": 1.0,\n    \"density_g_cm3\": 2.68\n  },\n")
+        for args in [["help"].to_vec(), [], ["--help"].to_vec(), ["-h", "x"].to_vec()] {
+            let (code, out, err) = ran(args)?
+            assert code == 0 && err == "" && out.starts_with("sanguine-sheet 0.1.0 ") && ["materials", "bend <thickness>", "unfold <spec.json>", "fold <spec.json>"].all { w => out.contains(w) }
+            // The example is a part that can be made.
+            let spec = [l.clone() for l in out.lines() if l.starts_with("{")]
+            assert sc.sheet.fold(sc.sheet.Part.parse(spec[0])?)?.watertight
+        }
+        for word in ["version", "--version", "-V"] { assert ran([word.clone()])? == (0, "sanguine-sheet 0.1.0\n", "") }
+        // A slip of the pen must not pass for a file that was written.
+        assert ran(["unfodl", "u.json"])? == (2, "", "unknown command 'unfodl' (run `sanguine-sheet --help`)\n")
+    }
+}
+
+test "the program writes drawings and solids" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/u.json", std.bytes.of_str(BRACKET))?
+        let (code, out, err) = ran(["unfold", "/u.json", "/u.dxf"])?
+        assert code == 0 && err == ""
+        assert out.contains("\"flat_width\": 92.79645943005141,\n  \"flat_depth\": 30.0,\n  \"cut_perimeter\": 277.00884539600077,\n")
+        assert out.contains("\"edge\": \"west\",\n      \"direction\": \"down\",\n      \"angle_deg\": 90.0,\n      \"radius\": 2.0,\n      \"bend_allowance\": 4.39822971502571,\n      \"start\": [\n        -28.199114857512857,\n        -15.0\n      ]")
+        assert std.sys.Fs.read_text("/u.dxf")? == sc.sheet.unfold(sc.sheet.Part.parse(BRACKET)?)?.to_r12_dxf()
+        for (path, start) in [("/u.step", "ISO-10303-21;"), ("/u", "ISO-10303-21;"), ("/u.GLB", "glTF"), ("/u.gltf", "{"), ("/u.3mf", "PK"), ("/u.off", "OFF"), ("/u.ply", "ply"), ("/u.pdf", "%PDF"), ("/u.usda", "#usda"), ("/u.dae", "<?xml"), ("/u.vox", "VOX "), ("/u.wrl", "#VRML")] {
+            let (code, out, err) = ran(["fold", "/u.json", path.clone()])?
+            assert code == 0 && err == ""
+            assert out.starts_with("{\"analytic_cylinders\":6,\"analytic_planes\":10,\"volume_mm3\":5526.9330147675") && out.ends_with(",\"watertight\":true}\n")
+            let bytes = std.sys.Fs.read(path)?
+            assert std.bytes.eq(bytes[0..start.len()], start)
+        }
+        // The glTF is in metres.
+        let back = sc.io.read_mesh_file("/u.GLB", sc.import.Options {})?
+        let size = back.aabb().size()
+        assert std.f64.abs(size.largest() - 0.06) < 1e-6
+    }
+}
+
+test "a device is no part file" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert ran(["fold", "/dev/null"])? == (1, "", "error reading /dev/null: '/dev/null' is not a plain file\n")
+    }
+}
+
+test "the program says what is wrong and with which exit code" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/u.json", std.bytes.of_str(BRACKET))?
+        std.sys.Fs.write("/bad.json", std.bytes.of_str(BRACKET.replace("\"east\"", "\"up\"")))?
+        std.sys.Fs.write("/short.json", std.bytes.of_str(BRACKET.replace("\"length\":20}", "\"length\":3}")))?
+        std.sys.Fs.write("/hard.json", std.bytes.of_str(BRACKET.replace("alu5052", "stainless304")))?
+        std.sys.Fs.write("/bytes.json", [0xff, 0xfe])?
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["bend", "2", "2"], 2, "usage: sanguine-sheet bend <thickness> <inside_radius> <angle_deg> [k_factor]")
+            (["bend", "0", "2", "90"], 1, "error: invalid sheet parameter: thickness must be > 0 (got 0)")
+            (["bend", "2", "2", "square"], 1, "error: angle_deg must be a number (got 'square')")
+            (["bend", "2", "2", "90", "k"], 1, "error: k_factor must be a number (got 'k')")
+            (["unfold"], 2, "usage: sanguine-sheet unfold <spec.json> [out.dxf]")
+            (["fold"], 2, "usage: sanguine-sheet fold <spec.json> [out.step|out.glb]")
+            (["fold", "/none.json"], 1, "error reading /none.json: No such file or directory (os error 2)")
+            (["fold", "/bytes.json"], 1, "error reading /bytes.json: stream did not contain valid UTF-8")
+            (["unfold", "/bad.json"], 1, "invalid spec JSON: field `edge`: expected one of east, west, north, south, found text at line 2 column 21")
+            (["unfold", "/short.json"], 1, "unfold failed: invalid sheet parameter: flange on East length 3.000 must exceed outside setback 4.000")
+            (["fold", "/short.json"], 1, "fold failed: invalid sheet parameter: flange on East length 3.000 must exceed outside setback 4.000")
+            (["fold", "/u.json", "/u.xyz"], 1, "export failed: unsupported export extension '.xyz' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .pdf, .step, .stp)")
+        ]
+        for (args, code, say) in cases { assert ran(args.clone())? == (code, "", "$say\n") }
+        let (code, out, err) = ran(["fold", "/hard.json"])?
+        assert code == 0 && out.starts_with("{")
+        assert err == "warning: the bend of the flange on East has an inside radius of 2 mm. Stainless Steel 304 may crack below 3.00 mm at this thickness\nwarning: the bend of the flange on West has an inside radius of 2 mm. Stainless Steel 304 may crack below 3.00 mm at this thickness\n"
+    }
+}
+
+test "the program serves its tools" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Stdio.CaptureControl.feed_text("{\"id\":1,\"method\":\"tools/list\"}\n")
+        for args in [
+            "\"sheet_bend_calc\",\"arguments\":{\"thickness\":2,\"inside_radius\":2,\"angle_deg\":90,\"k_factor\":0.4}"
+            "\"sheet_bend_calc\",\"arguments\":{\"thickness\":2,\"angle_deg\":90}"
+            "\"sheet_unfold\",\"arguments\":{\"part\":${BRACKET.replace("\n", " ")}}"
+            "\"sheet_fold\",\"arguments\":{\"part\":${BRACKET.replace("\n", " ")},\"out\":\"/m.step\"}"
+            "\"sheet_fold\",\"arguments\":{}"
+            "\"sheet_paint\""
+        ] { std.sys.Stdio.CaptureControl.feed_text("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":$args}}\n") }
+        let (code, out, err) = ran(["mcp"])?
+        assert code == 0 && err == ""
+        let lines: Vec<str> = [l.clone() for l in out.trim_end().split("\n")]
+        assert lines.len() == 7
+        for name in ["sheet_bend_calc", "sheet_unfold", "sheet_fold"] { assert lines[0].contains("\"name\":\"$name\"") }
+        assert lines[1].contains("{\\\"angle_deg\\\":90.0,\\\"bend_allowance\\\":4.39822971502571,\\\"bend_deduction\\\":3.6017702849742887,") && lines[1].ends_with("\"isError\":false}}")
+        assert lines[2].contains("{\\\"error\\\":\\\"missing field `inside_radius`\\\"}") && lines[2].ends_with("\"isError\":true}}")
+        assert lines[3].contains("{\\\"dxf\\\":\\\"0\\\\nSECTION") && lines[3].contains("\\\"pattern\\\":{\\\"bend_lines\\\":[{\\\"angle_deg\\\":90.0,")
+        assert lines[4].contains("{\\\"analytic_cylinders\\\":6,\\\"analytic_planes\\\":10,\\\"volume_mm3\\\":5526.93")
+        assert std.sys.Fs.read_text("/m.step")?.contains("CYLINDRICAL_SURFACE")
+        assert lines[5].contains("missing field `part`")
+        assert lines[6].contains("unknown tool 'sheet_paint'")
+    }
+}
+
+/// What the server answers when asked to write the bracket to a file.
+priv fn folded(words: Vec<str>, out: str) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.feed_text("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"sheet_fold\",\"arguments\":{\"part\":${BRACKET.replace("\n", " ")},\"out\":\"$out\"}}}\n")
+    ran(words)?.1
+}
+test "a server with roots writes nothing outside them" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        for folder in ["/root", "/outside"] { std.sys.Fs.make_dir_all(folder)? }
+        for path in ["/outside/m.step", "/root/../outside/m.step"] {
+            let said = folded(["mcp", "--root", "/root"], path)?
+            assert said.contains("output path '$path' is outside the allowed --root folder(s): /root") && said.ends_with("\"isError\":true}}\n")
+        }
+        assert std.sys.Fs.list("/outside")?.is_empty()
+        assert folded(["mcp", "--root", "/root"], "/root/m.step")?.ends_with("\"isError\":false}}\n") && std.sys.Fs.exists("/root/m.step")?
+        assert folded(["mcp"], "/outside/m.step")?.ends_with("\"isError\":false}}\n") && std.sys.Fs.exists("/outside/m.step")?
+        let (code, out, err) = ran(["mcp", "--roots", "/root"])?
+        assert code == 2 && out == "" && err.contains("mcp only accepts --root DIR (got '--roots')")
+    }
+}
+
+/// JSON that is nearly a part.
+priv fn nearly(mut t: std.Tape) -> str {
+    let text: str = BRACKET
+    for _ in 0..t.pick(4) {
+        let numbers: Vec<str> = ["0", "-1", "1e308", "1e-300", "5", "null", "\"x\"", "2.0000001", "4.001", "179.4", "999999", "0.002", "[]", "\"north\"", "-1e999"]
+        let olds: Vec<str> = ["60", "30", ":2,", "20", "-90", "5}", "\"alu5052\"", "\"east\"", "-10", ":10"]
+        let old = olds[t.pick(olds.len())].clone()
+        let new = numbers[t.pick(numbers.len())].clone()
+        text = text.replace(old, if old == ":2," { ":$new," } else if old == ":10" { ":$new" } else if old == "5}" { "$new}" } else { new })
+    }
+    if t.pick(4) == 0 {
+        let bytes = std.bytes.of_str(text)
+        for _ in 0..=t.pick(3) { bytes[t.pick(bytes.len())] = t.pick(128).to_u8() }
+        text = std.text.from_utf8(bytes) ?? ""
+    }
+    text
+}
+test "any part at all is made or refused with a reason" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/p.json", std.bytes.of_str(nearly(mut t)))?
+        for verb in ["unfold", "fold"] {
+            let (code, out, err) = ran([verb.clone(), "/p.json"])?
+            assert (code == 0 && out.starts_with("{") && !out.contains("null") && !out.contains("\"watertight\":false")) || (code == 1 && out == "" && err.len() > 20)
+        }
+    }
+}

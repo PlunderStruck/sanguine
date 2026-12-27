@@ -1,0 +1,210 @@
+namespace sc
+
+/// Give every four cornered face its own piece of the page.
+pub fn test_square_uvs(mut m: sc.Mesh) {
+    for fi in 0..m.faces.len() {
+        let s = fi.to_f64().to_f32()
+        m.faces[fi].uvs = [[s, 0.0], [s + 1.0, 0.0], [s + 1.0, 1.0], [s, 1.0]]
+    }
+}
+/// Put a vertex on edge `(a, b)` at the share `t` of the way, on every face that has the edge.
+priv fn cut_edge(mut m: sc.Mesh, a: u64, b: u64, t: f64) -> u64 {
+    let v = m.add_vert(m.verts[a].lerp(m.verts[b], t))
+    for f in mut m.faces {
+        let ring = sc.Ring.new()
+        let uvs: Vec<[f32; 2]> = []
+        let n = f.ring.len()
+        for i in 0..n {
+            let j = (i + 1) % n
+            ring.push(f.ring.at(i))
+            if f.has_uvs() { uvs.push(f.uvs[i]) }
+            let forward = f.ring.at(i) == a && f.ring.at(j) == b
+            if forward || (f.ring.at(i) == b && f.ring.at(j) == a) {
+                ring.push(v)
+                if f.has_uvs() { uvs.push(sc.lerp_uv(f.uvs[i], f.uvs[j], if forward { t } else { 1.0 - t })) }
+            }
+        }
+        f.ring = move ring
+        f.uvs = move uvs
+    }
+    v
+}
+
+test "whole bodies are picked out with their look" {
+    let m = sc.test_block(2.0, 2.0, 2.0)
+    let b = sc.test_block(1.0, 3.0, 1.0)
+    b.translate(sc.v3(4.0, 0.0, 0.0))
+    b.smooth = sc.Smooth { angle_deg: .Some(38.0), weighted: true }
+    b.faces[0].uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    b.faces[0].colors = Vec.filled(4, [1.0, 0.0, 0.0, 1.0])
+    m.append(b)
+    let mask = [i >= 8 for i in 0..16u64]
+    let out = m.masked_shells(mask)?
+    assert out.source_verts == [i for i in 8..16u64] && out.source_faces == [i for i in 6..12u64]
+    let f = out.mesh.faces[0]
+    assert out.mesh.face_smooth(0) == b.smooth && f.uvs == b.faces[0].uvs && f.colors == b.faces[0].colors
+    assert f.lineage == m.faces[6].lineage && f.ring == b.faces[0].ring
+    mask[9] = false
+    assert sc.test_refusal(try m.masked_shells(mask)) == "masked_shells: face 7 mixes selected and unselected vertices"
+    assert sc.test_refusal(try m.masked_shells(Vec.filled(16, false))) == "masked_shells: mask must select a nonempty proper subset of vertices"
+    assert sc.test_refusal(try m.masked_shells(Vec.filled(16, true))) == "masked_shells: mask must select a nonempty proper subset of vertices"
+    let _ = m.add_vert(sc.v3(9.0, 9.0, 9.0))
+    let wide = [i >= 8 for i in 0..17u64]
+    assert sc.test_refusal(try m.masked_shells(wide)) == "masked_shells: selected vertex 16 is isolated (not referenced by any face)"
+    wide[16] = false
+    assert sc.test_refusal(try m.masked_shells(wide)) == ""
+}
+
+test "picking bodies keeps each one's shading, tangents and volume" {
+    verify.property(seed: 421, trials: 150) { mut t =>
+        let m = sc.Mesh.new()
+        m.tangent_mode = .Some(.Mikk)
+        let mask: Vec<bool> = []
+        let volume = 0.0
+        let rules: Vec<sc.Smooth> = []
+        for i in 0..t.pick(5) + 2 {
+            let part = sc.test_solid(mut t)
+            part.smooth = sc.Smooth { angle_deg: if t.pick(2) == 0 { .None } else { .Some(20.0 + 5.0 * t.pick(3).to_f64()) }, weighted: t.pick(2) == 0 }
+            // The first body stays out and the second goes in, so the pick is never all or nothing.
+            let take = if i < 2 { i == 1 } else { t.pick(2) == 0 }
+            for _ in 0..part.verts.len() { mask.push(take) }
+            if take {
+                volume += part.signed_volume()
+                for _ in 0..part.faces.len() { rules.push(part.smooth) }
+            }
+            m.append(part)
+        }
+        let out = m.masked_shells(mask) ?? { return false }
+        let ok = out.mesh.is_closed_solid() && out.mesh.tangent_mode == m.tangent_mode && about(out.mesh.signed_volume(), volume, 1e-9 * volume)
+        for fi in 0..out.mesh.faces.len() {
+            ok = ok && out.mesh.face_smooth(fi) == rules[fi] && out.mesh.faces[fi].lineage == m.faces[out.source_faces[fi]].lineage
+        }
+        ok
+    }
+}
+
+test "merging chosen points refuses to collapse a face" {
+    let m = sc.test_block(2.0, 3.0, 5.0)
+    assert sc.test_refusal(try m.weld_selected([0], std.f64.NAN)) == "weld_selected: tolerance must be finite and non-negative (got NaN)"
+    assert sc.test_refusal(try m.weld_selected([99], 0.01)) == "weld_selected: vertex index 99 out of range (verts=8)"
+    assert sc.test_refusal(try m.weld_selected([0, 1, 2, 3], 10.0)) != ""
+}
+
+test "merging the seam of two halves gives back a closed skin" {
+    verify.property(seed: 422, trials: 200) { mut t =>
+        // Every face gets corners of its own, each shaken by less than half the tolerance.
+        let whole = sc.test_solid(mut t)
+        let size = whole.aabb().size().x
+        let m = sc.Mesh.new()
+        for f in whole.faces {
+            let ids: Vec<u64> = []
+            for v in f.ring.view() { ids.push(m.add_vert(whole.verts[v].add(sc.v3(real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0)).scale(1e-6 * size)))) }
+            let _ = m.add_face(ids, 1, "")
+        }
+        let out = m.weld_selected([i for i in 0..m.verts.len()], 1e-5 * size) ?? { return false }
+        let ok = out.mesh.verts.len() == whole.verts.len() && out.mesh.is_closed_solid()
+        for fi in 0..m.faces.len() {
+            for i in 0..m.faces[fi].ring.len() { ok = ok && out.to[m.faces[fi].ring.at(i)] == out.mesh.faces[fi].ring.at(i) }
+        }
+        ok && about(out.mesh.signed_volume(), whole.signed_volume(), 1e-3 * whole.signed_volume())
+    }
+}
+
+test "a chosen point stays put when nothing is near and joins the lowest number" {
+    let m = sc.Mesh.new()
+    m.verts = [sc.v3(5.0, 0.0, 0.0), sc.ZERO, sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0), sc.v3(0.001, 0.0, 0.0), sc.v3(1.001, 0.0, 0.0)]
+    let _ = m.add_face([1, 2, 3], 1, "")
+    let _ = m.add_face([4, 3, 0], 1, "")
+    m.surfaces = [sc.Surface.plane(sc.ZERO, sc.AXIS_Z)]
+    for f in mut m.faces { f.surface = .Some(sc.SurfaceRef { id: 0, same_sense: true }) }
+    // Vertices 2 and 5 are close as well, but 5 was not chosen.
+    let out = m.weld_selected([4, 1, 2], 0.01)?
+    assert out.to == [0, 1, 2, 3, 1, 4] && out.mesh.verts.len() == 5 && out.mesh.verts[1] == sc.ZERO
+    assert out.mesh.faces[0].surface.is_some() && out.mesh.faces[1].surface.is_none()
+}
+
+test "edges are halved on both faces" {
+    let m = sc.test_block(2.0, 4.0, 6.0)
+    sc.test_square_uvs(mut m)
+    let v = m.faces[0].ring
+    let out = m.bisect_edges([(v.at(1), v.at(0)), (v.at(1), v.at(2))])?
+    assert out.verts.len() == 10 && out.faces.len() == 6 && out.faces[0].ring.len() == 6 && out.faces[0].uvs.len() == 6
+    assert out.is_closed_solid()
+    assert sc.test_refusal(try m.bisect_edges([(v.at(0), v.at(2))])) == "bisect_edges: [4, 6] is not a mesh edge"
+    assert sc.test_refusal(try m.bisect_edges([(v.at(0), v.at(1)), (v.at(1), v.at(0))])) == "bisect_edges: duplicate edge [5, 4]"
+    m.faces[0].uvs.truncate(3)
+    assert sc.test_refusal(try m.bisect_edges([(v.at(0), v.at(1))])) == "bisect_edges: incomplete UV layer on face 0"
+}
+
+test "halving edges keeps the skin closed, its volume and its picture" {
+    verify.property(seed: 423, trials: 150) { mut t =>
+        let m = sc.test_solid(mut t)
+        // Texture coordinates that follow the position stay a straight function of it at every new corner.
+        let size = m.aabb().size().x
+        for f in mut m.faces { f.uvs = [[(m.verts[v].x / size).to_f32(), (m.verts[v].z / size).to_f32()] for v in f.ring.view()] }
+        let adj = m.build_adjacency()
+        let picked: Vec<(u64, u64)> = []
+        for e in 0..adj.len() { if t.pick(3) == 0 { picked.push((adj.key(e).1, adj.key(e).0)) } }
+        let out = m.bisect_edges(picked) ?? { return false }
+        let ok = out.is_closed_solid() && out.verts.len() == m.verts.len() + picked.len() && about(out.signed_volume(), m.signed_volume(), 1e-9 * m.signed_volume())
+        for fi in 0..out.faces.len() {
+            let f = out.faces[fi]
+            ok = ok && f.lineage == m.faces[fi].lineage && f.has_uvs()
+            for i in 0..f.ring.len() { ok = ok && about(f.uvs[i][0].to_f64(), out.verts[f.ring.at(i)].x / size, 1e-6) }
+        }
+        ok
+    }
+}
+
+test "halving an edge of a small round part is refused as on a large one" {
+    for k in [1e-6f64, 1.0, 1e6] {
+        let m = sc.test_cylinder(1.0, 2.0, 12)
+        let wall = m.add_surface(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 1.0))
+        for f in mut m.faces { if f.tags.has("side") { f.surface = .Some(sc.SurfaceRef { id: wall, same_sense: true }) } }
+        m.scale(sc.v3(k, k, k))
+        assert sc.test_refusal(try m.bisect_edges([(0, 1)])) == "bisect_edges: midpoint of [0, 1] leaves analytic surface on face 0"
+        assert sc.test_refusal(try m.bisect_edges([(0, 12)])) == ""
+    }
+}
+
+test "a short piece of a straight side is dissolved" {
+    let m = sc.test_block(2.0, 2.0, 2.0)
+    let a = m.faces[0].ring.at(0)
+    let b = m.faces[0].ring.at(1)
+    let v = cut_edge(mut m, a, b, 0.125)
+    let out = m.dissolve_short_edge((v, a), 0.3)?
+    assert out.mesh.verts.len() == 8 && out.mesh.faces.len() == 6 && out.to[v] == out.to[a]
+    assert sc.test_refusal(try m.dissolve_short_edge((v, a), 0.25)) == "dissolve_short_edge: edge length (0.25) is not below threshold (0.25)"
+    for f in mut m.faces {
+        f.uvs = Vec.filled(f.ring.len(), [0.0, 0.0])
+        for i in 0..f.ring.len() { if f.ring.at(i) == v { f.uvs[i] = [0.9, 0.9] } }
+    }
+    assert sc.test_refusal(try m.dissolve_short_edge((v, a), 0.3)) == "dissolve_short_edge: UV at removed corner on face 0 deviates from span interpolation"
+}
+
+test "dissolving undoes a cut into a side, at any size" {
+    verify.property(seed: 424, trials: 200) { mut t =>
+        let k = [1e-6f64, 1e-3, 1.0, 1e4][t.pick(4)]
+        let m = sc.test_block(2.0 * k, 3.0 * k, 4.0 * k)
+        sc.test_square_uvs(mut m)
+        let adj = m.build_adjacency()
+        let (a, b) = adj.key(t.pick(adj.len()))
+        let whole = m.verts[b].sub(m.verts[a]).len()
+        let share = real(mut t, 0.02, 0.4)
+        let cut = m.clone()
+        let v = cut_edge(mut cut, a, b, share)
+        let out = cut.dissolve_short_edge((a, v), 0.45 * whole) ?? { return false }
+        let ok = out.mesh.verts == m.verts && out.mesh.is_closed_solid()
+        for fi in 0..m.faces.len() { ok = ok && out.mesh.faces[fi].ring == m.faces[fi].ring && out.mesh.faces[fi].uvs == m.faces[fi].uvs }
+        ok
+    }
+}
+
+test "a bend is not dissolved, however small the model" {
+    for k in [1e-6f64, 1.0, 1e5] {
+        let m = sc.test_block(2.0 * k, 2.0 * k, 2.0 * k)
+        let v = cut_edge(mut m, 4, 5, 0.1)
+        m.verts[v].z += 0.01 * k
+        assert sc.test_refusal(try m.dissolve_short_edge((4, v), 0.5 * k)).contains("neither endpoint lies strictly inside")
+    }
+}

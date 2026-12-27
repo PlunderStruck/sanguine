@@ -1,0 +1,243 @@
+namespace sc.step
+
+/// The polygons that will become one face of the exact solid.
+@derive(Copy) struct Patch {
+    surface: sc.Surface
+    same_sense: bool
+    mat: u16
+    /// Which exact surface this is, or `FLAT` for a plain facet whose plane comes from its corners.
+    on: u64
+    /// Its first polygon, and how many it has.
+    lead: u64
+    count: u64
+}
+fn Patch.is_exact(p: Patch) -> bool { p.on != FLAT }
+
+/// The skin divided into patches, and the sides that lie between two of them.
+struct Layout {
+    patches: Vec<Patch>
+    /// Patch of each polygon.
+    of: Vec<u64>
+    /// Whether a side separates two patches.
+    cut: Vec<bool>
+}
+
+priv fn root(mut up: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while up[r] != r {
+        up[r] = up[up[r]]
+        r = up[r]
+    }
+    r
+}
+priv fn unite(mut up: Vec<u64>, a: u64, b: u64) {
+    let x = root(mut up, a)
+    let y = root(mut up, b)
+    if x < y { up[y] = x } else { up[x] = y }
+}
+
+/// Two descriptions of one surface, as far as a solid of this size around `near` can tell.
+priv fn same_surface(a: sc.Surface, b: sc.Surface, near: sc.V3, size: f64) -> bool {
+    let slack = 1e-7 * size
+    let tilt = a.axis.cross(b.axis).len()
+    let apart = b.origin.sub(a.origin)
+    // How far the two axes are apart level with `near`.
+    let at_a = a.origin.add_scaled(a.axis, near.sub(a.origin).dot(a.axis))
+    let axes = b.origin.sub(at_a).add_scaled(b.axis, at_a.sub(b.origin).dot(b.axis)).len()
+    match (a.shape, b.shape) {
+        (.Plane, .Plane) => tilt * size + std.f64.abs(a.signed_distance(b.project_point(near))) <= slack
+        (.Cylinder(r), .Cylinder(s)) => tilt * size + axes + std.f64.abs(r - s) <= slack
+        (.Sphere(r), .Sphere(s)) => apart.len() + std.f64.abs(r - s) <= slack
+        (.Torus { major, minor }, .Torus { major: m, minor: n }) =>
+            tilt * size + apart.len() + std.f64.abs(major - m) + std.f64.abs(minor - n) <= slack
+        (.Cone { semi_angle, .. }, .Cone { semi_angle: t, .. }) =>
+            a.axis.dot(b.axis) > 0.0 && (tilt + std.f64.abs(semi_angle - t)) * size + axes
+                + std.f64.abs(a.signed_distance(b.project_point(near))) <= slack
+        (.Rolled { .. }, .Rolled { .. }) => a.same_oriented_quadric(true, b, true, slack)
+        _ => false
+    }
+}
+
+/// How far a corner of a many-sided stand-in may lie from the round surface it stands for.
+priv fn sag_limit(s: sc.Surface, p: sc.V3, size: f64) -> f64 {
+    let r = match s.shape {
+        .Plane => 0.0
+        .Cylinder(r) => r
+        .Cone { semi_angle, .. } => p.sub(s.origin).cross(s.axis).len() / std.f64.cos(semi_angle)
+        .Sphere(r) => r
+        .Torus { major, minor } => major + minor
+        .Rolled { radius, .. } => radius
+    }
+    // Sixteen sides, the coarsest that still count as round, dip by 0.02 of the radius.
+    0.036 * r + 1e-4 * size
+}
+
+/// Give each surface one number however many copies of it the mesh holds, and drop the claim of
+/// polygons that do not lie on the surface they name.
+fn Skin.settle(mut s: Skin, surfaces: [sc.Surface], size: f64) {
+    let up = [i for i in 0..surfaces.len()]
+    let seen: Vec<bool> = Vec.filled(s.verts.len(), false)
+    let here: Vec<u64> = []
+    for h in 0..s.from.len() {
+        let v = s.from[h]
+        if seen[v] { continue }
+        seen[v] = true
+        here.clear()
+        let g = h
+        while true {
+            let on = s.kinds[s.face[g]].on
+            if on != FLAT && !here.contains(on) { here.push(on) }
+            g = s.twin[s.prev(g)]
+            if g == h { break }
+        }
+        for i in 0..here.len() {
+            for j in i + 1..here.len() {
+                let a = root(mut up, here[i])
+                let b = root(mut up, here[j])
+                if a != b && same_surface(surfaces[a], surfaces[b], s.verts[v], size) { unite(mut up, a, b) }
+            }
+        }
+    }
+    for f in 0..s.kinds.len() {
+        let k = s.kinds[f]
+        if k.on == FLAT { continue }
+        let on = root(mut up, k.on)
+        let flips = surfaces[on].shape is .Plane && surfaces[on].axis.dot(surfaces[k.on].axis) < 0.0
+        let same_sense = k.same_sense != flips
+        let fits = s.lies_on(f, surfaces[on], same_sense, size)
+        s.kinds[f] = Kind { on: if fits { on } else { FLAT }, same_sense, ..k }
+    }
+}
+fn Skin.lies_on(s: Skin, f: u64, on: sc.Surface, same_sense: bool, size: f64) -> bool {
+    let ids = s.loop_of(f)
+    let mid = sc.ZERO
+    let longest = 0.0
+    for i in 0..ids.len() {
+        let p = s.verts[ids[i]]
+        if !(std.f64.abs(on.signed_distance(p)) <= sag_limit(on, p, size)) { return false }
+        mid = mid.add(p)
+        longest = std.f64.max(longest, s.verts[ids[(i + 1) % ids.len()]].sub(p).len_sq())
+    }
+    let n = sc.loop_normal(s.verts, ids)
+    // A splinter can point anywhere, since its corners sit at different depths under the round surface.
+    if n.len() < 0.1 * longest { return true }
+    let own = n.normalized()
+    // Over the bottom of a pit the surface looks one way on this side and another way on that, so a facet across it only
+    // agrees with one of them.
+    own.dot(on.oriented_normal(mid.div(ids.len().to_f64()), same_sense)) > 0.65 || ids.any { v => own.dot(on.oriented_normal(s.verts[v], same_sense)) > 0.65 }
+}
+
+/// Height of a polygon over its longest side, and that side.
+fn Skin.thinness(s: Skin, f: u64) -> (f64, u64) {
+    let longest = 0.0
+    let side = s.start[f]
+    for h in s.start[f]..s.start[f + 1] {
+        let l = s.verts[s.to(h)].sub(s.verts[s.from[h]]).len()
+        if l > longest {
+            longest = l
+            side = h
+        }
+    }
+    (if longest > 0.0 { sc.loop_normal(s.verts, s.loop_of(f)).len() / longest } else { 0.0 }, side)
+}
+
+fn Skin.lay_out(s: Skin, surfaces: [sc.Surface], size: f64) -> Layout {
+    let faces = s.kinds.len()
+    let up = [i for i in 0..faces]
+    for h in 0..s.from.len() {
+        let t = s.twin[h]
+        if t == NONE || t < h { continue }
+        let a = s.kinds[s.face[h]]
+        if a.on != FLAT && a == s.kinds[s.face[t]] { unite(mut up, s.face[h], s.face[t]) }
+    }
+    for f in 0..faces {
+        if s.kinds[f].on != FLAT { continue }
+        // A facet without height has no plane of its own. Its neighbour takes it in.
+        let (height, side) = s.thinness(f)
+        if height <= 0.1 * FLATNESS * size && s.twin[side] != NONE { unite(mut up, f, s.face[s.twin[side]]) }
+    }
+    let number: Vec<u64> = Vec.filled(faces, NONE)
+    let out = Layout { patches: [], of: Vec.with_capacity(faces), cut: Vec.with_capacity(s.from.len()) }
+    for f in 0..faces {
+        let r = root(mut up, f)
+        if number[r] == NONE {
+            number[r] = out.patches.len()
+            out.patches.push(Patch {
+                surface: sc.Surface.plane(sc.ZERO, sc.AXIS_Z), same_sense: true, mat: s.kinds[f].mat, on: FLAT, lead: f, count: 0
+            })
+        }
+        let i = number[r]
+        out.of.push(i)
+        out.patches[i].count += 1
+        let k = s.kinds[f]
+        // The plane of a facet comes from its largest polygon, not from a splinter that it took in.
+        if out.patches[i].count > 1 && !out.patches[i].is_exact() && sc.loop_normal(s.verts, s.loop_of(f)).len() > sc.loop_normal(s.verts, s.loop_of(out.patches[i].lead)).len() { out.patches[i].lead = f }
+        if k.on != FLAT && !out.patches[i].is_exact() {
+            let on = surfaces[k.on]
+            let turned = on.shape is .Plane && !k.same_sense
+            out.patches[i].surface = if turned { sc.Surface { axis: on.axis.neg(), ..on } } else { on }
+            out.patches[i].same_sense = k.same_sense || turned
+            out.patches[i].mat = k.mat
+            out.patches[i].on = k.on
+        }
+    }
+    for i in 0..out.patches.len() {
+        if !out.patches[i].is_exact() { out.patches[i].surface = s.plane_of(out.patches[i].lead, s.verts) }
+    }
+    for h in 0..s.from.len() { out.cut.push(s.twin[h] == NONE || out.of[s.face[h]] != out.of[s.face[s.twin[h]]]) }
+    out
+}
+/// Facets count as flat when no corner is further than this share of the size from their plane.
+priv const FLATNESS: f64 = 1e-9
+
+/// The plane through a polygon whose corners stand at `at`.
+fn Skin.plane_of(s: Skin, f: u64, at: [sc.V3]) -> sc.Surface {
+    let ids = s.loop_of(f)
+    let mid = sc.ZERO
+    for v in ids { mid = mid.add(at[v].sub(at[ids[0]])) }
+    sc.Surface.plane(at[ids[0]].add(mid.div(ids.len().to_f64())), sc.loop_normal(at, ids))
+}
+
+/// Next side of the patch's own border after border side `h`.
+fn Skin.onward(s: Skin, cut: [bool], h: u64) -> u64 {
+    let n = s.next(h)
+    while !cut[n] { n = s.next(s.twin[n]) }
+    n
+}
+
+/// A stretch of border between two patches. Its sides belong to the `left` patch.
+@derive(Copy) struct Stretch { left: u64, right: u64, first: u64, count: u64, closed: bool }
+/// All the borders: `sides` holds the sides of every stretch, one stretch after the other.
+struct Borders { sides: Vec<u64>, stretches: Vec<Stretch> }
+
+/// Follow the borders from corner to corner. Corners are where anything but two patches meet;
+/// a border without one closes on itself.
+/// `cuts` are corners as well.
+fn Skin.borders(s: Skin, lay: Layout, cuts: Map<u64, sc.Mid>, mut corner: Vec<bool>) -> Borders {
+    let ends: Vec<u64> = Vec.filled(s.verts.len(), 0)
+    for h in 0..s.from.len() { if lay.cut[h] { ends[s.from[h]] += 1 } }
+    let open = s.twin.contains(NONE)
+    corner.clear()
+    for v in 0..ends.len() { corner.push(ends[v] > 0 && (ends[v] != 2 || open) || cuts.contains(v)) }
+    let out = Borders { sides: [], stretches: [] }
+    let done = Vec.filled(s.from.len(), false)
+    for closed in [false, true] {
+        for h in 0..s.from.len() {
+            if !lay.cut[h] || done[h] || !(closed || corner[s.from[h]]) { continue }
+            let left = lay.of[s.face[h]]
+            let right = if s.twin[h] == NONE { NONE } else { lay.of[s.face[s.twin[h]]] }
+            if right < left { continue }
+            let first = out.sides.len()
+            let g = h
+            while true {
+                done[g] = true
+                out.sides.push(g)
+                if !closed && corner[s.to(g)] { break }
+                g = s.onward(lay.cut, g)
+                if g == h { break }
+            }
+            out.stretches.push(Stretch { left, right, first, count: out.sides.len() - first, closed })
+        }
+    }
+    out
+}

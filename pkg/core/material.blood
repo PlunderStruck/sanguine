@@ -1,0 +1,143 @@
+namespace sc
+
+/// An image kept as the PNG or JPEG bytes it arrived in, with its glTF sampler
+/// `[magFilter, minFilter, wrapS, wrapT]` (`0` means the file did not say).
+@derive(Eq, Show) pub struct Texture {
+    pub name: str
+    pub mime: str
+    pub data: Vec<u8>
+    pub sampler: [u16; 4] = [0, 0, 0, 0]
+}
+
+/// How a surface looks. Colours are display sRGB; the fourth channel is linear opacity.
+@derive(Eq, Show) pub struct Material {
+    pub name: str = "default"
+    pub color: [f32; 4] = [0.78, 0.80, 0.84, 1.0]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.55
+    pub emissive: [f32; 3] = [0.0, 0.0, 0.0]
+    pub emissive_strength: f32 = 1.0
+    pub transmission: f32 = 0.0
+    pub ior: f32 = 1.5
+    /// How far light soaks in before it comes out again, in the model's units. Skin is about 1.5 mm; 0 is a hard surface.
+    pub soak: f32 = 0.0
+    pub double_sided: bool = false
+    pub base_color_tex: Option<sc.Texture> = .None
+    pub emissive_tex: Option<sc.Texture> = .None
+}
+
+pub fn Material.standard() -> sc.Material { sc.Material {} }
+pub fn Material.is_alpha_blended(m: sc.Material) -> bool { m.color[3] < 0.9999 }
+pub fn Material.has_emissive(m: sc.Material) -> bool {
+    m.emissive_strength > 1e-4 && (m.emissive[0] > 1e-6 || m.emissive[1] > 1e-6 || m.emissive[2] > 1e-6)
+}
+
+/// Where a part's exported node sits. The part itself does not move.
+@derive(Copy, Eq, Show) pub enum Pivot {
+    Origin
+    /// Middle of the bounding box.
+    Center
+    /// Middle of the bounding box's underside.
+    Base
+    Point { at: sc.V3 }
+}
+
+pub fn Pivot.parse(name: str) -> sc.Pivot fails { sc.Error } {
+    let key = std.text.ascii_lower_str(name.trim())
+    if key == "origin" || key == "world" { return .Origin }
+    if key == "center" || key == "centre" { return .Center }
+    if key == "base" || key == "bottom" { return .Base }
+    fail sc.err("unknown pivot '$key' (expected origin, center, base, or a point (x,y,z))")
+}
+pub fn Pivot.resolve_box(p: sc.Pivot, bb: sc.Aabb) -> sc.V3 {
+    match p {
+        .Origin => sc.ZERO
+        .Point(at) => at
+        .Center => bb.center()
+        .Base => if bb.is_valid() { sc.v3(bb.center().x, bb.center().y, bb.min.z) } else { sc.ZERO }
+    }
+}
+pub fn Pivot.label(p: sc.Pivot) -> str {
+    match p {
+        .Origin => "origin"
+        .Center => "center"
+        .Base => "base"
+        .Point(at) => "(${sc.num(at.x)}, ${sc.num(at.y)}, ${sc.num(at.z)})"
+    }
+}
+
+/// A run of faces that share one smoothing rule. Runs are in face order and cover the whole mesh.
+@derive(Copy, Eq, Show) pub struct SmoothSpan { pub face_end: u64, pub smooth: sc.Smooth }
+
+/// Edges bending less than `angle_deg` are shaded smoothly. `.None` shades every face flat.
+/// `weighted` lets large faces decide the shading of small ones next to them.
+@derive(Copy, Eq, Show) pub struct Smooth { pub angle_deg: Option<f64> = .Some(35.0), pub weighted: bool = true }
+
+pub fn Smooth.same(a: sc.Smooth, b: sc.Smooth) -> bool {
+    a.weighted == b.weighted && match (a.angle_deg, b.angle_deg) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => std.f64.abs(x - y) <= 1e-9
+        _ => false
+    }
+}
+
+/// How exported tangents run: from the texture coordinates, or round an axis as on spun metal.
+@derive(Copy, Eq, Show) pub enum TangentMode { Mikk, Radial { origin: sc.V3, axis: sc.V3 } }
+
+/// A box that projects a flat picture onto the surface. `normal` points out of the surface,
+/// `up` is the top of the picture, `size` is width, height and depth.
+@derive(Eq, Show) pub struct Decal {
+    pub name: str
+    pub origin: sc.V3
+    pub normal: sc.V3
+    pub up: sc.V3
+    pub size: sc.V3
+    pub mode: Option<str> = .None
+}
+
+priv fn upright(n: sc.V3) -> sc.V3 {
+    let seed = if std.f64.abs(n.z) > 0.9 { sc.AXIS_Y } else { sc.AXIS_Z }
+    seed.sub(n.scale(n.dot(seed))).normalized()
+}
+priv fn square_up(n: sc.V3, up: sc.V3) -> sc.V3 {
+    let u = up.sub(n.scale(n.dot(up)))
+    if u.len_sq() > 1e-18 { u.normalized() } else { upright(n) }
+}
+
+pub fn Decal.make(name: str, origin: sc.V3, normal: sc.V3, up: Option<sc.V3>, size: sc.V3, mode: Option<str>) -> sc.Decal fails { sc.Error } {
+    if name.trim().len() == 0 { fail sc.err("decal_anchor: name must not be empty") }
+    if !origin.is_finite() || !normal.is_finite() || !size.is_finite() || size.x <= 1e-9 || size.y <= 1e-9 || size.z <= 1e-9 {
+        fail sc.err("decal_anchor '$name': origin, normal, and positive size=[w,h,d] must be finite")
+    }
+    if normal.len() <= 1e-12 { fail sc.err("decal_anchor '$name': normal vector must be non-zero") }
+    let n = normal.div(normal.len())
+    let u = upright(n)
+    if up is .Some(raw) {
+        if !raw.is_finite() || raw.len_sq() <= 1e-18 { fail sc.err("decal_anchor '$name': up vector must be finite and non-zero") }
+        let flat = raw.sub(n.scale(n.dot(raw)))
+        if flat.len() <= 1e-9 {
+            fail sc.err("decal_anchor '$name': up vector (${sc.fixed(raw.x, 3)},${sc.fixed(raw.y, 3)},${sc.fixed(raw.z, 3)}) cannot be parallel to normal (${sc.fixed(n.x, 3)},${sc.fixed(n.y, 3)},${sc.fixed(n.z, 3)})")
+        }
+        u = flat.div(flat.len())
+    }
+    let kind: Option<str> = .None
+    if mode is .Some(m) { if m.trim().len() > 0 { kind = .Some(m.clone()) } }
+    sc.Decal { name: name.clone(), origin, normal: n, up: u, size, mode: move kind }
+}
+/// The picture's rightward direction.
+pub fn Decal.right(d: sc.Decal) -> sc.V3 { d.up.cross(d.normal).normalized() }
+pub fn Decal.translate(mut d: sc.Decal, delta: sc.V3) { d.origin = d.origin.add(delta) }
+pub fn Decal.rotate(mut d: sc.Decal, r: sc.M3) {
+    let n = d.normal.mul_mat3(r).normalized()
+    d.up = square_up(n, d.up.mul_mat3(r))
+    d.normal = n
+    d.origin = d.origin.mul_mat3(r)
+}
+pub fn Decal.scale(mut d: sc.Decal, k: sc.V3) {
+    let stretch = sc.v3(d.right().mul(k).len(), d.up.mul(k).len(), d.normal.mul(k).len()).max(sc.V3.splat(1e-12))
+    let n = d.normal.scaled_normal(k)
+    d.up = square_up(n, d.up.mul(k))
+    d.normal = n
+    d.origin = d.origin.mul(k)
+    d.size = d.size.mul(stretch)
+}

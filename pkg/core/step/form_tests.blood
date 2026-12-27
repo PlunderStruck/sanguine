@@ -1,0 +1,398 @@
+namespace sc.step
+
+/// Draw a form and write it as STEP: what the file holds, and how many triangles lie on no exact surface.
+fn as_step(s: sc.solid.Solid, tol: f64) -> (Report, u64) needs { std.tasks.Tasks } fails { sc.Error } { as_step_with(s, .{ tol })? }
+priv fn as_step_with(s: sc.solid.Solid, how: sc.solid.Detail) -> (Report, u64) needs { std.tasks.Tasks } fails { sc.Error } {
+    let m = s.part(how, [sc.Material.standard()])?
+    let plain = m.faces.filter({ f => f.surface.is_none() }).len()
+    (examine(sc.step.write(m)?), plain)
+}
+
+test "forms keep their exact surfaces in STEP" {
+    provide { std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        let box = sc.solid.box(sc.v3(40.0, 30.0, 10.0), 0.0)?
+        let round = sc.solid.box(sc.v3(40.0, 30.0, 10.0), 2.0)?
+        let drilled = box.clone().cut(sc.solid.rod(4.0, 20.0, .{})?.moved(sc.v3(3.0, 2.0, -10.0)), .Sharp)?
+        let boss = box.clone().join(sc.solid.rod(6.0, 15.0, .{})?.moved(sc.v3(3.0, 2.0, 0.0)), .Round { r: 2.0 })?
+        for (name, s, want, faces) in [
+            ("box", box, 12000.0f64, 6u64)
+            ("rounded box", round, 36.0 * 26.0 * 6.0 + 2.0 * 2.0 * (36.0 * 26.0 + 36.0 * 6.0 + 26.0 * 6.0) + pi * 4.0 * (36.0 + 26.0 + 6.0) + 4.0 / 3.0 * pi * 8.0, 26u64)
+            ("drilled", drilled, 12000.0 - pi * 160.0, 7u64)
+            ("boss", boss, 12000.0 + pi * 360.0 + 2.0 * pi * (6.0 + 2.0 * (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi)) * 4.0 * (1.0 - 0.25 * pi), 9u64)
+        ] {
+            let (r, plain) = as_step(s, 0.02)?
+            if !(plain == 0 && r.problems.is_empty() && r.faces == faces && std.f64.abs(r.volume() - want) <= 1e-9 * want) {
+                assert false
+            }
+        }
+    }
+}
+
+test "rings whose tube reaches the axis are written as the skin that is meant" {
+    provide { std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        // An arc over a chord of 20 on the axis, 3 high, turned about it.
+        let r = 5.0 * (0.3 + 1.0 / 0.3)
+        let egg = 2.0 * pi * (10.0 * r * r - 1000.0 / 3.0 - (r - 3.0) * r * r * std.f64.asin(10.0 / r))
+        let lemon = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, -10.0), bulge: 0.3 }, .{ p: sc.v2(0.0, 10.0) }])?)?
+        let half = lemon.clone().cut(sc.solid.below(sc.ZERO, sc.AXIS_Z)?, .Sharp)?
+        let pin = half.clone().join(sc.solid.rod(3.0, 8.0, .{})?.moved(sc.v3(0.0, 0.0, -8.0)), .Sharp)?
+        let rib = sc.solid.outline([.{ p: sc.v2(-3.0, 0.0) }, .{ p: sc.v2(3.0, 0.0), bulge: 0.5 }])?
+        let ribbed = sc.solid.prism(rib, 12.0, .{ top: .Round { r: 6.0 } })?
+        let split = lemon.clone().cut(sc.solid.below(sc.ZERO, sc.AXIS_X)?, .Sharp)?
+        // Nothing but holes in its skin: one low down, and one that reaches nearly from tip to tip.
+        let low = sc.solid.rod(0.7, 8.0, .{})?.turned(sc.v3(0.0, 90.0, 0.0)).moved(sc.v3(0.0, 0.0, -4.0))
+        let tall = sc.solid.box(sc.v3(8.0, 1.0, 19.6), 0.0)?.moved(sc.v3(5.0, 0.0, -9.8))
+        // A circle of 0.9 that touches the axis, where the ring's two radii differ in their last digit.
+        let horn = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, 0.0), bulge: 1.0 }, .{ p: sc.v2(1.8, 0.0), bulge: 1.0 }])?)?
+        for (name, s, want, faces) in [
+            ("lemon", lemon.clone(), egg, 2u64)
+            ("half a lemon", half, 0.5 * egg, 2u64)
+            ("pin", pin, 0.5 * egg + pi * 72.0, 3u64)
+            ("split along the axis", split, 0.5 * egg, 2u64)
+            ("ribbed", ribbed, 0.0, 5u64)
+            ("hole in the side", lemon.clone().cut(low, .Sharp)?, 0.0, 4u64)
+            ("slot down the side", lemon.clone().cut(tall, .Sharp)?, 0.0, 6u64)
+            ("touches the axis", horn, 2.0 * pi * pi * 0.729, 2u64)
+        ] {
+            let (r, plain) = as_step(s, 0.02)?
+            let true_one = if want > 0.0 { want } else { s.part(.{ tol: 0.002 }, [sc.Material.standard()])?.signed_volume() }
+            if !(plain == 0 && r.problems.is_empty() && r.faces == faces && std.f64.abs(r.volume() - true_one) <= (if want > 0.0 { 1e-6 } else { 2e-3 }) * true_one) {
+                let _ = dbg("$name: volume ${r.volume()}, want $true_one, faces ${r.faces}, plain $plain, ${r.problems}")
+                assert false
+            }
+        }
+    }
+}
+
+test "two funnels that meet in one point are two faces in the file" {
+    provide { std.tasks.PoolTasks } {
+        // What a ring that just touches its axis leaves of a short rod.
+        let ring = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, 0.0), bulge: 1.0 }, .{ p: sc.v2(8.0, 0.0), bulge: 1.0 }])?)?
+        let funnels = sc.solid.rod(2.0, 6.0, .{})?.moved(sc.v3(0.0, 0.0, -3.0)).cut(ring, .Sharp)?
+        let want = 2.0 * std.f64.PI * (87.0 - 4.0 * (3.0 * std.f64.sqrt(7.0) + 16.0 * std.f64.asin(0.75)))
+        // Right around the point a few flat facets may stay.
+        for (tol, smallest, most) in [(0.03f64, 0.2f64, 4u64), (0.02, 0.02, 1000), (0.01, 0.13, 1000), (0.05, 0.1, 1000)] {
+            let (r, _) = as_step_with(funnels, .{ tol, smallest })?
+            if !(r.problems.is_empty() && r.faces <= most && std.f64.abs(r.volume() / want - 1.0) < (if most == 4 { 1e-6 } else { 0.01 })) {
+                let _ = dbg("$tol $smallest: ${r.faces} faces, volume ${r.volume()}, want $want, ${r.problems}")
+                assert false
+            }
+        }
+    }
+}
+test "no face has a border through a tip and another one beyond" {
+    provide { std.tasks.PoolTasks } {
+        let lemon = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, -10.0), bulge: 0.3 }, .{ p: sc.v2(0.0, 10.0) }])?)?
+        let cone = sc.solid.lathe(sc.solid.polygon([sc.v2(0.0, -10.0), sc.v2(6.0, -10.0), sc.v2(0.0, 10.0)])?)?
+        // A block with one edge on the axis takes a quarter off the upper end.
+        let corner = sc.solid.box(sc.v3(20.0, 20.0, 16.0), 0.0)?.moved(sc.v3(10.0, 10.0, 11.0))
+        for (name, whole) in [("lemon", lemon), ("cone", cone)] {
+            let s = whole.clone().cut(corner.clone(), .Sharp)?
+            let m = s.part(.{ tol: 0.02 }, [sc.Material.standard()])?
+            for part in solids(m, name)? { for f in part.outer.faces {
+                if f.bounds.len() < 2 || !(f.surface.shape is .Cone { .. }) && spindle(f.surface).is_none() { continue }
+                for b in f.bounds { if b is .Loop { uses, .. } { for u in uses {
+                    assert part.outer.verts[part.outer.edges[u.edge].from].cross(sc.AXIS_Z).len() > 1e-6
+                } } }
+            } }
+            let r = examine(sc.step.write(m)?)
+            let want = s.part(.{ tol: 0.002 }, [sc.Material.standard()])?.signed_volume()
+            assert r.problems.is_empty() && std.f64.abs(r.volume() / want - 1.0) < 0.01
+        }
+    }
+}
+test "the larger half of a ring that is cut in two comes first" {
+    provide { std.tasks.PoolTasks } {
+        // OpenCASCADE tells the inside from the outside by the first face, and guesses wrong with a small one.
+        let lemon = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, -10.0), bulge: 0.3 }, .{ p: sc.v2(0.0, 10.0) }])?)?
+        for z in [-7.0f64, -4.0, 4.0, 7.0] {
+            let hole = sc.solid.rod(0.4, 8.0, .{})?.turned(sc.v3(0.0, 90.0, 0.0)).moved(sc.v3(0.0, 0.0, z))
+            let m = lemon.clone().cut(hole, .Sharp)?.part(.{ tol: 0.02 }, [sc.Material.standard()])?
+            let tips: Vec<bool> = []
+            for part in solids(m, "lemon")? { for f in part.outer.faces { for b in f.bounds { if b is .Tip { high, .. } { tips.push(high) } } } }
+            // The cut runs through the middle of the longer free end, so the half with the hole is the larger one.
+            assert tips == [z > 0.0, z < 0.0]
+        }
+    }
+}
+test "a crumb with its corners on a ball is not written as the ball" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.Mesh.new()
+        m.verts.push(sc.v3(0.0, 0.0, 5.0))
+        for i in 0..6u64 {
+            let u = i.to_f64() * std.f64.TAU / 6.0
+            m.verts.push(sc.v3(5.0 * std.f64.sin(0.1) * std.f64.cos(u), 5.0 * std.f64.sin(0.1) * std.f64.sin(u), 5.0 * std.f64.cos(0.1)))
+        }
+        m.surfaces.push(sc.Surface { shape: .Sphere(5.0), ..sc.Surface.plane(sc.ZERO, sc.AXIS_Z) })
+        let on: Option<sc.SurfaceRef> = .Some(sc.SurfaceRef { id: 0, same_sense: true })
+        for i in 0..6u64 { let _ = m.add_face([0, i + 1, (i + 1) % 6 + 1], 1, "crumb") }
+        let _ = m.add_face([6, 5, 4, 3, 2, 1], 1, "crumb")
+        for i in 0..m.faces.len() { m.faces[i].surface = on }
+        let r = examine(sc.step.write(m)?)
+        // The ball holds 523. What bulges a little beyond the crumb is the part of the ball above it.
+        assert r.problems.is_empty() && r.volume() > 0.0 && r.volume() < 0.01
+    }
+}
+test "a ring whose tube only just reaches the axis has one tip in the file" {
+    provide { std.tasks.PoolTasks } {
+        let (pi, r) = (std.f64.PI, 1.5f64)
+        // The rounded rim of a dimple that comes to a point on the axis.
+        for off in [0.0f64, -1e-13, 1e-16, 1e-13, 1e-10, 3e-9, 1e-8, 1e-6, 1e-4, 0.1] {
+            let c = r * (1.0 - off)
+            let high = std.f64.sqrt(sc.greater(r * r - c * c, 0.0))
+            let turn = std.f64.atan2(high, -c) - 0.5 * pi
+            let s = sc.solid.lathe(sc.solid.outline([
+                .{ p: sc.v2(0.0, -2.0) }, .{ p: sc.v2(4.0, -2.0) }, .{ p: sc.v2(4.0, r) }
+                .{ p: sc.v2(c, r), bulge: std.f64.tan(0.25 * turn) }, .{ p: sc.v2(0.0, high) }
+            ])?)?
+            let under = (high * high * high - r * r * r) / 3.0 + 0.5 * c * (c * high + r * r * std.f64.asin(sc.lesser(c / r, 1.0)))
+            let want = pi * (2.0 * under + 2.0 * c * c + (16.0 - c * c) * (r + 2.0))
+            let (made, plain) = as_step(s, 0.02)?
+            assert (off, plain, made.faces, made.problems.is_empty()) == (off, 0u64, 4u64, true)
+            assert (off, std.f64.abs(made.volume() - want) < 1e-6 * want) == (off, true)
+            // Cut in half through the tip, which is a corner then. Triangles reach across the bottom of the pit. A pit as
+            // narrow as a needle is flat further down.
+            if off > 0.0 && off < 0.1 { continue }
+            let half = s.cut(sc.solid.below(sc.ZERO, sc.AXIS_Y)?, .Sharp)?
+            for tol in [0.01f64, 0.015, 0.02] {
+                let (made, plain) = as_step(half, tol)?
+                assert (tol, plain, made.faces, made.problems.is_empty()) == (tol, 0u64, 5u64, true)
+                assert (off, tol, std.f64.abs(made.volume() - 0.5 * want) < 1e-6 * want) == (off, tol, true)
+            }
+        }
+    }
+}
+
+test "fillets that rolled along a bent edge are one smooth face each" {
+    provide { std.tasks.PoolTasks } {
+        let key = sc.solid.prism(sc.solid.rect(16.0, 15.0, 2.0)?, 3.0, .{})?
+        let dished = key.clone().cut(sc.solid.ball(60.0)?.moved(sc.v3(0.0, 0.0, 61.5)), .Round { r: 0.4 })?
+        let pipe = sc.solid.rod(5.0, 30.0, .{})?.moved(sc.v3(0.0, 0.0, -15.0))
+        let branch = sc.solid.rod(3.0, 12.0, .{})?.turned(sc.v3(0.0, 90.0, 0.0))
+        let tee = pipe.clone().join(branch.clone(), .Round { r: 1.0 })?
+        for (name, s, fillets) in [("dished key", dished, 4u64), ("tee", tee, 2u64)] {
+            let (r, plain) = as_step(s, 0.02)?
+            let m = s.part(.{ tol: 0.004 }, [sc.Material.standard()])?
+            let area = 0.0
+            for i in 0..m.faces.len() { area += m.face_area(i) }
+            let off = std.f64.abs(r.volume() - m.signed_volume())
+            if !(plain == 0 && r.problems.is_empty() && r.fillets.len() == fillets && off <= 0.002 * area) {
+                let _ = dbg("$name volume ${r.volume()} off $off faces ${r.faces} plain $plain fillets ${r.fillets} problems ${r.problems}")
+                assert false
+            }
+        }
+    }
+}
+
+/// A length, every other time a round one, so that faces of different shapes often lie in one plane.
+priv fn length_in(mut t: std.Tape, lo: f64, hi: f64) -> f64 {
+    if t.pick(2) == 0 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 } else { lo + t.pick(((hi - lo) * 2.0).to_u64() + 1).to_f64() * 0.5 }
+}
+priv fn edge_kind(mut t: std.Tape) -> sc.solid.Blend {
+    match t.pick(4) {
+        0 | 1 => .Sharp
+        2 => .Round { r: length_in(mut t, 0.5, 2.5) }
+        _ => .Bevel { by: length_in(mut t, 0.5, 2.0) }
+    }
+}
+priv fn ends_kind(mut t: std.Tape) -> sc.solid.Ends { sc.solid.Ends { bottom: edge_kind(mut t), top: edge_kind(mut t) } }
+/// One simple machined shape about the origin.
+priv fn any_block(mut t: std.Tape) -> sc.solid.Solid fails { sc.Error } {
+    match t.pick(8) {
+        0 => sc.solid.box(sc.v3(length_in(mut t, 6.0, 30.0), length_in(mut t, 6.0, 30.0), length_in(mut t, 6.0, 20.0)), if t.pick(2) == 0 { 0.0 } else { length_in(mut t, 0.5, 2.5) })?
+        1 => {
+            let h = length_in(mut t, 6.0, 20.0)
+            sc.solid.rod(length_in(mut t, 3.0, 12.0), h, ends_kind(mut t))?.moved(sc.v3(0.0, 0.0, -0.5 * h))
+        }
+        2 => {
+            let h = length_in(mut t, 6.0, 20.0)
+            sc.solid.prism(sc.solid.rect(length_in(mut t, 8.0, 30.0), length_in(mut t, 8.0, 30.0), length_in(mut t, 0.5, 3.5))?, h, ends_kind(mut t))?.moved(sc.v3(0.0, 0.0, -0.5 * h))
+        }
+        3 => sc.solid.ball(length_in(mut t, 4.0, 12.0))?
+        // Ribs or flutes: a round of the ends may be larger than that of a rib.
+        4 => {
+            let (n, r, h) = (3 + t.pick(8), length_in(mut t, 5.0, 14.0), length_in(mut t, 6.0, 20.0))
+            let bulge = length_in(mut t, 0.0, 0.7) - 0.15
+            let a = std.f64.TAU / n.to_f64()
+            let flat = sc.solid.outline([sc.solid.Pt { p: sc.v2(r * std.f64.cos(a * i.to_f64()), r * std.f64.sin(a * i.to_f64())), bulge } for i in 0..n])?
+            let round: fn(f64) -> sc.solid.Blend = { r => if r < 0.5 { .Sharp } else { .Round { r } } }
+            sc.solid.prism(flat, h, .{ bottom: round(length_in(mut t, 0.0, 2.0)), top: round(length_in(mut t, 0.0, 6.0)) })?.moved(sc.v3(0.0, 0.0, -0.5 * h))
+        }
+        // Spun arcs, pointed at the top every other time.
+        5 => {
+            let (r, h) = (length_in(mut t, 4.0, 12.0), length_in(mut t, 6.0, 20.0))
+            let q = if t.pick(2) == 0 { 0.0 } else { length_in(mut t, 2.0, 12.0) }
+            let bulge = length_in(mut t, 0.0, 0.8) - 0.3
+            let pts: Vec<sc.solid.Pt> = [.{ p: sc.v2(0.0, -0.5 * h) }, .{ p: sc.v2(r, -0.5 * h), bulge }, .{ p: sc.v2(q, 0.5 * h) }]
+            if q > 0.0 { pts.push(.{ p: sc.v2(0.0, 0.5 * h) }) }
+            let flat = sc.solid.outline(pts)?
+            if flat.low().x < 0.0 { sc.solid.ball(r)? } else { sc.solid.lathe(flat)? }
+        }
+        // A bent pipe.
+        6 => {
+            let r = length_in(mut t, 1.0, 3.0)
+            let at: Vec<sc.V3> = [sc.v3(6.0 * i.to_f64() - 9.0, length_in(mut t, -5.0, 5.0), length_in(mut t, -5.0, 5.0)) for i in 0..4u64]
+            sc.solid.cord(at, [r, r, r, r], t.pick(2) == 0)?
+        }
+        _ => {
+            let (r, h) = (length_in(mut t, 4.0, 12.0), length_in(mut t, 6.0, 20.0))
+            let q = length_in(mut t, 2.0, 12.0)
+            sc.solid.lathe(sc.solid.polygon([sc.v2(0.0, -0.5 * h), sc.v2(r, -0.5 * h), sc.v2(q, 0.5 * h), sc.v2(0.0, 0.5 * h)])?)?
+        }
+    }
+}
+priv fn any_machined(mut t: std.Tape) -> sc.solid.Solid fails { sc.Error } {
+    let s = any_block(mut t)?
+    for _ in 0..t.pick(4) {
+        let b = any_block(mut t)?.moved(sc.v3(length_in(mut t, -12.0, 12.0), length_in(mut t, -12.0, 12.0), length_in(mut t, -8.0, 8.0)))
+        if t.pick(4) == 0 { b = b.turned(sc.v3(length_in(mut t, 0.0, 90.0), length_in(mut t, 0.0, 90.0), 0.0)) }
+        s = if t.pick(2) == 0 { s.join(b, edge_kind(mut t))? } else { s.cut(b, edge_kind(mut t))? }
+    }
+    s
+}
+/// Whether a form comes out as a STEP file that holds what the mesh of the form does.
+priv fn writes_well(s: sc.solid.Solid, how: sc.solid.Detail) -> bool needs { std.tasks.Tasks } fails { sc.Error } {
+    // A round or bevel larger than what it is on is refused, and so is a wall of no thickness.
+    let m = s.part(how, [sc.Material.standard()]) catch { e => { return e.msg.contains("make it smaller") || sc.solid.has_no_wall(s, e.msg, how.tol_for(s.bounds())) } }
+    if m.faces.is_empty() { return true }
+    let plain = m.faces.filter({ f => f.surface.is_none() }).len()
+    let text = sc.step.write(m) catch { e => {
+        let _ = dbg("not written: ${e.msg} plain $plain of ${m.faces.len()}\nSTEPS ${s.steps}\nLEAVES ${s.leaves}")
+        return false
+    } }
+    let r = examine_loosely(text, 0.06)
+    let v = m.signed_volume()
+    let area = 0.0
+    for i in 0..m.faces.len() { area += m.face_area(i) }
+    // Every corner of the file is one of the mesh, brought exactly onto its surfaces, or on a seam of the form.
+    let astray = r.corners.fold(0.0f64, { a, q => std.f64.max(a, m.verts.fold(std.f64.abs(s.at(q).d), { b, p => std.f64.min(b, p.sub(q).len()) })) })
+    let ok = r.problems.is_empty() && std.f64.abs(r.volume() - v) <= 0.05 * area + 1e-6 && astray <= 3.0 * how.tol_for(s.bounds())
+    if !ok { let _ = dbg("a corner went $astray, volume ${r.volume()} mesh $v plain $plain of ${m.faces.len()} problems ${r.problems.len()}: ${[r.problems[i].clone() for i in 0..std.num.min(r.problems.len(), 6)]} off ${r.off_flat}\nSTEPS ${s.steps}\nLEAVES ${s.leaves}") }
+    ok
+}
+test "a corner stays where it is when its surfaces meet once more farther away" {
+    provide { std.tasks.PoolTasks } {
+        // A cone lies in a ball, and its base stands out a little, with a fillet around it that runs out to nothing.
+        let cone = sc.solid.lathe(sc.solid.polygon([sc.v2(0.0, 0.0), sc.v2(3.0, 0.0), sc.v2(0.0, 3.0)])?)?.turned(sc.v3(-90.0, 0.0, 45.0)).moved(sc.v3(-4.0, -2.5, 0.5))
+        let lemon = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, -3.0), bulge: 0.3 }, .{ p: sc.v2(0.0, 3.0) }])?)?.turned(sc.v3(-90.0, 0.0, 45.0)).moved(sc.v3(-0.5, -3.0, 3.0))
+        assert writes_well(sc.solid.ball(6.0)?.join(cone, .Round { r: 0.2 })?.cut(lemon, .Sharp)?, .{ tol: 0.022155198345814593, smallest: 0.044310396691629186 })?
+    }
+}
+test "a ring pinched to a point keeps its volume when a cut passes close by that point" {
+    provide { std.tasks.PoolTasks } {
+        // The skin of a ring with no hole goes through one point twice. The drawing may cut across from one half to the other
+        // there. Whether it does hangs on the last digits, so all of them are those of the random part where it did.
+        let bulge = std.f64.tan(std.f64.PI / 8.0)
+        let ring = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, 0.0), bulge }, .{ p: sc.v2(0.45, -0.45), bulge }, .{ p: sc.v2(0.9, 0.0), bulge }, .{ p: sc.v2(0.45, 0.45), bulge }])?)?.turned(sc.v3(180.0, 180.0, 270.0)).moved(sc.v3(4.5, 2.5, -0.5))
+        let top = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, -3.0) }, .{ p: sc.v2(6.0, -1.5), bulge: 0.4 }, .{ p: sc.v2(0.0, 4.5) }])?)?
+        let lemon = sc.solid.lathe(sc.solid.outline([.{ p: sc.v2(0.0, -3.0), bulge: 0.3 }, .{ p: sc.v2(0.0, 3.0) }])?)?.turned(sc.v3(270.0, 180.0, 315.0)).moved(sc.v3(5.0, 0.0, -2.5))
+        assert writes_well(top.cut(lemon, .Sharp)?.meet(ring, .Sharp)?, .{ tol: 0.009000000000000001, smallest: 0.054000000000000006 })?
+    }
+}
+test "no crack is left where a wheel touches the block beside it" {
+    provide { std.tasks.PoolTasks } {
+        // The gap between them runs out to nothing, and a ball lies over the place. A bit of the gap was cut off, inside out.
+        // This too hangs on the last digits.
+        let wheel = sc.solid.rod(14.5, 4.0, .{})?.join(sc.solid.ball(1.5)?.moved(sc.v3(13.0, 0.0, 4.0)), .Sharp)?
+        let s = wheel.join(sc.solid.box(sc.v3(10.0, 11.5, 4.0), 0.0)?.moved(sc.v3(19.5, 0.0, 2.0)), .Sharp)?
+            .turned(sc.v3(270.0, 0.0, 135.0)).moved(sc.v3(39.5, 0.0, 23.5))
+        let how = sc.solid.Detail { tol: 0.051865209919559764, smallest: 0.10373041983911953 }
+        assert solids(s.part(how, [sc.Material.standard()])?, "wheel")?.all { b => b.hollows.is_empty() }
+        assert writes_well(s, how)?
+    }
+}
+test "any machined form gives a sound STEP file" { provide { std.tasks.PoolTasks } { verify.property(seed: 981, trials: 16) { mut t =>
+    // Not every outline that can be drawn is one.
+    let made = try any_machined(mut t)
+    let .Ok(s) = made else { return true }
+    writes_well(s, .{ tol: 0.05 })?
+} } }
+/// A form drawn on whole numbers, whose faces often lie flush.
+priv fn drawing_writes_well(mut t: std.Tape) -> bool needs { std.tasks.Tasks } fails { sc.Error } {
+    let made = try sc.solid.any_drawing(mut t)
+    let .Ok(d) = made else { return true }
+    let size = d.s.bounds().size().len()
+    if !std.f64.is_finite(size) { return true }
+    writes_well(d.s, .{ tol: size / (if t.pick(2) == 0 { 300.0 } else { 600.0 }) })?
+}
+test "a form with flush faces gives a sound STEP file, part 1" { provide { std.tasks.PoolTasks } { verify.property(seed: 982, trials: 12) { mut t => drawing_writes_well(mut t)? } } }
+test "a form with flush faces gives a sound STEP file, part 2" { provide { std.tasks.PoolTasks } { verify.property(seed: 983, trials: 12) { mut t => drawing_writes_well(mut t)? } } }
+test "a form with flush faces gives a sound STEP file, part 3" { provide { std.tasks.PoolTasks } { verify.property(seed: 984, trials: 12) { mut t => drawing_writes_well(mut t)? } } }
+
+/// A round hole through a height `h` that starts at zero.
+priv fn hole(r: f64, h: f64, x: f64, y: f64, z: f64) -> sc.solid.Solid fails { sc.Error } { sc.solid.rod(r, h, .{})?.moved(sc.v3(x, y, z)) }
+/// A block as high as the body, against its side at `x`.
+priv fn beside(x: f64, wide: f64, deep: f64, high: f64) -> sc.solid.Solid fails { sc.Error } { sc.solid.box(sc.v3(wide, deep, high), 0.0)?.moved(sc.v3(x + 0.5 * wide, 0.0, 0.5 * high)) }
+test "films without thickness between flush faces stay out of STEP" {
+    provide { std.tasks.PoolTasks } {
+        let s = sc.solid.prism(sc.solid.rect(23.5, 12.5, 2.5)?, 11.0, .{})?
+            .cut(hole(1.5, 11.0, 11.75, 6.25, 0.0)?, .Sharp)?.join(beside(11.75, 9.0, 12.5, 11.0)?, .Sharp)?
+            .cut(hole(5.5, 12.0, 6.25, 0.0, -1.0)?, .Sharp)?.join(beside(11.75, 6.0, 12.5, 11.0)?, .Sharp)?
+            .cut(hole(1.0, 11.0, -6.5, -4.0, 0.0)?, .Sharp)?.turned(sc.v3(90.0, 180.0, 135.0)).moved(sc.v3(16.0, 0.0, 47.0))
+        let r = examine_loosely(sc.step.write(s.part(.{ tol: 0.15086785976844477, smallest: 0.30173571953688955 }, [sc.Material.standard()])?)?, 0.06)
+        if !(r.problems.is_empty() && r.solids.len() == 1) {
+            let _ = dbg("${r.solids} ${r.problems}")
+            assert false
+        }
+    }
+}
+test "edges beside a facet do not cross on the round face next to it" {
+    provide { std.tasks.PoolTasks } {
+        let corners: Vec<sc.V2> = [sc.v2(-17.0, -8.0), sc.v2(17.0, -8.0), sc.v2(17.0, 0.0), sc.v2(0.0, 0.0), sc.v2(0.0, 8.0), sc.v2(-17.0, 8.0)]
+        let s = sc.solid.prism(sc.solid.polygon(corners)?, 7.0, .{})?.join(beside(17.0, 11.0, 16.0, 7.0)?, .Round { r: 0.5 })?
+            .join(hole(5.0, 6.5, -2.0, 2.0, 7.0)?, .Sharp)?.cut(hole(1.0, 9.0, 0.0, 0.0, -1.0)?, .Round { r: 2.5 })?
+            .join(sc.solid.ball(1.5)?.moved(sc.v3(15.5, 0.0, 7.0)), .Sharp)?.join(beside(17.0, 12.0, 16.0, 7.0)?, .Sharp)?
+            .turned(sc.v3(0.0, 180.0, 315.0)).moved(sc.v3(5.0, 0.0, 9.5))
+        let r = examine_loosely(sc.step.write(s.part(.{ tol: 0.06345273831758563, smallest: 0.3807164299055138 }, [sc.Material.standard()])?)?, 0.06)
+        if !(r.problems.is_empty() && r.solids.len() == 1) {
+            let _ = dbg("${r.solids} ${r.problems}")
+            assert false
+        }
+    }
+}
+test "a hollow that touches a flat face from below along a line leaves the face whole" {
+    provide { std.tasks.PoolTasks } {
+        // The ridge of the hollow cuts the mesh of the face open. The lips of the cut can have a corner each, at places of their own.
+        for other in [4.0f64, 5.0] {
+            let d = Draft { m: sc.Mesh { verts: [
+                sc.v3(0.0, 0.0, 0.0), sc.v3(10.0, 0.0, 0.0), sc.v3(10.0, 10.0, 0.0), sc.v3(0.0, 10.0, 0.0)
+                sc.v3(0.0, 0.0, -5.0), sc.v3(10.0, 0.0, -5.0), sc.v3(10.0, 10.0, -5.0), sc.v3(0.0, 10.0, -5.0)
+                sc.v3(0.0, 5.0, 0.0), sc.v3(10.0, 5.0, 0.0), sc.v3(3.0, 5.0, 0.0), sc.v3(7.0, 5.0, 0.0)
+                sc.v3(3.0, 4.0, -2.0), sc.v3(7.0, 4.0, -2.0), sc.v3(3.0, 6.0, -2.0), sc.v3(7.0, 6.0, -2.0)
+                sc.v3(5.0, 5.0, 0.0), sc.v3(other, 5.0, 0.0)
+            ] } }
+            let top = d.on(sc.Surface.plane(sc.ZERO, sc.AXIS_Z), true)
+            let far: u64 = if other == 5.0 { 16 } else { 17 }
+            let loops: Vec<Vec<u64>> = [
+                [0, 1, 9, 11, 16, 10, 8], [8, 10, far, 11, 9, 2, 3]
+                [5, 6, 2, 9, 1], [4, 0, 8, 3, 7], [4, 5, 1, 0], [6, 7, 3, 2], [4, 7, 6, 5]
+                [10, 16, 11, 13, 12], [11, far, 10, 14, 15], [12, 13, 15, 14], [10, 12, 14], [11, 15, 13]
+            ]
+            for l in loops { d.m.add_face(l, 1, "") }
+            for f in 0..2u64 { d.m.faces[f].surface = top }
+            let all = solids(d.m, "touching")?
+            assert all.len() == 1 && all[0].hollows.len() == 1
+            assert all[0].outer.faces.len() == 6 && all[0].hollows[0].faces.len() == 5
+            assert all[0].outer.faces.all { f => f.bounds.len() == 1 }
+            let r = examine(sc.step.write(d.m)?)
+            assert r.problems.is_empty() && std.f64.abs(r.volume() - 492.0) < 1e-9
+        }
+    }
+}
+test "the seam of a bore keeps clear of an edge that only touches it" {
+    provide { std.tasks.PoolTasks } {
+        // Beside the notch the bore is open along two lines. The hole across it is as wide as from one side to the middle, so
+        // its edge touches the plane both lines lie in.
+        let corners: Vec<sc.V2> = [sc.v2(-4.5, -4.0), sc.v2(4.5, -4.0), sc.v2(4.5, 0.0), sc.v2(0.0, 0.0), sc.v2(0.0, 4.0), sc.v2(-4.5, 4.0)]
+        let s = sc.solid.prism(sc.solid.polygon(corners)?, 10.5, .{})?
+            .cut(hole(2.5, 12.5, -2.5, -1.0, -1.0)?, .Sharp)?
+            .cut(sc.solid.rod(3.0, 8.0, .{})?.turned(sc.v3(-90.0, 0.0, 0.0)).moved(sc.v3(0.0, -4.0, 5.25)), .Sharp)?
+        let all = solids(s.part(.{ tol: 0.05 }, [sc.Material.standard()])?, "bore")?
+        let bores = [f.surface for f in all[0].outer.faces if f.surface.shape is .Cylinder(r) && std.f64.abs(r - 3.0) < 1e-9]
+        assert all.len() == 1 && bores.len() == 1
+        // That plane is x = 0.
+        assert std.f64.abs(bores[0].ref_dir.x) > 0.02
+    }
+}

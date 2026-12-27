@@ -1,0 +1,117 @@
+namespace sc.cad
+
+priv fn tilted(outline: [sc.V2], deg: f64) -> sc.Mesh {
+    let m = prism(outline, -12.0, 12.0)
+    // The outline is drawn from the side, so stand it up: its Y becomes Z.
+    m.rotate_deg(90.0, 0.0, 0.0)
+    for f in mut m.faces { if f.tags.has("side") { f.tags = sc.Tags.one("wall") } }
+    for fi in 0..m.faces.len() { if m.face_normal(fi).z > 0.9 && m.face_centroid(fi).z > 5.0 { m.faces[fi].tags = sc.Tags.one("top") } }
+    m.rotate_deg(deg, 0.0, 0.0)
+    m
+}
+priv fn mount(tag: Option<str>) -> sc.cad.FaceReference {
+    let a = sc.radians(20.0)
+    sc.cad.FaceReference {
+        id: "sloped_mount_face", part: "pad", face_tag: tag.clone()
+        expected_normal: .Some(xyz(0.0, -std.f64.sin(a), std.f64.cos(a))), normal_tol_deg: 25.0
+        anchor_hint: .Some(xyz(0.0, 0.0, 6.0)), edge_axis_hint: .Some(xyz(1.0, 0.0, 0.0))
+        dependent_features: ["cbore_m4", "locating_boss"]
+    }
+}
+
+const PAD: [sc.V2; 4] = [sc.v2(-15.0, -6.0), sc.v2(15.0, -6.0), sc.v2(15.0, 6.0), sc.v2(-15.0, 6.0)]
+
+test "a workplane follows its face through a steeper slope and a chamfer, and reports a split" {
+    let ref = mount(.Some("top"))
+    let pad20 = tilted(PAD, 20.0)
+    let .Resolved { workplane: w20 } = resolve_face_reference([sc.cad.PartView { name: "pad", mesh: pad20 }], ref) else { assert false; return }
+    assert std.f64.abs(angle_deg(w20.normal.at, sc.AXIS_Z) - 20.0) < 1e-12
+    assert w20.x_axis == xyz(1.0, 0.0, 0.0) && std.f64.abs(w20.area - 720.0) < 1e-9
+
+    let chamfered = [sc.v2(-14.0, -6.0), sc.v2(14.0, -6.0), sc.v2(15.0, -5.0), sc.v2(15.0, 5.0), sc.v2(14.0, 6.0), sc.v2(-14.0, 6.0), sc.v2(-15.0, 5.0), sc.v2(-15.0, -5.0)]
+    let pad35 = tilted(chamfered, 35.0)
+    let .Resolved { workplane: w35 } = resolve_face_reference([sc.cad.PartView { name: "pad", mesh: pad35 }], ref) else { assert false; return }
+    assert std.f64.abs(angle_deg(w35.normal.at, sc.AXIS_Z) - 35.0) < 1e-12 && w35.face_indices.len() == 1
+
+    // A boss drawn around the origin lands on the tilted plane, closed and with its exact surfaces.
+    let boss = w35.place_mesh(prism([sc.v2(-2.0, -2.0), sc.v2(2.0, -2.0), sc.v2(2.0, 2.0), sc.v2(-2.0, 2.0)], 0.0, 8.0))
+    assert boss.is_closed() && std.f64.abs(boss.signed_volume() - 128.0) < 1e-9
+    assert std.f64.abs(w35.world_to_local(boss.face_centroid(1)).z - 8.0) < 1e-12
+    for f in boss.faces {
+        let .Some(s) = f.surface else { assert false; continue }
+        assert f.ring.view().all { v => std.f64.abs(boss.surfaces[s.id.to_u64()].signed_distance(boss.verts[v])) < 1e-12 }
+    }
+
+    let channel = [sc.v2(-15.0, -6.0), sc.v2(15.0, -6.0), sc.v2(15.0, 6.0), sc.v2(2.0, 6.0), sc.v2(2.0, -2.0), sc.v2(-2.0, -2.0), sc.v2(-2.0, 6.0), sc.v2(-15.0, 6.0)]
+    let split = tilted(channel, 20.0)
+    let .Split { patches, affected_features, message } = resolve_face_reference([sc.cad.PartView { name: "pad", mesh: split }], ref) else { assert false; return }
+    assert patches.len() == 2 && affected_features == ["cbore_m4", "locating_boss"]
+    assert patches[0].name == "sloped_mount_face_patch_0" && patches[1].name == "sloped_mount_face_patch_1"
+    assert message == "reference 'sloped_mount_face' on 'pad' was split into 2 disconnected coplanar patches; affected features: [\"cbore_m4\", \"locating_boss\"]"
+
+    let .Missing { affected_features: lost, message: why } = resolve_face_reference([], ref) else { assert false; return }
+    assert lost == ["cbore_m4", "locating_boss"] && why == "reference 'sloped_mount_face': part 'pad' not found in scene"
+}
+
+test "a reference without a match says what it looked for" {
+    let pad = tilted(PAD, 80.0)
+    let parts = [sc.cad.PartView { name: "pad", mesh: pad }]
+    let .Missing { message: a, .. } = resolve_face_reference(parts, mount(.Some("top"))) else { assert false; return }
+    assert a == "reference 'sloped_mount_face': no planar face matched on part 'pad' (tag=\"top\", normal_tol=25.0°)"
+    let .Missing { message: b, .. } = resolve_face_reference(parts, mount(.None)) else { assert false; return }
+    assert b.contains("(tag=none, ")
+    let ball = block(1.0, 1.0, 1.0)
+    let id = ball.add_surface(sc.Surface.sphere(sc.ZERO, 0.8))
+    for f in mut ball.faces { f.surface = .Some(sc.SurfaceRef { id, same_sense: true }) }
+    let .Missing { message: c, .. } = resolve_face_reference([sc.cad.PartView { name: "pad", mesh: ball }], mount(.None)) else { assert false; return }
+    assert c == "reference 'sloped_mount_face': part 'pad' has no planar faces"
+}
+
+test "two faces that fit equally well are ambiguous" {
+    let m = block(4.0, 4.0, 4.0)
+    let ref = sc.cad.FaceReference { id: "r", part: "p", expected_normal: .Some(xyz(1.0, 1.0, 0.0)), normal_tol_deg: 50.0 }
+    let .Ambiguous { candidates, message, .. } = resolve_face_reference([sc.cad.PartView { name: "p", mesh: m }], ref) else { assert false; return }
+    assert [c.name.clone() for c in candidates] == ["r_cand_0", "r_cand_1"] && message == "reference 'r' on 'p' is ambiguous between 2 faces"
+}
+
+test "a finely rounded edge does not tilt or grow the flat face beside it" {
+    // Each step of the rounding turns less than two degrees, so joining face by face would run all the way down.
+    let outline: Vec<sc.V2> = [sc.v2(-15.0, -6.0), sc.v2(15.0, -6.0)]
+    for i in 0..61u64 {
+        let a = sc.radians(1.5 * i.to_f64())
+        outline.push(sc.v2(14.0 + std.f64.cos(a), 5.0 + std.f64.sin(a)))
+    }
+    outline.push(sc.v2(-15.0, 6.0))
+    let m = tilted(outline, 0.0)
+    let ref = sc.cad.FaceReference { id: "r", part: "p", expected_normal: .Some(xyz(0.0, 0.0, 1.0)), anchor_hint: .Some(xyz(0.0, 0.0, 6.0)) }
+    let .Resolved { workplane: w } = resolve_face_reference([sc.cad.PartView { name: "p", mesh: m }], ref) else { assert false; return }
+    assert angle_deg(w.normal.at, sc.AXIS_Z) < 0.01 && std.f64.abs(w.area - 29.0 * 24.0) < 3.0
+}
+
+test "a face with a notch has its real area and middle" {
+    let m = prism([sc.v2(0.0, 0.0), sc.v2(10.0, 0.0), sc.v2(10.0, 10.0), sc.v2(5.0, 2.0), sc.v2(0.0, 10.0)], 0.0, 4.0)
+    let ref = sc.cad.FaceReference { id: "r", part: "p", face_tag: .Some("top") }
+    let .Resolved { workplane: w } = resolve_face_reference([sc.cad.PartView { name: "p", mesh: m }], ref) else { assert false; return }
+    // The square less a triangle of area 40 centered at height 22/3.
+    assert std.f64.abs(w.area - 60.0) < 1e-12
+    assert std.f64.abs(w.origin.at.x - 5.0) < 1e-12 && std.f64.abs(w.origin.at.y - (500.0 - 40.0 * 22.0 / 3.0) / 60.0) < 1e-12
+}
+
+test "patches do not depend on where the part sits" {
+    let m = bored_plate(20.0, 16.0, 6.0, 5.0, 16)
+    let near = flat_patches(m)
+    m.translate(sc.v3(1e6, -2e6, 3e6))
+    let far = flat_patches(m)
+    assert [p.faces.clone() for p in near] == [p.faces.clone() for p in far]
+    assert near.len() == 6 + 16 - 16
+}
+
+test "resolved references read back from JSON" {
+    let m = block(4.0, 4.0, 4.0)
+    let got = verify_workplane_references([sc.cad.PartView { name: "p", mesh: m }], [sc.cad.FaceReference { id: "r", part: "p", face_tag: .Some("top") }, sc.cad.FaceReference { id: "q", part: "z" }])
+    let text = std.json.encode(got)
+    assert text.contains("\"reference_id\":\"r\",\"result\":{\"status\":\"resolved\",\"workplane\":{") && text.contains("\"status\":\"missing\"")
+    assert std.json.decode<Vec<sc.cad.ReferenceResolution>>(text)? == got
+    let bare = std.json.decode<sc.cad.FaceReference>("{\"id\":\"a\",\"part\":\"b\"}")?
+    assert bare.normal_tol_deg == 30.0 && bare.dependent_features.is_empty() && bare.face_tag.is_none()
+}

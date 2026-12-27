@@ -1,0 +1,209 @@
+namespace sc.print
+
+/// Two vertices that some face joins, `a < b`. Its faces are `edge_faces[from..from + faces]`, one per
+/// time a face runs along it, and `ahead` of those run from `a` to `b`.
+@derive(Copy) struct Edge { a: u64, b: u64, from: u64, faces: u64, ahead: u64 }
+priv const NO_EDGE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What the checks need to know about a mesh, measured once.
+///
+/// Side `first_side[f] + i` runs from corner `i` of face `f` to the next corner.
+struct Skin {
+    normals: Vec<sc.V3>
+    areas: Vec<f64>
+    boxes: Vec<sc.Aabb>
+    /// Vertices of each triangle. Those of face `f` are `first_tri[f]..first_tri[f + 1]`.
+    tris: Vec<[u64; 3]>
+    first_tri: Vec<u64>
+    first_side: Vec<u64>
+    /// `NO_EDGE` for a side that joins a vertex to itself.
+    side_edge: Vec<u64>
+    edges: Vec<Edge>
+    edge_faces: Vec<u64>
+    bounds: sc.Aabb
+    signed_volume: f64
+    area: f64
+    open_edges: u64
+    crowded_edges: u64
+    consistent: bool
+    /// A closed skin wound one way, with no vertex where two skins only touch.
+    closed: bool
+}
+
+fn Skin.faces_of(s: Skin, edge: u64) -> [u64] {
+    let e = s.edges[edge]
+    s.edge_faces[e.from..e.from + e.faces]
+}
+fn Skin.tris_of(s: Skin, face: u64) -> [[u64; 3]] { s.tris[s.first_tri[face]..s.first_tri[face + 1]] }
+/// The one face across a side, where exactly two faces meet and run opposite ways.
+fn Skin.across(s: Skin, face: u64, side: u64) -> Option<u64> {
+    let id = s.side_edge[side]
+    if id == NO_EDGE { return .None }
+    let e = s.edges[id]
+    if e.faces != 2 || e.ahead != 1 { return .None }
+    let one = s.edge_faces[e.from]
+    let other = s.edge_faces[e.from + 1]
+    if one == other { .None } else if one == face { .Some(other) } else { .Some(one) }
+}
+/// Lowest and highest point of a face.
+fn Skin.low(s: Skin, face: u64) -> f64 { s.boxes[face].min.z }
+fn Skin.high(s: Skin, face: u64) -> f64 { s.boxes[face].max.z }
+/// Under a billionth of the volume its area could hold: flat, or inside out.
+fn Skin.is_hollow(s: Skin) -> bool {
+    let compactness = s.signed_volume / (s.area * std.f64.sqrt(s.area))
+    !(std.f64.is_finite(s.signed_volume) && std.f64.is_finite(s.area) && s.area > 0.0 && compactness > 1e-9 && std.f64.is_finite(compactness))
+}
+fn Skin.is_solid(s: Skin) -> bool { s.closed && !s.is_hollow() }
+
+/// Can this mesh be measured at all?
+priv fn is_readable(m: sc.Mesh) -> bool {
+    m.verts.len() > 0 && m.faces.len() > 0 && m.verts.all({ p => p.is_finite() }) && m.faces.all({ f => f.ring.view().all({ v => v < m.verts.len() }) })
+}
+
+/// Measure a mesh whose vertex numbers are all in range.
+priv fn skin_of(m: sc.Mesh) -> Skin {
+    let n = m.faces.len()
+    let bounds = m.aabb()
+    let normals: Vec<sc.V3> = Vec.with_capacity(n)
+    let areas: Vec<f64> = Vec.with_capacity(n)
+    let tris: Vec<[u64; 3]> = Vec.with_capacity(2 * n)
+    let first_tri: Vec<u64> = [0]
+    let first_side: Vec<u64> = [0]
+    let sides: Vec<(u64, u64, u64)> = []
+    let broken = false
+    let six = 0.0
+    let o = bounds.center()
+    for f in 0..n {
+        let ids = m.faces[f].ring.view()
+        normals.push(m.face_normal(f))
+        areas.push(m.face_area(f))
+        let start = tris.len()
+        m.triangulate_face_into(f, mut tris)
+        for k in start..tris.len() {
+            let t = tris[k]
+            tris[k] = [ids[t[0]], ids[t[1]], ids[t[2]]]
+            six += m.verts[tris[k][0]].sub(o).dot(m.verts[tris[k][1]].sub(o).cross(m.verts[tris[k][2]].sub(o)))
+        }
+        first_tri.push(tris.len())
+        let real_sides: u64 = 0
+        for i in 0..ids.len() {
+            let u = ids[i]
+            let v = ids[if i + 1 < ids.len() { i + 1 } else { 0 }]
+            if u != v {
+                sides.push((std.num.min(u, v), std.num.max(u, v), first_side[f] + i))
+                real_sides += 1
+            }
+        }
+        broken = broken || real_sides < 3
+        first_side.push(first_side[f] + ids.len())
+    }
+    sides.sort_unstable()
+
+    let owner: Vec<u64> = Vec.with_capacity(first_side[n])
+    let corner: Vec<u64> = Vec.with_capacity(first_side[n])
+    for f in 0..n { for v in m.faces[f].ring.view() { owner.push(f); corner.push(v) } }
+    let side_edge = Vec.filled(first_side[n], NO_EDGE)
+    let edges: Vec<Edge> = []
+    let edge_faces: Vec<u64> = Vec.with_capacity(sides.len())
+    let open_edges: u64 = 0
+    let crowded_edges: u64 = 0
+    let consistent = !broken
+    // Corners joined by a shared edge belong to one skin around their vertex.
+    let fans = Joined.new(first_side[n])
+    for i in 0..sides.len() {
+        let (a, b, side) = sides[i]
+        if i == 0 || sides[i - 1].0 != a || sides[i - 1].1 != b { edges.push(Edge { a, b, from: i, faces: 0, ahead: 0 }) }
+        let id = edges.len() - 1
+        side_edge[side] = id
+        edge_faces.push(owner[side])
+        edges[id].faces += 1
+        if corner[side] == a { edges[id].ahead += 1 }
+        if edges[id].from != i {
+            let (_, _, first) = sides[edges[id].from]
+            let ending = next_side(first_side, owner[side], side)
+            let first_ending = next_side(first_side, owner[first], first)
+            if corner[side] == corner[first] {
+                fans.join(side, first)
+                fans.join(ending, first_ending)
+            } else {
+                fans.join(side, first_ending)
+                fans.join(ending, first)
+            }
+        }
+    }
+    for e in edges {
+        if e.faces == 1 { open_edges += 1 }
+        if e.faces > 2 || (e.faces == 2 && edge_faces[e.from] == edge_faces[e.from + 1]) { crowded_edges += 1 }
+        if e.faces > 2 || (e.faces == 2 && e.ahead != 1) { consistent = false }
+    }
+    let first_fan = Vec.filled(m.verts.len(), NO_EDGE)
+    let pinched = false
+    for c in 0..corner.len() {
+        if side_edge[c] == NO_EDGE { continue }
+        let root = fans.root(c)
+        let v = corner[c]
+        if first_fan[v] == NO_EDGE { first_fan[v] = root } else if first_fan[v] != root { pinched = true }
+    }
+    let area = 0.0
+    for a in areas { area += a }
+    Skin {
+        boxes: sc.bvh.face_boxes(m), normals: move normals, areas: move areas, tris: move tris, first_tri: move first_tri
+        first_side: move first_side, side_edge: move side_edge, edges: move edges, edge_faces: move edge_faces
+        bounds, signed_volume: six / 6.0, area, open_edges, crowded_edges, consistent
+        closed: !broken && open_edges == 0 && crowded_edges == 0 && consistent && !pinched
+    }
+}
+priv fn next_side(first_side: [u64], face: u64, side: u64) -> u64 { if side + 1 < first_side[face + 1] { side + 1 } else { first_side[face] } }
+
+/// Groups of numbers `0..n` that can be merged.
+struct Joined { parent: Vec<u64> }
+fn Joined.new(n: u64) -> Joined { Joined { parent: [i for i in 0..n] } }
+fn Joined.root(mut j: Joined, i: u64) -> u64 {
+    let x = i
+    while j.parent[x] != x {
+        j.parent[x] = j.parent[j.parent[x]]
+        x = j.parent[x]
+    }
+    x
+}
+fn Joined.join(mut j: Joined, a: u64, b: u64) {
+    let ra = j.root(a)
+    let rb = j.root(b)
+    if ra < rb { j.parent[rb] = ra } else { j.parent[ra] = rb }
+}
+
+/// Which faces use each vertex: those of vertex `v` are `items[first[v]..first[v + 1]]`.
+struct Uses { first: Vec<u64>, items: Vec<u64> }
+fn Uses.of(u: Uses, v: u64) -> [u64] { u.items[u.first[v]..u.first[v + 1]] }
+priv fn faces_at_verts(m: sc.Mesh) -> Uses {
+    let first: Vec<u64> = Vec.filled(m.verts.len() + 1, 0)
+    for f in m.faces { for v in f.ring.view() { first[v + 1] += 1 } }
+    for v in 0..m.verts.len() { first[v + 1] += first[v] }
+    let next = first.clone()
+    let items: Vec<u64> = Vec.filled(first[m.verts.len()], 0)
+    for f in 0..m.faces.len() {
+        for v in m.faces[f].ring.view() {
+            items[next[v]] = f
+            next[v] += 1
+        }
+    }
+    Uses { first: move first, items: move items }
+}
+
+/// Middle of the solid by volume. The middle of its box when it has none.
+priv fn center_of_mass(m: sc.Mesh, s: Skin) -> sc.V3 {
+    let o = s.bounds.center()
+    let six = 0.0
+    let sum = sc.ZERO
+    for t in s.tris {
+        let a = m.verts[t[0]].sub(o)
+        let b = m.verts[t[1]].sub(o)
+        let c = m.verts[t[2]].sub(o)
+        let v = a.dot(b.cross(c))
+        if std.f64.is_finite(v) {
+            six += v
+            sum = sum.add(a.add(b).add(c).scale(v))
+        }
+    }
+    if std.f64.abs(six) > 1e-12 && sum.is_finite() { o.add(sum.div(4.0 * six)) } else { o }
+}

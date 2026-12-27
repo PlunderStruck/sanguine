@@ -1,0 +1,152 @@
+namespace sc.render
+
+/// Faces that meet at more than 22 degrees have a line drawn between them.
+priv const BEND: f64 = std.f64.cos(22.0 * std.f64.PI / 180.0)
+
+/// All parts as one model, with the lines and figures an engineering drawing shows.
+priv struct Solid {
+    points: Vec<sc.V3>
+    /// One per face.
+    normals: Vec<sc.V3>
+    tris: Vec<[u32; 3]>
+    /// Lines drawn from every side.
+    sharp: Vec<[u32; 2]>
+    /// Gently bent edges and the faces beside them: drawn where one face turns away from the viewer.
+    soft: Vec<([u32; 2], [u32; 2])>
+    box: sc.Aabb
+    volume: f64
+    closed: bool
+    /// Tunnels through the model, when it is closed.
+    tunnels: i64
+}
+priv fn solid(parts: [view sc.Mesh]) -> Solid needs { std.tasks.Tasks } {
+    let s = Solid {
+        points: [], normals: [], tris: [], sharp: [], soft: [], box: bounds_of(parts)
+        volume: 0.0, closed: true, tunnels: 0
+    }
+    for p in parts { s.add(p) }
+    let o = s.box.center()
+    let six = 0.0
+    for t in s.tris {
+        let (a, b, c) = (s.points[t[0].to_u64()].sub(o), s.points[t[1].to_u64()].sub(o), s.points[t[2].to_u64()].sub(o))
+        let part = a.dot(b.cross(c))
+        if part.is_finite() { six += part }
+    }
+    s.volume = std.f64.abs(six / 6.0)
+    s.tunnels = if s.closed { std.num.max(s.tunnels, 0) } else { 0 }
+    s
+}
+
+priv fn Solid.add(mut s: Solid, m: sc.Mesh) needs { std.tasks.Tasks } {
+    let first = s.points.len().to_u32()
+    let first_face = s.normals.len().to_u32()
+    s.points.append_copy(m.verts)
+    s.closed = s.closed && m.verts.all { v => v.is_finite() }
+    let faces = std.tasks.par_map_dynamic(sc.shares(m.faces.len(), TRIANGLES), 1) { r =>
+        let normals = [m.face_normal(fi) for fi in r.0..r.1]
+        let tris: Vec<[u32; 3]> = Vec.with_capacity(r.1 - r.0)
+        let cuts: Vec<[u64; 3]> = []
+        for fi in r.0..r.1 {
+            let ring = m.faces[fi].ring.view()
+            cuts.clear()
+            m.triangulate_face_into(fi, mut cuts)
+            for t in cuts { tris.push([first + ring[t[0]].to_u32(), first + ring[t[1]].to_u32(), first + ring[t[2]].to_u32()]) }
+        }
+        (move normals, move tris)
+    }
+    for f in faces {
+        s.normals.append_copy(f.0)
+        s.tris.append_copy(f.1)
+    }
+
+    let normals = s.normals.view_of()[first_face.to_u64()..]
+    let uses = uses_of(m, { _ => false })
+    let found = std.tasks.par_map_dynamic(sc.shares(m.verts.len(), TRIANGLES), 1) { r =>
+        let e = Edges { sharp: [], soft: [], met: [], count: 0, paired: true }
+        edges_from(uses, r.0, r.1) { lo, hi, beside =>
+            e.count += 1
+            let ends = [first + lo.to_u32(), first + hi.to_u32()]
+            if beside.len() != 2 {
+                e.paired = false
+                e.sharp.push(ends)
+                return
+            }
+            let (f0, f1) = (beside[0].face, beside[1].face)
+            e.paired = e.paired && f0 != f1 && beside[0].up != beside[1].up
+            e.met.push([f0.to_u32(), f1.to_u32()])
+            if normals[f0].dot(normals[f1]) < BEND { e.sharp.push(ends) } else {
+                e.soft.push((ends, [first_face + f0.to_u32(), first_face + f1.to_u32()]))
+            }
+        }
+        move e
+    }
+    for e in found {
+        s.sharp.append_copy(e.sharp)
+        s.soft.append_copy(e.soft)
+        s.closed = s.closed && e.paired
+    }
+    if !s.closed { return }
+    if vertices_with_one_fan(m) is .Some(n) {
+        let shells = [fi for fi in 0..m.faces.len()]
+        // Every edge that joins two shells makes one less of them.
+        let count = m.faces.len().to_i64()
+        let edges: i64 = 0
+        for e in found {
+            edges += e.count
+            for f in e.met {
+                let a = root(mut shells, f[0].to_u64())
+                let c = root(mut shells, f[1].to_u64())
+                if a == c { continue }
+                shells[std.num.max(a, c)] = std.num.min(a, c)
+                count -= 1
+            }
+        }
+        // Euler: V - E + F = 2 * shells - 2 * tunnels.
+        s.tunnels += count - (n.to_i64() - edges + m.faces.len().to_i64()) / 2
+    } else { s.closed = false }
+}
+/// The edges of a stretch of a mesh, in order: those of one kind or the other, as in `Solid`, and the faces on each that
+/// has two. `paired` says that all have two, and that these agree on the direction.
+priv struct Edges { sharp: Vec<[u32; 2]>, soft: Vec<([u32; 2], [u32; 2])>, met: Vec<[u32; 2]>, count: i64, paired: bool }
+
+/// How many vertices the faces use, or `.None` when the faces round some vertex form more than one ring
+/// or a face has fewer than three sides. Expects every edge to join two faces that agree on direction.
+priv fn vertices_with_one_fan(m: sc.Mesh) -> Option<u64> needs { std.tasks.Tasks } {
+    for f in m.faces {
+        let ids = f.ring.view()
+        let sides: u64 = 0
+        for i in 0..ids.len() { if ids[i] != ids[(i + 1) % ids.len()] { sides += 1 } }
+        if sides < 3 { return .None }
+    }
+    if m.points_walked_round() is .Some(n) { return .Some(n) }
+    let fans = m.fans()
+    // The corner that comes in from each neighbour.
+    let from: Vec<u32> = Vec.filled(m.verts.len(), 0)
+    let turns: Vec<(u64, u64)> = []
+    let used: u64 = 0
+    for v in 0..m.verts.len() {
+        turns.clear()
+        for c in fans.of(v) {
+            let ids = m.faces[c.face.to_u64()].ring.view()
+            let n = ids.len()
+            let next = ids[(c.pos.to_u64() + 1) % n]
+            // A vertex listed twice in a row is one corner.
+            if next == v { continue }
+            let back = (c.pos.to_u64() + n - 1) % n
+            while ids[back] == v { back = (back + n - 1) % n }
+            turns.push((ids[back], next))
+        }
+        if turns.is_empty() { continue }
+        used += 1
+        for i in 0..turns.len() { from[turns[i].0] = i.to_u32() }
+        let i: u64 = 0
+        let steps: u64 = 0
+        while steps < turns.len() {
+            i = from[turns[i].1].to_u64()
+            steps += 1
+            if i == 0 { break }
+        }
+        if steps != turns.len() || i != 0 { return .None }
+    }
+    .Some(used)
+}

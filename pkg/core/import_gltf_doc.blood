@@ -1,0 +1,324 @@
+namespace sc.import
+
+/// Most entries one list of a glTF file may have. Far past any real file, it keeps a few megabytes of
+/// `{},{},{}` from becoming gigabytes of structs.
+priv const MOST: u64 = 262144
+
+struct Accessor { view_id: Option<u64>, offset: u64, count: u64, component: u64, normalized: bool, lanes: u64, sparse: bool }
+struct BufferView { buffer: u64, offset: u64, len: Option<u64>, step: Option<u64> }
+/// How a picture is laid on faces: `u' = u[0]*u + u[1]*v + u[2]`, and the same for `v'`.
+@derive(Copy, Eq) struct UvPlace { u: [f64; 3], v: [f64; 3] }
+const UV_PLAIN: UvPlace = UvPlace { u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0] }
+@derive(Copy) struct TextureRef { texture: Option<u64>, uv_set: u64, place: UvPlace }
+/// One material without its pictures, and what the file says about them.
+struct Look { mat: sc.Material, base: Option<TextureRef>, glow: Option<TextureRef>, bumps: bool, shadows: bool, metal_map: bool }
+struct ImageRef { name: str, view_id: Option<u64>, uri: Option<str> }
+
+struct Primitive {
+    mode: u64, position: Option<u64>, uv: Option<u64>, color: Option<u64>, more_uvs: bool, indices: Option<u64>, material: Option<u64>
+    /// Runs of triangles on one exact surface: how many, and the surface's place in the mesh's list
+    /// counted from 1, negative when the face looks the other way.
+    surfaces: Vec<(u64, i64)>
+    /// Runs of triangle pairs that were quads, as the first triangle and the number of pairs.
+    quad_runs: Vec<(u64, u64)>
+    quad_pairs: Vec<(u64, u64)>
+}
+/// An exact surface as the file has it, in the space of its mesh.
+@derive(Copy) struct SurfaceNote { shape: sc.Shape, origin: sc.V3, axis: Option<sc.V3>, side: Option<sc.V3> }
+struct FileMesh { name: Option<str>, primitives: Vec<Primitive>, surfaces: Vec<Option<SurfaceNote>> }
+struct FileNode {
+    name: Option<str>, mesh: Option<u64>, children: Vec<u64>, at: Affine
+    /// False when its matrix does more than turn, stretch and move.
+    affine: bool
+    /// Attributes of `EXT_mesh_gpu_instancing`, empty without it.
+    copies: Option<Vec<(CopyPart, Option<u64>)>>
+}
+@derive(Copy, Eq) enum CopyPart { Move, Turn, Size, Other }
+
+/// What a glTF document says, with every link still unchecked: an index may point nowhere.
+struct Gltf {
+    accessors: Vec<Accessor>, views: Vec<BufferView>, meshes: Vec<FileMesh>, looks: Vec<Look>, textures: Vec<(Option<u64>, Option<u64>)>
+    images: Vec<ImageRef>, samplers: Vec<[u16; 4]>, nodes: Vec<FileNode>
+    /// Nodes at the top of the scene that is shown, or `.None` in a file without scenes.
+    roots: Option<Vec<u64>>
+    yup: bool
+    /// Where each buffer names its bytes.
+    buffer_uris: Vec<Option<str>>
+}
+
+priv fn whole(n: std.json.DocNode, key: str) -> Option<u64> { if n.get(key) is .Some(x) { x.as_u64() } else { .None } }
+priv fn real(n: std.json.DocNode, key: str) -> Option<f64> { if n.get(key) is .Some(x) { x.as_f64() } else { .None } }
+priv fn words(n: std.json.DocNode, key: str) -> Option<str> { if n.get(key) is .Some(x) { x.as_str() } else { .None } }
+priv fn yes(n: std.json.DocNode, key: str) -> bool { if n.get(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+/// The numbers of the list `key`, with `other` for entries that are not numbers. Empty when there is no list.
+priv fn reals(n: std.json.DocNode, key: str, other: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if n.get(key) is .Some(xs) {
+        let it = xs.elems()
+        while out.len() < 16 { if it.next(xs) is .Some(x) { out.push(x.as_f64() ?? other) } else { break } }
+    }
+    out
+}
+priv fn point(n: std.json.DocNode, key: str) -> Option<sc.V3> {
+    let r = reals(n, key, std.f64.NAN)
+    if r.len() < 3 { return .None }
+    let v = sc.v3(r[0], r[1], r[2])
+    if v.is_finite() { .Some(v) } else { .None }
+}
+priv fn list<T>(n: std.json.DocNode, key: str, read: |std.json.DocNode| -> T) -> Vec<T> fails { sc.Error } {
+    let out: Vec<T> = []
+    let .Some(xs) = n.get(key) else { return out }
+    if !xs.is_array() { return out }
+    if xs.len() > MOST { fail sc.err("glTF list '$key' has more than $MOST entries") }
+    let it = xs.elems()
+    while it.next(xs) is .Some(x) { out.push(read(x)) }
+    out
+}
+priv fn wholes(n: std.json.DocNode, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if n.get(key) is .Some(xs) {
+        let it = xs.elems()
+        while it.next(xs) is .Some(x) { if x.as_u64() is .Some(i) { out.push(i) } }
+    }
+    out
+}
+
+/// Read the document's JSON. `kind` starts the error for a file that is not JSON.
+fn parse_gltf(json: [u8], kind: str) -> Gltf fails { sc.Error } {
+    let doc = std.json.Doc.parse_bytes(json) catch { e => fail sc.err("$kind JSON parse: ${e.format()}") }
+    let root = doc.root()
+    if root.get("extensionsRequired") is .Some(xs) {
+        let it = xs.elems()
+        while it.next(xs) is .Some(x) { refuse_packed(x.as_str() ?? "")? }
+    }
+    for key in ["accessors", "bufferViews", "meshes"] { if !(if root.get(key) is .Some(x) { x.is_array() } else { false }) { fail sc.err("GLB missing $key") } }
+    let g = Gltf {
+        accessors: list(root, "accessors") { n => read_accessor(n) }?
+        views: list(root, "bufferViews") { n => BufferView { buffer: whole(n, "buffer") ?? 0, offset: whole(n, "byteOffset") ?? 0, len: whole(n, "byteLength"), step: whole(n, "byteStride") } }?
+        meshes: list(root, "meshes") { n => FileMesh { name: words(n, "name"), primitives: [], surfaces: [] } }?
+        looks: list(root, "materials") { n => read_look(n) }?
+        textures: list(root, "textures") { n => (whole(n, "source"), whole(n, "sampler")) }?
+        images: list(root, "images") { n => ImageRef { name: words(n, "name") ?? "", view_id: whole(n, "bufferView"), uri: words(n, "uri") } }?
+        samplers: list(root, "samplers") { n => [setting(n, "magFilter"), setting(n, "minFilter"), setting(n, "wrapS"), setting(n, "wrapT")] }?
+        nodes: list(root, "nodes") { n => read_node(n) }?
+        roots: read_roots(root)
+        yup: points_up(root)
+        buffer_uris: list(root, "buffers") { n => words(n, "uri") }?
+    }
+    // The limit holds for all meshes together, or many meshes could each stay below it.
+    let primitives: u64 = 0
+    let surfaces: u64 = 0
+    if root.get("meshes") is .Some(xs) {
+        let it = xs.elems()
+        let i: u64 = 0
+        while it.next(xs) is .Some(n) {
+            g.meshes[i].primitives = list(n, "primitives") { p => read_primitive(p) }?
+            primitives += g.meshes[i].primitives.len()
+            if primitives > MOST { fail sc.err("glTF file has more than $MOST primitives") }
+            if n.get("extras") is .Some(e) {
+                if e.get(noted(e, "surfaces")) is .Some(notes) { read_surfaces(notes, mut g.meshes[i].surfaces, mut surfaces) }
+            }
+            i += 1
+        }
+    }
+    g
+}
+/// Compression that hides the geometry itself. Files that only offer it beside plain data are fine.
+priv fn refuse_packed(name: str) fails { sc.Error } {
+    let hint = if name == "KHR_draco_mesh_compression" || name == "EXT_meshopt_compression" {
+        "Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+    } else if name == "KHR_meshopt_compression" {
+        "Write an uncompressed, optimized copy with `gltfpack -i in.glb -o out.glb -noq`."
+    } else { return }
+    fail sc.err("GLB requires glTF extension '$name', which this importer cannot decode. $hint")
+}
+/// What a note of our own is called in a file. Those of Sculta go by its name.
+priv fn noted(e: std.json.DocNode, name: str) -> str { if e.get("sculta_$name").is_some() { "sculta_$name" } else { "sanguine_$name" } }
+/// glTF is Y-up. Our own files say so themselves, except those of Sculta 0.2 and 0.4, which were Z-up.
+priv fn points_up(root: std.json.DocNode) -> bool {
+    let .Some(asset) = root.get("asset") else { return true }
+    if asset.get("extras") is .Some(e) { if e.get(noted(e, "yup")) is .Some(x) { if x.as_bool() is .Some(up) { return up } } }
+    let by = words(asset, "generator") ?? ""
+    !by.starts_with("sculta-core 0.2") && !by.starts_with("sculta-core 0.4")
+}
+priv fn read_roots(root: std.json.DocNode) -> Option<Vec<u64>> {
+    let .Some(scenes) = root.get("scenes") else { return .None }
+    if !scenes.is_array() { return .None }
+    if scenes.at(whole(root, "scene") ?? 0) is .Some(shown) { return .Some(wholes(shown, "nodes")) }
+    if scenes.at(0) is .Some(first) { .Some(wholes(first, "nodes")) } else { .None }
+}
+priv fn setting(n: std.json.DocNode, key: str) -> u16 {
+    let x = whole(n, key) ?? 0
+    if x < 65536 { x.to_u16() } else { 0 }
+}
+priv fn read_accessor(n: std.json.DocNode) -> Accessor {
+    let shape = words(n, "type") ?? ""
+    Accessor {
+        view_id: whole(n, "bufferView"), offset: whole(n, "byteOffset") ?? 0, count: whole(n, "count") ?? 0, component: whole(n, "componentType") ?? 0
+        normalized: yes(n, "normalized"), sparse: n.get("sparse").is_some()
+        lanes: if shape == "SCALAR" { 1 } else if shape == "VEC2" { 2 } else if shape == "VEC3" { 3 } else if shape == "VEC4" { 4 } else { 0 }
+    }
+}
+priv fn read_node(n: std.json.DocNode) -> FileNode {
+    let m = reals(n, "matrix", std.f64.NAN)
+    let node = FileNode { name: words(n, "name"), mesh: whole(n, "mesh"), children: wholes(n, "children"), at: AT_ORIGIN, affine: true, copies: .None }
+    if m.len() == 16 {
+        for i in 0..16u64 { if !(m[i] == m[i]) { m[i] = if i % 5 == 0 { 1.0 } else { 0.0 } } }
+        node.at = Affine { x: sc.v3(m[0], m[1], m[2]), y: sc.v3(m[4], m[5], m[6]), z: sc.v3(m[8], m[9], m[10]), t: sc.v3(m[12], m[13], m[14]) }
+        node.affine = m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[15] == 1.0
+    } else {
+        let t = reals(n, "translation", 0.0)
+        let q = reals(n, "rotation", 0.0)
+        let k = reals(n, "scale", 1.0)
+        node.at = Affine.of(sc.inst.Trs {
+            translation: if t.len() == 3 { sc.v3(t[0], t[1], t[2]) } else { sc.ZERO }
+            rotation: if q.len() == 4 { sc.inst.Quat { x: q[0], y: q[1], z: q[2], w: q[3] } } else { sc.inst.Quat {} }
+            scale: if k.len() == 3 { sc.v3(k[0], k[1], k[2]) } else { sc.v3(1.0, 1.0, 1.0) }
+        })
+    }
+    if n.get("extensions") is .Some(e) { if e.get("EXT_mesh_gpu_instancing") is .Some(c) { node.copies = .Some(read_copies(c)) } }
+    node
+}
+priv fn read_copies(n: std.json.DocNode) -> Vec<(CopyPart, Option<u64>)> {
+    let out: Vec<(CopyPart, Option<u64>)> = []
+    let others: u64 = 0
+    if n.get("attributes") is .Some(xs) {
+        let it = xs.fields()
+        while it.next(xs) is .Some(f) {
+            let part: CopyPart = if f.key_eq("TRANSLATION") { .Move } else if f.key_eq("ROTATION") { .Turn } else if f.key_eq("SCALE") { .Size } else { .Other }
+            // A program's own attributes only have a say in how many copies there are. A few are enough for that.
+            if part == .Other {
+                others += 1
+                if others > 16 { continue }
+            }
+            out.push((part, f.value.as_u64()))
+        }
+    }
+    out
+}
+priv fn read_primitive(n: std.json.DocNode) -> Primitive {
+    let p = Primitive { mode: whole(n, "mode") ?? 4, position: .None, uv: .None, color: .None, more_uvs: false, indices: whole(n, "indices"), material: whole(n, "material"), surfaces: [], quad_runs: [], quad_pairs: [] }
+    if n.get("attributes") is .Some(xs) {
+        p.position = whole(xs, "POSITION")
+        p.uv = whole(xs, "TEXCOORD_0")
+        p.color = whole(xs, "COLOR_0")
+        let it = xs.fields()
+        while it.next(xs) is .Some(f) { if std.bytes.starts_with(f.key(), "TEXCOORD_") && !f.key_eq("TEXCOORD_0") { p.more_uvs = true } }
+    }
+    if n.get("extras") is .Some(e) {
+        if e.get(noted(e, "tri_surfaces")) is .Some(runs) {
+            each_pair(runs) { a, b => if a > 0 { p.surfaces.push((a, b.as_i64() ?? 0)) } }
+        }
+        if e.get("quad_tris") is .Some(runs) {
+            // Runs that go back over earlier triangles say nothing new and could be repeated without end.
+            let free: u64 = 0
+            each_pair(runs) { a, b =>
+                let pairs = b.as_u64() ?? 0
+                if a >= free && a < std.u32.MAX.to_u64() && pairs > 0 {
+                    pairs = std.num.min(pairs, std.u32.MAX.to_u64())
+                    p.quad_runs.push((a, pairs))
+                    free = a + 2 * pairs
+                }
+            }
+        }
+        if e.get("quad_pairs") is .Some(runs) {
+            each_pair(runs) { a, b => if b.as_u64() is .Some(c) { p.quad_pairs.push((a, c)) } }
+        }
+    }
+    p
+}
+priv fn each_pair(runs: std.json.DocNode, f: |u64, std.json.DocNode| -> ()) {
+    let it = runs.elems()
+    while it.next(runs) is .Some(r) {
+        if r.at(0) is .Some(a) { if r.at(1) is .Some(b) { if a.as_u64() is .Some(n) { f(n, b) } } }
+    }
+}
+priv fn read_surfaces(notes: std.json.DocNode, mut out: Vec<Option<SurfaceNote>>, mut total: u64) {
+    let it = notes.elems()
+    while it.next(notes) is .Some(n) {
+        // Triangles name a surface by its place in the list, so a bad one still takes its place.
+        if total >= MOST { return }
+        total += 1
+        out.push(read_surface(n))
+    }
+}
+priv fn read_surface(n: std.json.DocNode) -> Option<SurfaceNote> {
+    let kind = words(n, "k") ?? ""
+    let round = kind == "sphere" || kind == "torus"
+    let .Some(origin) = point(n, if round { "c" } else { "o" }) else { return .None }
+    let axis = point(n, if kind == "plane" { "n" } else { "a" })
+    if axis.is_none() && kind != "sphere" { return .None }
+    let side = point(n, "x")
+    if kind == "plane" { return .Some(SurfaceNote { shape: .Plane, origin, axis, side }) }
+    let .Some(r) = real(n, "r") else { return .None }
+    if kind == "cyl" { return .Some(SurfaceNote { shape: .Cylinder(r), origin, axis, side }) }
+    if kind == "sphere" { return .Some(SurfaceNote { shape: .Sphere(r), origin, axis, side }) }
+    if kind == "cone" { if real(n, "sa") is .Some(a) { return .Some(SurfaceNote { shape: .Cone { base_radius: r, semi_angle: a }, origin, axis, side }) } }
+    if kind == "torus" { if real(n, "r2") is .Some(b) { return .Some(SurfaceNote { shape: .Torus { major: r, minor: b }, origin, axis, side }) } }
+    if kind == "fillet" { if n.get("along") is .Some(two) { if two.at(0) is .Some(x) { if two.at(1) is .Some(y) {
+        let (.Some(a), .Some(b)) = (read_guide(x), read_guide(y)) else { return .None }
+        return .Some(SurfaceNote { shape: .Rolled { radius: r, a, b }, origin, axis, side })
+    } } } }
+    .None
+}
+/// One of the two surfaces that the middle of a fillet's ball keeps to.
+priv fn read_guide(n: std.json.DocNode) -> Option<sc.Guide> {
+    let (.Some(at), .Some(axis), .Some(r), .Some(second)) = (point(n, "o"), point(n, "a"), real(n, "r"), real(n, "s")) else { return .None }
+    let form: sc.GuideForm = match words(n, "k") ?? "" {
+        "plane" => .Plane
+        "cyl" => .Cylinder(r)
+        "cone" => .Cone { base_radius: r, semi_angle: second }
+        "sphere" => .Sphere(r)
+        "torus" => .Torus { major: r, minor: second }
+        _ => { return .None }
+    }
+    .Some(sc.Guide { at, axis, form })
+}
+
+priv fn ext_real(n: std.json.DocNode, name: str, key: str, other: f64) -> f32 {
+    if n.get("extensions") is .Some(all) { if all.get(name) is .Some(e) { return (real(e, key) ?? other).to_f32() } }
+    other.to_f32()
+}
+
+/// Where and how a material uses a picture. `KHR_texture_transform` may move it and name another UV set.
+priv fn read_texture_ref(n: std.json.DocNode) -> TextureRef {
+    let t = TextureRef { texture: whole(n, "index"), uv_set: whole(n, "texCoord") ?? 0, place: UV_PLAIN }
+    if n.get("extensions") is .Some(all) { if all.get("KHR_texture_transform") is .Some(e) { t.move_by(e) } }
+    t
+}
+priv fn TextureRef.move_by(mut t: TextureRef, e: std.json.DocNode) {
+    if e.get("texCoord") is .Some(s) { t.uv_set = s.as_u64() ?? 0 }
+    let offset = reals(e, "offset", 0.0)
+    let scale = reals(e, "scale", 1.0)
+    while offset.len() < 2 { offset.push(0.0) }
+    while scale.len() < 2 { scale.push(1.0) }
+    let a = real(e, "rotation") ?? 0.0
+    let s = std.f64.sin(a)
+    let c = std.f64.cos(a)
+    t.place = UvPlace { u: [c * scale[0], s * scale[1], offset[0]], v: [-s * scale[0], c * scale[1], offset[1]] }
+}
+priv fn read_look(n: std.json.DocNode) -> Look {
+    let look = Look { mat: sc.Material { name: words(n, "name") ?? "imported_mat", color: [1.0, 1.0, 1.0, 1.0], metallic: 1.0, roughness: 1.0 }, base: .None, glow: .None, bumps: n.get("normalTexture").is_some(), shadows: n.get("occlusionTexture").is_some(), metal_map: false }
+    if n.get("pbrMetallicRoughness") is .Some(p) {
+        let c = reals(p, "baseColorFactor", std.f64.NAN)
+        for k in 0..std.num.min(c.len(), 3) { if c[k] != c[k] { c[k] = 0.7 } }
+        if c.len() >= 3 {
+            // Opacity counts only in the modes that use it.
+            let mode = words(n, "alphaMode") ?? ""
+            let alpha = if c.len() > 3 && c[3] == c[3] && (mode == "BLEND" || mode == "MASK") { c[3] } else { 1.0 }
+            look.mat.color = sc.export.linear_rgba_to_srgb([c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), alpha.to_f32()])
+        }
+        look.mat.metallic = (real(p, "metallicFactor") ?? 1.0).to_f32()
+        look.mat.roughness = (real(p, "roughnessFactor") ?? 1.0).to_f32()
+        look.metal_map = p.get("metallicRoughnessTexture").is_some()
+        if p.get("baseColorTexture") is .Some(t) { look.base = .Some(read_texture_ref(t)) }
+    }
+    if n.get("emissiveTexture") is .Some(t) { look.glow = .Some(read_texture_ref(t)) }
+    let e = reals(n, "emissiveFactor", 0.0)
+    if e.len() >= 3 { look.mat.emissive = [sc.export.linear_to_srgb(e[0].to_f32()), sc.export.linear_to_srgb(e[1].to_f32()), sc.export.linear_to_srgb(e[2].to_f32())] }
+    look.mat.emissive_strength = ext_real(n, "KHR_materials_emissive_strength", "emissiveStrength", 1.0)
+    look.mat.transmission = ext_real(n, "KHR_materials_transmission", "transmissionFactor", 0.0)
+    look.mat.ior = ext_real(n, "KHR_materials_ior", "ior", 1.5)
+    look.mat.double_sided = yes(n, "doubleSided")
+    look
+}

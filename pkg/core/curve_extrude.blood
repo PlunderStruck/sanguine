@@ -1,0 +1,192 @@
+namespace sc.curve
+
+/// Extrude an outline with holes from `z0` to `z1`. Holes must lie inside the outline, clear of it and of each other.
+pub fn extrude_2d_with_holes(outer: [sc.V2], holes: [Vec<sc.V2>], z0: f64, z1: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if outer.len() < 3 { fail sc.err("extrude2d requires at least 3 outer polygon points") }
+    if holes.len() > 32 { fail sc.err("extrude2d exceeds maximum of 32 holes") }
+    if !std.f64.is_finite(z0) || !std.f64.is_finite(z1) { fail sc.err("extrude2d requires finite z0 and z1") }
+    if std.f64.abs(z1 - z0) < 1e-6 { fail sc.err("extrude2d height must be non-zero") }
+    if !(outer.all { p => sc.sketch.is_finite(p) }) || !(holes.all { h => h.all { p => sc.sketch.is_finite(p) } }) { fail sc.err("extrude2d requires finite coordinates") }
+    let loops: Vec<Vec<sc.V2>> = [wound(outer, true)]
+    if loops[0].len() < 3 { fail sc.err("extrude2d requires at least 3 outer polygon points") }
+    for h in holes {
+        let hole = wound(h, false)
+        if hole.len() < 3 { fail sc.err("each hole polygon must have >= 3 points") }
+        loops.push(move hole)
+    }
+    check_holes(loops)?
+
+    let lo = std.f64.min(z0, z1)
+    let hi = std.f64.max(z0, z1)
+    let m = sc.Mesh.new()
+    let parts: Vec<sc.sketch.Outline> = []
+    for l in loops {
+        let ids: Vec<u64> = []
+        for p in l {
+            ids.push(m.add_vert(p.at_z(lo)))
+            let _ = m.add_vert(p.at_z(hi))
+        }
+        parts.push(sc.sketch.Outline { points: l.clone(), ids: move ids })
+    }
+    for li in 0..parts.len() {
+        let ids = parts[li].ids
+        for i in 0..ids.len() {
+            let a = ids[i]
+            let b = ids[(i + 1) % ids.len()]
+            let _ = m.add_face([a, b, b + 1, a + 1], op_id, if li == 0 { "side" } else { "hole" })
+        }
+    }
+    let top = m.add_surface(sc.Surface.plane(sc.v3(0.0, 0.0, hi), sc.AXIS_Z))
+    let bottom = m.add_surface(sc.Surface.plane(sc.v3(0.0, 0.0, lo), sc.AXIS_Z.neg()))
+    let tris = sc.sketch.triangulate_with_holes(parts[0], parts[1..parts.len()])
+    // Every top vertex comes right after the bottom vertex below it.
+    for t in tris { add_cap(mut m, [t[0] + 1, t[1] + 1, t[2] + 1], op_id, "top", top) }
+    for t in tris { add_cap(mut m, [t[0], t[2], t[1]], op_id, "bottom", bottom) }
+    let at: u64 = 0
+    for l in loops {
+        sc.curve.tag_side_surfaces(mut m, l, at)
+        at += l.len()
+    }
+    sc.curve.vouch(mut m, loops, [[m.verts[t[0]].xy(), m.verts[t[1]].xy(), m.verts[t[2]].xy()] for t in tris])
+    m
+}
+priv fn add_cap(mut m: sc.Mesh, ids: [u64], op_id: u32, tag: str, surface: u32) {
+    let fi = m.add_face(ids, op_id, tag)
+    m.faces[fi].surface = .Some(sc.SurfaceRef { id: surface, same_sense: true })
+}
+/// The outline running counter-clockwise when `ccw`, else clockwise. A point drawn twice, such as the first one
+/// again at the end, counts once, since it would leave a wall without area.
+priv fn wound(poly: [sc.V2], ccw: bool) -> Vec<sc.V2> {
+    let out = sc.sketch.clean_loop(poly)
+    let area = sc.sketch.signed_area(poly)
+    if (ccw && area < 0.0) || (!ccw && area > 0.0) { out.reverse() }
+    out
+}
+
+/// `loops[0]` is the outline, the rest are holes.
+priv fn check_holes(loops: [Vec<sc.V2>]) fails { sc.Error } {
+    let bb = flat_box(loops[0])
+    let eps = 1e-9 * std.f64.max(std.f64.max(bb.size().x, bb.size().y), 1.0)
+    for i in 1..loops.len() {
+        if loops_touch(loops[0], loops[i], eps) || !sc.sketch.point_in_loop(loops[i][0], loops[0]) {
+            fail sc.err("extrude2d hole ${i - 1} must lie strictly inside the outline (it touches or crosses it, or lies outside)")
+        }
+        for j in 1..i {
+            if loops_touch(loops[j], loops[i], eps) || sc.sketch.point_in_loop(loops[i][0], loops[j]) || sc.sketch.point_in_loop(loops[j][0], loops[i]) {
+                fail sc.err("extrude2d holes ${j - 1} and ${i - 1} overlap or touch; merge them into one hole")
+            }
+        }
+    }
+}
+priv fn flat_box(poly: [sc.V2]) -> sc.Aabb {
+    let bb = sc.Aabb.empty()
+    for p in poly { bb.include(p.at_z(0.0)) }
+    bb
+}
+priv fn loops_touch(p: [sc.V2], q: [sc.V2], eps: f64) -> bool {
+    let around = flat_box(q)
+    let a = p[p.len() - 1]
+    for b in p {
+        let side = flat_box([a, b])
+        if side.overlaps(around, eps) {
+            let c = q[q.len() - 1]
+            for d in q {
+                if side.overlaps(flat_box([c, d]), eps) && sc.sketch.segments_touch(a, b, c, d, eps) { return true }
+                c = d
+            }
+        }
+        a = b
+    }
+    false
+}
+
+/// A circle in the plane of a drawing.
+@derive(Copy) priv struct Circle { center: sc.V2, r: f64 }
+
+priv fn circle_through(a: sc.V2, b: sc.V2, c: sc.V2) -> Option<Circle> {
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let d = 2.0 * u.cross(v)
+    if std.f64.abs(d) <= 1e-12 { return .None }
+    let at = sc.v2((v.y * u.len_sq() - u.y * v.len_sq()) / d, (u.x * v.len_sq() - v.x * u.len_sq()) / d)
+    let r = std.f64.hypot(at.x, at.y)
+    if !std.f64.is_finite(r) || r <= 1e-6 { return .None }
+    .Some(Circle { center: a.add(at), r })
+}
+priv fn Circle.has(c: Circle, p: sc.V2) -> bool {
+    std.f64.abs(std.f64.hypot(p.x - c.center.x, p.y - c.center.y) - c.r) <= 1e-5 * std.f64.max(c.r, 1.0)
+}
+
+/// Give the walls of an extruded outline their exact surfaces: whole circles and runs of three or more
+/// arc steps lie on one cylinder, everything else on planes. `poly` is the outline the faces from
+/// `first` on were made from, one wall per side, with the material on its left.
+pub fn tag_side_surfaces(mut m: sc.Mesh, poly: [sc.V2], first: u64) {
+    let n = poly.len()
+    if n < 3 || first + n > m.faces.len() { return }
+    let done = Vec.filled(n, false)
+    let whole: Option<Circle> = if n >= sc.MIN_CURVED_SEGS { circle_through(poly[0], poly[n / 3], poly[2 * n / 3]) } else { .None }
+    if whole is .Some(c) {
+        if (poly.all { p => c.has(p) }) {
+            put_cylinder(mut m, c, sc.sketch.signed_area(poly) > 0.0, first, [i for i in 0..n])
+            return
+        }
+    }
+    for seed in 0..n {
+        if done[seed] { continue }
+        let .Some(c) = arc_circle(poly, seed) else { continue }
+        let run = arc_run(poly, done, seed, c)
+        // A full turn of so few sides is a polygon someone drew, not a circle.
+        if run.len() < 3 || run.len() == n { continue }
+        for i in run { done[i] = true }
+        put_cylinder(mut m, c, bend(poly, (seed + 1) % n) > 0.0, first, run)
+    }
+    for i in 0..n { if !done[i] { sc.prim.tag_flat(mut m, first + i) } }
+}
+priv fn put_cylinder(mut m: sc.Mesh, c: Circle, same_sense: bool, first: u64, sides: [u64]) {
+    let bb = sc.Aabb.empty()
+    for v in m.faces[first].ring.view() { bb.include(m.verts[v]) }
+    let id = m.add_surface(sc.Surface.cylinder(c.center.at_z(0.5 * (bb.min.z + bb.max.z)), sc.AXIS_Z, c.r))
+    for i in sides { m.faces[first + i].surface = .Some(sc.SurfaceRef { id, same_sense }) }
+}
+priv fn side_of(poly: [sc.V2], i: u64) -> sc.V2 { poly[(i + 1) % poly.len()].sub(poly[i]) }
+/// How far the outline turns at corner `v`, positive to the left.
+priv fn bend(poly: [sc.V2], v: u64) -> f64 {
+    let a = side_of(poly, (v + poly.len() - 1) % poly.len())
+    let b = side_of(poly, v)
+    if a.len() <= 1e-12 || b.len() <= 1e-12 { 0.0 } else { std.f64.atan2(a.cross(b), a.dot(b)) }
+}
+/// The circle through side `i` and the next one, when they look like two steps of the same arc.
+priv fn arc_circle(poly: [sc.V2], i: u64) -> Option<Circle> {
+    let n = poly.len()
+    let j = (i + 1) % n
+    let turn = std.f64.abs(bend(poly, j))
+    if turn < sc.radians(0.5) || turn > sc.radians(30.0) { return .None }
+    let a = side_of(poly, i).len()
+    let b = side_of(poly, j).len()
+    if std.f64.max(a, b) > 1.25 * std.f64.min(a, b) { return .None }
+    circle_through(poly[i], poly[j], poly[(j + 1) % n])
+}
+/// The sides round `seed` that carry on along the circle in even steps, in outline order.
+priv fn arc_run(poly: [sc.V2], done: [bool], seed: u64, c: Circle) -> Vec<u64> {
+    let n = poly.len()
+    let step = 0.5 * (side_of(poly, seed).len() + side_of(poly, (seed + 1) % n).len())
+    let turn = bend(poly, (seed + 1) % n)
+    let run: Vec<u64> = [seed]
+    let i = (seed + 1) % n
+    while run.len() < n && !done[i] && on_arc(poly, c, step, turn, i, i, (i + 1) % n) {
+        run.push(i)
+        i = (i + 1) % n
+    }
+    i = (seed + n - 1) % n
+    while run.len() < n && !done[i] && on_arc(poly, c, step, turn, i, (i + 1) % n, i) {
+        run.insert(0, i) ?? ()
+        i = (i + n - 1) % n
+    }
+    run
+}
+/// Does side `i` carry the arc on past corner `corner` to point `far`?
+priv fn on_arc(poly: [sc.V2], c: Circle, step: f64, turn: f64, i: u64, corner: u64, far: u64) -> bool {
+    let len = side_of(poly, i).len()
+    let t = bend(poly, corner) / turn
+    c.has(poly[far]) && len >= 0.75 * step && len <= 1.25 * step && t >= 0.75 && t <= 1.25
+}

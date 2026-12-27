@@ -1,0 +1,264 @@
+namespace sc.step
+
+// Round solids with flat cuts at any angle. They bring out what a border can do to a face: holes
+// across the seam, poles and tips on an edge, exact curves where the mesh has only a few corners.
+
+/// Cut off everything beyond a plane and close the cut with flat faces. All polygons must be
+/// convex. Fails when one outline of the cut lies inside another.
+fn sliced(m: sc.Mesh, plane: sc.Surface) -> sc.Mesh fails { sc.Error } {
+    let hair = 1e-11 * m.aabb().size().len()
+    let side: Vec<f64> = []
+    for p in m.verts {
+        let d = plane.signed_distance(p)
+        side.push(if std.f64.abs(d) <= hair { 0.0 } else { d })
+    }
+    let d = Draft { m: sc.Mesh { surfaces: m.surfaces.clone() } }
+    let edges: Map<(u64, u64), u64> = Map.new()
+    for f in m.faces {
+        let ids = f.ring.view()
+        if ids.all({ v => side[v] >= 0.0 }) { continue }
+        let points: Vec<sc.V3> = []
+        for i in 0..ids.len() {
+            let a = ids[i]
+            let b = ids[(i + 1) % ids.len()]
+            if side[a] <= 0.0 { points.push(m.verts[a]) }
+            // The same way round for both faces at the edge, so that both get the same point.
+            let (p, q) = (std.num.min(a, b), std.num.max(a, b))
+            if side[a] * side[b] < 0.0 { points.push(m.verts[p].lerp(m.verts[q], side[p] / (side[p] - side[q]))) }
+        }
+        d.face(points, f.surface)
+    }
+    let next: Map<u64, u64> = Map.new()
+    for f in d.m.faces {
+        let ids = f.ring.view()
+        for i in 0..ids.len() { edges.insert((ids[i], ids[(i + 1) % ids.len()]), 1) }
+    }
+    edges.for_each { e, _ => if !edges.contains((e.1, e.0)) { next.insert(e.1, e.0) } }
+    let on = d.on(plane, true)
+    let starts = next.keys()
+    starts.sort()
+    for v in starts {
+        let points: Vec<sc.V3> = []
+        let at = v
+        while next.remove(at) is .Some(to) {
+            points.push(d.m.verts[at])
+            at = to
+        }
+        if points.is_empty() { continue }
+        if sc.loop_normal(points, [i for i in 0..points.len()]).dot(plane.axis) <= 0.0 { fail sc.err("a hole in the cut") }
+        d.face(points, on)
+    }
+    d.m
+}
+priv fn ball(r: f64, n: u64) -> sc.Mesh { swept(sc.v2(0.0, -r), [Leg { to: sc.v2(0.0, r), bow: .Some((sc.v2(0.0, 0.0), n / 2)) }], n) }
+priv fn donut(major: f64, minor: f64, n: u64) -> sc.Mesh {
+    swept(sc.v2(major + minor, 0.0), [Leg { to: sc.v2(major + minor, 0.0), bow: .Some((sc.v2(major, 0.0), n / 2)) }], n)
+}
+
+/// What a flat at distance `c` from the axis takes off the outside of a torus.
+priv fn rim_slice(major: f64, minor: f64, c: f64) -> f64 {
+    let out = major + minor
+    let sum = 0.0
+    for i in 1..400u64 {
+        let t = std.f64.PI * i.to_f64() / 400.0
+        let rho = c + (out - c) * 0.5 * (1.0 - std.f64.cos(t))
+        let up = std.f64.sqrt(minor * minor - (rho - major) * (rho - major))
+        sum += 4.0 * rho * std.f64.acos(c / rho) * up * 0.5 * (out - c) * std.f64.sin(t)
+    }
+    sum * std.f64.PI / 400.0
+}
+
+test "a ball with six flats is one ball face and six planes" {
+    provide { std.tasks.PoolTasks } {
+        let m = ball(10.0, 32)
+        let volume = 4000.0 / 3.0 * std.f64.PI
+        for n in [sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z] {
+            for side in [-1.0f64, 1.0] {
+                m = sliced(m, sc.Surface.plane(n.scale(8.0 * side), n.scale(side)))?
+                volume -= 112.0 / 3.0 * std.f64.PI
+            }
+        }
+        let r = sound(m, volume)?
+        assert (r.faces, r.planes, r.spheres.len(), r.splines) == (7, 6, 1, 0)
+    }
+}
+
+// One border cuts the ball in two, and both the piece and the rest have it as their only border.
+test "a ball without one eighth keeps the other seven" {
+    provide { std.tasks.PoolTasks } {
+        let m = ball(10.0, 32)
+        let d = Draft { m: sc.Mesh { surfaces: m.surfaces.clone() } }
+        for f in m.faces {
+            let points = [m.verts[v] for v in f.ring.view()]
+            let mid = sc.ZERO
+            for p in points { mid = mid.add(p) }
+            if !(mid.x > 0.0 && mid.y > 0.0 && mid.z > 0.0) { d.face(points, f.surface) }
+        }
+        for turn in 0..3u64 {
+            let (out, right, up) = if turn == 0 { (sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z) } else if turn == 1 { (sc.AXIS_Y, sc.AXIS_Z, sc.AXIS_X) } else { (sc.AXIS_Z, sc.AXIS_X, sc.AXIS_Y) }
+            let rim: Vec<(f64, sc.V3)> = []
+            for p in m.verts {
+                if std.f64.abs(p.dot(out)) < 1e-9 && p.dot(right) > -1e-9 && p.dot(up) > -1e-9 { rim.push((std.f64.atan2(p.dot(up), p.dot(right)), p)) }
+            }
+            rim.sort_by_key({ r => r.0 })
+            let points: Vec<sc.V3> = [sc.ZERO]
+            for r in rim { points.push(r.1) }
+            d.face(points, d.on(sc.Surface.plane(sc.ZERO, out), true))
+        }
+        let r = sound(d.m, 3500.0 / 3.0 * std.f64.PI)?
+        assert r.planes == 3
+    }
+}
+
+test "a very low roof keeps its ridge" {
+    provide { std.tasks.PoolTasks } {
+        let d = Draft {}
+        let outline = [sc.v2(0.0, 0.0), sc.v2(10.0, 0.0), sc.v2(10.0, 5.0), sc.v2(5.0, 5.0004), sc.v2(0.0, 5.0)]
+        let low = [sc.v3(p.x, p.y, 0.0) for p in outline]
+        let high = [sc.v3(p.x, p.y, 4.0) for p in outline]
+        d.face(high, .None)
+        d.face([low[4 - i] for i in 0..5u64], .None)
+        for i in 0..5u64 {
+            let k = (i + 1) % 5
+            d.face([low[i], low[k], high[k], high[i]], .None)
+        }
+        let r = sound(d.m, 200.008)?
+        assert (r.planes, r.lines) == (7, 15)
+    }
+}
+
+test "a flat across the outer rim of a torus cuts no seam" {
+    provide { std.tasks.PoolTasks } {
+        for flats in 1..4u64 {
+            let m = donut(10.0, 3.0, 48)
+            for k in 0..flats {
+                let t = 1.9 * k.to_f64() + 0.3
+                let n = sc.v3(std.f64.cos(t), std.f64.sin(t), 0.0)
+                m = sliced(m, sc.Surface.plane(n.scale(12.0), n))?
+            }
+            let r = sound(m, 180.0 * std.f64.PI * std.f64.PI - flats.to_f64() * rim_slice(10.0, 3.0, 12.0))?
+            // Two plain circles cut the torus clear of all flats.
+            assert (r.planes, r.tori.len()) == (flats, 2)
+        }
+    }
+}
+
+// The slanted ends reach over the same angles, so a rule of thumb takes the piece for the rest of
+// the torus.
+test "a short slanted piece of a torus stays short" {
+    provide { std.tasks.PoolTasks } {
+        let m = donut(5.0, 2.0, 48)
+        let lean = 0.8
+        for side in [-1.0f64, 1.0] {
+            let n = sc.v3(0.0, side, side * lean)
+            m = sliced(m, sc.Surface.plane(n.div(n.len_sq()), n))?
+        }
+        m = sliced(m, sc.Surface.plane(sc.ZERO, sc.AXIS_X.neg()))?
+        // Rings of the round section, each point of which moves through an angle around the axis.
+        let sum = 0.0
+        for i in 1..401u64 {
+            let r = 0.005 * i.to_f64()
+            let weight = if i == 400 { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }
+            for k in 0..64u64 {
+                let t = std.f64.TAU * k.to_f64() / 64.0
+                let rho = 5.0 + r * std.f64.cos(t)
+                let z = lean * r * std.f64.sin(t)
+                sum += weight * r * rho * (std.f64.asin((1.0 - z) / rho) + std.f64.asin((1.0 + z) / rho))
+            }
+        }
+        let r = examine(sc.step.write(m)?)
+        assert r.problems == []
+        assert std.f64.abs(r.volume() / (sum * 0.005 / 3.0 * std.f64.TAU / 64.0) - 1.0) < 1e-10
+        assert (r.planes, r.tori.len()) == (2, 1)
+    }
+}
+
+test "a cone may lose its tip or be cut through it" {
+    provide { std.tasks.PoolTasks } {
+        let cone = swept(sc.v2(0.0, 0.0), legs([(5.0, 0.0), (0.0, 10.0)]), 32)
+        let whole = 250.0 / 3.0 * std.f64.PI
+        // Slanted off below the tip. The lost piece is a cone over an ellipse.
+        let tilt = 0.4
+        let n = sc.v3(std.f64.sin(tilt), 0.0, std.f64.cos(tilt))
+        let down = 3.0
+        let lean = std.f64.cos(tilt) * std.f64.cos(tilt) - 0.25 * std.f64.sin(tilt) * std.f64.sin(tilt)
+        let lost = std.f64.PI * 0.25 * down * down * down / (3.0 * lean * std.f64.sqrt(lean))
+        let r = sound(sliced(cone, sc.Surface.plane(sc.v3(0.0, 0.0, 10.0).add_scaled(n, -down), n))?, whole - lost)?
+        assert (r.faces, r.splines, r.tips) == (3, 0, 0)
+        // Straight down through the tip, which becomes a corner.
+        let half = sound(sliced(cone, sc.Surface.plane(sc.ZERO, sc.v3(0.6, 0.8, 0.0)))?, 0.5 * whole)?
+        assert (half.faces, half.cones.len()) == (3, 1)
+    }
+}
+
+test "two almost equal pipes cross in narrow bends" {
+    provide { std.tasks.PoolTasks } {
+        for small in [9.0f64, 9.9, 9.99] {
+            let r = sound(cross_drilled(10.0, 30.0, small, 32), 3000.0 * std.f64.PI - crossing_volume(10.0, small))?
+            assert r.cylinders.len() == 2
+        }
+    }
+}
+
+// The mesh has a thin wall left where the exact hole breaks through. No exact solid has its shape,
+// so the file keeps the mesh's flat facets there and must still be sound.
+test "a hole that only the mesh keeps inside the wall" {
+    provide { std.tasks.PoolTasks } {
+        for n in [8u64, 16, 24] {
+            let near = 5.0 * std.f64.cos(std.f64.PI / n.to_f64())
+            let half = 0.4 * near + 3.0
+            let m = prism([sc.v2(half, half), sc.v2(-half, half), sc.v2(-half, -half), sc.v2(half, -half)], 4.0, 5.0, .None, n, false)
+            let r = examine(sc.step.write(m)?)
+            assert r.problems == []
+            assert r.volume() > 0.0 && std.f64.abs(r.volume() / m.signed_volume() - 1.0) < 0.2
+        }
+    }
+}
+
+// Between two corners of its hole, a torus of flat facets reaches a little farther in than the exact
+// one. A plane there cuts one narrow-waisted face from the mesh, but two ovals from the exact torus.
+test "a cut that is in two only on the exact surface" {
+    provide { std.tasks.PoolTasks } {
+        let half = std.f64.PI / 28.0
+        for side in [-1.0f64, 1.0] {
+            let n = sc.v3(std.f64.cos(half), std.f64.sin(half), 0.0).scale(side)
+            let m = sliced(donut(5.0, 2.0, 28), sc.Surface.plane(n.scale(side * 2.99), n))?
+            let r = examine(sc.step.write(m)?)
+            assert r.problems == []
+            let more = r.volume() / m.signed_volume() - 1.0
+            // With flat facets all around the waist it is the same as the mesh.
+            assert more > -1e-9 && more < 0.05
+        }
+    }
+}
+
+test "random round solids with random flats" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 707, trials: 150) { mut t =>
+            let n = 24 + 8 * t.pick(4)
+            let m = match t.pick(4) {
+                0 => ball(5.0, n)
+                1 => donut(5.0, some(mut t, 0.8, 2.5), n)
+                2 => swept(sc.v2(0.0, -4.0), legs([(some(mut t, 2.0, 5.0), -4.0), (0.0, 5.0)]), n)
+                _ => rod(some(mut t, 2.0, 5.0), 9.0, n)
+            }
+            for _ in 0..1 + t.pick(3) {
+                let axis = sc.v3(some(mut t, -1.0, 1.0), some(mut t, -1.0, 1.0), some(mut t, -1.0, 1.0))
+                if axis.len() < 0.1 { continue }
+                let out = axis.normalized()
+                // Between the middle and the far side, so that most of the solid stays.
+                let reach = 0.0
+                for p in m.verts { reach = std.f64.max(reach, p.dot(out)) }
+                m = sliced(m, sc.Surface.plane(out.scale(some(mut t, 0.55, 0.95) * reach), out)) ?? m.clone()
+            }
+            let r = examine(sc.step.write(m) ?? "")
+            // A round of `k` flat sides lacks a share of 6.58 / k^2 of its area. Here that happens around
+            // the axis and, with half as many sides, around a tube.
+            let coarse = 6.58 * 5.0 / (n * n).to_f64()
+            let more = r.volume() / m.signed_volume() - 1.0
+            let ok = r.problems.is_empty() && more > -1e-9 && more < 1.5 * coarse
+            if !ok { let _ = dbg("share $more of $coarse ${std.text.join(r.problems, " | ")}") }
+            ok
+        }
+    }
+}

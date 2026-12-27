@@ -1,0 +1,154 @@
+namespace sc.fmt.dxf
+
+/// The next group of a file: a line with a code, then a line with its value.
+priv fn group(mut w: sc.fmt.Words) -> Option<(i64, str)> {
+    while w.line() {
+        let code = std.num.parse_i64(w.rest()) ?? { continue }
+        return if w.line() { .Some((code, w.rest())) } else { .None }
+    }
+    .None
+}
+/// One entity as far as it is read. A polyline's `points` come with their bulge, the tangent of a quarter of the arc to the next.
+priv struct Entity { kind: str, a: sc.V2, b: sc.V2, radius: f64 = 0.0, from: f64 = 0.0, to: f64 = 0.0, bulge: f64 = 0.0, flags: i64 = 0, mirrored: bool = false, points: Vec<(sc.V2, f64)> = [] }
+priv fn Entity.start(move kind: str) -> Entity { Entity { kind: move kind, a: sc.v2(0.0, 0.0), b: sc.v2(0.0, 0.0) } }
+priv fn Entity.set(mut e: Entity, code: i64, value: str) {
+    if code == 70 {
+        e.flags = std.num.parse_i64(value) ?? e.flags
+        return
+    }
+    let v = std.num.parse_f64(value) ?? { return }
+    match code {
+        10 => e.a.x = v,
+        20 => {
+            e.a.y = v
+            if e.kind == "LWPOLYLINE" { e.points.push((e.a, 0.0)) }
+        },
+        11 => e.b.x = v,
+        21 => e.b.y = v,
+        40 => e.radius = v,
+        42 => if std.f64.is_finite(v) {
+            e.bulge = v
+            let n = e.points.len()
+            if n > 0 { e.points[n - 1] = (e.points[n - 1].0, v) }
+        },
+        50 => e.from = v,
+        51 => e.to = v,
+        // Seen from below, a flat entity has its X the other way round.
+        230 => e.mirrored = v < 0.0,
+        _ => {},
+    }
+}
+/// The points after `a` on the way to `b`.
+priv fn push_arc(mut out: Vec<sc.V2>, a: sc.V2, b: sc.V2, bulge: f64) {
+    let chord = b.sub(a).len()
+    if std.f64.abs(bulge) < 1e-6 {
+        out.push(b)
+        return
+    }
+    if chord < 1e-12 { return }
+    let turn = 4.0 * std.f64.atan(bulge)
+    let r = chord * (1.0 + bulge * bulge) / (4.0 * std.f64.abs(bulge))
+    let off = chord * (1.0 - bulge * bulge) / (4.0 * bulge)
+    let mid = sc.v2(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+    let c = sc.v2(mid.x - (b.y - a.y) / chord * off, mid.y + (b.x - a.x) / chord * off)
+    let from = std.f64.atan2(a.y - c.y, a.x - c.x)
+    let steps = std.f64.clamp(std.f64.ceil(sc.degrees(std.f64.abs(turn)) / 10.0), 2.0, 48.0)
+    let k = 1.0
+    while k < steps {
+        let t = from + turn * k / steps
+        out.push(sc.v2(c.x + r * std.f64.cos(t), c.y + r * std.f64.sin(t)))
+        k += 1.0
+    }
+    out.push(b)
+}
+
+/// The outlines read so far, and the loose lines still to be joined.
+priv struct Drawing { all: sc.fmt.Outlines, lines: Vec<(sc.V2, sc.V2)> = [], open: Option<Entity> = .None }
+priv fn Drawing.path(mut d: Drawing, points: Vec<sc.V2>, ring: bool, mirrored: bool) fails { sc.Error } {
+    let placed: Vec<sc.V2> = [if mirrored { sc.v2(0.0 - p.x, p.y) } else { p } for p in points]
+    if ring { return d.all.add(placed)? }
+    d.all.count(placed)?
+    for i in 1..placed.len() { if placed[i] != placed[i - 1] { d.lines.push((placed[i - 1], placed[i])) } }
+}
+priv fn Drawing.polyline(mut d: Drawing, e: Entity, light: bool) fails { sc.Error } {
+    // 16 and 64 mark meshes, which have points but no outline.
+    if e.points.is_empty() || (!light && e.flags & 80 != 0) { return }
+    let closed = e.flags & 1 != 0
+    let points: Vec<sc.V2> = [e.points[0].0]
+    for i in 1..e.points.len() { push_arc(mut points, e.points[i - 1].0, e.points[i].0, e.points[i - 1].1) }
+    let last = e.points[e.points.len() - 1]
+    if closed && e.points.len() >= 2 {
+        push_arc(mut points, last.0, e.points[0].0, last.1)
+        // The last point is the first again.
+        let _ = points.try_pop()
+    }
+    let meets = light && e.points.len() >= 4 && last.0.sub(e.points[0].0).len() < 1e-4
+    d.path(points, closed || meets, e.mirrored)?
+}
+/// Draw an entity that is read to its end.
+priv fn Drawing.finish(mut d: Drawing, e: Entity) fails { sc.Error } {
+    let round = std.f64.is_finite(e.radius) && e.radius > 1e-9
+    match e.kind {
+        "LINE" => d.path([e.a, e.b], false, false)?,
+        "LWPOLYLINE" => d.polyline(e, true)?,
+        "CIRCLE" => if round { d.path([on_circle(e, 2.0 * std.f64.PI * k.to_f64() / 32.0) for k in 0..32u64], true, e.mirrored)? },
+        "ARC" => if round && std.f64.is_finite(e.to - e.from) {
+            let span = std.f64.rem_euclid(e.to - e.from, 360.0)
+            if span <= 0.0 { span = 360.0 }
+            let steps = std.f64.clamp(std.f64.ceil(span / 10.0), 4.0, 64.0).to_u64()
+            d.path([on_circle(e, sc.radians(e.from + span * k.to_f64() / steps.to_f64())) for k in 0..steps + 1], false, e.mirrored)?
+        },
+        _ => {},
+    }
+}
+priv fn on_circle(e: Entity, rad: f64) -> sc.V2 { sc.v2(e.a.x + e.radius * std.f64.cos(rad), e.a.y + e.radius * std.f64.sin(rad)) }
+/// Take in an entity. The points of an old-style polyline follow it as entities of their own.
+priv fn Drawing.take(mut d: Drawing, move e: Entity) fails { sc.Error } {
+    if e.kind == "VERTEX" {
+        // 16 marks a point that only steers a curve.
+        if d.open.take() is .Some(line) {
+            let line = line.clone()
+            if e.flags & 16 == 0 { line.points.push((e.a, e.bulge)) }
+            d.open = .Some(line)
+        }
+        return
+    }
+    if d.open.take() is .Some(line) { d.polyline(line, false)? }
+    if e.kind == "POLYLINE" { d.open = .Some(e) } else { d.finish(e)? }
+}
+
+/// The closed outlines of a DXF drawing: closed polylines and circles, then lines, arcs and open polylines that meet.
+pub fn outlines(bytes: [u8]) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    sc.fmt.check_size(bytes, "DXF")?
+    // Old drawings have names in other encodings; everything read here is plain ASCII.
+    let text = std.text.from_utf8_lossy(bytes)
+    let w = sc.fmt.Words.over(text)
+    let d = Drawing { all: sc.fmt.Outlines.new("DXF") }
+    let inside = false
+    let e = Entity.start("")
+    loop {
+        let g = group(mut w)
+        let (code, value) = g ?? (0, "ENDSEC")
+        if code == 0 {
+            if inside { d.take(e.clone())? }
+            e = Entity.start(std.text.ascii_upper_str(value))
+            if e.kind == "ENDSEC" {
+                if inside { d.take(e.clone())? }
+                inside = false
+            }
+            if g is .None { break }
+        } else if code == 2 && std.text.eq_ignore_ascii_case(value, "ENTITIES") { inside = true } else if inside { e.set(code, value) }
+    }
+    if !d.lines.is_empty() {
+        let low = d.lines[0].0
+        let high = low
+        for l in d.lines { for p in [l.0, l.1] {
+            low = sc.v2(std.f64.min(low.x, p.x), std.f64.min(low.y, p.y))
+            high = sc.v2(std.f64.max(high.x, p.x), std.f64.max(high.y, p.y))
+        } }
+        // Lines meet when they are a ten-thousandth apart, or less in a very small drawing.
+        let near = 1e-4 * std.f64.min(1.0, high.sub(low).len())
+        for c in sc.fmt.join_lines(d.lines, near, near, false)? { if c.closed && c.points.len() >= 3 { d.all.loops.push(c.points.clone()) } }
+    }
+    move d.all.loops
+}

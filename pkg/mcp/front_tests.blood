@@ -1,0 +1,168 @@
+namespace sc.mcp
+
+/// Everything the server writes for these bytes of input, a line each.
+fn answers(input: [u8], log: Option<str> = .None) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed(input)
+    let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(1) })
+    let lines: std.sync.Channel<sc.stdio.Line> = std.sync.Channel.new(0)
+    read_lines(lines)
+    run_here(m, log, lines)
+    std.sync.Channel.release(move lines)
+    let _ = std.sync.Mutex.into_inner(move m)
+    let out = std.sys.Stdio.Capture.stdout_text() ?? "not text"
+    std.sys.Stdio.Capture.clear_stdout()
+    [l.clone() for l in out.lines()]
+}
+priv fn run_here(m: std.sync.Mutex<Mortal>, log: Option<str>, lines: std.sync.Channel<sc.stdio.Line>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } {
+    let front = Front.new(log)
+    provide { Here(m), FromTask(lines) } { front.run() }
+}
+priv fn off(id: str) -> str { "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}\n" }
+priv fn eval_line(id: str, code: str) -> str { "{\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"$code\"}}}\n" }
+
+test "requests are answered in order, and rubbish between them does no harm" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let input = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n\n{\"method\":\"notifications/initialized\"}\nnope\n[]\n${eval_line("\"two\"", "a = box(1,1,1)")}{\"id\":3,\"method\":\"what\"}\n{\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"x\"}}\n{\"id\":5,\"method\":\"tools/call\"}\n{\"id\":[6],\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\"}}"
+        let said = answers(std.bytes.of_str(input))
+        assert said.len() == 8
+        assert said[0] == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"prompts\":{},\"resources\":{},\"tools\":{}},\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"sanguine-mcp\",\"version\":\"0.5.1\"}}}"
+        assert said[1].starts_with("{\"error\":{\"code\":-32700,\"message\":\"parse error: ") && said[2].contains("\"code\":-32600") && said[3].starts_with("{\"id\":\"two\",\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"OK [")
+        assert said[4] == "{\"error\":{\"code\":-32601,\"message\":\"method not found: what\"},\"id\":3,\"jsonrpc\":\"2.0\"}" && said[5].contains("\"code\":-32602,\"message\":\"unknown resource") && said[6].contains("unknown tool ''")
+        assert said[7].starts_with("{\"id\":[6],") && said[7].contains("- a: V=8")
+    }
+}
+
+test "a call that is called off gets no answer, and ping never waits" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let input = "${eval_line("1", "a = box(1,1,1)")}${eval_line("2", "b = box(1,1,1)")}${eval_line("\"2\"", "c = box(1,1,1)")}{\"id\":\"p\",\"method\":\"ping\"}\n${off("2")}${off("77")}{\"method\":\"notifications/cancelled\"}\n{\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\"}}\n"
+        let said = answers(std.bytes.of_str(input))
+        assert said.len() == 4 && said[0] == "{\"id\":\"p\",\"jsonrpc\":\"2.0\",\"result\":{}}" && said[1].starts_with("{\"id\":1,") && said[2].starts_with("{\"id\":\"2\",")
+        assert said[3].contains("- a: ") && said[3].contains("- c: ") && !said[3].contains("- b: ")
+        // The one that runs leaves the scene as it was.
+        let said = answers(std.bytes.of_str("${eval_line("1", "a = box(1,1,1)")}${off("1")}{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\"}}\n"))
+        assert said.len() == 1 && said[0].starts_with("{\"id\":2,") && said[0].contains("parts=0")
+    }
+}
+
+test "a client that is gone ends the server" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess, std.sys.Stdio.BrokenPipe } {
+        let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(1) })
+        let lines: std.sync.Channel<sc.stdio.Line> = std.sync.Channel.new(0)
+        for i in 0..5 { let _ = lines.send(.Text { bytes: std.bytes.of_str(eval_line("$i", "a = box(1,1,1)")) }) }
+        std.sync.Channel.close(lines)
+        run_here(m, .None, lines)
+        assert m.with { mut x => x.calls } == 1
+        std.sync.Channel.release(move lines)
+        let _ = std.sync.Mutex.into_inner(move m)
+    }
+}
+
+priv fn row(rows: Vec<std.json.Value>, i: u64, path: str) -> str { std.json.encode(sc.export.find(rows[i], path)) }
+test "the journal has a line for every call" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let input = "${eval_line("1", "a = nope(1)")}${eval_line("2", "a = box(1,1,1)")}{\"id\":3,\"method\":\"ping\"}\n{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":\"/a.jpg\",\"size\":130}}}\n${eval_line("5", "a = box(2,1,1)")}"
+        assert answers(std.bytes.of_str(input), .Some("/logs/deep/j.jsonl")).len() == 5
+        let rows = [std.json.Value.parse(l)? for l in std.sys.Fs.read_text("/logs/deep/j.jsonl")?.lines()]
+        assert rows.len() == 4 && [row(rows, i, "rec") for i in 0..4] == ["\"r1\"", "\"r2\"", "\"r3\"", "\"r4\""]
+        assert [row(rows, i, "ok") for i in 0..4] == ["false", "true", "true", "true"] && [row(rows, i, "telemetry.is_retry") for i in 0..4] == ["false", "true", "false", "false"]
+        assert [row(rows, i, "rev") for i in 0..4] == ["0", "1", "1", "2"] && [row(rows, i, "stale_render") for i in 0..4] == ["false", "false", "false", "true"] && row(rows, 3, "stale_export") == "false"
+        assert row(rows, 2, "images") == "1" && row(rows, 2, "telemetry.image_dims") == "[[130,130]]" && row(rows, 0, "telemetry.code_bytes") == "11" && row(rows, 0, "telemetry.args_bytes") == "22"
+        assert row(rows, 3, "args") == "{\"code\":\"a = box(2,1,1)\"}" && row(rows, 3, "text").starts_with(row(rows, 3, "summary")[..8]) && !row(rows, 3, "summary").contains("\\n")
+        // One that cannot be written is said once and stops nothing.
+        assert answers(std.bytes.of_str(input), .Some("/logs")).len() == 5
+        assert (std.sys.Stdio.Capture.stderr_text()?) == "WARN: Sanguine could not write the MCP journal '/logs': Is a directory (os error 21)\n"
+    }
+}
+
+/// Requests with holes, scraps and other bytes in them.
+priv fn scrap(mut t: std.Tape) -> Vec<u8> {
+    let pieces: Vec<str> = [
+        "{", "}", "[", "]", ",", ":", "\n", "\n", "\"", "\\", "null", "1", "-1e999", "\"id\":", "\"method\":", "\"params\":", "\"name\":", "\"arguments\":", "\"code\":", "\"action\":", "\"uri\":", "\"requestId\":", "\"part\":",
+        "\"ping\"", "\"tools/call\"", "\"tools/list\"", "\"notifications/cancelled\"", "\"prompts/get\"", "\"resources/read\"", "\"eval\"", "\"inspect\"", "\"tx\"", "\"undo\"", "\"checkpoint\"", "\"a = box(1,1,1)\"", "\"sanguine://spec\"",
+        "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"a = box(1,1,1)\"}}}\n", "{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"undo\"}}}\n",
+        "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"part\":\"a\"}}}\n", "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n", "{\"id\":", "\"arguments\":{\"code\":\"",
+    ]
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(40) {
+        let piece = std.bytes.of_str(pieces[t.pick(pieces.len())])
+        match t.pick(8) {
+            0 => out.push(t.pick(256).to_u8())
+            1 => out.append_copy(piece[..t.pick(piece.len() + 1)].to_vec())
+            _ => out.append_copy(piece)
+        }
+    }
+    out
+}
+priv fn all_json(said: Vec<str>) -> bool {
+    said.all({ line =>
+        let v = std.json.Value.parse(line) ?? .Null
+        v.get_view("id") is .Some(_) && (v.get_view("result") is .Some(_)) != (v.get_view("error") is .Some(_))
+    }) && said.contains("{\"id\":\"last\",\"jsonrpc\":\"2.0\",\"result\":{}}")
+}
+priv fn with_ping(move input: Vec<u8>) -> Vec<u8> {
+    input.append_copy(std.bytes.of_str("\n{\"id\":\"last\",\"method\":\"ping\"}\n"))
+    move input
+}
+test "no bytes at all stop the server or its answers from being JSON" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        verify.property(seed: 8101, trials: 400) { mut t => all_json(answers(with_ping(scrap(mut t)))) }
+    }
+}
+
+/// An engine that says yes to everything, in no time.
+priv layer Yes: Motor {
+    fn ask(_parts: Vec<Vec<u8>>, stop: || -> bool) -> sc.stdio.Outcome {
+        if stop() { return .Stopped }
+        .Parts { parts: [std.bytes.of_str("{\"bad\":false,\"changed\":true,\"rev\":1,\"drawn\":null,\"filed\":1,\"mark\":0,\"pictures\":[]}"), std.bytes.of_str("OK")] }
+    }
+    fn now() -> u64 { 0 }
+}
+/// Input that is all there at once.
+priv layer AtOnce(lines: std.sync.Mutex<sc.stdio.Lines>): Input needs { std.sys.Stdio } {
+    fn next() -> Option<sc.stdio.Line> { lines.with { mut l => one_of(mut l) } }
+    fn peek() -> Option<sc.stdio.Line> { lines.with { mut l => one_of(mut l) } }
+}
+priv fn one_of(mut l: sc.stdio.Lines) -> Option<sc.stdio.Line> needs { std.sys.Stdio } {
+    let line = l.next() ?? .End
+    if line is .End { .None } else { .Some(line) }
+}
+priv fn run_yes(lines: std.sync.Mutex<sc.stdio.Lines>) needs { std.sys.Fs, std.sys.Stdio } {
+    let front = Front.new(.Some("/j.jsonl"))
+    provide { Yes, AtOnce(lines) } { front.run() }
+}
+// Without the engine, so that it can search: `blood test sc.mcp -k 'side that talks' --fuzz 30s`.
+test "no bytes at all stop the side that talks to the client" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(with_ping(scrap(mut t)))
+        let lines = std.sync.Mutex.new(sc.stdio.Lines.new(MAX_REQUEST))
+        run_yes(lines)
+        let _ = std.sync.Mutex.into_inner(move lines)
+        assert all_json([l.clone() for l in std.sys.Stdio.Capture.stdout_text()?.lines()])
+        for l in (std.sys.Fs.read_text("/j.jsonl") ?? "").lines() { assert std.json.Value.parse(l)?.is_object() }
+    }
+}
+
+/// The arguments stand between bars.
+priv fn setup(args: str, env: [(str, str)]) -> std.Result<Setup, sc.Error> needs { std.sys.Fs } {
+    let map = std.sys.EnvMap.from(env) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move map) } { try Setup.read(if args.is_empty() { [] } else { [a.clone() for a in args.split("|")] }) }
+}
+test "the arguments say where to work, and a bad root stops the server" {
+    provide { std.sys.MemFs } {
+        for dir in ["/first", "/second/sub"] { std.sys.Fs.make_dir_all(dir)? }
+        for (args, env, says) in [
+            ("--root|", "", "--root '' is not a folder"), ("--root|  ", "", "--root '' is not a folder"), ("--root=", "", "--root '' is not a folder"), ("--root", "", "--root needs a folder"),
+            ("--root|/none", "", "--root '/none' is not a folder"), ("--root|--log|x.jsonl", "", "--root '--log' is not a folder"), ("", ":", "--root '' is not a folder"), ("", "/first:", "--root '' is not a folder"),
+            ("--root|/first|--root=", "", "--root '' is not a folder"), ("--max-faces", "", "--max-faces requires a positive integer"), ("--max-faces=0", "", "--max-faces must be a positive integer (got '0')"),
+            ("--roots|/first", "", "unknown argument '--roots' (run `sanguine-mcp --help`)"), ("--log|a|b", "", "unknown argument 'b' (run `sanguine-mcp --help`)"),
+            ("--max-import-bytes|1e3", "", "--max-import-bytes must be a positive integer (got '1e3')"),
+        ] { std.test.assert_eq(says, why(setup(args, [("SANGUINE_MCP_ROOT", env.clone())])), says) }
+        for args in ["--root|/first", ""] { assert why(setup(args, [])).is_empty() && why(setup(args, [("SANGUINE_MCP_ROOT", "")])).is_empty() }
+        // Started outside every root: work in the first, but keep the journal here.
+        let s = setup("--root|/first|--root=/second|--log|log.jsonl", [("SANGUINE_MAX_FACES", " 7 "), ("SANGUINE_MAX_IMPORT_BYTES", "x"), ("SANGUINE_MCP_LOG", "other")])?
+        assert s.rules.roots == ["/first", "/second"] && s.dir == "/first" && (s.log ?? "").ends_with("/log.jsonl") && s.rules.max_faces == 7 && s.rules.max_bytes == 33_554_432
+        let s = setup("--max-faces=5|--max-import-bytes|6", [("SANGUINE_MAX_FACES", "7"), ("SANGUINE_MCP_ROOT", "/"), ("SANGUINE_MCP_LOG", " j ")])?
+        assert s.dir.is_empty() && s.log == .Some("j") && s.rules.max_faces == 5 && s.rules.max_bytes == 6
+        assert setup("--log| |--log=k", [("SANGUINE_MCP_LOG", "j")])?.log == .Some("k") && setup("--log", [])?.log is .None
+    }
+}

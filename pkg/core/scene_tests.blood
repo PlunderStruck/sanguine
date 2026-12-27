@@ -1,0 +1,282 @@
+namespace sc.scene
+
+fn why<T>(move r: Result<T, Error>) -> str { match move r { .Ok(_) => "", .Err(e) => e.text() } }
+fn at_x(x: f64) -> sc.V3 { sc.v3(x, 0.0, 0.0) }
+/// A cube with one corner pushed through the opposite side.
+priv fn dented() -> sc.Mesh {
+    let m = sc.prim.box(2.0, 2.0, 2.0, 1)
+    for v in mut m.verts { if v.x > 0.0 && v.y > 0.0 && v.z > 0.0 { v = sc.v3(-3.0, -3.0, -0.2) } }
+    m
+}
+
+test "checkpoints come back in the order they were saved and the oldest goes first" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        assert why(try s.rollback_latest()) == "no checkpoints saved (save one with tx checkpoint, or use undo)"
+        let _ = s.add_box("p", 1.0, 1.0, 1.0, sc.ZERO)?
+        s.checkpoint("before")
+        let _ = s.add_box("q", 2.0, 2.0, 2.0, sc.ZERO)?
+        s.checkpoint("middle")
+        let _ = s.add_box("r", 3.0, 3.0, 3.0, sc.ZERO)?
+        assert s.latest_checkpoint_tag() == .Some("middle") && s.rollback_latest()? == "middle" && s.part_names() == ["p", "q"]
+        // Going back is a step of its own.
+        s.undo()?
+        assert s.part_names() == ["p", "q", "r"]
+        s.checkpoint("before")
+        assert s.latest_checkpoint_tag() == .Some("before") && s.checkpoint_tags() == ["before", "middle"]
+        let tx = s.begin_transaction()
+        s.checkpoint("transient")
+        s.abort_transaction(move tx)
+        assert s.latest_checkpoint_tag() == .Some("before") && why(try s.rollback("transient")) == "unknown checkpoint 'transient' (existing checkpoints: before, middle)"
+
+        s.checkpoint("zzz_oldest")
+        for i in 0..64 { s.checkpoint("ckpt_$i") }
+        assert !why(try s.rollback("zzz_oldest")).is_empty() && why(try s.rollback("ckpt_0")).is_empty() && s.latest_checkpoint_tag() == .Some("ckpt_63")
+    }
+}
+
+test "an edit that fails leaves nothing behind" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        s.strict_manifold = true
+        let _ = s.add_box("body", 2.0, 2.0, 2.0, sc.ZERO)?
+        s.warnings.push("kept")
+        s.now.chord_tol = .Some(0.1)
+        let before = s.revision()
+        let r = s.with_transaction({ mut s: Scene => try {
+            let _ = s.add_cyl("pin", 0.5, 4.0, 24, sc.ZERO)?
+            s.set_scalar("depth", 3.0)
+            s.set_unit(.Inch)
+            s.set_chord_tol(.Some(0.5))
+            s.record_chord_cap_exceeded("too fine")
+            s.now.cameras.push(sc.export.Camera { name: "eye", eye: at_x(9.0), target: sc.ZERO, fov_deg: 40.0, znear: 0.1 })
+            let open = sc.prim.box(1.0, 1.0, 1.0, 1)
+            open.faces.truncate(5)
+            let _ = s.set_part("lid", move open)?
+        } })
+        assert why(move r).starts_with("invariant violation on 'lid': non-manifold result (WT=false, CW=true, NM=0, NMV=0, B=4, NaN=0); ")
+        assert s.part_names() == ["body"] && s.last_part_name() == .Some("body") && s.get_scalar("depth") is .None && s.now.unit == .Meter
+        assert s.revision() == before && s.warnings == ["kept"] && s.now.cameras.is_empty() && s.now.chord_tol == .Some(0.1) && !s.now.chord_capped
+        assert why(try s.undo()) == "nothing to undo"
+
+        let done_it = s.with_transaction({ mut s: Scene => try {
+            let _ = s.add_box("a", 1.0, 1.0, 1.0, sc.ZERO)?
+            let _ = s.add_box("b", 1.0, 1.0, 1.0, sc.ZERO)?
+        } })
+        assert why(move done_it).is_empty() && s.revision() == before + 1
+        // Both boxes are one step.
+        s.undo()?
+        assert s.part_names() == ["body"] && s.revision() == before + 2
+        // A camera or a light alone is a step as well.
+        for view in [true, false] {
+            let tx = s.begin_transaction()
+            if view { s.now.cameras.push(sc.export.Camera { name: "eye", eye: at_x(9.0), target: sc.ZERO, fov_deg: 40.0, znear: 0.1 }) }
+            else { s.now.lights.push(sc.export.Light { name: "sun", kind: .Directional, color: [1.0, 1.0, 1.0], intensity: 1.0, pos: at_x(9.0), target: sc.ZERO }) }
+            s.commit_transaction(move tx)
+            s.undo()?
+            assert s.now.cameras.is_empty() && s.now.lights.is_empty() && s.part_names() == ["body"]
+        }
+        // An edit that changes nothing is no step.
+        let tx = s.begin_transaction()
+        s.commit_transaction(move tx)
+        assert why(try s.undo()) == "nothing to undo"
+    }
+}
+
+test "going back brings back materials and the part set last" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        m.materials = [sc.Material { name: "red", color: [1.0, 0.0, 0.0, 1.0] }]
+        let _ = s.set_part("a", move m)?
+        s.checkpoint("red")
+        let _ = s.add_box("b", 1.0, 1.0, 1.0, sc.ZERO)?
+        let _ = s.add_box("a", 1.0, 1.0, 1.0, sc.ZERO)?
+        assert s.last_part_name() == .Some("a") && s.get_part("a")?.materials.is_empty()
+        s.rollback("red")?
+        assert s.last_part_name() == .Some("a") && s.part_names() == ["a"] && s.get_part("a")?.materials[0].name == "red"
+    }
+}
+
+test "a part, a copy, the newest part or everything can be picked" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        assert why(try s.mesh(.Newest)) == "scene has no parts to export" && why(try s.mesh(.All)) == "scene has no parts to export"
+        let _ = s.add_box("a", 1.0, 1.0, 1.0, sc.ZERO)?
+        s.checkpoint("one")
+        let _ = s.add_box("b", 2.0, 2.0, 2.0, at_x(5.0))?
+        assert s.measured(.One { name: "a" })?.volume == 1.0 && s.measured(.Newest)?.volume == 8.0 && s.measured(.All)?.volume == 9.0
+        assert s.mesh(.Newest)?.verts == s.get_part("b")?.verts && s.mesh(.All)?.verts.len() == 16
+        s.rollback("one")?
+        assert s.measured(.Newest)?.volume == 1.0 && why(try s.mesh(.One { name: "b" })) == "unknown part 'b' (existing parts: a)"
+        s.now.boolean_approximate = true
+        s.strict_manifold = true
+        let stopped = "invariant violation on 'scene': SANGUINE_BOOLEAN_APPROXIMATE: scene history contains a shifted Boolean. Undo it, restore a clean checkpoint or reset the scene. (auto-rolled back)"
+        assert why(try s.mesh(.One { name: "a" })) == stopped && why(try s.measured(.Newest)) == stopped && why(try s.mesh(.All)) == stopped
+        assert why(try s.preview(.All)) == stopped && why(try s.glb()) == stopped && why(try s.export_scene("stl")) == stopped && why(try s.export_part(.None, "stl")) == stopped
+
+        let c = Scene.new()
+        let _ = c.add_instances("a", sc.prim.box(2.0, 2.0, 2.0, 0), [sc.inst.Trs {}])?
+        let _ = c.add_instances("b", sc.prim.box(2.0, 2.0, 2.0, 0), [sc.inst.Trs { translation: at_x(5.0), scale: sc.v3(-2.0, 1.0, 1.0) }])?
+        let all = c.measured(.Newest)?
+        assert all.bbox_min.v3() == sc.V3.splat(-1.0) && all.bbox_max.v3() == sc.v3(7.0, 1.0, 1.0) && all.signed_volume == 24.0
+        c.remove_part("a")?
+        let left = c.measured(.Newest)?
+        assert left.signed_volume == 16.0 && left.bbox_min.v3() == sc.v3(3.0, -1.0, -1.0)
+    }
+}
+
+test "names of parts and copies are kept apart" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        let _ = s.add_box("peg", 1.0, 1.0, 1.0, sc.ZERO)?
+        assert s.has_part("peg") && !s.has_part("missing")
+        let cube: fn() -> sc.Mesh = { => sc.prim.box(1.0, 1.0, 1.0, 0) }
+        let two: Vec<sc.inst.Trs> = [sc.inst.Trs {}, sc.inst.Trs.from_translation(at_x(3.0))]
+        assert s.add_instances("nut", cube(), two.clone(), " racks // left ")? == 2 && s.total_instance_count() == 2 && s.copies()[0].group == "racks/left"
+        assert why(try s.set_part("nut_1", cube())) == "operation failed: part 'nut_1' has the name of a node of instance set 'nut'. Pick another part name or another inst(..., name=)"
+        // The set itself and a third nut are no nodes.
+        assert why(try s.set_part("nut_2", cube())).is_empty() && why(try s.set_part("nut", cube())).is_empty()
+        assert why(try s.add_instances("peg", cube(), [sc.inst.Trs {}])) == "operation failed: inst 'peg' would export a node 'peg', which is already a part. Pick another name= or rename the part"
+        let _ = s.add_instances("nut_0_0", cube(), two.clone())?
+        assert why(try s.add_instances("nut_1", cube(), [sc.inst.Trs {}])) == "operation failed: inst 'nut_1' would export a node 'nut_1' already in instance set 'nut'"
+        assert why(try s.add_instances("none", cube(), [])) == "operation failed: inst 'none' requires at least 1 transform"
+        let empty = Scene.new()
+        assert why(try empty.get_part("x")) == "unknown part 'x' (existing parts: none)"
+        let _ = empty.add_instances("nut", cube(), [sc.inst.Trs {} for _ in 0..9])?
+        assert why(try empty.remove_part("x")) == "unknown part 'x' (existing parts: none; instances: nut_0, nut_1, nut_2, nut_3, nut_4, nut_5, nut_6, nut_7, ... (9 total))"
+        // Taking the name away takes both the part and the set.
+        s.remove_part("nut")?
+        assert !s.has_part("nut") && why(try s.mesh(.One { name: "nut_1" })).starts_with("unknown part 'nut_1'")
+    }
+}
+
+test "a part that is too big or inside out is caught when it is set" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        s.max_faces_per_part = 5
+        assert why(try s.add_box("a", 1.0, 1.0, 1.0, sc.ZERO)) == "operation failed: part 'a' has 6 faces, exceeding safety budget (5). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()"
+        assert why(try s.add_instances("a", sc.prim.box(1.0, 1.0, 1.0, 0), [sc.inst.Trs {}])) == "operation failed: instance prototype 'a' has 6 faces, exceeding safety budget (5). Lower prototype segs/subsurf levels or decimate() before inst()"
+        s.max_faces_per_part = 0
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        m.flip_winding()
+        assert s.set_part("a", move m)?.signed_volume == 1.0
+    }
+}
+
+test "a strict scene judges volume by the size of the part" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        s.strict_manifold = true
+        assert s.add_box("grain", 1e-4, 1e-4, 1e-4, sc.ZERO)?.volume < 1.1e-12
+        assert why(try s.add_box("sheet", 1.0, 1.0, 2e-9, sc.ZERO)).starts_with("invariant violation on 'sheet': zero or negligible volume result (vol=")
+        let two = sc.prim.box(1.0, 1.0, 1.0, 0)
+        let near = sc.prim.box(1.0, 1.0, 1.0, 0)
+        near.translate(at_x(0.5))
+        two.append(near)
+        assert why(try s.set_part("two", move two)) == "invariant violation on 'two': overlapping/self-intersecting multi-shell result (2 components overlap). Split the shells into separate parts or use union=true with mirror, array or radial. (auto-rolled back)"
+        assert why(try s.set_part("bad", dented())).starts_with("invariant violation on 'bad': self-intersecting surface on result (faces of one shell pass through each other) near (")
+        assert why(try s.set_part("none", sc.Mesh.new())) == "invariant violation on 'none': empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance) (auto-rolled back)"
+        assert why(try s.add_instances("none", sc.Mesh.new(), [sc.inst.Trs {}])) == "invariant violation on 'none': empty instance prototype (auto-rolled back)"
+        assert s.part_names() == ["grain"]
+    }
+}
+
+test "numbers kept by name go back with the scene" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        s.set_scalar("w", 2.0)
+        s.checkpoint("w2")
+        s.set_scalar("w", 5.0)
+        s.set_scalar("h", 1.0)
+        assert s.scalars() == [("h", 1.0), ("w", 5.0)]
+        s.rollback("w2")?
+        assert s.get_scalar("w") == .Some(2.0) && s.get_scalar("h") is .None
+        s.undo()?
+        assert s.get_scalar("w") == .Some(5.0) && s.get_scalar("h") == .Some(1.0)
+        // A part takes the name over.
+        let _ = s.add_box("w", 1.0, 1.0, 1.0, sc.ZERO)?
+        assert s.scalars() == [("h", 1.0)]
+    }
+}
+
+test "groups, pivots and places of groups" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        let _ = s.add_box("a", 2.0, 2.0, 2.0, sc.v3(4.0, 0.0, 1.0))?
+        let _ = s.add_instances("n", sc.prim.box(1.0, 1.0, 1.0, 0), [sc.inst.Trs.from_translation(sc.v3(0.0, 0.0, 9.5))], "car/top")?
+        s.set_part_group("a", "/ car / body /")?
+        assert s.part_group("a") == .Some("car/body") && why(try s.set_part_group("x", "g")) == "unknown part 'x' (existing parts: a)"
+        assert why(try s.set_group_pivot(" / ", .Base)) == "operation failed: group pivot requires a non-empty path"
+        assert why(try s.set_group_pivot("car", .Point(at_x(1e300)))) == "operation failed: group pivot exceeds glTF coordinate range"
+        s.set_group_pivot("car", .Base)?
+        s.set_group_pivot("car/body", .Center)?
+        s.set_group_pivot("car/top", .Point(at_x(7.0)))?
+        let places = [(f.0.clone(), f.1.translation) for f in s.group_frames()]
+        assert places == [("car", sc.v3(2.25, 0.0, 0.0)), ("car/body", sc.v3(4.0, 0.0, 1.0)), ("car/top", at_x(7.0))]
+        s.set_group_pivot("car/top", .Origin)?
+        s.set_part_group("a", "")?
+        assert s.group_frames().len() == 2 && s.part_group("a") is .None
+    }
+}
+
+test "a decal makes a new part and leaves the checkpoint alone" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        assert why(try s.add_part_decal_anchor(.None, sc.Decal { name: "logo", origin: sc.ZERO, normal: sc.AXIS_Z, up: sc.AXIS_Y, size: sc.V3.splat(1.0) })) == "scene has no parts to export"
+        let _ = s.add_box("a", 1.0, 1.0, 1.0, sc.ZERO)?
+        s.checkpoint("plain")
+        for size in [1.0f64, 2.0] { s.add_part_decal_anchor(.None, sc.Decal { name: "logo", origin: sc.ZERO, normal: sc.AXIS_Z, up: sc.AXIS_Y, size: sc.V3.splat(size) })? }
+        assert s.get_part("a")?.decals.len() == 1 && s.get_part("a")?.decals[0].size.x == 2.0
+        s.rollback("plain")?
+        assert s.get_part("a")?.decals.is_empty()
+    }
+}
+
+test "whether the last picture and file still show the scene" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        assert s.sync_status(true) is .None && s.sync_status() == .Some("sync: rev=r0 render=none export=none")
+        let _ = s.add_box("a", 1.0, 1.0, 1.0, sc.ZERO)?
+        s.mark_rendered()
+        s.mark_exported()
+        assert s.sync_status(true) is .None && s.sync_status() == .Some("sync: rev=r1 render=r1(ok) export=r1(ok)")
+        s.set_unit(.Inch)
+        s.mark_rendered()
+        assert !s.is_stale_since_render() && s.is_stale_since_export() && s.sync_status(true) == .Some("sync: rev=r2 render=r2(ok) export=r1(stale)")
+    }
+}
+
+test "two solids that meet in a point have no wrong edge" {
+    provide { std.tasks.PoolTasks } {
+        let two = sc.Mesh.new()
+        sc.check.add_tet(mut two, [sc.ZERO, sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z])
+        sc.check.add_tet(mut two, [sc.ZERO, sc.v3(-1.0, 0.0, 0.0), sc.v3(0.0, -1.0, 0.0), sc.v3(0.0, 0.0, -1.0)])
+        let _ = two.weld_and_clean(1e-9)
+        let s = Scene.new()
+        s.strict_manifold = true
+        assert why(try s.set_part("p", two.clone())) == "invariant violation on 'p': non-manifold result (WT=false, CW=true, NM=0, NMV=1, B=0, NaN=0) (auto-rolled back)"
+        s.strict_manifold = false
+        let _ = s.set_part("p", move two)?
+        let seen = s.observe(0.0, .None)
+        assert !seen.ok && std.text.join(seen.warnings, " | ").contains("invalid solid") && !std.text.join(seen.warnings, " | ").contains("bad edge")
+    }
+}
+
+test "thousands of slivers side by side are proved sound" {
+    provide { std.tasks.PoolTasks } {
+        let n = 4000u64
+        let long = 10.0f64
+        let gap = long * 0.5 / n.to_f64()
+        let wide = std.f64.min(0.25 * gap, 0.001)
+        let m = sc.Mesh.new()
+        for k in 0..n {
+            let x = gap * k.to_f64()
+            sc.check.add_tet(mut m, [sc.v3(x, 0.0, 0.0), sc.v3(x + wide, 0.0, 0.0), sc.v3(x + long, long, 0.0), sc.v3(x, 0.0, wide)])
+        }
+        let s = Scene.new()
+        s.strict_manifold = true
+        assert s.set_part("m", move m)?.components == n
+        assert s.observe(0.0, .None).warnings.all({ w => !w.contains("overlap") })
+    }
+}

@@ -1,0 +1,285 @@
+namespace sc.deform
+
+/// How a detail is laid onto a target: straight along a direction, rolled round an axis, or draped over a
+/// dome from its pole.
+@derive(Copy, Eq, Show) pub enum SurfaceMapMode { Project, Wrap, Radial }
+
+/// Read `project`, `wrap` or `radial`, or one of their other names, in any case.
+pub fn SurfaceMapMode.parse(s: str) -> sc.deform.SurfaceMapMode fails { sc.Error } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "project" | "planar" | "ortho" => .Project
+        "wrap" | "cyl" | "cylindrical" => .Wrap
+        "radial" | "sphere" | "spherical" => .Radial
+        _ => { fail sc.err("map_surface: unknown mode '$low' (expected \"project\", \"wrap\", or \"radial\")") }
+    }
+}
+
+/// Which height of the detail lies on the target: its lowest, its middle or its highest.
+@derive(Copy, Eq, Show) pub enum SurfaceAnchor { Base, Center, Top }
+
+/// Read `base`, `center` or `top`, or one of their other names, in any case.
+pub fn SurfaceAnchor.parse(s: str) -> sc.deform.SurfaceAnchor fails { sc.Error } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "base" | "min" | "bottom" => .Base
+        "center" | "mid" | "middle" => .Center
+        "top" | "max" => .Top
+        _ => { fail sc.err("map_surface: unknown anchor '$low' (expected \"base\", \"center\", or \"top\")") }
+    }
+}
+
+/// How to lay a detail onto a target.
+@derive(Copy, Eq, Show) pub struct MapSurface {
+    pub mode: sc.deform.SurfaceMapMode = .Project
+    /// For project: the side of the target to land on. For radial: where the pole is.
+    pub dir: sc.V3 = sc.AXIS_Z
+    /// For wrap: the axis to roll round.
+    pub axis: sc.deform.Axis = .Z
+    /// Extra distance from the target.
+    pub offset: f64 = 0.0
+    pub anchor: sc.deform.SurfaceAnchor = .Base
+    /// Turn about the axis or pole, in degrees.
+    pub angle_deg: f64 = 0.0
+    /// For wrap: how many degrees the detail covers. 0 keeps its true length.
+    pub span_deg: f64 = 0.0
+    /// Times to halve the detail's edges, 1 to 4. 0 picks enough for the target's size.
+    pub subdivs: u64 = 0
+}
+
+/// The skin of the target, with a smooth outward direction at every corner of every triangle.
+priv struct Skin { shape: sc.spatial.Shape, out: Vec<[sc.V3; 3]> }
+
+/// Faces bending more than this against each other (60 degrees) keep a crease between them.
+priv const CREASE_COS: f64 = 0.5
+
+priv fn skin_of(m: sc.Mesh) -> Skin needs { std.tasks.Tasks } fails { sc.Error } {
+    let shape = sc.spatial.shape(m)
+    let normals: Vec<sc.V3> = [t[1].sub(t[0]).cross(t[2].sub(t[0])) for t in shape.tris]
+    if !(normals.any { n => n.len_sq() > 0.0 }) { fail sc.err("map_surface: target mesh has no valid triangles") }
+    // Triangles by the place of their corners, so that skins with doubled vertices still shade smoothly.
+    let at: Map<(u64, u64, u64), Vec<u32>> = Map.new()
+    let key: fn(sc.V3) -> (u64, u64, u64) = { p => ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()) }
+    for i in 0..shape.tris.len() { for p in shape.tris[i] {
+        let list = at.get(key(p)) ?? []
+        list.push(i.to_u32())
+        at.insert(key(p), move list)
+    } }
+    let out: Vec<[sc.V3; 3]> = Vec.with_capacity(shape.tris.len())
+    for i in 0..shape.tris.len() {
+        let own = normals[i].normalized()
+        let corner = [own, own, own]
+        for k in 0..3 {
+            let sum = sc.ZERO
+            for j in at.get(key(shape.tris[i][k])) ?? [] {
+                let n = normals[j.to_u64()]
+                if j.to_u64() == i || n.normalized().dot(own) > CREASE_COS { sum = sum.add(n) }
+            }
+            if sum.len_sq() > 0.0 { corner[k] = sum.normalized() }
+        }
+        out.push(corner)
+    }
+    Skin { shape: move shape, out: move out }
+}
+/// A surface steeper than this (87 degrees) no longer says where up is; the direction of the mapping does then.
+priv const LEAST_FACING: f64 = 0.05
+/// The outward direction inside triangle `i`, mixed from its corners.
+priv fn Skin.normal(s: Skin, i: u64, w: [f64; 3], toward: sc.V3) -> sc.V3 {
+    let c = s.out[i]
+    let n = c[0].scale(w[0]).add(c[1].scale(w[1])).add(c[2].scale(w[2])).normalized()
+    if n.dot(toward) > LEAST_FACING { n } else { toward }
+}
+/// The first point met from `o` going against `toward`, and the outward direction there.
+priv fn Skin.land(s: Skin, o: sc.V3, toward: sc.V3) -> Option<(sc.V3, sc.V3)> {
+    let .Some(hit) = s.shape.cast(o, toward.neg()) else { return .None }
+    let t = s.shape.tris[hit.tri]
+    let .Some(h) = sc.ray_triangle(o, toward.neg(), t[0], t[1], t[2]) else { return .None }
+    .Some((o.sub(toward.scale(h.t)), s.normal(hit.tri, [1.0 - h.u - h.v, h.u, h.v], toward)))
+}
+/// The nearest point of the skin, and the outward direction there. On a sharp edge several faces are equally
+/// near; the one that faces `toward` most decides.
+priv fn Skin.nearest(s: Skin, p: sc.V3, toward: sc.V3) -> (sc.V3, sc.V3) {
+    let .Some(near) = s.shape.nearest(p) else { return (p, toward) }
+    let q = near.0
+    let reach = 1e-9 * s.shape.bounds.size().len()
+    let best = toward
+    let facing = -2.0
+    s.shape.tree.each_near_box(sc.Aabb { min: q, max: q }, reach) { i =>
+        if sc.closest_weights(q, s.shape.tris[i]) is .Some(c) {
+            let n = s.out[i][0].scale(c.1[0]).add(s.out[i][1].scale(c.1[1])).add(s.out[i][2].scale(c.1[2])).normalized()
+            if c.0 <= reach * reach && n.dot(toward) > facing {
+                facing = n.dot(toward)
+                best = n
+            }
+        }
+    }
+    (q, if facing > LEAST_FACING { best } else { toward })
+}
+
+/// Lay a flat detail onto a curved target, its heights standing up along the target's surface.
+///
+/// Project drops the detail along `dir`. Wrap rolls its X round the axis, with Y along the axis and Z outwards.
+/// Radial puts its middle on the pole and drapes X and Y over the dome, Z outwards. Where the target ends, the
+/// detail carries on level with the nearest part of it.
+pub fn map_surface(detail: sc.Mesh, target: sc.Mesh, op_id: u32, o: sc.deform.MapSurface) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if detail.faces.is_empty() { fail sc.err("map_surface: detail mesh is empty") }
+    if target.faces.is_empty() { fail sc.err("map_surface: target mesh is empty") }
+    if !(o.offset.is_finite() && o.angle_deg.is_finite() && o.span_deg.is_finite()) { fail sc.err("map_surface: offset, angle, and span must be finite numbers") }
+    if o.span_deg < 0.0 { fail sc.err("map_surface: span must be >= 0 (got ${sc.num(o.span_deg)})") }
+    let dir = o.dir.normalized()
+    if dir == sc.ZERO && !(o.mode is .Wrap) { fail sc.err(if o.mode is .Project { "map_surface: projection dir must be non-zero" } else { "map_surface: radial pole dir must be non-zero" }) }
+    let skin = skin_of(target)?
+    let diag = target.aabb().size().len()
+    let round = if o.mode is .Wrap { wrap_radius(skin, o.axis, detail.aabb()) } else { 0.5 * diag }
+    let fine = if o.mode is .Project { diag / 20.0 } else { std.f64.min(diag / 20.0, round * std.f64.PI / 16.0) }
+    let part = if o.mode is .Wrap { ready_to_roll(detail, round, o.span_deg, op_id) } else { detail.clone() }
+    let fits = true
+    // Twice as fine is one more halving.
+    let made = made_clear(detail, 1, 4, { n => if o.subdivs > 0 { halve_down(part, 0.0, std.num.min(o.subdivs, 4) + n / 2, op_id) } else { halve_down(part, std.f64.max(fine, 1e-4 * diag) / n.to_f64(), 3 + n / 2, op_id) } }) { flat =>
+        let at = flat.verts.clone()
+        fits = match o.mode {
+            .Project => project(mut at, skin, dir, o)
+            .Wrap => wrap(mut at, skin, round, o)
+            .Radial => drape(mut at, skin, dir, o)
+        }
+        at
+    }
+    if made is .Some(out) { return out.clone() }
+    if !fits { fail sc.err("map_surface: the detail reaches past the middle of the target or right round it, so it would run through itself; use a smaller or thinner detail") }
+    fail sc.err("map_surface: the detail is too thick or its walls are too thin to follow the target here, so it would run through itself; use a smaller detail or a smoother target")
+}
+/// The height that comes to lie on the target.
+priv fn SurfaceAnchor.level(a: sc.deform.SurfaceAnchor, lo: f64, hi: f64) -> f64 {
+    match a {
+        .Base => lo
+        .Center => 0.5 * (lo + hi)
+        .Top => hi
+    }
+}
+
+priv fn project(mut at: Vec<sc.V3>, skin: Skin, d: sc.V3, o: sc.deform.MapSurface) -> bool {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for v in at {
+        lo = std.f64.min(lo, v.dot(d))
+        hi = std.f64.max(hi, v.dot(d))
+    }
+    let level = o.anchor.level(lo, hi) - o.offset
+    // Rays start clear above the target.
+    let b = skin.shape.bounds
+    let above = b.center().dot(d) + b.size().len()
+    for v in mut at {
+        let h = v.dot(d)
+        if skin.land(v.add(d.scale(above - h)), d) is .Some(hit) {
+            v = hit.0.add(hit.1.scale(h - level))
+        } else {
+            // Beyond the edge of the target: keep the place, take the height of the nearest part.
+            let (p, n) = skin.nearest(v, d)
+            v = v.add(d.scale(p.sub(v).dot(d))).add(n.scale(h - level))
+        }
+    }
+    true
+}
+
+/// The two directions round an axis, in turning order, and the axis itself.
+priv fn Axis.frame(a: sc.deform.Axis) -> (sc.V3, sc.V3, sc.V3) {
+    match a {
+        .X => (sc.AXIS_Y, sc.AXIS_Z, sc.AXIS_X)
+        .Y => (sc.AXIS_Z, sc.AXIS_X, sc.AXIS_Y)
+        .Z => (sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z)
+    }
+}
+/// Looks for the target's radius in this many directions round the axis.
+priv const PROBES: u64 = 16
+/// The middle one of the target's radii at the height where the detail's middle will lie.
+priv fn wrap_radius(skin: Skin, axis: Axis, detail: sc.Aabb) -> f64 {
+    let (u, v, a) = axis.frame()
+    let b = skin.shape.bounds
+    let on_axis = b.center().add(a.scale(detail.center().y))
+    let far = b.size().len()
+    let radii: Vec<f64> = []
+    for k in 0..PROBES {
+        let angle = k.to_f64() * 2.0 * std.f64.PI / PROBES.to_f64()
+        let r = u.scale(std.f64.cos(angle)).add(v.scale(std.f64.sin(angle)))
+        if skin.land(on_axis.add(r.scale(far)), r) is .Some(hit) {
+            let d = hit.0.sub(on_axis).dot(r)
+            if d > 1e-6 * far { radii.push(d) }
+        }
+    }
+    if radii.is_empty() { return std.f64.max(0.25 * (b.size().dot(u) + b.size().dot(v)), 1e-4 * far) }
+    radii.sort()
+    radii[radii.len() / 2]
+}
+/// The detail at the length it will have round the target, in pieces of a quarter turn at most. Halving those a few times
+/// makes a round shape, while the halves of a whole turn would lie flat across the target.
+priv fn ready_to_roll(detail: sc.Mesh, round: f64, span_deg: f64, op_id: u32) -> sc.Mesh {
+    let out = detail.clone()
+    let bb = detail.aabb()
+    let width = bb.size().x
+    if span_deg > 0.0 {
+        let by = if width > 0.0 { sc.radians(span_deg) * round / width } else { 0.0 }
+        for v in mut out.verts { v.x = (v.x - bb.center().x) * by }
+        width = width * by
+    }
+    let quarters = std.f64.ceil(width / round / (0.5 * std.f64.PI) - 1e-9)
+    if quarters > 1.0 { slice(out, .X, std.f64.min(quarters, MOST_QUARTERS).to_u64(), op_id) } else { out }
+}
+/// Sixteen turns.
+priv const MOST_QUARTERS: f64 = 64.0
+/// Answers whether every point stayed on its own side of the axis.
+priv fn wrap(mut at: Vec<sc.V3>, skin: Skin, round: f64, o: sc.deform.MapSurface) -> bool {
+    let fits = true
+    let (u, v, a) = o.axis.frame()
+    let b = skin.shape.bounds
+    let bb = sc.Aabb.of(at)
+    let level = o.anchor.level(bb.min.z, bb.max.z) - o.offset
+    for p in mut at {
+        let angle = p.x / round + sc.radians(o.angle_deg)
+        let r = u.scale(std.f64.cos(angle)).add(v.scale(std.f64.sin(angle)))
+        let on_axis = b.center().add(a.scale(p.y))
+        let base = on_axis
+        let up = r
+        if skin.land(on_axis.add(r.scale(b.size().len())), r) is .Some(hit) {
+            base = hit.0
+            up = hit.1
+        } else {
+            // Past the end of the target: go on at the radius of the nearest part.
+            let (q, n) = skin.nearest(on_axis.add(r.scale(round)), r)
+            let off = q.sub(b.center())
+            base = on_axis.add(r.scale(off.sub(a.scale(off.dot(a))).len()))
+            up = n
+        }
+        p = base.add(up.scale(p.z - level))
+        fits = fits && p.sub(on_axis).dot(r) > 0.0
+    }
+    fits
+}
+
+/// Points further from the pole than this gather at the far side of the dome.
+priv const FAR_SIDE: f64 = 0.99 * 3.141592653589793
+/// Answers whether every point stayed on its own side of the middle and short of the far side.
+priv fn drape(mut at: Vec<sc.V3>, skin: Skin, pole: sc.V3, o: sc.deform.MapSurface) -> bool {
+    let fits = true
+    let side = (if std.f64.abs(pole.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_Y }).cross(pole).normalized()
+    let ahead = pole.cross(side).normalized()
+    let b = skin.shape.bounds
+    let c = b.center()
+    let far = b.size().len()
+    let bb = sc.Aabb.of(at)
+    let level = o.anchor.level(bb.min.z, bb.max.z) - o.offset
+    let dome = 0.5 * far
+    if skin.land(c.add(pole.scale(far)), pole) is .Some(hit) {
+        let d = hit.0.sub(c).dot(pole)
+        if d > 1e-6 * far { dome = d }
+    }
+    for p in mut at {
+        let down = std.f64.sqrt(p.x * p.x + p.y * p.y) / dome
+        let turn = std.f64.atan2(p.y, p.x) + sc.radians(o.angle_deg)
+        let polar = std.f64.min(down, FAR_SIDE)
+        let r = pole.scale(std.f64.cos(polar)).add(side.scale(std.f64.cos(turn)).add(ahead.scale(std.f64.sin(turn))).scale(std.f64.sin(polar)))
+        let spot = if skin.land(c.add(r.scale(far)), r) is .Some(hit) { hit } else { skin.nearest(c.add(r.scale(dome)), r) }
+        p = spot.0.add(spot.1.scale(p.z - level))
+        fits = fits && down <= FAR_SIDE && p.sub(c).dot(r) > 0.0
+    }
+    fits
+}

@@ -1,0 +1,100 @@
+namespace sc.cli
+
+/// The account of these journal lines.
+priv fn account(lines: [str], o: LedgerOptions = LedgerOptions {}) -> Ledger fails { sc.Error } { tally(std.text.join(lines.to_vec(), "\n"), o)? }
+priv const TOPIC: str = "{\"tool\":\"inspect\",\"ok\":true,\"args\":{\"topic\":\"curves\"},\"text\":\"Sanguine-Pipe // Curves: bezier(), sweep()\"}"
+priv const LIMIT: str = "{\"tool\":\"eval\",\"ok\":false,\"args\":{\"code\":\"p = box(1,1,1) | array(300, step=(2,0,0))\"},\"text\":\"ERR: array count 300 exceeds limit (256). Split into batches of 256 or use inst(proto, at=[...])\"}"
+priv const SHOWN: str = "{\"tool\":\"eval\",\"ok\":true,\"images\":1,\"args\":{\"code\":\"p = box(4, 2, 0.4)\",\"out\":[\"part.glb\",\"preview.png\"]},\"text\":\"OK [1.20ms] parts=1\\n- p: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=3.200\\nOK exported 'part.glb' V=8 F=6 WT=ok NM=0 vol=3.200\\nOK rendered 512x512 quad preview 'preview.png' [2.00ms]\",\"telemetry\":{\"image_dims\":[[512,512]],\"is_retry\":true}}"
+
+test "a session is split into five sorts of cost" {
+    let l = account([TOPIC, LIMIT, SHOWN])?
+    assert l.records == 3 && l.errors == 1 && l.retries == 1 && l.inline_images == 1 && l.strict_verified
+    assert l.error_taxonomy.get_cloned("limit_hit") == .Some(1)
+    assert l.buckets.skill_docs > SCHEMA_TOKENS && l.buckets.script_source > 0 && l.buckets.retries_after_errors > 0 && l.buckets.diagnostics_renders >= 350 && l.buckets.exports > 0
+    assert l.total_direct_tokens == l.buckets.total() && l.estimated_cached_effective_tokens < l.estimated_cumulative_tokens
+    assert l.largest_bucket == "skill_docs" && l.tokens_per_verified_result == .Some(l.total_direct_tokens)
+}
+test "a script after a lint warning counts as a repair" {
+    let l = account(["{\"tool\":\"eval\",\"args\":{\"code\":\"a=box(2,2,2)\"},\"text\":\"OK\\nlint[WARN|PART_INTERSECTION]: a<->b: clash\"}", "{\"tool\":\"eval\",\"args\":{\"code\":\"b=box(2,2,2,at=(3,0,0))\"},\"text\":\"OK [1.00ms] parts=2\"}"])?
+    assert l.lint_fix_turns == 1 && l.error_taxonomy.get_cloned("lint_fix") == .Some(1) && l.buckets.retries_after_errors > 0
+}
+test "a session that ends with an old picture, a loose run or an open solid is not verified" {
+    let run: fn(str, str) -> str = { more, text => "{\"tool\":\"eval\",\"args\":{\"code\":\"p = box(1,1,1)\"$more,\"text\":\"$text\"}" }
+    for (line, good) in [(run("}", "OK - p: WT=ok"), true), (run("},\"stale_render\":true", "OK"), false), (run("},\"stale_export\":true", "OK"), false), (run(",\"strict\":false}", "OK"), false), (run("}", "- p: WT=BAD"), false)] {
+        let l = account([line.clone()])?
+        assert l.strict_verified == good && l.tokens_per_verified_result.is_some() == good && l.cumulative_tokens_per_verified_result.is_some() == good
+    }
+    assert !account([])?.strict_verified
+}
+test "every token of a call is in one of the five sorts" {
+    let picture = "\"images\":2,\"telemetry\":{\"image_dims\":[[750,1000],[8,8]]}"
+    for tool in ["eval", "inspect", "export", "print_export", "print_profiles", "cad_iso_fit", "print_check", "cad_probe", "tx", "something"] {
+        for more in ["", ",\"ok\":false"] {
+            let l = account(["{\"tool\":\"$tool\"$more,$picture}"], LedgerOptions { schema_tokens: 0 })?
+            // 1000 and 85 for the pictures, 1 for `null`.
+            assert "$tool ${l.total_direct_tokens} ${l.estimated_cumulative_tokens}" == "$tool 1086 1086"
+        }
+    }
+}
+test "pictures cost by their size, or what is said" {
+    assert picture_tokens(512, 512) == 350 && picture_tokens(1, 1) == 85 && picture_tokens(0, 9) == 350 && picture_tokens(std.u64.MAX, std.u64.MAX) == std.u64.MAX / 750 + 1
+    let two = "{\"tool\":\"tx\",\"images\":2,\"text\":\"\"}"
+    assert account([two.clone()], LedgerOptions { schema_tokens: 0 })?.total_direct_tokens == 701
+    assert account([two], LedgerOptions { schema_tokens: 0, picture_tokens: .Some(10) })?.total_direct_tokens == 21
+    assert text_tokens("") == 0 && text_tokens("a") == 1 && text_tokens("abcd") == 1 && text_tokens("größe") == 2
+}
+test "numbers too large to add up stay at the largest one" {
+    let most = "${std.u64.MAX}"
+    let host = "{\"usage\":{\"prompt_tokens\":$most,\"completion_tokens\":$most,\"cache_read_input_tokens\":$most}}"
+    let l = account(["{\"images\":$most}", "{\"images\":$most}"], LedgerOptions { schema_tokens: std.u64.MAX, transcripts: [Document { path: "t", text: "$host\n$host" }] })?
+    assert l.total_direct_tokens == std.u64.MAX && l.estimated_cumulative_tokens == std.u64.MAX && l.estimated_cached_effective_tokens == std.u64.MAX && l.inline_images == std.u64.MAX
+    assert l.text().contains("skill_docs") && (l.host_transcript ?? HostSummary {}).api_prompt_tokens == std.u64.MAX
+}
+
+/// A file of the samples that both programs are compared on.
+fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let near = "testdata/$name"
+    std.sys.Fs.read(if exists(near) { near } else { "pkg/cli/$near" })?
+}
+// `mcp.jsonl` is a journal of `sanguine-mcp`.
+test "ledger reads a journal, documents and a transcript" {
+    let session = provide { std.sys.SystemFs } { sample("mcp.jsonl")? }
+    provide { Desk } {
+        std.sys.Fs.write("/session.jsonl", session)?
+        std.sys.Fs.write("/host.jsonl", std.bytes.of_str("{\"role\":\"assistant\",\"usage\":{\"prompt_tokens\":2400,\"completion_tokens\":120,\"cache_read_input_tokens\":1800},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"SKILL.md\"}}]}\n{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":\"# Sanguine Skill\\nUse inst() for large counts and batch eval calls.\\n\"}]}"))?
+        std.sys.Fs.write("/SKILL.md", std.bytes.of_str("# Skill\nUse inst() for large counts.\n"))?
+        let r = sanguine(split("ledger --json --skill-file /SKILL.md --transcript /host.jsonl /session.jsonl"))?
+        assert r.code == 0 && r.err == ""
+        for (path, want) in [("records", "4"), ("errors", "1"), ("retries", "1"), ("inline_images", "1"), ("strict_verified", "true"), ("error_taxonomy.limit_hit", "1"), ("host_transcript.doc_read_calls", "1"), ("host_transcript.api_cached_tokens", "1800"), ("skill_files.0.tokens", "10")] { assert "$path ${shown(r.out, path)?}" == "$path $want" }
+        for name in ["skill_docs", "script_source", "retries_after_errors", "diagnostics_renders", "exports"] { assert (find(std.json.Value.parse(r.out)?, "buckets.$name").as_u64() ?? 0) > 0 }
+        assert (find(std.json.Value.parse(r.out)?, "host_transcript.doc_read_tokens").as_u64() ?? 0) > 0
+        let text = sanguine(split("ledger --transcript /host.jsonl /session.jsonl"))?
+        assert text.code == 0
+        for words in ["TOKEN LEDGER", "strict_verified=PASS", "error_taxonomy: limit_hit=1", "host_transcript:"] { assert text.out.contains(words) }
+    }
+}
+test "ledger names the line that is no JSON, and the file that cannot be read" {
+    provide { Desk } {
+        std.sys.Fs.write("/torn.jsonl", std.bytes.of_str("$TOPIC\n\n{\"tool\":"))?
+        let r = sanguine(split("ledger /torn.jsonl"))?
+        assert r.code == 1 && r.out == "" && r.err.starts_with("ERR: invalid JSON on journal line 3: ")
+        let j = sanguine(split("ledger --json /torn.jsonl"))?
+        assert j.code == 1 && j.err == "" && says(j.out, "error")?.starts_with("invalid JSON on journal line 3: ")
+        assert sanguine(split("ledger --transcript /torn.jsonl"))?.err.starts_with("ERR: invalid JSON on transcript line 3: ")
+        assert sanguine(split("ledger /none"))?.err.starts_with("ERR: cannot read '/none': ")
+        assert sanguine(split("ledger --skill-file /none"))?.err.starts_with("ERR: cannot read skill file '/none': ")
+        for line in ["ledger a b", "ledger --nope", "ledger --schema-tokens -1", "ledger --schema-tokens", "ledger --vision-tokens-per-image x"] { assert sanguine(split(line))?.code == 2 }
+    }
+}
+test "ledger reads the journals of the print and CAD servers" {
+    let (print, cad) = provide { std.sys.SystemFs } { (sample("print.jsonl")?, sample("cad.jsonl")?) }
+    provide { Desk } {
+        for (name, tokens, journal) in [("print", 391u64, print), ("cad", 500, cad)] {
+            std.sys.Fs.write("/$name.jsonl", journal)?
+            let r = sanguine(split("ledger --json --schema-tokens $tokens /$name.jsonl"))?
+            assert r.code == 0 && shown(r.out, "records")? == "2" && shown(r.out, "servers")? == "[\"sanguine-$name\"]"
+            let b = find(std.json.Value.parse(r.out)?, "buckets")
+            assert (find(b, "skill_docs").as_u64() ?? 0) > tokens && (find(b, "diagnostics_renders").as_u64() ?? 0) > 0
+        }
+    }
+}

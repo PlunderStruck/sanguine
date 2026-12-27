@@ -1,0 +1,380 @@
+namespace sc.remesh
+
+/// One edge of the cut, in the direction the cap must run along it. It belongs to face `face` of the new mesh,
+/// which runs the other way.
+@derive(Copy) struct Seg { from: u64, to: u64, face: u64 }
+
+/// How often a cut line that crosses itself is split before giving up.
+priv const MAX_SPLITS: u64 = 2000
+
+/// Close the cut, one solid at a time.
+fn Cut.cap(mut c: Cut, m: sc.Mesh, p: Plane, b: Bodies, op_id: u32) fails { sc.Error } {
+    let open = c.open_edges(b)
+    let by_solid: Vec<Vec<Seg>> = [[] for _ in 0..b.solid.len()]
+    for s in open { by_solid[b.solid[b.of[c.source[s.face]].to_u64()].to_u64()].push(s) }
+    for segs in by_solid { if segs.len() > 0 { c.cap_solid(p, segs, op_id)? } }
+}
+/// The edges in the plane that have a face on one side only, turned round.
+fn Cut.open_edges(c: Cut, b: Bodies) -> Vec<Seg> {
+    let all: Vec<Seg> = []
+    let waiting: Map<(u64, u64), Vec<u64>> = Map.new()
+    let paired: Vec<bool> = []
+    for fi in 0..c.out.faces.len() {
+        if !b.capped[b.of[c.source[fi]].to_u64()] { continue }
+        let ring = c.out.faces[fi].ring.view()
+        for k in 0..ring.len() {
+            let u = ring[k]
+            let v = ring[if k + 1 < ring.len() { k + 1 } else { 0 }]
+            if u == v || !c.is_on(u) || !c.is_on(v) { continue }
+            let partners = waiting.get((v, u)) ?? []
+            if partners.try_pop() is .Some(i) {
+                waiting.insert((v, u), move partners)
+                paired[i] = true
+                paired.push(true)
+            } else {
+                let same = waiting.get((u, v)) ?? []
+                same.push(all.len())
+                waiting.insert((u, v), move same)
+                paired.push(false)
+            }
+            all.push(Seg { from: v, to: u, face: fi })
+        }
+    }
+    let out: Vec<Seg> = []
+    for i in 0..all.len() { if !paired[i] { out.push(all[i]) } }
+    out
+}
+
+/// The cut lines of one solid drawn in the plane, with every line following edges of the triangulation.
+struct Drawing { d: sc.cdt.Cdt, segs: Vec<Seg>, point: Vec<u32>, vertex: Map<u32, u64> }
+
+/// Draw the cut lines. Where two of them cross or one runs through the end of another, both get a corner.
+fn Cut.draw(mut c: Cut, p: Plane, move segs: Vec<Seg>) -> Drawing fails { sc.Error } {
+    let splits: u64 = 0
+    loop {
+        let box = sc.Aabb.empty()
+        for s in segs { box.include(p.flat(c.out.verts[s.from]).at_z(0.0)) }
+        let g = Drawing { d: sc.cdt.Cdt.new(sc.v2(0.0, 0.0), sc.v2(1.0, 0.0), sc.v2(0.0, 1.0)), segs: [], point: [], vertex: Map.new() }
+        g.d.reset_around(box.min.xy(), box.max.xy())
+        let ends: Vec<(u32, u32)> = []
+        for s in segs { ends.push((g.place(c.out.verts[s.from], p, s.from), g.place(c.out.verts[s.to], p, s.to))) }
+        // Every crossing that can be told apart from the others is mended before the lines are drawn again: a part
+        // that runs through itself all along the cut would else be drawn anew a thousand times.
+        let clashes: Vec<(u64, u64)> = []
+        let busy: Vec<bool> = [false for _ in 0..segs.len()]
+        for i in 0..segs.len() {
+            if ends[i].0 == ends[i].1 { continue }
+            try { g.d.constrain(ends[i].0, ends[i].1, i.to_u32() + 1)? } catch {
+                sc.cdt.Crossing { mark, .. } => {
+                    let j = mark.to_u64() - 1
+                    if !busy[i] && !busy[j] { clashes.push((i, j)) }
+                    busy[i] = true
+                    busy[j] = true
+                }
+            }
+        }
+        if clashes.is_empty() {
+            c.follow(mut g, segs, ends)
+            return move g
+        }
+        splits += clashes.len()
+        if splits > MAX_SPLITS { fail sc.err("bisect: the part runs through itself too often along the cut; remesh or repair it first") }
+        for pair in clashes { c.part_lines(p, mut segs, pair)? }
+    }
+}
+/// Give two cut lines that cross a corner where they do.
+priv fn Cut.part_lines(mut c: Cut, p: Plane, mut segs: Vec<Seg>, pair: (u64, u64)) fails { sc.Error } {
+    let x = crossing(p, c.out.verts, segs[pair.0], segs[pair.1])
+    let moved = false
+    for i in [pair.0, pair.1] {
+        let s = segs[i]
+        if c.out.verts[s.from] == x || c.out.verts[s.to] == x { continue }
+        let v = c.split_edge(s, x)
+        segs[i] = Seg { from: s.from, to: v, face: s.face }
+        segs.push(Seg { from: v, to: s.to, face: s.face })
+        moved = true
+    }
+    if !moved { fail sc.err("bisect: two cut lines meet in a way that cannot be told apart; move the plane a little") }
+}
+/// Where the lines through two crossing edges meet.
+priv fn crossing(p: Plane, verts: [sc.V3], s: Seg, r: Seg) -> sc.V3 {
+    let a = p.flat(verts[s.from])
+    let ab = p.flat(verts[s.to]).sub(a)
+    let c = p.flat(verts[r.from])
+    let cd = p.flat(verts[r.to]).sub(c)
+    let down = ab.cross(cd)
+    let t = if down == 0.0 { 0.5 } else { std.f64.clamp(c.sub(a).cross(cd) / down, 0.0, 1.0) }
+    p.settle(verts[s.from].lerp(verts[s.to], t))
+}
+/// Give the edge of `s` a new vertex at `x`, in the loop of its face too.
+fn Cut.split_edge(mut c: Cut, s: Seg, x: sc.V3) -> u64 {
+    let v = c.out.add_vert(x)
+    let f = c.out.faces[s.face].clone()
+    let n = f.ring.len()
+    let a = c.out.verts[s.to]
+    let b = c.out.verts[s.from]
+    let t = std.f64.clamp(x.sub(a).len() / b.sub(a).len(), 0.0, 1.0)
+    let ids: Vec<u64> = []
+    let uvs: Vec<[f32; 2]> = []
+    let colors: Vec<[f32; 4]> = []
+    for k in 0..n {
+        let j = if k + 1 < n { k + 1 } else { 0 }
+        let here = f.ring.at(k) == s.to && f.ring.at(j) == s.from
+        ids.push(f.ring.at(k))
+        if here { ids.push(v) }
+        if f.has_uvs() {
+            uvs.push(f.uvs[k])
+            if here { uvs.push(sc.lerp_uv(f.uvs[k], f.uvs[j], t)) }
+        }
+        if f.has_colors() {
+            colors.push(f.colors[k])
+            if here { colors.push(sc.lerp_color(f.colors[k], f.colors[j], t)) }
+        }
+    }
+    let g = f.with_ring(sc.Ring.from(ids))
+    g.uvs = move uvs
+    g.colors = move colors
+    c.out.faces[s.face] = move g
+    v
+}
+fn Drawing.place(mut g: Drawing, at: sc.V3, p: Plane, v: u64) -> u32 {
+    // The start triangle is far larger than the drawing, so every point lies in it.
+    let q = g.d.insert(p.flat(at)) ?? 0
+    if (g.vertex.get(q) ?? NONE) == NONE { g.vertex.insert(q, v) }
+    q
+}
+/// Break up every line where it runs exactly through other points, so that each piece is one edge of the
+/// triangulation. A line too short to show joins its two ends.
+fn Cut.follow(mut c: Cut, mut g: Drawing, segs: [Seg], ends: [(u32, u32)]) {
+    let beside: Map<u32, Vec<u32>> = Map.new()
+    for i in 0..segs.len() {
+        let (a, b) = ends[i]
+        if a == b {
+            c.joined.push((segs[i].from, segs[i].to))
+            continue
+        }
+        if (g.d.find_edge(a, b) is .None) && beside.is_empty() { beside = fixed_neighbours(g.d) }
+        let s = segs[i]
+        let at = a
+        while !(g.d.find_edge(at, b) is .Some(_)) {
+            let step = next_on_line(g.d, beside, at, b)
+            if step == b { break }
+            let v = c.split_edge(s, c.out.verts[g.vertex.get(step) ?? s.from])
+            g.add(Seg { from: s.from, to: v, face: s.face }, at, step)
+            s = Seg { from: v, to: s.to, face: s.face }
+            at = step
+        }
+        g.add(s, at, b)
+    }
+}
+fn Drawing.add(mut g: Drawing, s: Seg, a: u32, b: u32) {
+    g.segs.push(s)
+    g.point.push(a)
+    g.point.push(b)
+}
+priv fn fixed_neighbours(d: sc.cdt.Cdt) -> Map<u32, Vec<u32>> {
+    let out: Map<u32, Vec<u32>> = Map.new()
+    for t in 0..d.t.len() { for k in 0..3 {
+        if d.mark[t][k] == 0 { continue }
+        for (a, b) in [(d.t[t][(k + 1) % 3], d.t[t][(k + 2) % 3]), (d.t[t][(k + 2) % 3], d.t[t][(k + 1) % 3])] {
+            let list = out.get(a) ?? []
+            list.push(b)
+            out.insert(a, move list)
+        }
+    } }
+    out
+}
+/// The nearest fixed neighbour of `a` that lies exactly on the way to `b`.
+priv fn next_on_line(d: sc.cdt.Cdt, beside: Map<u32, Vec<u32>>, a: u32, b: u32) -> u32 {
+    let p = d.p[a.to_u64()]
+    let q = d.p[b.to_u64()]
+    let best = b
+    let near = q.sub(p).len_sq()
+    for v in beside.get(a) ?? [] {
+        let x = d.p[v.to_u64()]
+        let far = x.sub(p).len_sq()
+        if far > 0.0 && far < near && x.sub(p).dot(q.sub(p)) > 0.0 && sc.orient2d(p, q, x) == 0.0 {
+            near = far
+            best = v
+        }
+    }
+    best
+}
+
+/// Which lines run along each edge of the triangulation, by its two points.
+struct Lines { at: Map<(u32, u32), Vec<u64>> }
+fn Lines.add(mut l: Lines, a: u32, b: u32, i: u64) {
+    let list = l.at.get((a, b)) ?? []
+    list.push(i)
+    l.at.insert((a, b), move list)
+}
+fn Lines.count(l: Lines, a: u32, b: u32) -> i64 { (l.at.get((a, b)) ?? []).len().to_i64() }
+fn Lines.take(mut l: Lines, a: u32, b: u32) -> Option<u64> {
+    let list = l.at.get((a, b)) ?? []
+    let i = list.try_pop()
+    if i is .Some(_) { l.at.insert((a, b), move list) }
+    i
+}
+
+/// Fill the cut of one solid. Where the cut lines wind round a place more than once, because the part runs
+/// through itself, each turn gets a sheet of its own, so the result is closed all the same.
+fn Cut.cap_solid(mut c: Cut, p: Plane, segs: [Seg], op_id: u32) fails { sc.Error } {
+    let g = c.draw(p, segs.to_vec())?
+    let lines = Lines { at: Map.new() }
+    let left = Lines { at: Map.new() }
+    for i in 0..g.segs.len() {
+        lines.add(g.point[2 * i], g.point[2 * i + 1], i)
+        left.add(g.point[2 * i], g.point[2 * i + 1], i)
+    }
+    // Lines that do not close cannot be filled: the part is torn along the cut and stays open there.
+    let .Some(turns) = windings(g.d, lines) else { return }
+    let most: i64 = 0
+    for w in turns { most = std.num.max(most, if w < 0 { -w } else { w }) }
+    for layer in 1..most + 1 { for out in [true, false] { c.add_sheet(p, g, lines, mut left, turns, layer, out, op_id) } }
+    // Two lines back to back with nothing between them: their faces meet directly.
+    for i in 0..g.segs.len() {
+        let (a, b) = (g.point[2 * i], g.point[2 * i + 1])
+        let .Some(there) = left.take(a, b) else { continue }
+        let .Some(back) = left.take(b, a) else { continue }
+        c.joined.push((g.segs[there].from, g.segs[back].to))
+        c.joined.push((g.segs[there].to, g.segs[back].from))
+    }
+}
+/// How often the lines run round each triangle. `.None` when they do not close.
+priv fn windings(d: sc.cdt.Cdt, lines: Lines) -> Option<Vec<i64>> {
+    let out: Vec<i64> = Vec.filled(d.t.len(), 0)
+    let seen = Vec.filled(d.t.len(), false)
+    let todo: Vec<u64> = []
+    for t in 0..d.t.len() { if todo.is_empty() && (d.t[t][0] == 0 || d.t[t][1] == 0 || d.t[t][2] == 0) {
+        todo.push(t)
+        seen[t] = true
+    } }
+    while todo.try_pop() is .Some(t) {
+        for k in 0..3 {
+            let u = d.nb[t][k]
+            if u == sc.cdt.NONE { continue }
+            let w = out[t]
+            if d.mark[t][k] != 0 {
+                let a = d.t[t][(k + 1) % 3]
+                let b = d.t[t][(k + 2) % 3]
+                w = w - lines.count(a, b) + lines.count(b, a)
+            }
+            if !seen[u.to_u64()] {
+                seen[u.to_u64()] = true
+                out[u.to_u64()] = w
+                todo.push(u.to_u64())
+            } else if out[u.to_u64()] != w {
+                return .None
+            }
+        }
+    }
+    .Some(move out)
+}
+/// Fill every place that the lines wind round at least `layer` times, turning left when `out` is set.
+fn Cut.add_sheet(mut c: Cut, p: Plane, g: Drawing, lines: Lines, mut left: Lines, turns: [i64], layer: i64, out: bool, op_id: u32) {
+    let d = g.d
+    let depth = [if out { w } else { -w } for w in turns]
+    if !(depth.any { w => w >= layer }) { return }
+    // Triangle corners round one vertex belong together unless a cut line runs between them.
+    let corners = sc.Groups.new(3 * d.t.len())
+    let patches = sc.Groups.new(d.t.len())
+    let rim: Vec<Rim> = []
+    for t in 0..d.t.len() {
+        if depth[t] < layer { continue }
+        for k in 0..3 {
+            let u = d.nb[t][k]
+            let x = (k + 1) % 3
+            let y = (k + 2) % 3
+            let (a, b) = if out { (d.t[t][x], d.t[t][y]) } else { (d.t[t][y], d.t[t][x]) }
+            // Lines both ways along one edge part the topmost layers there.
+            let both = std.num.min(lines.count(a, b), lines.count(b, a))
+            let there: i64 = if u == sc.cdt.NONE { 0 } else { depth[u.to_u64()] }
+            if layer <= std.num.min(depth[t], there) - both {
+                let n = d.nb[u.to_u64()]
+                let j: u64 = if n[0] == t.to_u32() { 0 } else if n[1] == t.to_u32() { 1 } else { 2 }
+                corners.join(3 * t + x, 3 * u.to_u64() + (j + 2) % 3)
+                corners.join(3 * t + y, 3 * u.to_u64() + (j + 1) % 3)
+                patches.join(t, u.to_u64())
+            } else if left.take(a, b) is .Some(i) {
+                rim.push(if out { Rim { a: 3 * t + x, b: 3 * t + y, seg: i } } else { Rim { a: 3 * t + y, b: 3 * t + x, seg: i } })
+            }
+        }
+    }
+    let name = Vec.filled(3 * d.t.len(), NONE)
+    for r in rim { for (at, v) in [(corners.find(r.a), g.segs[r.seg].from), (corners.find(r.b), g.segs[r.seg].to)] {
+        if name[at] == NONE { name[at] = v } else if name[at] != v { c.joined.push((name[at], v)) }
+    } }
+    let tris: Vec<Vec<u64>> = [[] for _ in 0..d.t.len()]
+    let rims: Vec<Vec<Rim>> = [[] for _ in 0..d.t.len()]
+    for t in 0..d.t.len() { if depth[t] >= layer { tris[patches.find(t)].push(t) } }
+    for r in rim { rims[patches.find(r.a / 3)].push(r) }
+    for patch in 0..tris.len() {
+        if tris[patch].is_empty() { continue }
+        let mat_id = c.main_material(g, rims[patch])
+        // As many sides as a polygon without holes or inner points has: try to keep it in one piece.
+        if rims[patch].len() == tris[patch].len() + 2 {
+            if convex_loop(d, rims[patch], mut corners) is .Some(at) {
+                c.add_cap([name[i] for i in at], mat_id, op_id)
+                continue
+            }
+        }
+        for t in tris[patch] {
+            let ids: Vec<u64> = []
+            for k in 0..3 {
+                let at = corners.find(3 * t + k)
+                if name[at] == NONE { name[at] = c.out.add_vert(c.out.verts[g.vertex.get(d.t[t][k]) ?? 0]) }
+                ids.push(name[at])
+            }
+            if !out { ids.reverse() }
+            c.add_cap(ids, mat_id, op_id)
+        }
+    }
+}
+/// A side of the filled area, from triangle corner `a` to `b`, along line `seg`.
+@derive(Copy) struct Rim { a: u64, b: u64, seg: u64 }
+
+fn Cut.add_cap(mut c: Cut, ids: [u64], mat_id: u16, op_id: u32) {
+    let fi = c.out.add_face(ids, op_id, "bisect_cap")
+    c.out.faces[fi].mat_id = mat_id
+    c.source.push(NONE)
+}
+/// The material that runs along most of the rim.
+fn Cut.main_material(c: Cut, g: Drawing, rim: [Rim]) -> u16 {
+    let ids: Vec<u16> = []
+    let lengths: Vec<f64> = []
+    for r in rim {
+        let s = g.segs[r.seg]
+        let id = c.out.faces[s.face].mat_id
+        let i: u64 = 0
+        while i < ids.len() && ids[i] != id { i += 1 }
+        if i == ids.len() {
+            ids.push(id)
+            lengths.push(0.0)
+        }
+        lengths[i] += c.out.verts[s.to].sub(c.out.verts[s.from]).len()
+    }
+    let best: u64 = 0
+    for i in 0..ids.len() { if lengths[i] > lengths[best] { best = i } }
+    if ids.is_empty() { 0 } else { ids[best] }
+}
+/// The corner groups round the rim, if it is one loop that never turns right by more than rounding.
+priv fn convex_loop(d: sc.cdt.Cdt, rim: [Rim], mut corners: sc.Groups) -> Option<Vec<u64>> {
+    let next: Map<u64, u64> = Map.new()
+    for r in rim { next.insert(corners.find(r.a), r.b) }
+    let ids: Vec<u64> = []
+    let at: Vec<sc.V2> = []
+    let here = rim[0].a
+    for _ in 0..rim.len() {
+        ids.push(corners.find(here))
+        at.push(d.p[d.t[here / 3][here % 3].to_u64()])
+        here = next.get(corners.find(here)) ?? here
+    }
+    if corners.find(here) != ids[0] || next.len() != rim.len() { return .None }
+    let n = at.len()
+    let side = if rim[0].b == 3 * (rim[0].a / 3) + (rim[0].a + 1) % 3 { 1.0 } else { -1.0 }
+    for i in 0..n {
+        let (a, b, c) = (at[i], at[(i + 1) % n], at[(i + 2) % n])
+        if sc.orient2d(a, b, c) * side < -1e-12 * std.f64.sqrt(b.sub(a).len_sq() * c.sub(b).len_sq()) { return .None }
+    }
+    .Some(move ids)
+}

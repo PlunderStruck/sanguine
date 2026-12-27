@@ -1,0 +1,190 @@
+namespace sc.print
+
+/// A flat side of a convex hull: the way it faces, and its size.
+@derive(Copy) struct Flat { normal: sc.V3, area: f64 }
+
+/// A point on a fine grid. In whole numbers there is no rounding, so it is always clear what lies above what.
+@derive(Copy) struct Spot3 { x: i64, y: i64, z: i64 }
+fn Spot3.sub(a: Spot3, b: Spot3) -> Spot3 { Spot3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn Spot3.cross(a: Spot3, b: Spot3) -> Spot3 { Spot3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+/// Steps across the whole part. Any more, and the products no longer fit.
+priv const GRID: f64 = 1_073_741_824.0
+
+/// A triangle of a growing hull. `next[i]` lies across the side from `v[i]` to the following corner.
+/// `outside` are points above it that no other triangle has taken yet.
+priv struct HullTri { v: [u64; 3], next: [u64; 3], normal: Spot3, alive: bool, outside: Vec<u64> }
+
+/// Every flat side of the smallest convex solid around the points, largest first.
+/// Something put on a table comes to rest on one of these, and on nothing else.
+priv fn flats_of(points: [sc.V3]) -> Vec<Flat> {
+    let bb = sc.Aabb.empty()
+    for p in points { bb.include(p) }
+    let size = bb.size().len()
+    if points.len() < 3 || !(size > 1e-6) { return [] }
+    let ps = [on_grid(points[i].sub(points[0]).div(size), i) for i in 0..points.len()]
+    let tris = match first_tris(points, ps, size) {
+        .Solid(four) => grow_hull(ps, move four)
+        .Sheet(n) => return [Flat { normal: n, area: 0.0 }, Flat { normal: n.neg(), area: 0.0 }]
+        .Line => return []
+    }
+
+    let area: Vec<f64> = []
+    let normal: Vec<sc.V3> = []
+    for t in tris {
+        let n = points[t.v[1]].sub(points[t.v[0]]).cross(points[t.v[2]].sub(points[t.v[0]]))
+        area.push(0.5 * n.len())
+        normal.push(n.normalized())
+    }
+    let order = [i for i in 0..tris.len() if tris[i].alive]
+    order.sort_by { a, b => by_size(area[b], area[a]) }
+    let corners: Vec<u64> = []
+    for i in order { for v in tris[i].v { corners.push(v) } }
+    corners.sort_unstable()
+    corners.dedup()
+    let taken = Vec.filled(tris.len(), false)
+    let slack = 1e-6 * size
+    let out: Vec<Flat> = []
+    for seed in order {
+        if taken[seed] { continue }
+        let n = normal[seed]
+        let o = points[tris[seed].v[0]]
+        let longest = 0.0
+        for i in 0..3u64 { longest = std.f64.max(longest, points[tris[seed].v[(i + 1) % 3]].sub(points[tris[seed].v[i]]).len()) }
+        let height = 2.0 * area[seed] / longest
+        // A sliver's own plane is not to be trusted, only one that all corners lie below.
+        if height < 1e-6 * size || (height < 1e-2 * size && corners.any({ v => points[v].sub(o).dot(n) > slack })) { continue }
+        let flat = Flat { normal: n, area: 0.0 }
+        let stack: Vec<u64> = [seed]
+        taken[seed] = true
+        while stack.try_pop() is .Some(i) {
+            flat.area += area[i]
+            for j in tris[i].next {
+                if taken[j] || tris[j].v.any({ v => std.f64.abs(points[v].sub(o).dot(n)) > slack }) { continue }
+                taken[j] = true
+                stack.push(j)
+            }
+        }
+        out.push(flat)
+    }
+    out.sort_by { a, b => by_size(b.area, a.area) }
+    out
+}
+/// Each point is nudged by a hair, a different way each, so that no four lie in one plane.
+priv fn on_grid(p: sc.V3, i: u64) -> Spot3 {
+    let q = p.scale(GRID)
+    Spot3 { x: nudged(q.x, i, 0.7548776662466927), y: nudged(q.y, i, 0.5698402909980532), z: nudged(q.z, i, 0.8191725133961645) }
+}
+priv fn nudged(x: f64, i: u64, step: f64) -> i64 {
+    let a = i.to_f64() * step
+    std.f64.round(x + 16.0 * (a - std.f64.floor(a)) - 8.0).to_i64()
+}
+
+/// What the points span: a solid, a flat sheet with this normal, or less.
+priv enum Span { Solid(Vec<HullTri>), Sheet(sc.V3), Line }
+
+/// Start from four points as far apart as can be found quickly.
+priv fn first_tris(points: [sc.V3], ps: [Spot3], size: f64) -> Span {
+    let a: u64 = 0
+    let b = farthest(points, { p => p.sub(points[a]).len_sq() })
+    let ab = points[b].sub(points[a])
+    let c = farthest(points, { p => ab.cross(p.sub(points[a])).len_sq() })
+    let n = ab.cross(points[c].sub(points[a]))
+    if n.len() <= 1e-9 * size * size { return .Line }
+    let unit = n.normalized()
+    let d = farthest(points, { p => std.f64.abs(p.sub(points[a]).dot(unit)) })
+    let height = points[d].sub(points[a]).dot(unit)
+    if std.f64.abs(height) <= 1e-6 * size { return .Sheet(unit) }
+    // Seen from outside, each triangle runs counter-clockwise.
+    let (q, r) = if height > 0.0 { (c, b) } else { (b, c) }
+    let tris: Vec<HullTri> = [hull_tri(ps, [a, q, r], [3, 2, 1]), hull_tri(ps, [a, r, d], [0, 2, 3]), hull_tri(ps, [r, q, d], [0, 3, 1]), hull_tri(ps, [q, a, d], [0, 1, 2])]
+    let all = [i for i in 0..ps.len() if i != a && i != b && i != c && i != d]
+    hand_out(ps, all, [0, 1, 2, 3], mut tris)
+    .Solid(move tris)
+}
+priv fn farthest(ps: [sc.V3], measure: (sc.V3) -> f64) -> u64 {
+    let best: u64 = 0
+    let most = -std.f64.INFINITY
+    for i in 0..ps.len() {
+        let m = measure(ps[i])
+        if m > most {
+            most = m
+            best = i
+        }
+    }
+    best
+}
+priv fn hull_tri(ps: [Spot3], v: [u64; 3], next: [u64; 3]) -> HullTri {
+    HullTri { v, next, normal: ps[v[1]].sub(ps[v[0]]).cross(ps[v[2]].sub(ps[v[0]])), alive: true, outside: [] }
+}
+/// Positive for a point outside the triangle's plane, and larger the farther out it is.
+priv fn height_over(ps: [Spot3], t: HullTri, p: u64) -> f64 {
+    let d = ps[p].sub(ps[t.v[0]])
+    let n = t.normal
+    // The sum needs 93 bits, so the low 31 bits of the normal go separately. The sign is exact.
+    let high = (n.x >> 31) * d.x + (n.y >> 31) * d.y + (n.z >> 31) * d.z
+    let low = (n.x & LOW) * d.x + (n.y & LOW) * d.y + (n.z & LOW) * d.z
+    (high + (low >> 31)).to_f64() * (LOW + 1).to_f64() + (low & LOW).to_f64()
+}
+priv const LOW: i64 = 0x7FFF_FFFF
+/// Give each point to the first triangle it lies above. The others are inside.
+priv fn hand_out(ps: [Spot3], points: [u64], to: [u64], mut tris: Vec<HullTri>) {
+    for p in points { for t in to { if height_over(ps, tris[t], p) > 0.0 { tris[t].outside.push(p); break } } }
+}
+
+/// Take in the farthest point above each triangle until none is left.
+priv fn grow_hull(ps: [Spot3], move tris: Vec<HullTri>) -> Vec<HullTri> {
+    let work = [i for i in 0..tris.len()]
+    while work.try_pop() is .Some(at) {
+        if !tris[at].alive || tris[at].outside.is_empty() { continue }
+        let p = tris[at].outside[0]
+        for q in tris[at].outside { if height_over(ps, tris[at], q) > height_over(ps, tris[at], p) { p = q } }
+
+        // Everything the point can see goes, and a cone from the point to the edge of that area takes its place.
+        let seen: Vec<u64> = [at]
+        tris[at].alive = false
+        let rim: Map<u64, (u64, u64)> = Map.new()
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < seen.len() {
+            let t = seen[i]
+            i += 1
+            for k in 0..3u64 {
+                let n = tris[t].next[k]
+                if !tris[n].alive { continue }
+                if height_over(ps, tris[n], p) > 0.0 {
+                    tris[n].alive = false
+                    seen.push(n)
+                } else {
+                    rim.insert(tris[t].v[k], (tris[t].v[(k + 1) % 3], n))
+                    start = tris[t].v[k]
+                }
+            }
+        }
+        // What a point sees of a solid without dents has one edge, which passes each corner once.
+        let ring: Vec<(u64, u64, u64)> = []
+        let v = start
+        while rim.get_cloned(v) is .Some(side) {
+            ring.push((v, side.0, side.1))
+            v = side.0
+            if v == start { break }
+        }
+        let base = tris.len()
+        let new: Vec<u64> = []
+        for k in 0..ring.len() {
+            let (a, b, beyond) = ring[k]
+            let after = base + (k + 1) % ring.len()
+            let before = base + (k + ring.len() - 1) % ring.len()
+            tris.push(hull_tri(ps, [a, b, p], [beyond, after, before]))
+            for s in 0..3u64 { if tris[beyond].v[s] == b && tris[beyond].v[(s + 1) % 3] == a { tris[beyond].next[s] = base + k } }
+            new.push(base + k)
+        }
+        for t in seen {
+            let left: Vec<u64> = []
+            for q in tris[t].outside { if q != p { left.push(q) } }
+            tris[t].outside = []
+            hand_out(ps, left, new, mut tris)
+        }
+        for t in new { if tris[t].outside.len() > 0 { work.push(t) } }
+    }
+    tris
+}

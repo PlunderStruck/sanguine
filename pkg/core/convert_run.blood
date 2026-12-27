@@ -1,0 +1,145 @@
+namespace sc.convert
+
+/// A model that was read and is ready to be written, in the unit asked for.
+pub struct Loaded {
+    pub scene: sc.scene.Scene
+    pub input_format: str
+    pub from_unit: sc.units.Unit
+    pub to_unit: sc.units.Unit
+    pub from_yup: bool
+    /// What could not be kept or mended.
+    pub warnings: Vec<str>
+}
+
+/// Read a file from memory. A part without a name is called `name` when it is the first, else by its number.
+pub fn load(bytes: [u8], format: sc.io.Format, o: Options, name: str = "mesh") -> Loaded needs { std.tasks.Tasks } fails { Error } {
+    check_readable(format)?
+    if format == .Blend { fail .Import { why: ".blend import requires a filesystem path (use convert_file or load_file)" } }
+    let file = try sc.io.read_parts(bytes, format, o.read, o.merge)
+    if !o.merge && file is .Err(_) && whole_may_do(format) { if (try sc.io.read_parts(bytes, format, o.read, true)) is .Ok(f) { file = .Ok(f) } }
+    from_file(imported(move file)?, format.extension(), name, o)?
+}
+/// Read a file. The format goes by the name of the file unless `format` is given. Parts without a name take that of the file.
+pub fn load_file(path: str, format: Option<sc.io.Format>, o: Options, blender: sc.export.Blender) -> Loaded needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let f = format ?? { format_of_path(path)? }
+    check_readable(f)?
+    let _ = std.sys.Fs.stat(path) catch { e => fail .Io { path: path.clone(), why: sc.import.why_not(e) } }
+    let file = std.path.file_name(path) ?? ""
+    let dot = file.rfind(".") ?? 0
+    let stem = if dot > 0 { file[..dot].clone() } else { move file }
+    if stem.trim_view().is_empty() { stem = "mesh" }
+    if f == .Blend {
+        let glb = imported(try sc.export.read_blend(path, blender))?
+        let l = load(glb, .Glb, o, stem)?
+        l.input_format = "blend"
+        return l
+    }
+    let file = try sc.io.read_parts_file(path, f, o.read, o.merge)
+    if !o.merge && file is .Err(_) && whole_may_do(f) { if (try sc.io.read_parts_file(path, f, o.read, true)) is .Ok(g) { file = .Ok(g) } }
+    from_file(imported(move file)?, f.extension(), stem, o)?
+}
+/// Reading glTF as parts leaves out helper meshes such as collision hulls. A file with nothing else still is a model.
+priv fn whole_may_do(f: sc.io.Format) -> bool { f == .Glb || f == .Gltf }
+priv fn imported<T>(move r: Result<T, sc.Error>) -> T fails { Error } { match move r { .Ok(v) => move v, .Err(e) => fail .Import { why: e.msg.clone() } } }
+priv fn taken_in<T>(move r: Result<T, sc.scene.Error>) -> T fails { Error } { match move r { .Ok(v) => move v, .Err(e) => fail .Import { why: e.text() } } }
+
+priv fn from_file(move file: sc.io.Loaded, label: str, name: str, o: Options) -> Loaded needs { std.tasks.Tasks } fails { Error } {
+    if file.parts.is_empty() { fail .EmptyScene }
+    let from = o.from_unit ?? (file.unit ?? (o.to_unit ?? .Meter))
+    let to = o.to_unit ?? from
+    let k = from.meters_per_unit() / to.meters_per_unit()
+    let out = Loaded { scene: sc.scene.Scene.new(), input_format: label.clone(), from_unit: from, to_unit: to, from_yup: file.y_up, warnings: [] }
+    if file.note is .Some(n) { out.warnings.push(n) }
+    out.scene.max_faces_per_part = 0
+    out.scene.now.unit = to
+    out.scene.now.settings = o.write.settings
+    let names = sc.fmt.Names.new()
+    let count: u64 = 0
+    for p in move file.parts {
+        count += 1
+        let sc.fmt.Part { name: given, mesh, group } = move p
+        let own = if !given.trim_view().is_empty() { names.unique(given) } else if count == 1 { names.unique(name) } else { names.unique("part_$count") }
+        if from != to { mesh.scale(sc.V3.splat(k)) }
+        if o.repair {
+            let r = sc.repair.repair_mesh(mesh, .{})
+            if !r.report.watertight_after { out.warnings.push(r.report.summary(own)) }
+            mesh = move r.mesh
+        }
+        let _ = taken_in(try out.scene.set_part(own, move mesh))?
+        if !group.is_empty() { taken_in(try out.scene.set_part_group(own, group))? }
+    }
+    out
+}
+
+/// Make a scene that is already there, such as that of a script, ready to be written like a file that was read. Copies
+/// stay copies. `label` names in the report where the scene came from.
+pub fn of_scene(move scene: sc.scene.Scene, label: str, o: Options) -> Loaded needs { std.tasks.Tasks } fails { Error } {
+    if scene.node_names().is_empty() { fail .EmptyScene }
+    taken_in(try scene.require_unperturbed_session())?
+    scene.strict_manifold = false
+    scene.max_faces_per_part = 0
+    let from = o.from_unit ?? scene.now.unit
+    let to = o.to_unit ?? from
+    let yup = o.read.yup == .Some(true)
+    scene.move_all(sc.inst.Trs {
+        rotation: if yup { sc.inst.Quat.from_mat3(sc.io.STAND_UP) } else { sc.inst.Quat {} }
+        scale: sc.V3.splat(from.meters_per_unit() / to.meters_per_unit())
+    })
+    scene.set_unit(to)
+    if o.write.settings != (sc.export.Settings {}) { scene.now.settings = o.write.settings }
+    if o.merge { taken_in(try scene.join_all())? }
+    let warnings = if o.repair { scene.repair_all() } else { [] }
+    Loaded { scene: move scene, input_format: label.clone(), from_unit: from, to_unit: to, from_yup: yup, warnings }
+}
+
+/// Write the model to memory.
+pub fn Loaded.write(l: Loaded, format: sc.io.Format, o: Options) -> (Vec<u8>, Report) needs { std.tasks.Tasks } fails { Error } {
+    if format is .Blend | .Fbx {
+        fail .Export { why: ".${format.extension()} export requires an output file path via local Blender bridge (use convert_file or write_file)" }
+    }
+    let w = sc.io.WriteOptions { ..o.write.clone() }
+    if w.name.is_empty() { w.name = l.scene.last_part_name() ?? "" }
+    let bytes = written(try l.scene.write_as(format, w))?
+    let size = bytes.len()
+    (move bytes, l.report(format, o, size)?)
+}
+/// Write the model to a file, making the folder it goes to. The format goes by the name of the file unless `format` is given.
+pub fn Loaded.write_file(l: Loaded, path: str, format: Option<sc.io.Format>, o: Options, blender: sc.export.Blender) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let f = format ?? { format_of_path(path)? }
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder) catch { e => fail .Io { path: folder.clone(), why: sc.import.why_not(e) } } }
+    if f is .Blend | .Fbx {
+        let glb = written(try l.scene.glb(yup: o.write.yup ?? true))?
+        if f == .Blend { written_mesh(try sc.export.write_blend(glb, path, blender))? } else { written_mesh(try sc.export.write_fbx(glb, path, blender))? }
+        let info = std.sys.Fs.stat(path) catch { e => fail .Io { path: path.clone(), why: sc.import.why_not(e) } }
+        return l.report(f, o, info.len)?
+    }
+    let (bytes, report) = l.write(f, o)?
+    sc.io.write_file(path, bytes) catch { e => fail .Io { path: path.clone(), why: sc.import.why_not(e) } }
+    report
+}
+priv fn written<T>(move r: Result<T, sc.scene.Error>) -> T fails { Error } { match move r { .Ok(v) => move v, .Err(e) => fail .Export { why: if e is .OpFailed(why) { why.clone() } else { e.text() } } } }
+priv fn written_mesh<T>(move r: Result<T, sc.Error>) -> T fails { Error } { match move r { .Ok(v) => move v, .Err(e) => fail .Export { why: e.msg.clone() } } }
+
+priv fn Loaded.report(l: Loaded, format: sc.io.Format, o: Options, bytes_written: u64) -> Report fails { Error } {
+    let inv = written(try l.scene.measured(.All))?
+    let names = l.scene.node_names()
+    let axis: fn(bool) -> str = { yup => if yup { "y" } else { "z" } }
+    Report {
+        input_format: l.input_format.clone(), output_format: format.extension()
+        source_unit: l.from_unit.symbol(), target_unit: l.to_unit.symbol()
+        source_up: axis(l.from_yup), target_up: axis(o.write.yup ?? format.y_up())
+        parts: names.len(), part_names: move names
+        verts: inv.verts, faces: inv.faces, tris: inv.tris, watertight: inv.watertight
+        non_manifold_edges: inv.non_manifold_edges, boundary_edges: inv.boundary_edges
+        size: inv.size, bytes_written, warnings: l.warnings.clone()
+    }
+}
+
+/// Turn a file in memory into one of another format.
+pub fn convert(bytes: [u8], from: sc.io.Format, to: sc.io.Format, o: Options) -> (Vec<u8>, Report) needs { std.tasks.Tasks } fails { Error } { load(bytes, from, o)?.write(to, o)? }
+/// Turn a file into one of another format. The formats go by the names of the files.
+pub fn convert_file(input: str, output: str, o: Options, blender: sc.export.Blender) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let to = format_of_path(output)?
+    load_file(input, .None, o, blender)?.write_file(output, .Some(to), o, blender)?
+}

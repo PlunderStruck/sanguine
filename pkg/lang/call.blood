@@ -1,0 +1,343 @@
+namespace sc.lang
+
+/// Operations that join a mesh with others or cut it by them. The parts they read are used up.
+priv fn is_joining(name: str) -> bool {
+    words("add union cut sub diff intersect smooth_add sadd smooth_cut scut smooth_intersect sintersect").contains(name)
+}
+/// Operations that turn a part into a better version of itself.
+priv fn is_refining(name: str) -> bool {
+    words("bevel shell extrude inset subsurf subdiv mat material color decimate lod smooth flat solidify deform unwrap uv remesh repair bisect").contains(name)
+}
+/// Calls that set something for the scene, unless their first argument is a mesh.
+priv fn is_scene_setting(name: str) -> bool { words("pivot smooth flat decal_anchor anchor").contains(name) }
+
+priv fn eval_args(table: sc.lang.Table, mut env: sc.lang.Env, args: sc.lang.Span) -> sc.lang.Got needs { sc.lang.Host } fails { sc.lang.Error } {
+    let got = Got { pos: [], keys: [] }
+    for i in args.start..args.start + args.len {
+        let a = env.code.args[i]
+        let value = eval(table, mut env, a.node)?
+        let _ = env.hold(value)?
+        let ident: Option<str> = if a.ident == NONE { .None } else { .Some(env.code.words[a.ident].clone()) }
+        if a.name == NONE { got.pos.push(.{ value: move value, ident }) } else {
+            got.keys.push(.{ keyword: env.code.words[a.name].clone(), value: move value, ident })
+        }
+    }
+    got
+}
+
+/// `name(...)`: a macro, an operation of its own, or one that would take a mesh from a pipe. `depth` counts
+/// the brackets around the call.
+priv fn call_function(table: sc.lang.Table, mut env: sc.lang.Env, name: str, move got: sc.lang.Got, line: u64, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    if env.macros.lookup(name) is .Some(m) { return call_macro(table, mut env, name, m, move got, line, depth)? }
+    let on_mesh = got.pos.len() > 0 && got.pos[0].value is .Mesh(_)
+    let on_form = got.pos.len() > 0 && got.pos[0].value.is_form() || got.keys.view_of().any({ k => k.keyword == "form" })
+    let target = env.now.target.clone()
+    let c = Call { name: name.clone(), ctx: "line $line: $name()", line, target, pos: std.mem.take(mut got.pos), keys: std.mem.take(mut got.keys) }
+    if table.call(name) is .Some(row) && !(on_mesh && is_scene_setting(name)) {
+        return run_row(table, mut env, row, c, depth) catch { e => fail with_usage(e, row.usage) }
+    }
+    if on_form && table.on_form(name) is .Some(row) { return pass_form(table, mut env, row, move c, depth) catch { e => fail with_usage(e, row.usage) } }
+    let .Some(row) = table.pipe(name) else {
+        if table.on_form(name) is .Some(_) { fail bad("${c.ctx}: works on a form: give one as first argument (or use `form | ${c.name}(...)`)") }
+        fail bad("${c.ctx}: unknown function '$name'${name_hint(table, name, table.function_names())}")
+    }
+    if on_form { fail needs_mesh(c.ctx, name) }
+    pass_first(table, mut env, row, move c, depth) catch { e => fail with_usage(e, row.usage) }
+}
+
+/// `bevel(part, ...)`: the first argument takes the place of what is piped in.
+priv fn pass_first(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, move c: sc.lang.Call, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    if row.as_call is .Some(form) {
+        check_keywords(c.keys, form.valid, [], c.ctx)?
+        check_count(c.pos.len(), .Some(form.most), form.valid, c.ctx)?
+    }
+    let sketch = row.shape is .Sketch
+    let names = words(if sketch { "points pts profile a" } else { "mesh part a" })
+    let first: Option<sc.lang.Val> = .None
+    if c.pos.len() > 0 { first = .Some(take_first(mut c.pos).value) }
+    if first is .Some(_) == false || sketch {
+        let rest: Vec<sc.lang.Given> = []
+        for k in c.keys {
+            if !names.contains(k.keyword) || (!sketch && !row_takes(row, k.keyword)) { rest.push(k.clone()); continue }
+            if first is .None { first = .Some(k.value.clone()) }
+        }
+        c.keys = move rest
+    }
+    let .Some(v) = first else {
+        fail bad(if sketch { "${c.ctx}: missing 2D profile" } else { "${c.ctx}: requires target mesh as first argument (or use `mesh | ${c.name}(...)`)" })
+    }
+    if !sketch {
+        let whole = v is .List(_) && c.pos.len() == 0 && c.keys.len() == 0 && (c.name == "add" || c.name == "union")
+        let id = unite(v, c.ctx)?
+        if whole { return .Mesh(id) }
+        v = .Mesh(id)
+    }
+    c.input = .Some(v)
+    c.operands = "${c.target ?? "result"} ${c.name} tool"
+    c.ctx = "line ${c.line}: | ${c.name}()"
+    run_row(table, mut env, row, c, depth)?
+}
+
+/// `grow(shape, ...)`: the same for a form.
+priv fn pass_form(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, move c: sc.lang.Call, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    if c.pos.len() > 0 && c.pos[0].value.is_form() && !c.has_keyword("form") { c.input = .Some(take_first(mut c.pos).value) } else {
+        let rest: Vec<sc.lang.Given> = []
+        for k in c.keys { if k.keyword == "form" { c.input = .Some(k.value.clone()) } else { rest.push(k.clone()) } }
+        c.keys = move rest
+    }
+    c.operands = "${c.target ?? "result"} ${c.name} tool"
+    c.ctx = "line ${c.line}: | ${c.name}()"
+    run_row(table, mut env, row, c, depth)?
+}
+/// A mesh operation was given a form.
+priv fn needs_mesh(ctx: str, name: str) -> sc.lang.Error {
+    let instead = match name {
+        "bevel" => "Round its edges where they are made: r= on form_box, top= on form_slab, round= or chamfer= on add and cut. Or draw"
+        "smooth_add" | "sadd" => "Use `add(other, soft=...)`, or draw"
+        "smooth_cut" | "scut" => "Use `cut(other, soft=...)`, or draw"
+        "smooth_intersect" | "sintersect" => "Use `intersect(other, soft=...)`, or draw"
+        "solidify" => "Use `hollow(t)`, or draw"
+        _ => "Draw"
+    }
+    bad("$ctx: works on a mesh, not on a form. $instead the form first: `| mesh() | $name(...)`")
+}
+/// What an unknown name may have meant.
+priv fn name_hint(table: sc.lang.Table, name: str, known: Vec<str>) -> str {
+    let forms = form_hint(table, name)
+    if forms.is_empty() { unknown_name_hint(name, known) } else { forms }
+}
+
+priv fn row_takes(row: sc.lang.Row, keyword: str) -> bool { if row.as_call is .Some(form) { form.valid.contains(keyword) } else { false } }
+
+priv fn take_first(mut items: Vec<sc.lang.Given>) -> sc.lang.Given {
+    let rest: Vec<sc.lang.Given> = []
+    let first: Option<sc.lang.Given> = .None
+    for g in std.mem.take(mut items) { if first is .None { first = .Some(g.clone()) } else { rest.push(g.clone()) } }
+    items = move rest
+    first ?? Given { value: .Bool(false) }
+}
+
+/// The error with a line that shows how to call the operation, unless it has one.
+priv fn with_usage(e: sc.lang.Error, usage: str) -> sc.lang.Error {
+    if e is .Message(msg) && usage.len() > 0 && !msg.contains("usage:") { return .Message("$msg (usage: $usage)") }
+    e.clone()
+}
+
+priv fn with_undo_advice(e: sc.lang.Error, how: str) -> sc.lang.Error {
+    if e.text() != NOTHING_TO_UNDO { return e.clone() }
+    bad("$NOTHING_TO_UNDO. Undo reverts a whole earlier eval. Within this script, $how to restore it.")
+}
+
+/// One mesh from a mesh or a list of them.
+priv fn unite(v: sc.lang.Val, ctx: str) -> u64 needs { sc.lang.Host } fails { sc.lang.Error } {
+    let meshes = read_meshes(v, ctx)?
+    if meshes.len() == 1 { return meshes[0] }
+    sc.lang.Host.unite(meshes) catch { e => fail placed(ctx, e) }
+}
+
+/// Checks the arguments of a call and does it.
+priv fn run_row(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, c: sc.lang.Call, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let (args, does) = bind(row, c)?
+    let op = match does {
+        .Kernel(op) => op
+        .Own(.JoinGroup) => {
+            let pivot: Option<sc.Pivot> = if args.has("pivot") { .Some(args.pivot("pivot")?) } else { .None }
+            env.now.group = .Some(.{ path: args.text("path")?.to_owned(), pivot })
+            return .Mesh(args.mesh("mesh")?)
+        }
+        .Own(.Include) => {
+            let path = args.text("path")?.to_owned()
+            run_include(table, mut env, path, args.ctx, depth)?
+            return .Bool(true)
+        }
+        .Own(.LoadCsv) => return load_csv(args)?
+        .Own(.LoadJson) => return load_json(args)?
+        .Own(fun) => return own_value(fun, args)?
+    }
+    if op is .SetUv | .SetColors { ask_corners(table, mut env, op, mut args, depth)? }
+    let done = sc.lang.Host.run(op, args) catch { e => {
+        let said = if op is .Undo { with_undo_advice(e, "use checkpoint(\"x\") before editing and rollback(\"x\")") } else { e }
+        fail placed(args.ctx, said)
+    } }
+    match done.forget {
+        .Nothing => {}
+        .Names(names) => for n in names { env.drop_var(n) }
+        .All => env.reset_vars(sc.lang.Host.scalars(), sc.lang.Host.forms())?
+    }
+    done.value.clone()
+}
+
+/// `x | f() | g()`.
+priv fn eval_pipe(table: sc.lang.Table, mut env: sc.lang.Env, head: u64, ident: u64, stages: sc.lang.Span, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let mark = env.held
+    let cur = eval(table, mut env, head)?
+    let used = false
+    let refined = false
+    for i in stages.start..stages.start + stages.len {
+        let s = env.code.stages[i]
+        // A stage without a name holds a syntax error, which running its arguments raises.
+        let name = if s.word == NONE { "" } else { env.code.words[s.word].clone() }
+        env.held = mark
+        let _ = env.hold(cur)?
+        if is_refining(name) { refined = true }
+        let joins = is_joining(name)
+        if joins {
+            env.joining += 1
+            used = true
+        }
+        let got = eval_args(table, mut env, s.args)?
+        if joins { env.joining -= 1 }
+        cur = run_stage(table, mut env, name, s, move cur, move got, ident, depth)?
+    }
+    env.held = mark
+    if ident != NONE && (used || refined) && sc.lang.Host.has_part(env.code.words[ident]) {
+        let id = env.code.words[ident].clone()
+        if used { env.now.consumed.push(id) } else { env.now.refined.push(id) }
+    }
+    cur
+}
+
+priv fn run_stage(table: sc.lang.Table, mut env: sc.lang.Env, name: str, s: sc.lang.Stage, move cur: sc.lang.Val, move got: sc.lang.Got, ident: u64, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let line = s.line
+    if env.macros.lookup(name) is .Some(m) {
+        let pos: Vec<sc.lang.Given> = [.{ value: move cur }]
+        pos.append_move(std.mem.take(mut got.pos))
+        return call_macro(table, mut env, name, m, Got { pos: move pos, keys: std.mem.take(mut got.keys) }, line, depth)?
+    }
+    let on_form = cur.is_form()
+    let found = if on_form { table.on_form(name) } else { table.pipe(name) }
+    if on_form && found is .None && table.pipe(name) is .Some(_) { fail needs_mesh("line $line: | $name()", name) }
+    if !on_form && found is .None && table.on_form(name) is .Some(_) { fail bad("line $line: | $name(): works on a form, such as form_box(1, 2, 3), and not on ${kind_text(cur)}") }
+    let bare_list = cur is .List(_) && got.pos.len() == 0 && got.keys.len() == 0
+    let takes_list = name == "hull" || name == "merge"
+    let sketch = found is .Some(row) && row.shape is .Sketch
+    if !on_form && !sketch && !(takes_list && bare_list) {
+        cur = .Mesh(unite(cur, "line $line: pipe into '$name'")?)
+        if bare_list && (name == "add" || name == "union") { return cur }
+    }
+    let ctx = "line $line: | $name()"
+    let usage = if found is .Some(row) { row.usage.clone() } else if table.call(name) is .Some(row) { row.usage.clone() } else { "" }
+    if found is .None {
+        let known = if on_form { form_change_names(table) } else { table.pipe_names.clone() }
+        fail with_usage(bad("$ctx: unknown pipeline op '$name'${name_hint(table, name, known)}"), usage)
+    }
+    let .Some(row) = found else { fail bad("$ctx: unknown pipeline op") }
+    let left = if ident != NONE { env.code.words[ident].clone() } else { env.now.target.clone() ?? "result" }
+    let label = env.code.words[s.label].clone()
+    let right = if label.is_empty() { "tool" } else { label }
+    let c = Call {
+        name: name.clone(), ctx, line, target: env.now.target.clone(), operands: "$left $name $right"
+        input: .Some(move cur), pos: std.mem.take(mut got.pos), keys: std.mem.take(mut got.keys)
+    }
+    run_row(table, mut env, row, c, depth) catch { e => fail if sketch { e.clone() } else { with_usage(e, usage) } }
+}
+
+priv fn call_macro(table: sc.lang.Table, mut env: sc.lang.Env, name: str, m: sc.lang.Macro, move got: sc.lang.Got, line: u64, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = "line $line: $name()"
+    if env.calls >= MAX_MACRO_DEPTH {
+        fail bad("$ctx: macro call depth exceeds limit ($MAX_MACRO_DEPTH). Check for recursion or flatten nested def calls")
+    }
+    env.macro_calls += 1
+    if env.macro_calls > MAX_MACRO_CALLS {
+        fail bad("$ctx: total macro calls exceed limit ($MAX_MACRO_CALLS). Reuse one _proto mesh with at=[...] or inst() instead of calling a macro per copy")
+    }
+    let count = got.pos.len()
+    if count > m.params.len { fail bad("$ctx: takes at most ${m.params.len} positional argument(s), got $count") }
+    if got.keys.len() > 0 {
+        let names = [env.code.words[env.code.params[m.params.start + i].word].clone() for i in 0..m.params.len]
+        check_keywords(got.keys, names, [], ctx)?
+        for i in 0..count {
+            if got.keys.view_of().any({ k => k.keyword == names[i] }) {
+                fail bad("$ctx: parameter '${names[i]}' passed both positionally and by keyword")
+            }
+        }
+    }
+    let locals = env.locals.len()
+    let base = env.base
+    env.base += depth
+    env.calls += 1
+    for i in 0..m.params.len {
+        let p = env.code.params[m.params.start + i]
+        let value: Option<sc.lang.Val> = .None
+        if i < count { value = .Some(std.mem.replace(mut got.pos[i].value, .Bool(false))) } else {
+            for k in got.keys { if k.keyword == env.code.words[p.word] { value = .Some(k.value.clone()) } }
+        }
+        if value is .None && p.default != NONE { value = .Some(eval(table, mut env, p.default)?) }
+        let .Some(v) = value else { fail bad("$ctx: missing required argument '${env.code.words[p.word]}'") }
+        env.push_local(p.word, move v)?
+    }
+    let out = eval(table, mut env, m.body)?
+    env.pop_locals(locals)
+    env.calls -= 1
+    env.base = base
+    out
+}
+
+/// A macro as a value: its parameters and body, without its defaults.
+priv fn macro_value(code: sc.lang.Code, m: sc.lang.Macro) -> sc.lang.Val {
+    let start = if m.params.len == 0 { 0 } else { code.params[m.params.start].word }
+    .Lambda { params: .{ start, len: m.params.len }, body: m.body }
+}
+
+/// Runs a lambda. Parameters without an argument stay unset, and arguments without a parameter are ignored.
+priv fn call_lambda(table: sc.lang.Table, mut env: sc.lang.Env, params: sc.lang.Span, body: u64, move args: Vec<sc.lang.Val>, line: u64, depth: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    if env.calls >= MAX_MACRO_DEPTH { fail bad("line $line: lambda evaluation depth exceeds limit ($MAX_MACRO_DEPTH)") }
+    let locals = env.locals.len()
+    let base = env.base
+    env.base += depth
+    env.calls += 1
+    for i in 0..std.num.min(params.len, args.len()) { env.push_local(params.start + i, args[i].clone())? }
+    let out = eval(table, mut env, body)?
+    env.pop_locals(locals)
+    env.calls -= 1
+    env.base = base
+    out
+}
+
+/// Runs the `fn=` of `vcolor` or `unwrap` for each corner of the chosen faces. The answers become the
+/// argument `values`: two or four numbers for each corner, in the order of `Host.corners`.
+priv fn ask_corners(table: sc.lang.Table, mut env: sc.lang.Env, op: sc.lang.Op, mut args: sc.lang.Args, depth: u64,
+) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = args.ctx.clone()
+    let line = args.line
+    let given = match args.bound("fn")? {
+        .Raw(.Str(name)) => {
+            let .Some(m) = env.macros.lookup(name) else {
+                fail bad("$ctx: fn=\"$name\" is not a defined macro (pass a lambda like fn=(p, n) -> ... or define `def $name(p, n) = ...`)")
+            }
+            macro_value(env.code, m)
+        }
+        .Raw(v) => v.clone()
+        _ => sc.lang.Val.Bool(false)
+    }
+    let .Lambda { params, body } = given else { fail bad("$ctx: fn= expects a lambda like `(p, n) -> ...` or a `def` function name") }
+    let faces: Option<str> = if args.has("faces") { .Some(args.text("faces")?.to_owned()) } else { .None }
+    let corners = sc.lang.Host.corners(args.mesh("mesh")?, faces) catch { e => fail placed(ctx, e) }
+    let values: Vec<f64> = []
+    let done: u64 = 0
+    for c in corners {
+        done += 1
+        if done > MAX_LAMBDA_CALLS { fail bad("$ctx: fn= corner evaluation count exceeds limit ($MAX_LAMBDA_CALLS)") }
+        let v = call_lambda(table, mut env, params, body, [val3(c.at), val3(c.normal)], line, depth)?
+        if op is .SetUv {
+            let uv = v.pair(ctx)?
+            if !std.f64.is_finite(uv.x) || !std.f64.is_finite(uv.y) {
+                fail bad("$ctx: fn= returned non-finite UV (${number_text(uv.x)}, ${number_text(uv.y)})")
+            }
+            values.push(uv.x)
+            values.push(uv.y)
+        } else {
+            let rgba = v.color(ctx)?
+            for i in 0..4 { values.push(unit32(rgba[i]).to_f64()) }
+        }
+    }
+    set_arg(mut args, "values", .Numbers(move values))
+}

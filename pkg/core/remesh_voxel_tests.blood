@@ -1,0 +1,210 @@
+namespace sc.remesh
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+priv fn remeshed(m: sc.Mesh, h: f64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { sc.remesh.voxel(m, h, 7)? }
+/// How far the corners of a mesh are from the skin of another at most.
+priv fn stray(m: sc.Mesh, from: sc.Mesh) -> f64 needs { std.tasks.Tasks } {
+    let s = sc.spatial.shape(from)
+    let most = 0.0
+    for v in m.verts { if s.nearest(v) is .Some(q) { most = std.f64.max(most, q.0.sub(v).len()) } }
+    most
+}
+
+test "any part of any size comes back closed, sound and near its old skin" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 931, trials: 150) { mut t =>
+            let m = sc.deform.any_part(mut t)
+            let _ = sc.deform.anywhere(mut t, mut m)
+            let size = m.aabb().size().len()
+            let h = if t.pick(3) == 0 { 0.0 } else { size * real(mut t, 0.02, 0.3) }
+            let cell = if h == 0.0 { size / 28.0 } else { h }
+            // Coarse grids can miss a thin part altogether, and say so.
+            let out = remeshed(m, h) ?? { return cell > 0.05 * size }
+            let volume = out.signed_volume() / m.signed_volume()
+            let area = 0.0
+            for i in 0..m.faces.len() { area += m.face_area(i) }
+            // Walls of two cells or more on average.
+            let is_fine = cell * area < m.signed_volume()
+            sc.deform.is_sound(out) && (out.faces.all { f => f.op_id == 7 && f.tags.has("remesh") }) && stray(out, m) <= 0.75 * cell && (!is_fine || (volume > 0.95 && volume < 1.03))
+        }
+    }
+}
+
+test "boxes come back exactly, however they stand to the grid" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 932, trials: 200) { mut t =>
+            let size = sc.v3(real(mut t, 0.3, 2.0), real(mut t, 0.3, 2.0), real(mut t, 0.3, 2.0))
+            let m = sc.prim.box(size.x, size.y, size.z, 1)
+            let is_turned = t.pick(2) == 0
+            if is_turned { m.rotate_deg(real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0), 0.0) }
+            let h = [m.aabb().size().len() / 28.0, 0.05, 0.1, 0.25][t.pick(4)]
+            let out = remeshed(m, h) ?? { return false }
+            let lost = m.signed_volume() - out.signed_volume()
+            // A turned edge runs through the corners of some cubes between their lines, and those bits are cut off.
+            if is_turned { return stray(out, m) < 1e-9 && lost > -1e-9 && lost < 0.08 * h * h * 4.0 * (size.x + size.y + size.z) }
+            let (a, b) = (m.aabb(), out.aabb())
+            a.min.sub(b.min).len() < 1e-14 && a.max.sub(b.max).len() < 1e-14 && std.f64.abs(lost) < 1e-12 && out.faces.len() * 4 == out.build_adjacency().len() * 2
+        }
+    }
+}
+
+test "walls much thinner than the grid stay whole" {
+    provide { std.tasks.PoolTasks } {
+        // Standing along the grid nothing is lost at all.
+        for thin in [0.01f64, 1e-4] {
+            let out = remeshed(sc.prim.box(1.0, 1.0, thin, 1), 0.1)?
+            assert sc.deform.is_sound(out) && sc.deform.is_near(out.signed_volume(), thin, 1e-12)
+        }
+        // A bubble keeps both skins.
+        let bubble = sc.deform.solidify(sc.prim.sphere(1.0, 32, 20, 1), 0.02, 1, offset: -1.0)?
+        let out = remeshed(bubble, 0.1)?
+        assert sc.deform.is_sound(out) && sc.check.topology(out).components == 2 && sc.deform.is_near(out.signed_volume(), bubble.signed_volume(), 0.03 * bubble.signed_volume())
+        // Turned, a plate can lose up to one step of the grid at its rim, but gets no holes.
+        let plate = sc.prim.box(1.0, 1.0, 0.01, 1)
+        plate.rotate_deg(20.0, 30.0, 40.0)
+        let turned = remeshed(plate, 0.05)?
+        assert sc.deform.is_sound(turned) && sc.check.compute(turned).genus == 0 && turned.signed_volume() > 0.0085 && turned.signed_volume() < 0.0101
+    }
+}
+
+test "thin bumpy sheets on coarse grids stay closed" {
+    provide { std.tasks.PoolTasks } {
+        // Two faces here have the same points across from each other.
+        let heights = [[1.0f64, 1.25, -1.25, -1.0], [1.25, 0.945, -1.0, 0.0], [-0.843, 0.0, 0.25, 1.25], [-1.0, -1.0, 0.25, -0.75], [1.473, -1.446, 0.0, 0.0]]
+        let bent = sc.prim.sheet([[sc.v3(i.to_f64(), j.to_f64(), heights[i][j]) for j in 0..4u64] for i in 0..5u64], 0.02, false, 1)?
+        assert sc.deform.is_sound(remeshed(bent, 0.25)?)
+        // Where a sheet bends, one line of the grid often crosses it twice between the same two walls of cubes.
+        verify.property(seed: 938, trials: 150) { mut t =>
+            let (n, k) = (3 + t.pick(3), 3 + t.pick(3))
+            let grid = [[sc.v3(i.to_f64(), j.to_f64(), real(mut t, -1.5, 1.5)) for j in 0..k] for i in 0..n]
+            let m = sc.prim.sheet(grid, real(mut t, 0.02, 0.2), false, 1) ?? { return true }
+            if sc.check.has_self_intersections(m) { return true }
+            let out = remeshed(m, real(mut t, 0.15, 0.5)) ?? { return true }
+            sc.deform.is_sound(out)
+        }
+    }
+}
+
+test "parts that overlap become one" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(2.0, 2.0, 2.0, 1)
+        let other = m.clone()
+        other.translate(sc.v3(0.5, 0.3, 0.0))
+        m.append(other)
+        let out = remeshed(m, 0.12)?
+        assert sc.deform.is_sound(out) && sc.check.topology(out).components == 1 && sc.deform.is_near(out.signed_volume(), 16.0 - 1.5 * 1.7 * 2.0, 1e-3)
+        // Inside out counts the same.
+        m.flip_winding()
+        assert sc.deform.is_near(remeshed(m, 0.12)?.signed_volume(), out.signed_volume(), 1e-9)
+    }
+}
+
+test "a small hole in the skin closes" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.sphere(1.0, 48, 24, 1)
+        let volume = m.signed_volume()
+        m.faces = [m.faces[i].clone() for i in 0..m.faces.len() if i != 500 && i != 501]
+        let out = remeshed(m, 0.1)?
+        assert sc.deform.is_sound(out) && sc.deform.is_near(out.signed_volume(), volume, 0.01 * volume)
+    }
+}
+
+test "faces keep the material they lie on" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        for i in 0..3u64 { let _ = m.add_material(sc.Material { name: "m$i" }) }
+        for i in 0..6 { m.faces[i].mat_id = (i % 3).to_u16() }
+        let out = remeshed(m, 0.2)?
+        assert out.materials == m.materials
+        for i in 0..out.faces.len() {
+            let n = out.face_normal(i)
+            for k in 0..6 { if m.face_normal(k).dot(n) > 0.9 { assert out.faces[i].mat_id == m.faces[k].mat_id } }
+        }
+    }
+}
+
+test "the result is the same at every scale" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.torus(0.35, 0.12, 14, 9, 1)
+        let out = remeshed(m, 0.07)?
+        for k in [0.0009765625f64, 1024.0, 1048576.0] {
+            let big = m.clone()
+            big.scale(sc.V3.splat(k))
+            let there = remeshed(big, 0.07 * k)?
+            assert there.faces.len() == out.faces.len()
+            for i in 0..out.verts.len() { assert there.verts[i].div(k).sub(out.verts[i]).len() < 1e-12 }
+        }
+    }
+}
+
+priv fn refusal(m: sc.Mesh, size: f64) -> str needs { std.tasks.Tasks } { try { let _ = sc.remesh.voxel(m, size, 1)?; "" } catch { sc.Error { msg } => msg } }
+test "sizes that make no sense are refused, others are fitted to the part" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        assert refusal(m, -1.0) == "remesh: voxel_size must be finite and >= 0 (got -1). Use 0 for automatic sizing."
+        assert refusal(m, std.f64.INFINITY) == "remesh: voxel_size must be finite and >= 0 (got inf). Use 0 for automatic sizing."
+        assert refusal(sc.Mesh.new(), 0.1) == "remesh: empty mesh"
+        let flat = sc.Mesh.new()
+        for p in [sc.v3(0.0, 0.0, 0.0), sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0)] { let _ = flat.add_vert(p) }
+        let _ = flat.add_face([0, 1, 2], 1, "")
+        assert refusal(flat, 0.1) == "remesh produced empty surface (voxel_size may be too large)"
+        // Too coarse gives the coarsest grid, too fine the finest.
+        assert sc.deform.is_near(remeshed(m, 1e300)?.signed_volume(), 1.0, 1e-12) && remeshed(m, 1e-9)?.faces.len() < 6 * 130 * 130
+    }
+}
+
+test "a drilled plate comes back closed and the same each time" {
+    provide { std.tasks.PoolTasks } {
+        let part = sc.bool.op(sc.prim.box(3.0, 2.0, 0.5, 1), sc.prim.cylinder(0.45, 1.0, 24, 2), .Difference, "", 3)?
+        let a = remeshed(part, 0.14)?
+        let b = remeshed(part, 0.14)?
+        assert sc.deform.is_sound(a) && sc.check.compute(a).genus == 1 && sc.deform.is_near(a.signed_volume(), part.signed_volume(), 0.002)
+        assert a.verts == b.verts && a.faces.len() == b.faces.len()
+    }
+}
+
+test "a box far away keeps its volume" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(1.0, 1.0, 1.0, 0)
+        let here = remeshed(m, 0.15)?.signed_volume()
+        m.translate(sc.V3.splat(1e6))
+        assert sc.deform.is_near(remeshed(m, 0.15)?.signed_volume(), here, 1e-6)
+        m.translate(sc.V3.splat(1e8))
+        assert sc.deform.is_near(m.signed_volume(), 1.0, 1e-9)
+        m.flip_winding()
+        assert sc.deform.is_near(m.signed_volume(), -1.0, 1e-9)
+    }
+}
+
+test "a remeshed box stays where it was" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        for h in [0.03f64, 0.05, 0.1] { assert remeshed(m, h)?.aabb().center().len() < 1e-14 }
+        m.translate(sc.v3(10.0, 10.0, 10.0))
+        assert remeshed(m, 0.1)?.aabb().center().sub(sc.v3(10.0, 10.0, 10.0)).len() < 1e-14
+    }
+}
+
+test "a remeshed part and a hollow ball cut into closed pieces" {
+    provide { std.tasks.PoolTasks } {
+        let sum = sc.bool.op(sc.prim.box(2.0, 2.0, 2.0, 1), sc.prim.sphere(1.25, 24, 16, 2), .Union, "sp", 3)?
+        let m = remeshed(sum, 0.14)?
+        for (at, other_side) in [(0.4f64, false), (0.35, false), (0.4, true), (0.0, false), (-0.4, true)] {
+            let cut = sc.remesh.bisect(m, sc.AXIS_Z, at, 5, clear_inner: other_side)?
+            assert sc.deform.is_sound(cut) && cut.signed_volume() > 0.5
+        }
+        let hollow = sc.deform.solidify(sc.prim.sphere(1.4, 24, 16, 1), 0.18, 2, offset: -1.0)?
+        let dome = sc.remesh.bisect(hollow, sc.AXIS_Z, 0.0, 3, .{})?
+        let quarter = sc.remesh.bisect(dome, sc.AXIS_X, 0.0, 4, .{})?
+        assert sc.deform.is_sound(dome) && sc.deform.is_sound(quarter) && sc.deform.is_near(quarter.signed_volume(), 0.5 * dome.signed_volume(), 1e-12)
+    }
+}
+
+test "a line through a triangle seen edge on crosses it at some place" {
+    // Corner 0 is off the line through the others by less than the differences between them can hold, so the
+    // triangle has no width left. It had no place for the crossing at (1, 1) then, and everything below was inside.
+    let hair = 8.673617379884035e-19
+    let r = rays([[sc.v3(hair, 0.0, 1.0), sc.v3(2.0, 2.0, 2.0), sc.v3(-1.0, -1.0, 1.0)]], [0], [4, 4, 4], 2)
+    assert r.starts[6] - r.starts[5] == 1
+    assert (r.steps.all { s => s.t >= 1.0 && s.t <= 2.0 })
+}

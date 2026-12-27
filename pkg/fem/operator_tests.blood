@@ -1,0 +1,166 @@
+namespace sc.fem
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(10_001).to_f64() / 1e4 }
+/// A solid whose surface runs through the cells at odd angles, some with a hole.
+priv fn any_solid(mut t: std.Tape) -> sc.Mesh fails { sc.Error } {
+    let r = real(mut t, 5.0, 12.0)
+    let m = match t.pick(5) {
+        0 => sc.prim.box(r, real(mut t, 5.0, 25.0), real(mut t, 2.0, 25.0), 1)
+        1 => sc.prim.cylinder(r, real(mut t, 5.0, 30.0), 5 + t.pick(20), 1)
+        2 => sc.prim.cone(r, real(mut t, 1.0, 9.0), real(mut t, 5.0, 30.0), 5 + t.pick(20), 1)
+        3 => sc.sketch.extrude_region([sc.sketch.regpoly(3 + t.pick(6), r + 3.0)?, sc.sketch.circle(0.6 * r * std.f64.cos(std.f64.PI / 3.0), sc.v2(0.0, 0.0), 16)?], 0.0, real(mut t, 3.0, 20.0), 1)?
+        _ => sc.sketch.extrude_region([[sc.v2(0.0, 0.0), sc.v2(3.0 * r, 0.0), sc.v2(3.0 * r, 4.0), sc.v2(5.0, 4.0), sc.v2(5.0, 2.0 * r), sc.v2(0.0, 2.0 * r)]], 0.0, real(mut t, 3.0, 20.0), 1)?
+    }
+    m.rotate_deg(real(mut t, 0.0, 90.0), real(mut t, 0.0, 90.0), real(mut t, 0.0, 90.0))
+    m.translate(sc.v3(real(mut t, -50.0, 50.0), 7.0, -3.0))
+    m
+}
+priv fn any_level(mut t: std.Tape) -> (Frame, Level, sc.Mesh) fails { sc.Error } {
+    let m = any_solid(mut t)?
+    let (f, x) = filled(m, how(4 + t.pick(8)))?
+    let (b, c) = across(f.held_axis)
+    let none = std.Vec.filled<bool>(x.grid.n[b] * x.grid.n[c], false)
+    let l = Level.new(move x, none, f.held_axis, Stiffness.of(real(mut t, 0.0, 0.45)))
+    (move f, move l, move m)
+}
+/// Every point moved by `shift + turn * place`, where something of the solid is near.
+priv fn linear(l: Level, shift: [f64; 3], turn: [[f64; 3]; 3]) -> Vec<f64> {
+    let g = l.fill.grid
+    let u = std.Vec.filled<f64>(4 * g.point_count(), 0.0)
+    for x in 0..g.points(0) { for y in 0..g.points(1) { for z in 0..g.points(2) {
+        let p = g.point(x, y, z)
+        if !l.free[p] { continue }
+        let at = [0.5 * x.to_f64() * g.h[0], 0.5 * y.to_f64() * g.h[1], 0.5 * z.to_f64() * g.h[2]]
+        for d in 0..3 { u[4 * p + d] = shift[d] + turn[d][0] * at[0] + turn[d][1] * at[1] + turn[d][2] * at[2] }
+    } } }
+    u
+}
+priv fn noise(l: Level, mut t: std.Tape) -> Vec<f64> {
+    let u = std.Vec.filled<f64>(4 * l.free.len(), 0.0)
+    for p in 0..l.free.len() { if l.free[p] { for d in 0..3 { u[4 * p + d] = real(mut t, -1.0, 1.0) } } }
+    u
+}
+priv fn force_of(l: Level, u: Vec<f64>) -> Vec<f64> needs { std.tasks.Tasks } {
+    let out = std.Vec.filled<f64>(u.len(), 0.0)
+    let spare: Vec<f64> = []
+    l.apply(u, mut out, mut spare)
+    out
+}
+priv fn largest(xs: Vec<f64>) -> f64 { let out = 0.0; for x in xs { out = std.f64.max(out, std.f64.abs(x)) }; out }
+
+test "cells hold exactly the volume of the solid" {
+    verify.property(seed: 1, trials: 40) { mut t =>
+        let m = any_solid(mut t)?
+        let (f, x) = filled(m, how(4 + t.pick(12)))?
+        let sum = 0.0
+        for s in x.share { sum += s }
+        let volume = m.signed_volume()
+        assert near(sum * f.cell[0] * f.cell[1] * f.cell[2], volume, 1e-9 * volume)
+        true
+    }
+}
+
+test "weights integrate over the solid on every grid" {
+    // The middle of the material in all cells together is the middle of the solid, on the fine grid and the coarser ones.
+    verify.property(seed: 2, trials: 20) { mut t =>
+        let m = any_solid(mut t)?
+        let (f, x) = filled(m, how(4 + t.pick(8)))?
+        let volume = 0.0
+        let first = sc.v3(0.0, 0.0, 0.0)
+        for c in m.triangulated().faces {
+            let (p, q, r) = (m.verts[c.ring.at(0)], m.verts[c.ring.at(1)], m.verts[c.ring.at(2)])
+            let v = p.dot(q.cross(r)) / 6.0
+            volume += v
+            first = first.add(p.add(q).add(r).scale(0.25 * v))
+        }
+        let want = f.place(first.scale(1.0 / volume))
+        for double in [[false, false, false], [true, false, false], [false, true, true], [true, true, true]] {
+            let g = x.grid
+            let coarse = g
+            for a in 0..3 { if double[a] { coarse.n[a] = (g.n[a] + 1) / 2 } }
+            let y = x.coarser(double, coarse)
+            let sum = 0.0
+            let middle = [0.0f64; 3]
+            for c in 0..coarse.cell_count() {
+                if y.kind[c] == EMPTY { continue }
+                let w = y.weights_of(y.kind[c])
+                let at = coarse.cell_at(c)
+                for q in 0..125 {
+                    sum += w[q]
+                    let place = [G5[q / 25], G5[q / 5 % 5], G5[q % 5]]
+                    for a in 0..3 { middle[a] += w[q] * (at[a].to_f64() + 0.5 + 0.5 * place[a]) * (if double[a] { 2.0 } else { 1.0 }) }
+                }
+            }
+            for a in 0..3 { assert near(middle[a] / sum, want[a], 1e-7) }
+        }
+        true
+    }
+}
+
+test "moving and turning a solid takes no force" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 3, trials: 30) { mut t =>
+            let (_, l, _) = any_level(mut t)?
+            let (a, b, c) = (real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0))
+            let u = linear(l, [real(mut t, -1.0, 1.0), 0.5, real(mut t, -1.0, 1.0)], [[0.0, a, b], [-a, 0.0, c], [-b, -c, 0.0]])
+            assert largest(force_of(l, u)) < 1e-11
+            true
+        }
+    }
+}
+
+test "an even stretch stores exactly the energy of the solid, whatever its shape" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 4, trials: 30) { mut t =>
+            let (f, l, m) = any_level(mut t)?
+            let turn = [[0.0f64; 3]; 3]
+            for a in 0..3 { for b in 0..3 { turn[a][b] = real(mut t, -1.0, 1.0) } }
+            let u = linear(l, [0.2, -0.3, 0.1], turn)
+            let along = [[turn[0][0], turn[1][0], turn[2][0]], [turn[0][1], turn[1][1], turn[2][1]], [turn[0][2], turn[1][2], turn[2][2]]]
+            let s = l.stiffness.stress(along)
+            let per_volume = s[0] * turn[0][0] + s[1] * turn[1][1] + s[2] * turn[2][2] + s[3] * (turn[0][1] + turn[1][0]) + s[4] * (turn[1][2] + turn[2][1]) + s[5] * (turn[0][2] + turn[2][0])
+            let volume = m.signed_volume() / (f.unit_mm * f.unit_mm * f.unit_mm)
+            assert near(dot(u, force_of(l, u)), per_volume * volume, 1e-9 * (1.0 + std.f64.abs(per_volume * volume)))
+            true
+        }
+    }
+}
+
+test "the stiffness is symmetric and never negative" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 5, trials: 20) { mut t =>
+            let (_, l, _) = any_level(mut t)?
+            let (x, y) = (noise(l, mut t), noise(l, mut t))
+            let (a, b) = (dot(x, force_of(l, y)), dot(y, force_of(l, x)))
+            assert near(a, b, 1e-10 * (std.f64.abs(a) + 1.0))
+            assert dot(x, force_of(l, x)) > 0.0
+            true
+        }
+    }
+}
+
+test "a coarser grid feels the same solid" {
+    // Two grids give a shape both can take the same energy, up to the help for cells with little material.
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 6, trials: 15) { mut t =>
+            let (f, l, _) = any_level(mut t)?
+            let g = l.fill.grid
+            let double = [true, t.pick(2) == 0, true]
+            let coarse = g
+            for a in 0..3 { if double[a] { coarse.n[a] = (g.n[a] + 1) / 2; coarse.h[a] = 2.0 * g.h[a] } }
+            let (b, c) = across(f.held_axis)
+            let c_level = Level.new(l.fill.coarser(double, coarse), std.Vec.filled<bool>(coarse.n[b] * coarse.n[c], false), f.held_axis, l.stiffness)
+            c_level.ghosts_at = [0 for _ in 0..coarse.n[0] + 1]
+            let fine = Level.new(l.fill.clone(), std.Vec.filled<bool>(g.n[b] * g.n[c], false), f.held_axis, l.stiffness)
+            fine.ghosts_at = [0 for _ in 0..g.n[0] + 1]
+            let u = noise(c_level, mut t)
+            let v = u.clone()
+            let points = [coarse.points(0), coarse.points(1), coarse.points(2)]
+            for a in 0..3u64 { if double[a] { v = finer(g.points(a), coarse.n[a]).pass(v, points, a); points[a] = g.points(a) } }
+            only_free(mut v, fine.free)
+            let (a, b) = (dot(u, force_of(c_level, u)), dot(v, force_of(fine, v)))
+            assert near(a, b, 1e-9 * a)
+            true
+        }
+    }
+}

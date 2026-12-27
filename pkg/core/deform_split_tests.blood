@@ -1,0 +1,115 @@
+namespace sc.deform
+
+test "slices keep the shape, the tags and the numbers of the faces they came from" {
+    verify.property(seed: 941, trials: 150) { mut t =>
+        let m = any_part(mut t)
+        let k = anywhere(mut t, mut m)
+        for f in mut m.faces { f.mat_id = (f.lineage % 5).to_u16() }
+        let axis = any_axis(mut t)
+        let n = t.pick(40) + 1
+        let out = slice(m, axis, n, 9)
+        let bb = m.aabb()
+        let ok = out.is_closed_solid() && is_near(out.signed_volume(), m.signed_volume(), 1e-9 * k * k * k) && out.verts[0..m.verts.len()] == m.verts[..]
+        let step = axis.of(bb.size()) / n.to_f64()
+        let area: Vec<f64> = Vec.filled(5, 0.0)
+        for i in 0..out.faces.len() {
+            let f = out.faces[i]
+            ok = ok && f.lineage == (i + 1) && f.op_id == 9 && f.ring.len() == 3
+            area[f.mat_id.to_u64()] += out.face_area(i)
+            // No piece reaches past the slice it lies in.
+            let lo = std.f64.INFINITY
+            let hi = -std.f64.INFINITY
+            for v in f.ring.view() {
+                lo = std.f64.min(lo, axis.of(out.verts[v]))
+                hi = std.f64.max(hi, axis.of(out.verts[v]))
+            }
+            let at = std.f64.floor((0.5 * (lo + hi) - axis.of(bb.min)) / step)
+            ok = ok && lo >= axis.of(bb.min) + at * step - 1e-8 * k && hi <= axis.of(bb.min) + (at + 1.0) * step + 1e-8 * k
+        }
+        for i in 0..m.faces.len() { area[m.faces[i].mat_id.to_u64()] -= m.face_area(i) }
+        ok && (area.all { a => std.f64.abs(a) <= 1e-9 * k * k })
+    }
+}
+
+test "halving keeps the shape and stops at the length asked for" {
+    verify.property(seed: 942, trials: 100) { mut t =>
+        let m = any_part(mut t)
+        let k = anywhere(mut t, mut m)
+        let out = sc.deform.subdivide(m, any_axis(mut t), t.pick(8) + 1, 9)
+        let ratio = out.faces.len() / m.triangulated().faces.len()
+        out.is_closed_solid() && is_near(out.signed_volume(), m.signed_volume(), 1e-9 * k * k * k) && ([1u64, 4, 16, 64, 256].any { n => n == ratio }) && out.faces.all { f => f.op_id == 9 }
+    }
+}
+
+test "texture coordinates and corner colours follow the cuts" {
+    let m = sc.prim.box(2.0, 1.0, 1.0, 1)
+    for f in mut m.faces {
+        f.uvs = [[m.verts[v].x.to_f32(), m.verts[v].z.to_f32()] for v in f.ring.view()]
+        f.colors = [[(m.verts[v].x * 0.5 + 0.5).to_f32(), 0.0, 1.0, 1.0] for v in f.ring.view()]
+    }
+    for out in [slice(m, .X, 7, 1), sc.deform.subdivide(m, .X, 8, 1)] {
+        for f in out.faces {
+            for i in 0..3 {
+                let p = out.verts[f.ring.at(i)]
+                assert is_near(f.uvs[i][0].to_f64(), p.x, 1e-6) && is_near(f.uvs[i][1].to_f64(), p.z, 1e-6) && is_near(f.colors[i][0].to_f64(), p.x * 0.5 + 0.5, 1e-6)
+            }
+        }
+    }
+}
+
+test "huge requests stop at the limit on triangles" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.sphere(1.0, 96, 48, 1)
+        assert slice(m, .Z, 256, 1).faces.len() <= MAX_TRIANGLES && sc.deform.subdivide(m, .Z, 24, 1).faces.len() <= MAX_TRIANGLES
+        assert is_sound(sc.deform.simple(m, .Twist, 1, angle_deg: 90.0, subdivs: 1000)?)
+    }
+}
+
+test "each body of a part stays the right side out, hollows too" {
+    provide { std.tasks.PoolTasks } {
+        let hollow = sc.prim.box(4.0, 4.0, 4.0, 1)
+        let inside = sc.prim.box(2.0, 2.0, 2.0, 1)
+        for f in mut inside.faces { f.reverse() }
+        hollow.append(inside)
+        let bent = sc.deform.simple(hollow, .Bend, 1, axis: .X, angle_deg: 30.0)?
+        assert is_sound(bent) && bent.signed_volume() > 50.0 && bent.signed_volume() < 62.0
+        // The upper plate lies beyond the line of the bend and comes out mirrored, but right side out.
+        let plates = sc.prim.box(1.0, 1.0, 0.2, 1)
+        let upper = plates.clone()
+        upper.translate(sc.v3(0.0, 0.0, 2.0))
+        plates.append(upper)
+        let out = sc.deform.simple(plates, .Bend, 1, axis: .X, angle_deg: 90.0)?
+        assert is_sound(out) && out.signed_volume() > 0.55 && out.signed_volume() < 0.7
+        // Open sheets keep the side they had.
+        let sheet = sc.Mesh.new()
+        for p in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { let _ = sheet.add_vert(sc.v3(p.0, p.1, 0.0)) }
+        let _ = sheet.add_face([3, 2, 1, 0], 1, "")
+        let turned = sc.deform.simple(sheet, .Twist, 1, axis: .X, angle_deg: 20.0)?
+        assert [i for i in 0..turned.faces.len()].all { i => turned.face_normal(i).z < 0.0 }
+    }
+}
+
+test "end faces across the axis are not cut" {
+    provide { std.tasks.PoolTasks } {
+        let gear = sc.prim.gear(20, 2.0, 10.0, 1, .{})?
+        let ends: fn(sc.Mesh) -> u64 = { m => [i for i in 0..m.faces.len() if m.faces[i].ring.view().all { v => std.f64.abs(m.verts[v].z - m.aabb().min.z) < 1e-9 }].len() }
+        let coarse = sc.deform.simple(gear, .Twist, 1, angle_deg: 7.676, subdivs: 2)?
+        let fine = sc.deform.simple(gear, .Twist, 1, angle_deg: 7.676, subdivs: 24)?
+        assert is_sound(coarse) && is_sound(fine) && ends(coarse) == ends(gear.triangulated()) && ends(fine) == ends(coarse) && coarse.faces.len() < fine.faces.len()
+    }
+}
+
+test "thin strips and knife edges twist, bend and curve without running through themselves" {
+    provide { std.tasks.PoolTasks } {
+        let strip = sc.prim.box(1.0, 0.004, 3.0, 1)
+        for angle in [20.0f64, 90.0, 360.0] {
+            let out = sc.deform.simple(strip, .Twist, 1, angle_deg: angle)?
+            // Bulging diagonals only ever add a little volume.
+            assert is_sound(out) && out.signed_volume() > 0.012
+        }
+        let knife = sc.prim.cylinder(0.05, 0.05, 3, 1)
+        for axis in [Axis.X, Axis.Y, Axis.Z] { assert is_sound(sc.deform.simple(knife, .Twist, 1, axis: axis, angle_deg: -400.0)?) }
+        let screw = [sc.v3(2.0 * std.f64.cos(0.2 * i.to_f64()), 2.0 * std.f64.sin(0.2 * i.to_f64()), 0.2 * i.to_f64()) for i in 0..30]
+        assert is_sound(sc.deform.curve(strip, screw, .Z, 1)?)
+    }
+}

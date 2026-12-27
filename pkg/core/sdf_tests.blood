@@ -1,0 +1,236 @@
+namespace sc.sdf
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+priv fn soft(a: sc.Mesh, b: sc.Mesh, op: sc.bool.Op, radius: f64, h: f64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { smooth_boolean(a, b, op, radius, h, 7)? }
+priv fn sharp(a: sc.Mesh, b: sc.Mesh, op: sc.bool.Op) -> f64 needs { std.tasks.Tasks } fails { sc.Error } { sc.bool.op(a, b, op, "", 3)?.signed_volume() }
+priv fn refusal(a: sc.Mesh, b: sc.Mesh, op: sc.bool.Op, radius: f64, h: f64) -> str needs { std.tasks.Tasks } {
+    try {
+        let _ = soft(a, b, op, radius, h)?
+        ""
+    } catch { sc.Error { msg } => msg }
+}
+priv fn moved(m: sc.Mesh, x: f64, y: f64, z: f64) -> sc.Mesh {
+    let out = m.clone()
+    out.translate(sc.v3(x, y, z))
+    out
+}
+priv fn painted(m: sc.Mesh, name: str) -> sc.Mesh {
+    let out = m.clone()
+    let id = out.add_material(sc.Material { name: name.clone() })
+    for i in 0..out.faces.len() { out.faces[i].mat_id = id }
+    out
+}
+/// What a soft edge along a right angle fills or takes away for each unit of its length: the space between the
+/// faces and the curve min(x, y) = (k - |x - y|)^2 / 4k with k = 2 radius.
+priv fn fillet(radius: f64) -> f64 { 4.0 * radius * radius / 6.0 }
+
+test "soft booleans of random parts are closed and sound at any scale" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 951, trials: 40) { mut t =>
+            let (a, b) = (sc.deform.any_part(mut t), sc.deform.any_part(mut t))
+            b.translate(sc.v3(real(mut t, -0.5, 0.5), real(mut t, -0.5, 0.5), [0.0f64, real(mut t, -0.5, 0.5)][t.pick(2)]))
+            let op = [sc.bool.Op.Union, .Difference, .Intersect][t.pick(3)]
+            let radius = [0.0f64, real(mut t, 0.01, 0.3)][t.pick(2)]
+            let h = [0.0f64, real(mut t, 0.03, 0.1)][t.pick(2)]
+            let k = [1.0f64, 0.0009765625, 1024.0][t.pick(3)]
+            let to = sc.v3(real(mut t, -50.0, 50.0), 0.0, real(mut t, -50.0, 50.0)).scale(k)
+            a.scale(sc.V3.splat(k))
+            b.scale(sc.V3.splat(k))
+            a.translate(to)
+            b.translate(to)
+            // Nothing may be left, or less than the grid can see.
+            let out = soft(a, b, op, radius * k, h * k) ?? { return !(op is .Union) }
+            let plain = sharp(a, b, op) ?? { return false }
+            // A union only gains by softening, the others only lose. Round parts lose a little to the grid.
+            let slack = 0.05 * (a.signed_volume() + b.signed_volume())
+            let volume = out.signed_volume()
+            sc.deform.is_sound(out) && (if op is .Union { volume > plain - slack } else { volume < plain + slack })
+        }
+    }
+}
+
+test "soft edges hold what the formula says" {
+    provide { std.tasks.PoolTasks } {
+        let radius = 0.2
+        // A ridge along a slab, level with its ends: two hollow edges of length 4.
+        let slab = sc.prim.box(4.0, 2.0, 1.0, 1)
+        let ridge = moved(sc.prim.box(4.0, 0.6, 1.0, 2), 0.0, 0.0, 0.7)
+        let joined = soft(slab, ridge, .Union, radius, 0.04)?
+        assert sc.deform.is_sound(joined) && sc.deform.is_near(joined.signed_volume() - (8.0 + 4.0 * 0.6 * 0.7), 8.0 * fillet(radius), 0.03 * 8.0 * fillet(radius))
+        // A groove along it: its two upper edges go, and those round its two open ends. Its floor stays sharp.
+        let cut = soft(slab, ridge, .Difference, radius, 0.04)?
+        let edges = 8.0 + 2.0 * (0.6 + 2.0 * 0.3)
+        assert sc.deform.is_sound(cut) && sc.deform.is_near(8.0 - 4.0 * 0.6 * 0.3 - cut.signed_volume(), edges * fillet(radius), 0.03 * edges * fillet(radius))
+        // Two bars that cross share a cube with eight soft edges. Where two of them meet in a corner the space that
+        // both take away counts once.
+        let shared = soft(sc.prim.box(4.0, 4.0, 1.0, 1), sc.prim.box(1.0, 1.0, 4.0, 2), .Intersect, 0.1, 0.02)?
+        let lost = 8.0 * fillet(0.1) - 16.0 * 0.2 * 0.2 * 0.2 / 30.0
+        assert sc.deform.is_sound(shared) && sc.deform.is_near(1.0 - shared.signed_volume(), lost, 0.01 * lost)
+    }
+}
+
+test "faces away from the seam do not move" {
+    provide { std.tasks.PoolTasks } {
+        // A boss on a plate thinner than the radius: neither the underside nor the top of the boss swells.
+        let plate = sc.prim.box(4.0, 4.0, 0.2, 1)
+        let boss = moved(sc.prim.cylinder(0.5, 1.0, 32, 2), 0.0, 0.0, 0.6)
+        let out = soft(plate, boss, .Union, 0.35, 0.0)?
+        let bb = out.aabb()
+        assert sc.deform.is_sound(out) && bb.min.sub(sc.v3(-2.0, -2.0, -0.1)).len() < 1e-9 && bb.max.sub(sc.v3(2.0, 2.0, 1.1)).len() < 1e-9
+        // Boxes side by side with level sides are one long box.
+        let one = sc.prim.box(2.0, 2.0, 2.0, 1)
+        let two = soft(one, moved(one, 2.0, 0.0, 0.0), .Union, 0.3, 0.0)?
+        assert sc.deform.is_sound(two) && sc.deform.is_near(two.signed_volume(), 16.0, 1e-9)
+        // A cutter that comes near but does not touch takes nothing.
+        let whole = soft(one, moved(one, 2.2, 0.0, 0.0), .Difference, 0.3, 0.0)?
+        assert sc.deform.is_sound(whole) && sc.deform.is_near(whole.signed_volume(), 8.0, 1e-9)
+    }
+}
+
+test "without a radius it is the plain boolean" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = (sc.prim.box(1.0, 1.0, 1.0, 1), moved(sc.prim.box(1.0, 1.0, 1.0, 2), 0.3, 0.4, 0.5))
+        let shared: f64 = 0.7 * 0.6 * 0.5
+        for (op, volume) in [(sc.bool.Op.Union, 2.0f64 - shared), (.Difference, 1.0f64 - shared), (.Intersect, shared)] {
+            let out = soft(a, b, op, 0.0, 0.05)?
+            assert sc.deform.is_sound(out) && sc.deform.is_near(out.signed_volume(), volume, 1e-9)
+        }
+    }
+}
+
+test "parts that come close grow together" {
+    provide { std.tasks.PoolTasks } {
+        let one = sc.prim.box(1.0, 1.0, 1.0, 1)
+        let count: fn(sc.Mesh) -> u64 = { m => sc.check.topology(m).components }
+        let near = soft(one, moved(one, 1.1, 0.0, 0.0), .Union, 0.3, 0.0)?
+        let far = soft(one, moved(one, 2.0, 0.0, 0.0), .Union, 0.3, 0.0)?
+        assert sc.deform.is_sound(near) && count(near) == 1 && near.signed_volume() > 2.0
+        assert sc.deform.is_sound(far) && count(far) == 2 && sc.deform.is_near(far.signed_volume(), 2.0, 1e-9)
+    }
+}
+
+test "solids with holes in their skin are closed first" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.sphere(0.5, 24, 16, 1)
+        ball.faces = [ball.faces[i].clone() for i in 0..ball.faces.len() if i != 100]
+        let out = soft(sc.prim.box(1.0, 1.0, 1.0, 1), moved(ball, 0.0, 0.0, 0.5), .Union, 0.1, 0.05)?
+        assert sc.deform.is_sound(out) && out.signed_volume() > 1.2
+    }
+}
+
+test "the answer does not depend on the number of threads" {
+    let (a, b) = (sc.prim.box(1.0, 1.0, 1.0, 1), moved(sc.prim.sphere(0.6, 20, 12, 2), 0.4, 0.1, 0.3))
+    let many = provide { std.tasks.PoolTasks } { soft(a, b, .Union, 0.15, 0.0)? }
+    let one = provide { std.tasks.Tasks.Deterministic } { soft(a, b, .Union, 0.15, 0.0)? }
+    assert many.verts == one.verts && many.faces.len() == one.faces.len()
+    for i in 0..one.faces.len() { assert many.faces[i].ring == one.faces[i].ring }
+}
+
+test "settings that make no sense are refused" {
+    provide { std.tasks.PoolTasks } {
+        let one = sc.prim.box(1.0, 1.0, 1.0, 1)
+        assert refusal(one, one, .Union, -1.0, 0.0) == "smooth boolean: radius must be finite and >= 0 (got -1)"
+        assert refusal(one, one, .Union, 0.1, std.f64.INFINITY) == "smooth boolean: voxel_size must be finite and >= 0 (got inf)"
+        assert refusal(one, sc.Mesh.new(), .Union, 0.1, 0.0) == "smooth boolean: empty mesh"
+        assert refusal(one, moved(one, 5.0, 0.0, 0.0), .Intersect, 0.1, 0.0) == "smooth boolean: empty domain"
+        assert refusal(one, moved(one, 1.1, 0.0, 0.0), .Intersect, 0.3, 0.0) == "smooth boolean produced an empty mesh"
+        assert refusal(one, sc.prim.box(2.0, 2.0, 2.0, 1), .Difference, 0.1, 0.0) == "smooth boolean produced an empty mesh"
+    }
+}
+
+test "a rod through a box, joined and cut, and two balls" {
+    provide { std.tasks.PoolTasks } {
+        let a = painted(sc.prim.box(2.0, 2.0, 2.0, 1), "red")
+        let b = painted(sc.prim.cylinder(0.6, 3.6, 24, 2), "blue")
+        let joined = soft(a, b, .Union, 0.35, 0.0)?
+        assert sc.deform.is_sound(joined) && joined.signed_volume() > sharp(a, b, .Union)? && joined.materials.len() >= 2
+        // Each face has the material of the solid it comes from.
+        for i in 0..joined.faces.len() {
+            let c = joined.face_centroid(i)
+            let name = joined.materials[joined.faces[i].mat_id.to_u64()].name
+            if std.f64.abs(c.z) > 1.4 { assert name == "blue" }
+            if std.f64.max(std.f64.abs(c.x), std.f64.abs(c.y)) > 0.99 { assert name == "red" }
+        }
+        let cut = soft(a, b, .Difference, 0.2, 0.0)?
+        assert sc.deform.is_sound(cut) && cut.signed_volume() > 1.0 && cut.signed_volume() < sharp(a, b, .Difference)?
+        let ball = sc.prim.sphere(1.2, 24, 16, 6)
+        let shared = soft(ball, moved(ball, 0.8, 0.0, 0.0), .Intersect, 0.2, 0.0)?
+        assert sc.deform.is_sound(shared) && shared.signed_volume() > 0.5
+    }
+}
+
+priv fn next_random(mut x: u64, lo: f64, hi: f64) -> f64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    lo + (x >> 11).to_f64() / 9007199254740992.0 * (hi - lo)
+}
+test "rods and balls through boxes" {
+    provide { std.tasks.PoolTasks } {
+        let x: u64 = 0x5DF0_B1E4_D00D_1234
+        for seed in 0..10u64 {
+            let a = sc.prim.box(next_random(mut x, 1.6, 2.6), next_random(mut x, 1.6, 2.6), next_random(mut x, 1.6, 2.6), 1)
+            let b = if seed % 2 == 0 { sc.prim.cylinder(next_random(mut x, 0.45, 0.8), 3.4, 20, 2) } else { sc.prim.sphere(next_random(mut x, 0.8, 1.2), 20, 12, 2) }
+            b.translate(sc.v3(next_random(mut x, -0.35, 0.35), next_random(mut x, -0.35, 0.35), next_random(mut x, -0.2, 0.2)))
+            let op = [sc.bool.Op.Union, .Difference, .Intersect][seed % 3]
+            let out = soft(a, b, op, next_random(mut x, 0.1, 0.3), 0.0)?
+            assert sc.deform.is_sound(out) && out.signed_volume() > 0.05
+        }
+    }
+}
+
+/// A random solid with its size and place in steps of `by`, so that sides fall on lines of the grid or on each other.
+fn stepped_solid(mut t: std.Tape, by: f64) -> sc.Mesh {
+    let steps: fn(mut std.Tape, u64, u64, f64) -> f64 = { mut t, lo, hi, by => (lo + t.pick(hi - lo + 1)).to_f64() * by }
+    let m = match t.pick(6) {
+        0 | 1 => sc.prim.box(steps(mut t, 2, 24, by), steps(mut t, 2, 24, by), steps(mut t, 2, 24, by), 1)
+        2 => sc.prim.cylinder(steps(mut t, 2, 12, by), steps(mut t, 2, 24, by), 4 + 4 * t.pick(6), 1)
+        3 => {
+            let b = sc.prim.box(steps(mut t, 2, 24, by), steps(mut t, 2, 24, by), steps(mut t, 2, 24, by), 1)
+            b.rotate_deg(0.0, 0.0, 45.0)
+            b
+        }
+        4 => sc.prim.sphere(steps(mut t, 3, 12, by), 16, 12, 1)
+        _ => { let r = steps(mut t, 3, 12, by); sc.prim.cone(r, 0.0, 2.0 * r, 4 + 4 * t.pick(6), 1) }
+    }
+    m.translate(sc.v3(steps(mut t, 0, 12, by), steps(mut t, 0, 12, by), steps(mut t, 0, 12, by)))
+    m
+}
+test "soft joints with sides on lines of the grid have no slivers" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 0x50F8, trials: 150) { mut t =>
+            let by = [0.05f64, 0.0371][t.pick(2)]
+            let (a, b) = (stepped_solid(mut t, by), stepped_solid(mut t, by))
+            let made = try smooth_boolean(a, b, [sc.bool.Op.Union, .Difference, .Intersect][t.pick(3)], [0.2f64, 0.0][t.pick(2)], 0.1, 3)
+            match made {
+                .Ok(m) => { let i = sc.check.compute(m); i.is_valid_solid() && i.degenerate_faces == 0 && i.volume > 0.0 }
+                .Err(e) => e.msg == NOTHING_LEFT || e.msg == "smooth boolean: empty domain"
+            }
+        }
+        // Two boxes cut from a box, one of them a slot along its edge.
+        let part = soft(soft(sc.prim.box(2.0, 2.0, 2.0, 1), sc.prim.box(1.0, 1.0, 1.0, 1), .Difference, 0.2, 0.1)?, sc.prim.box(0.5, 0.5, 4.0, 1), .Difference, 0.2, 0.1)?
+        let i = sc.check.compute(part)
+        assert i.is_valid_solid() && i.degenerate_faces == 0
+        // They touch, so what the two have in common is a sheet.
+        let beside = moved(sc.prim.box(1.0, 1.0, 1.0, 1), 1.0, 0.0, 0.0)
+        assert refusal(sc.prim.box(1.0, 1.0, 1.0, 1), beside, .Intersect, 0.2, 0.1) == NOTHING_LEFT
+    }
+}
+
+test "thin bars beside a soft joint on a coarse grid keep clear of each other" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 957, trials: 120) { mut t =>
+            let bars = sc.Mesh.new()
+            let (x, y, z) = (real(mut t, 0.0, 90.0), real(mut t, 0.0, 90.0), real(mut t, 0.0, 90.0))
+            for i in 0..3 + t.pick(6) {
+                let bar = sc.prim.box(0.05 + 0.05 * t.pick(3).to_f64(), 0.8, 0.1, 1)
+                bar.translate(sc.v3(0.2 * i.to_f64(), 0.0, 0.0))
+                bars.append(bar)
+            }
+            bars.rotate_deg(x, y, z)
+            bars.translate(sc.v3(0.0, 1.5, 0.0))
+            let out = soft(sc.prim.box(1.0, 1.0, 1.0, 1), bars, .Union, 0.1 + 0.05 * t.pick(5).to_f64(), 0.0) ?? { return false }
+            sc.deform.is_sound(out) && !sc.check.has_overlapping_components(out)
+        }
+    }
+}

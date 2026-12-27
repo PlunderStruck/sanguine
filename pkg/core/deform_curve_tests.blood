@@ -1,0 +1,181 @@
+namespace sc.deform
+
+priv fn curve_said(m: sc.Mesh, path: [sc.V3], subdivs: u64) -> str needs { std.tasks.Tasks } { try { let _ = sc.deform.curve(m, path, .X, 1, subdivs)?; "" } catch { sc.Error { msg } => msg } }
+
+test "a beam along a smooth curve in space is sound" {
+    provide { std.tasks.PoolTasks } {
+        let path = sc.curve.eval_bezier_3d([sc.ZERO, sc.v3(1.0, 0.0, 1.2), sc.v3(2.5, 0.8, 1.2), sc.v3(3.5, 0.0, 0.0)], 24)?
+        let out = sc.deform.curve(sc.prim.box(3.5, 0.3, 0.3, 1), path, .X, 2)?
+        assert is_sound(out) && out.faces.all { f => f.op_id == 2 }
+        let length = 0.0
+        for i in 1..path.len() { length += path[i].sub(path[i - 1]).len() }
+        assert is_near(out.signed_volume(), 0.09 * length, 1e-3 * 0.09 * length)
+    }
+}
+
+test "a straight path only stretches and turns the part" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 911, trials: 120) { mut t =>
+            let m = any_part(mut t)
+            let k = anywhere(mut t, mut m)
+            let axis = any_axis(mut t)
+            let from = sc.v3(between_reals(mut t, -5.0, 5.0), 1.0, 2.0).scale(k)
+            let way = sc.v3(between_reals(mut t, -1.0, 1.0), between_reals(mut t, -1.0, 1.0), between_reals(mut t, 0.1, 1.0)).scale(k)
+            let path = [from.add(way.scale(i.to_f64() / 4.0)) for i in 0..5]
+            let out = sc.deform.curve(m, path, axis, 3) ?? { return false }
+            let bb = m.aabb()
+            let stretch = way.len() / axis.of(bb.size())
+            let ok = is_sound(out) && is_near(out.signed_volume(), m.signed_volume() * stretch, 1e-7 * k * k * k)
+            for i in 0..m.verts.len() {
+                // The place along the path and the distance from it are those of the part.
+                let p = m.verts[i]
+                let q = out.verts[i].sub(from)
+                let s = q.dot(way.normalized())
+                let away = axis.put(p.sub(bb.center()), 0.0).len()
+                ok = ok && is_near(s, (axis.of(p) - axis.of(bb.min)) * stretch, 1e-8 * k) && is_near(q.sub(way.normalized().scale(s)).len(), away, 1e-8 * k)
+            }
+            ok
+        }
+    }
+}
+
+test "every point of a curved part keeps its distance from the path" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 912, trials: 80) { mut t =>
+            let turns = between_reals(mut t, 0.2, 2.0)
+            let rise = between_reals(mut t, 1.0, 3.0)
+            // A screw line with room for a rod of 0.3 between its turns.
+            let path = [sc.v3(2.0 * std.f64.cos(i.to_f64() * turns / 10.0), 2.0 * std.f64.sin(i.to_f64() * turns / 10.0), rise * i.to_f64() * turns / 60.0) for i in 0..64]
+            let axis = any_axis(mut t)
+            let m = sc.prim.cylinder(0.3, 2.0, 2 * t.pick(5) + 4, 1)
+            match axis { .X => m.rotate_deg(0.0, 90.0, 0.0), .Y => m.rotate_deg(90.0, 0.0, 0.0), .Z => {} }
+            let made = try { sc.deform.curve(m, path, axis, 3, t.pick(4) + 1)? }
+            if made is .Ok(out) {
+                // Corners of the path are cut by the shorter way, so distances may only be a little less.
+                is_sound(out) && out.verts.all { p =>
+                    let near = std.f64.INFINITY
+                    for i in 1..path.len() {
+                        let d = path[i].sub(path[i - 1])
+                        let s = std.f64.clamp(p.sub(path[i - 1]).dot(d) / d.len_sq(), 0.0, 1.0)
+                        near = std.f64.min(near, p.sub(path[i - 1].add(d.scale(s))).len())
+                    }
+                    near <= 0.3 * 1.005
+                }
+            } else { rise * 6.283 / 6.0 < 0.7 }
+        }
+    }
+}
+
+test "more slices between path points follow the curve more closely" {
+    provide { std.tasks.PoolTasks } {
+        // Straight, a quarter circle of radius 0.15 in 16 pieces, straight again, as for a bent sheet.
+        let path: Vec<sc.V3> = [sc.v3(0.0, -0.4, 0.0)]
+        for i in 0..17 { path.push(sc.v3(0.0, 0.15 * std.f64.sin(sc.radians(5.625 * i.to_f64())), 0.15 - 0.15 * std.f64.cos(sc.radians(5.625 * i.to_f64())))) }
+        path.push(sc.v3(0.0, 0.15, 0.5))
+        let outline = [sc.v2(0.2 * std.f64.cos(sc.radians(3.75 * i.to_f64())), 0.4 * std.f64.sin(sc.radians(3.75 * i.to_f64()))) for i in 0..96]
+        let sheet = sc.prim.extrude_2d(outline, 0.0, 0.018, 1)?
+        let plain = sc.deform.curve(sheet, path, .Y, 1)?
+        let fine = sc.deform.curve(sheet, path, .Y, 1, 3)?
+        assert is_sound(plain) && is_sound(fine) && fine.faces.len() > plain.faces.len()
+        for f in plain.faces {
+            for i in 0..3 {
+                let p = plain.verts[f.ring.at(i)].lerp(plain.verts[f.ring.at((i + 1) % 3)], 0.5)
+                if p.y > 0.01 && p.z < 0.14 { assert std.f64.abs(std.f64.hypot(p.y, 0.15 - p.z) - 0.15) - 0.009 < 0.0003 }
+            }
+        }
+    }
+}
+
+test "a closed ring path makes a sound ring" {
+    provide { std.tasks.PoolTasks } {
+        let path = [sc.v3(3.0 * std.f64.cos(sc.radians(10.0 * i.to_f64())), 3.0 * std.f64.sin(sc.radians(10.0 * i.to_f64())), 0.0) for i in 0..37]
+        assert is_sound(sc.deform.curve(sc.prim.box(10.0, 0.5, 0.5, 1), path, .X, 1)?)
+    }
+}
+
+test "paths a part cannot follow are refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        let bar = sc.prim.box(4.0, 1.0, 1.0, 1)
+        assert curve_said(bar, [sc.ZERO], 1) == "deform_curve requires at least 2 path points"
+        assert curve_said(bar, [sc.ZERO, sc.ZERO], 1) == "deform_curve path has zero length"
+        assert curve_said(bar, [sc.ZERO, sc.AXIS_X], 0) == "deform_curve requires subdivs >= 1"
+        assert curve_said(bar, [sc.v3(i.to_f64(), 0.0, 0.0) for i in 0..257], 1) == "deform_curve exceeds 256 path points"
+        assert curve_said(bar, [sc.ZERO, sc.v3(std.f64.NAN, 0.0, 0.0)], 1) == "deform_curve path has a point that is not a number"
+        assert curve_said(bar, [sc.ZERO, sc.v3(2.0, 0.0, 0.0), sc.v3(2.0, 0.0, 0.2), sc.v3(0.0, 0.0, 0.2)], 1).starts_with("deform_curve: the path turns too sharply near (")
+        // A figure of eight runs through itself where it crosses.
+        let eight = [sc.v3(8.0 * std.f64.sin(sc.radians(10.0 * i.to_f64() - 25.0)), 8.0 * std.f64.sin(sc.radians(20.0 * i.to_f64() - 50.0)), 0.0) for i in 0..24]
+        assert curve_said(sc.prim.box(4.0, 0.5, 0.5, 1), eight, 1) == "deform_curve: the path comes too close to itself for a part this thick, so it would run through itself; use a path with more room or a thinner part"
+    }
+}
+
+priv fn cube_corners(lo: sc.V3, hi: sc.V3) -> [sc.V3; 8] {
+    let c: [sc.V3; 8] = [sc.ZERO; 8]
+    for i in 0..8u64 { c[i] = sc.v3(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }) }
+    c
+}
+
+test "a lattice carries points along with its corners" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 913, trials: 60) { mut t =>
+            let m = any_part(mut t)
+            let k = anywhere(mut t, mut m)
+            let bb = m.aabb()
+            let c = cube_corners(bb.min, bb.max)
+            // Turned corners first: a slanted cage moves the part as a whole, exactly.
+            let same = sc.deform.lattice(m, c, 1) ?? { return false }
+            let ok = is_sound(same) && is_near(same.signed_volume(), m.signed_volume(), 1e-8 * k * k * k)
+            for i in 0..m.verts.len() { ok = ok && same.verts[i].sub(m.verts[i]).len() <= 1e-11 * k * 100.0 }
+            let shift: [sc.V3; 8] = [sc.ZERO; 8]
+            for i in 0..8 {
+                shift[i] = sc.v3(between_reals(mut t, -0.2, 0.2), between_reals(mut t, -0.2, 0.2), between_reals(mut t, -0.2, 0.2)).mul(bb.size())
+                c[i] = c[i].add(shift[i])
+            }
+            let made = try { sc.deform.lattice(m, c, 1)? }
+            if made is .Ok(out) {
+                ok = ok && is_sound(out)
+                for i in 0..m.verts.len() {
+                    let d = m.verts[i].sub(bb.min)
+                    let size = bb.size()
+                    let want = m.verts[i]
+                    for j in 0..8u64 {
+                        let w = (if j & 1 == 0 { 1.0 - d.x / size.x } else { d.x / size.x }) * (if j & 2 == 0 { 1.0 - d.y / size.y } else { d.y / size.y }) * (if j & 4 == 0 { 1.0 - d.z / size.z } else { d.z / size.z })
+                        want = want.add(shift[j].scale(w))
+                    }
+                    ok = ok && out.verts[i].sub(want).len() <= 1e-9 * k
+                }
+            }
+            ok
+        }
+    }
+}
+
+test "a mirrored lattice turns the part right side out, a crossed one is refused" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        let mirrored = sc.deform.lattice(m, cube_corners(sc.v3(0.5, -0.5, -0.5), sc.v3(-0.5, 0.5, 0.5)), 1)?
+        assert is_sound(mirrored) && is_near(mirrored.signed_volume(), 1.0, 1e-12)
+        let c = cube_corners(sc.V3.splat(-0.5), sc.V3.splat(0.5))
+        // Left and right change places on the way up.
+        let crossed: [sc.V3; 8] = [c[0], c[1], c[2], c[3], c[5].scale(0.8), c[4], c[7].scale(0.8), c[6]]
+        let told = ""
+        try { let _ = sc.deform.lattice(m, crossed, 1)? } catch { sc.Error { msg } => told = msg }
+        assert told == "lattice: these corners fold the part through itself; keep them in the order 000, 100, 010, 110, 001, 101, 011, 111 of (x, y, z)"
+    }
+}
+
+test "bars, twists, tapers, cages and cuts of everyday parts are solids" {
+    provide { std.tasks.PoolTasks } {
+        let bar = sc.prim.box(0.5, 0.5, 3.0, 8)
+        assert is_sound(sc.deform.simple(bar, .Bend, 9, angle_deg: 45.0, subdivs: 12)?)
+        assert is_sound(sc.deform.simple(bar, .Twist, 10, angle_deg: 90.0, subdivs: 12)?)
+        assert is_sound(sc.deform.simple(bar, .Taper, 11, factor: 0.4, subdivs: 8)?)
+        let c: [sc.V3; 8] = [
+            sc.v3(-1.0, -0.75, -0.5), sc.v3(1.0, -0.75, -0.5), sc.v3(-1.0, 0.75, -0.5), sc.v3(1.0, 0.75, -0.5)
+            sc.v3(-0.6, -0.5, 0.8), sc.v3(0.8, -0.5, 0.9), sc.v3(-0.6, 0.5, 0.8), sc.v3(0.8, 0.5, 0.9)
+        ]
+        let box = sc.prim.box(2.0, 1.5, 1.0, 1)
+        assert is_sound(sc.deform.lattice(box, c, 12)?)
+        assert is_sound(sc.remesh.bisect(sc.prim.cylinder(0.8, 2.0, 24, 5), sc.AXIS_Z, 0.25, 6, clear_inner: false)?)
+        assert is_sound(sc.remesh.bisect(box, sc.v3(1.0, 1.0, 0.5), 0.1, 7, clear_inner: true)?)
+    }
+}

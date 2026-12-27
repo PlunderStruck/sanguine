@@ -1,0 +1,344 @@
+namespace sc.step
+
+/// The exact solids of a mesh: one for each separate body, with the hollows inside it. Skins that
+/// are not closed are left out. `name` only serves the error texts.
+pub fn solids(m: sc.Mesh, name: str) -> Vec<sc.step.Solid> needs { std.tasks.Tasks } fails { sc.Error } {
+    let out: Vec<sc.step.Solid> = []
+    for b in move bodies(m, name)? { if b.outer.closed { out.push(move b) } }
+    out
+}
+
+/// Every separate skin of a mesh as an exact body. An inward skin is a hollow of the smallest
+/// body around it. Skins that hold nothing, such as two triangles back to back, are left out, unless there is nothing else.
+fn bodies(m: sc.Mesh, name: str) -> Vec<sc.step.Solid> needs { std.tasks.Tasks } fails { sc.Error } {
+    let pieces: Vec<Skin> = []
+    let volumes: Vec<f64> = []
+    for p in move skins(m) {
+        let v = if p.is_closed() { p.volume() } else { std.f64.INFINITY }
+        let size = p.size()
+        if std.f64.abs(v) <= 1e-15 * size * size * size { continue }
+        volumes.push(v)
+        pieces.push(move p)
+    }
+    if pieces.is_empty() && !m.faces.is_empty() { fail sc.err("zero-volume STEP shell in '$name'") }
+    let owner: Vec<u64> = Vec.filled(pieces.len(), NONE)
+    for i in 0..pieces.len() {
+        if volumes[i] > 0.0 { continue }
+        for j in 0..pieces.len() {
+            let better = volumes[j] > 0.0 && pieces[j].is_closed() && (owner[i] == NONE || volumes[j] < volumes[owner[i]])
+            if better && encloses(pieces[j], pieces[i]) { owner[i] = j }
+        }
+        if owner[i] == NONE { fail sc.err("orphan inward STEP shell in '$name'") }
+    }
+    let which = [i for i in 0..pieces.len() if volumes[i] > 0.0]
+    let outer = which.len()
+    for i in 0..pieces.len() { if owner[i] != NONE { which.push(i) } }
+    let lifted = std.tasks.par_map_dynamic(which, 1) { i => lift(if owner[i] == NONE { pieces[i].clone() } else { pieces[i].turned() }, m.surfaces) }
+    let out: Vec<sc.step.Solid> = []
+    let place: Vec<u64> = Vec.filled(pieces.len(), NONE)
+    let k: u64 = 0
+    for r in move lifted {
+        let .Some(shell) = move r else { fail sc.err("the faces of '$name' do not fit together in STEP") }
+        let i = which[k]
+        if k < outer {
+            place[i] = k
+            out.push(sc.step.Solid { outer: move shell })
+        } else { out[place[owner[i]]].hollows.push(move shell) }
+        k += 1
+    }
+    out
+}
+/// Whether `inner` lies inside `outer`, going by a few of its places. Those where the two touch do not count, and as a round
+/// wall that touches can look a little out of place, one alone does not decide.
+priv fn encloses(outer: Skin, inner: Skin) -> bool {
+    let lead: i64 = 0
+    for k in 0..32u64 {
+        // Corners and the middles of polygons in turn, spread over the skin.
+        let at = std.f64.fract(0.618033988749895 * (k / 2).to_f64())
+        let p = if k % 2 == 0 { inner.verts[(at * inner.verts.len().to_f64()).to_u64()] } else {
+            let ids = inner.loop_of((at * inner.kinds.len().to_f64()).to_u64())
+            let sum = sc.ZERO
+            for v in ids { sum = sum.add(inner.verts[v]) }
+            sum.scale(1.0 / ids.len().to_f64())
+        }
+        let share = outer.share_around(p)
+        if share > 0.99 { lead += 1 } else if share < 0.01 { lead -= 1 }
+        if lead == 2 || lead == -2 { break }
+    }
+    lead > 0
+}
+
+/// Write all bodies of a mesh. More than one get numbered names.
+fn write_body(mut o: Out, name: str, m: sc.Mesh, all: [sc.step.Solid]) -> Vec<Written> needs { std.tasks.Tasks } fails { sc.Error } {
+    if all.is_empty() { fail sc.err("empty STEP shell in '$name'") }
+    o.noise = 1e-15 * m.aabb().size().len()
+    let out: Vec<Written> = []
+    for i in 0..all.len() {
+        let label = if all.len() > 1 { quoted("${name}_$i") } else { quoted(name) }
+        let faces: Vec<(u64, u16)> = []
+        let outer = write_shell(mut o, all[i].outer, mut faces)
+        let hollows: Vec<u64> = []
+        for h in all[i].hollows {
+            let shell = write_shell(mut o, h, mut faces)
+            hollows.push(o.begin("ORIENTED_CLOSED_SHELL('',*,#$shell,.F."))
+            o.end()
+        }
+        let id = if !all[i].outer.closed { o.begin("SHELL_BASED_SURFACE_MODEL('$label',(#$outer)") }
+            else if hollows.is_empty() { o.begin("MANIFOLD_SOLID_BREP('$label',#$outer") }
+            else {
+                let id = o.begin("BREP_WITH_VOIDS('$label',#$outer,(")
+                o.refs(hollows)
+                o.say(")")
+                id
+            }
+        o.end()
+        out.push(Written { id, faces: move faces, solid: all[i].outer.closed })
+    }
+    out
+}
+
+priv fn write_shell(mut o: Out, s: sc.step.Shell, mut faces: Vec<(u64, u16)>) -> u64 needs { std.tasks.Tasks } {
+    // Every entity's number is known beforehand, so the text can be written in parts. The vertices
+    // come first, each behind its point.
+    let points = o.next
+    let edges: Vec<u64> = Vec.with_capacity(s.edges.len() + 1)
+    let next = points + 2 * s.verts.len()
+    for e in s.edges {
+        edges.push(next)
+        next += edge_entities(e)
+    }
+    edges.push(next)
+    let own: Vec<u64> = Vec.with_capacity(s.faces.len() + 1)
+    for f in s.faces {
+        own.push(next)
+        next += face_entities(f)
+    }
+    own.push(next)
+    let corners = std.tasks.par_map_dynamic(sc.shares(s.verts.len(), 1024), 1) { r =>
+        let part = o.part(points + 2 * r.0)
+        for p in s.verts[r.0..r.1] {
+            let at = part.point(p)
+            let _ = part.begin("VERTEX_POINT('',")
+            part.ref_to(at)
+            part.end()
+        }
+        part.done(points + 2 * r.1)
+    }
+    let lines = std.tasks.par_map_dynamic(sc.shares(s.edges.len(), 1024), 1) { r =>
+        let part = o.part(edges[r.0])
+        for e in s.edges[r.0..r.1] {
+            let curve = write_curve(mut part, s, e, points + 2 * e.from)
+            let _ = part.begin("EDGE_CURVE('',")
+            part.refs([points + 2 * e.from + 1, points + 2 * e.to + 1, curve])
+            part.say(",.T.")
+            part.end()
+        }
+        part.done(edges[r.1])
+    }
+    let sides = std.tasks.par_map_dynamic(sc.shares(s.faces.len(), 1024), 1) { r =>
+        let part = o.part(own[r.0])
+        for f in s.faces[r.0..r.1] { write_face(mut part, s, f, points, edges) }
+        part.done(own[r.1])
+    }
+    o.gather([corners, lines, sides], next)
+    // A face comes last of the entities it is made of.
+    for i in 0..s.faces.len() { faces.push((own[i + 1] - 1, s.faces[i].mat)) }
+    let id = o.begin(if s.closed { "CLOSED_SHELL('',(" } else { "OPEN_SHELL('',(" })
+    for i in 0..s.faces.len() {
+        if i > 0 { o.say(",") }
+        o.ref_to(own[i + 1] - 1)
+    }
+    o.say(")")
+    o.end()
+    id
+}
+/// The text of a part, whose entities must have used up all numbers before `next`.
+priv fn Out.done(move o: Out, next: u64) -> std.bytes.Bytes {
+    assert o.next == next
+    o.text
+}
+/// Append texts written apart, up to the entity before number `next`.
+priv fn Out.gather(mut o: Out, parts: [Vec<std.bytes.Bytes>], next: u64) {
+    let size: u64 = 0
+    for k in parts { for p in k { size += p.len() } }
+    // With room for the list of faces that follows, the text moves to a larger place only once.
+    o.text.reserve(size + size / 32)
+    for k in parts { for p in k { o.text.push_bytes(p.view_of()) } }
+    o.next = next
+}
+/// How many entities `write_curve` and its edge take.
+priv fn edge_entities(e: sc.step.Edge) -> u64 {
+    match e.curve {
+        .Line => 4
+        .Arc(_) => 6
+        .Spline(c) => c.points.len() + 2
+    }
+}
+/// How many entities `write_face` takes.
+priv fn face_entities(f: sc.step.Face) -> u64 {
+    let n: u64 = if f.net is .Some(net) { net.entities() + 1 } else if spindle(f.surface) is .Some(_) { 11 } else { 6 }
+    for b in f.bounds {
+        n += 2
+        if b is .Loop { uses, .. } { n += uses.len() }
+    }
+    n
+}
+
+/// `points` is the number of the shell's first point. Edge `i` is the last entity before number `edges[i + 1]`.
+priv fn write_face(mut o: Out, s: sc.step.Shell, f: sc.step.Face, points: u64, edges: [u64]) {
+    let bounds: Vec<u64> = []
+    for b in f.bounds { bounds.push(write_bound(mut o, b, points, edges)) }
+    let surface = if f.net is .Some(net) { write_net(mut o, net) } else if spindle(f.surface) is .Some(tip) { write_spindle(mut o, f.surface, s.tube_used(f, tip)) } else { write_surface(mut o, f.surface) }
+    let _ = o.begin("ADVANCED_FACE('',(")
+    o.refs(bounds)
+    o.say("),")
+    o.ref_to(surface)
+    o.say(if f.same_sense { ",.T." } else { ",.F." })
+    o.end()
+}
+
+priv fn write_bound(mut o: Out, b: sc.step.Bound, points: u64, edges: [u64]) -> u64 {
+    let kind = "FACE_BOUND('',"
+    let inner = match b {
+        .Tip { vertex, .. } => {
+            let id = o.begin("VERTEX_LOOP('',")
+            o.ref_to(points + 2 * vertex + 1)
+            id
+        }
+        .Loop { uses, outer } => {
+            let sides: Vec<u64> = []
+            for u in uses {
+                sides.push(o.begin("ORIENTED_EDGE('',*,*,"))
+                o.ref_to(edges[u.edge + 1] - 1)
+                o.say(if u.forward { ",.T." } else { ",.F." })
+                o.end()
+            }
+            if outer { kind = "FACE_OUTER_BOUND('',"}
+            let id = o.begin("EDGE_LOOP('',(")
+            o.refs(sides)
+            o.say(")")
+            id
+        }
+    }
+    o.end()
+    let id = o.begin(kind)
+    o.ref_to(inner)
+    o.say(",.T.")
+    o.end()
+    id
+}
+
+priv fn write_curve(mut o: Out, s: sc.step.Shell, e: sc.step.Edge, start: u64) -> u64 {
+    match e.curve {
+        .Line => {
+            let d = o.direction(s.verts[e.to].sub(s.verts[e.from]).normalized())
+            let v = o.begin("VECTOR('',#$d,1.0")
+            o.end()
+            let id = o.begin("LINE('',")
+            o.refs([start, v])
+            o.end()
+            id
+        }
+        .Arc(c) => {
+            let frame = o.placement(c.center, c.axis, c.long)
+            let id = o.begin(if c.is_circle() { "CIRCLE('',#$frame," } else { "ELLIPSE('',#$frame," })
+            o.real(c.a)
+            if !c.is_circle() {
+                o.say(",")
+                o.real(c.b)
+            }
+            o.end()
+            id
+        }
+        .Spline(c) => {
+            let points: Vec<u64> = []
+            for p in c.points { points.push(o.point(p)) }
+            let id = o.begin("B_SPLINE_CURVE_WITH_KNOTS('',5,(")
+            o.refs(points)
+            o.say(if e.from == e.to { "),.UNSPECIFIED.,.T.,.F.,(" } else { "),.UNSPECIFIED.,.F.,.F.,(" })
+            for i in 0..c.knots.len() { o.say(if i == 0 { "6" } else if i + 1 == c.knots.len() { ",6" } else { ",3" }) }
+            o.say("),(")
+            for i in 0..c.knots.len() {
+                if i > 0 { o.say(",") }
+                o.real(c.knots[i])
+            }
+            o.say("),.UNSPECIFIED.")
+            o.end()
+            id
+        }
+    }
+}
+
+priv fn write_surface(mut o: Out, s: sc.Surface) -> u64 {
+    let frame = o.placement(s.origin, s.axis, s.ref_dir)
+    let (kind, sizes): (str, Vec<f64>) = match s.shape {
+        .Plane => ("PLANE", [])
+        .Cylinder(r) => ("CYLINDRICAL_SURFACE", [r])
+        .Cone { base_radius, semi_angle } => ("CONICAL_SURFACE", [base_radius, semi_angle])
+        .Sphere(r) => ("SPHERICAL_SURFACE", [r])
+        .Torus { major, minor } => ("TOROIDAL_SURFACE", [major, minor])
+        // These have a net instead.
+        .Rolled { .. } => ("PLANE", [])
+    }
+    let id = o.begin("$kind('',#$frame")
+    for x in sizes {
+        o.say(",")
+        o.real(x)
+    }
+    o.end()
+    id
+}
+
+/// How far around its tube a ring reaches the axis, when it does: such a ring cuts through itself, and only one of its
+/// two skins is meant.
+fn spindle(s: sc.Surface) -> Option<f64> {
+    if s.shape is .Torus { major, minor } && major <= minor * (1.0 + 1e-9) { .Some(std.f64.acos(sc.within(-major / minor, -1.0, 1.0))) } else { .None }
+}
+/// The part of such a ring's tube that a face covers, as angles around the tube, with some room on both sides.
+priv fn Shell.tube_used(s: sc.step.Shell, f: sc.step.Face, tip: f64) -> (f64, f64) {
+    let .Torus { major, minor } = f.surface.shape else { return (-tip, tip) }
+    let on = f.surface
+    let (low, high) = (tip, -tip)
+    for b in f.bounds {
+        if b is .Tip { high: at_top, .. } { if at_top { high = tip } else { low = -tip } }
+        let .Loop { uses, .. } = b else { continue }
+        let walk: Vec<sc.V3> = []
+        for u in uses { walk.append_move(s.along(u)) }
+        let n = walk.len()
+        let tube = [std.f64.atan2(p.sub(on.origin).dot(on.axis), p.sub(on.origin).cross(on.axis).len() - major) for p in walk]
+        for i in 0..n {
+            if walk[i].sub(on.origin).cross(on.axis).len() > 1e-6 * minor {
+                low = sc.lesser(low, tube[i])
+                high = sc.greater(high, tube[i])
+                continue
+            }
+            // A corner at a tip. Its neighbours tell at which of the two.
+            for v in [tube[(i + n - 1) % n], tube[(i + 1) % n]] { if v < 0.0 { low = -tip } else { high = tip } }
+        }
+    }
+    (if low <= -tip { -tip } else { 0.5 * (low - tip) }, if high >= tip { tip } else { 0.5 * (high + tip) })
+}
+/// STEP has a name for such a surface with a flag for the skin, `DEGENERATE_TOROIDAL_SURFACE`, but programs read it
+/// without the flag and take the wrong one. So it is written as what it is just as well: an arc turned about the axis.
+/// Where the tube only just reaches the axis, both tips are nearly one point. The arc's ends are given as angles then to
+/// tell them apart, and it leaves out the tip that the face has nothing to do with.
+priv fn write_spindle(mut o: Out, s: sc.Surface, used: (f64, f64)) -> u64 {
+    let .Torus { major, minor } = s.shape else { return 0 }
+    let center = s.origin.add_scaled(s.ref_dir, sc.lesser(major, minor))
+    let start = s.ref_dir.scale(std.f64.cos(used.0)).add_scaled(s.axis, std.f64.sin(used.0))
+    let frame = o.placement(center, s.axis.cross(s.ref_dir).neg(), start)
+    let circle = o.begin("CIRCLE('',#$frame,")
+    o.real(minor)
+    o.end()
+    let arc = o.begin("TRIMMED_CURVE('',#$circle,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(")
+    o.real(used.1 - used.0)
+    o.say(")),.T.,.PARAMETER.")
+    o.end()
+    let at = o.point(s.origin)
+    let up = o.direction(s.axis)
+    let axis = o.begin("AXIS1_PLACEMENT('',#$at,#$up")
+    o.end()
+    let id = o.begin("SURFACE_OF_REVOLUTION('',#$arc,#$axis")
+    o.end()
+    id
+}

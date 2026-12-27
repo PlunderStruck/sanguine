@@ -1,0 +1,187 @@
+namespace sc.bevel
+
+/// How the new faces of a bevel look.
+@derive(Copy) pub struct Options {
+    /// 1 cuts the edge off flat; more follow a curve.
+    pub segments: u64 = 1
+    /// The curve: 0.5 is round, 0.25 a straight line, below that it is hollow, towards 1 it nears a square corner.
+    pub shape: f64 = 0.5
+    pub op_id: u32 = 0
+}
+
+/// Bevel the selected edges, reaching `width` along the faces on both sides of each edge.
+pub fn edges(m: sc.Mesh, sel: sc.sel.Edge, width: f64, o: sc.bevel.Options) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { sc.bevel.edges_with_warning(m, sel, width, o)?.0 }
+/// The same, with a note when the result differs from what was asked.
+pub fn edges_with_warning(m: sc.Mesh, sel: sc.sel.Edge, width: f64, o: sc.bevel.Options) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    if !std.f64.is_finite(width) || width <= 0.0 { fail sc.err("bevel: width must be finite and > 0 (got ${sc.num(width)})") }
+    if !std.f64.is_finite(o.shape) || o.shape <= 0.0 || o.shape >= 1.0 {
+        fail sc.err("bevel: shape must be strictly between 0 and 1 (got ${sc.num(o.shape)}; 0.5 is circular)")
+    }
+    by_selector(m, sel, width, o, false)?
+}
+
+/// Round the selected edges with a true arc of the given radius that runs smoothly into the faces on both sides,
+/// whatever the angle between them. Where round edges meet, the corner is part of a ball or a ring of that radius.
+pub fn fillet(m: sc.Mesh, sel: sc.sel.Edge, radius: f64, segments: u64 = 8, op_id: u32 = 0) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    if !std.f64.is_finite(radius) || radius <= 0.0 { fail sc.err("bevel: radius must be finite and > 0 (got ${sc.num(radius)})") }
+    if segments < 2 { fail sc.err("bevel: a fillet needs at least 2 segments (got $segments); use a chamfer for a flat cut") }
+    by_selector(m, sel, radius, sc.bevel.Options { segments, op_id }, true)?
+}
+/// Cut the selected edges off flat, `distance` along the faces on both sides.
+pub fn chamfer(m: sc.Mesh, sel: sc.sel.Edge, distance: f64, op_id: u32 = 0) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    sc.bevel.edges_with_warning(m, sel, distance, op_id: op_id)?
+}
+
+priv fn by_selector(m: sc.Mesh, sel: sc.sel.Edge, amount: f64, o: sc.bevel.Options, by_radius: bool) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    if amount <= 1e-7 { return (m.clone(), .None) }
+    let notes: Vec<str> = []
+    let simple = match sel {
+        .Vertical | .TopRim | .BottomRim | .OuterRim => true
+        _ => false
+    }
+    let most: u64 = if simple || by_radius || o.shape != ROUND { 32 } else { 8 }
+    let segments = std.num.clamp(o.segments, 1, most)
+    if segments != o.segments { notes.push("bevel: segs=${o.segments} clamped to $segments (supported range 1..=$most)") }
+    let adj = m.build_adjacency()
+    let tol = 1e-7 * m.aabb().size().len()
+    let edges = [e for e in sel.select(m) if is_corner(m, adj, e, tol)]
+    if edges.is_empty() { fail sc.err("bevel: edge selector matched 0 edges") }
+    let skipped: u64 = 0
+    match sel {
+        .TopRim | .BottomRim | .OuterRim => {
+            let (outer, holes) = without_holes(m, adj, edges)
+            if holes > 0 {
+                edges = move outer
+                skipped = holes
+            }
+        }
+        _ => {}
+    }
+    let done = cut_edges(m, adj, edges, amount, Form { segments, shape: o.shape, by_radius }, o.op_id)?
+    if done.1 is .Some(note) { notes.push(note.clone()) }
+    if skipped > 0 {
+        let (name, hint) = match sel {
+            .TopRim => ("top_rim", "between(top, sides)")
+            .BottomRim => ("bottom_rim", "between(bottom, sides)")
+            _ => ("outer_rim", "between(top, sides) and between(bottom, sides)")
+        }
+        notes.push("bevel: $name skipped $skipped hole ${if skipped == 1 { "rim" } else { "rims" }}; use $hint to bevel hole rims too")
+    }
+    (done.0, if notes.is_empty() { .None } else { .Some(std.text.join(notes, "; ")) })
+}
+/// Bevel a list of edges as far as there is room, with a note when that is less than asked.
+priv fn cut_edges(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)], asked: f64, form: Form, op_id: u32) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    let picked = pick(m, adj, edges, "bevel")?
+    // Allowed errors grow with the size asked for, so one far past any room must not count in full. The arc over a
+    // nearly flat edge can have a radius far larger than the part.
+    let amount = std.f64.min(asked, m.aabb().size().len() * (if form.by_radius { 1e4 } else { 10.0 }))
+    let word = if form.by_radius { "radius" } else { "width" }
+    let given = "$word=${sc.num(asked)}"
+    let now = attempt(m, adj, picked, amount, form, op_id, Map.new())?
+    // If no way of joining the strips works out, the first one tells why.
+    let tight = now.used < 1.0
+    let first: Option<Flaw> = if now.got is .Err(flaw) { .Some(flaw.clone()) } else { .None }
+    for _ in 0..tries(m) {
+        let .Err(.Folded { near }) = now.got else { break }
+        if !next_way(m, mut now.ways, near) { break }
+        now = attempt(m, adj, picked, amount, form, op_id, now.ways)?
+    }
+    let Attempt { used, got, .. } = move now
+    if move got is .Ok(done) {
+        return (move done, if used < 1.0 { .Some("bevel: $given clamped to ${sc.fixed(amount * used, 4)} to fit edge geometry") } else { .None })
+    }
+    let .Some(flaw) = first else { fail sc.err("bevel: $given gave no result") }
+    let room = if tight { " (there is almost no room between these edges)" } else { "" }
+    let what = match flaw {
+        .Torn(msg) => "${msg}$room"
+        .Open { boundary, non_manifold } => "bevel: $given would leave an open surface ($boundary boundary, $non_manifold non-manifold edges)$room"
+        .Folded { near } => "bevel: $given folds faces through each other near ${place(near)}${if tight { room } else { " (another part of the model is in the way)" }}"
+    }
+    fail sc.err("$what; use a smaller $word, select fewer edges, or bevel before adding fine detail")
+}
+/// A bevel at the part `used` of the asked size, how the strips were joined at each vertex, and what came of it.
+priv struct Attempt { used: f64, ways: Map<u64, u64>, got: Result<sc.Mesh, Flaw> }
+priv fn attempt(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, ways: Map<u64, u64>) -> Attempt needs { std.tasks.Tasks } fails { sc.Error } {
+    let p = plan_for(m, adj, picked, amount, form, ways)?
+    let (limit, snug) = most_of(p.room)
+    // Edges that share no corner may use up a side completely; elsewhere a tenth of the room is kept.
+    let full = limit > 1.0 || (snug && limit >= 1.0 - 1e-9)
+    let used = if full { 1.0 } else if snug && p.lone { limit } else { 0.9 * limit }
+    let got: Option<Result<sc.Mesh, Flaw>> = .None
+    if snug && std.f64.abs(used - limit) <= 1e-9 * limit {
+        let whole = finished(p, m, used, op_id)
+        if whole is .Err(_) { used = 0.9 * limit } else { got = .Some(move whole) }
+    }
+    if used < 1.0 && used < limit {
+        // Ask again for the size that fits, so that the answer is the one a request for that size gets.
+        let q = plan_for(m, adj, picked, amount * used, form, p.ways)?
+        if most_of(q.room).0 > 1.0 { got = .Some(finished(q, m, 1.0, op_id)) }
+    }
+    let done = match move got {
+        .Some(x) => move x
+        .None => finished(p, m, used, op_id)
+    }
+    Attempt { used, ways: move p.ways, got: move done }
+}
+priv fn plan_for(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, ways: Map<u64, u64>) -> Plan needs { std.tasks.Tasks } fails { sc.Error } {
+    let one = Reach { low: amount, high: amount }
+    plan(m, adj, picked.clone(), form, [(one, one) for _ in picked.keys], false, ways.clone())?
+}
+/// Build the plan at the part `t` of its size and check the result.
+priv fn finished(p: Plan, m: sc.Mesh, t: f64, op_id: u32) -> Result<sc.Mesh, Flaw> needs { std.tasks.Tasks } {
+    let b = match try assemble(p.w, p.k, p.loops, t, Finish { op_id, share: false, plain: false }) {
+        .Ok(b) => b
+        .Err(e) => return .Err(.Torn(e.msg))
+    }
+    if flaw_of(mut b, m, m.is_closed_solid()) is .Some(f) { .Err(f) } else { .Ok(move b.mesh) }
+}
+/// False for a line on a smooth skin, which is no edge of the part, and for the border of an open sheet, which has
+/// nothing on its other side to round into.
+priv fn is_corner(m: sc.Mesh, adj: sc.EdgeAdjacency, e: (u64, u64), tol: f64) -> bool {
+    let .Some(i) = adj.find(e.0, e.1) else { return true }
+    let s = adj.sides(i)
+    s.len() != 1 && (s.len() != 2 || !is_seam(m, s[0].face.to_u64(), s[1].face.to_u64(), e.0, e.1, tol))
+}
+
+/// The rim edges that go round the outside, and how many hole rims were left out. Only an upright slab with holes
+/// through it has an outside and holes to tell apart.
+priv fn without_holes(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)]) -> (Vec<(u64, u64)>, u64) {
+    let bb = m.aabb()
+    let tol = 1e-7 * bb.size().len()
+    for f in 0..m.faces.len() {
+        let up = std.f64.abs(m.face_normal(f).z)
+        if up > 1e-6 && up < 1.0 - 1e-6 { return (edges.to_vec(), 0) }
+    }
+    for v in m.verts { if v.z > bb.min.z + tol && v.z < bb.max.z - tol { return (edges.to_vec(), 0) } }
+    // Follow the rims: each is a loop of edges, and seen from its flat side a hole runs the other way round.
+    let next: Map<u64, u64> = Map.new()
+    for e in edges {
+        let .Some(i) = adj.find(e.0, e.1) else { continue }
+        for s in adj.sides(i) {
+            let ring = m.faces[s.face.to_u64()].ring
+            if std.f64.abs(m.face_normal(s.face.to_u64()).z) > 0.5 { next.insert(ring.at(s.pos.to_u64()), ring.after(s.pos.to_u64())) }
+        }
+    }
+    let hole: Map<u64, bool> = Map.new()
+    let tops: u64 = 0
+    let floors: u64 = 0
+    for start in next.keys() {
+        if hole.contains(start) { continue }
+        let ids: Vec<u64> = []
+        let at = start
+        loop {
+            ids.push(at)
+            at = next.get(at) ?? NONE
+            if at == NONE { return (edges.to_vec(), 0) }
+            if at == start { break }
+            if ids.len() > next.len() { return (edges.to_vec(), 0) }
+        }
+        let top = m.verts[start].z > (bb.min.z + bb.max.z) / 2.0
+        let area = sc.sketch.signed_area([m.verts[i].xy() for i in ids])
+        let inner = (area > 0.0) != top
+        if inner && top { tops += 1 }
+        if inner && !top { floors += 1 }
+        for i in ids { hole.insert(i, inner) }
+    }
+    ([e for e in edges if !(hole.get(e.0) ?? false)], std.num.max(tops, floors))
+}

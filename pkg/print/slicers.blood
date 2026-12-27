@@ -1,0 +1,138 @@
+namespace sc.print
+
+priv const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+priv const CONTENT_TYPES: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"config\" ContentType=\"text/plain\"/><Default Extension=\"json\" ContentType=\"application/json\"/></Types>"
+
+/// Text inside an XML attribute. Characters that XML cannot hold at all are left out.
+priv fn escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        match c {
+            '&' => out.push("&amp;")
+            '<' => out.push("&lt;")
+            '>' => out.push("&gt;")
+            '"' => out.push("&quot;")
+            '\'' => out.push("&apos;")
+            // A reader turns these into a blank unless they are written as numbers.
+            '\t' => out.push("&#9;")
+            '\n' => out.push("&#10;")
+            '\r' => out.push("&#13;")
+            _ => if c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}' { out.push_char(c) }
+        }
+    }
+    out
+}
+
+/// Which file in the archive is what.
+priv fn links(picture: bool) -> str {
+    let out = "$XML_HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>"
+    if picture { out.push("<Relationship Target=\"/Metadata/plate_1.png\" Id=\"rel1\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail\"/>") }
+    out.push("</Relationships>")
+    out
+}
+
+/// Names and extruders for Bambu Studio and OrcaSlicer.
+priv fn bambu_settings(objects: [Object3mf]) -> str {
+    let out = "$XML_HEAD<config>"
+    for o in objects {
+        out.push("<object id=\"${o.id}\"><metadata key=\"name\" value=\"${escaped(o.name)}\"/><metadata key=\"extruder\" value=\"${o.volumes[0].extruder}\"/>")
+        for v in o.volumes {
+            // Solids that share a mesh are one part here.
+            if v.first > 0 { continue }
+            let kind = if v.modifier { "modifier_part" } else { "normal_part" }
+            out.push("<part id=\"${v.mesh}\" subtype=\"$kind\"><metadata key=\"name\" value=\"${escaped(v.name)}\"/><metadata key=\"extruder\" value=\"${v.extruder}\"/></part>")
+        }
+        out.push("</object>")
+    }
+    out.push("<plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"plater_name\" value=\"\"/>")
+    for o in objects { out.push("<model_instance><metadata key=\"object_id\" value=\"${o.id}\"/><metadata key=\"instance_id\" value=\"0\"/></model_instance>") }
+    out.push("</plate></config>")
+    out
+}
+/// The same for PrusaSlicer, which goes by the meshes and the numbers of their triangles.
+priv fn prusa_settings(objects: [Object3mf]) -> str {
+    let out = "$XML_HEAD<config>"
+    for o in objects {
+        for i in 0..o.volumes.len() {
+            let v = o.volumes[i]
+            if i == 0 || o.volumes[i - 1].mesh != v.mesh { out.push("<object id=\"${v.mesh}\" instances_count=\"1\"><metadata type=\"object\" key=\"name\" value=\"${escaped(o.name)}\"/>") }
+            let kind = if v.modifier { "ParameterModifier" } else { "ModelPart" }
+            out.push("<volume firstid=\"${v.first}\" lastid=\"${v.last}\"><metadata type=\"volume\" key=\"name\" value=\"${escaped(v.name)}\"/><metadata type=\"volume\" key=\"extruder\" value=\"${v.extruder}\"/><metadata type=\"volume\" key=\"volume_type\" value=\"$kind\"/></volume>")
+            if i + 1 == o.volumes.len() || o.volumes[i + 1].mesh != v.mesh { out.push("</object>") }
+        }
+    }
+    out.push("</config>")
+    out
+}
+
+/// What both JSON files repeat.
+struct Sheet { nozzle_mm: f64, layer_mm: f64, colors: Vec<str>, plastics: Vec<str> }
+priv fn sheet_for(swatches: [Swatch], printer: sc.print.Printer, material: sc.print.Material, options: sc.print.Save3mf) -> Sheet {
+    Sheet {
+        nozzle_mm: std.f64.max(options.nozzle_mm ?? printer.default_nozzle_mm, 0.01)
+        layer_mm: std.f64.max(options.layer_height_mm ?? printer.default_layer_height_mm, 0.01)
+        colors: [s.opaque().clone() for s in swatches], plastics: Vec.filled(swatches.len(), material.id.clone())
+    }
+}
+
+@derive(std.Json) priv struct ProjectSettings {
+    filament_colour: Vec<str>
+    filament_density: Vec<str>
+    filament_type: Vec<str>
+    hot_plate_temp: Vec<u64>
+    initial_layer_print_height: str
+    layer_height: str
+    nozzle_diameter: Vec<str>
+    nozzle_temperature: Vec<u64>
+    printable_area: Vec<str>
+    printable_height: str
+    printer_id: str
+    printer_model: str
+}
+/// The settings Bambu Studio starts with.
+priv fn project_settings(s: Sheet, printer: sc.print.Printer, material: sc.print.Material) -> str {
+    let x = sc.fixed(printer.build_volume_mm[0], 1)
+    let y = sc.fixed(printer.build_volume_mm[1], 1)
+    std.json.encode_pretty(ProjectSettings {
+        filament_colour: s.colors.clone(), filament_type: s.plastics.clone()
+        filament_density: Vec.filled(s.colors.len(), sc.fixed(material.density_g_cm3, 2))
+        hot_plate_temp: [midway(material.bed_temp_c)], nozzle_temperature: [midway(material.nozzle_temp_c)]
+        layer_height: sc.fixed(s.layer_mm, 2), initial_layer_print_height: sc.fixed(s.layer_mm, 2)
+        nozzle_diameter: [sc.fixed(s.nozzle_mm, 2)]
+        printable_area: ["0x0", "${x}x0", "${x}x$y", "0x$y"], printable_height: sc.fixed(printer.build_volume_mm[2], 1)
+        printer_id: printer.id.clone(), printer_model: printer.name.clone()
+    })
+}
+/// The middle of a range of temperatures, 0 when there is none.
+priv fn midway(range: Option<Vec<u16>>) -> u64 { if range is .Some(r) { (r[0].to_u64() + r[1].to_u64()) / 2 } else { 0 } }
+
+@derive(std.Json) priv struct PlateObject { area: f64, bbox: Vec<f64>, id: u64, layer_height: f64, name: str }
+@derive(std.Json) priv struct PlateSummary {
+    bbox_max_mm: Vec<f64>
+    bbox_min_mm: Vec<f64>
+    bbox_objects: Vec<PlateObject>
+    build_volume_mm: Vec<f64>
+    filament_colors: Vec<str>
+    filament_ids: Vec<str>
+    is_seq_print: bool
+    nozzle_diameter: f64
+    plate_id: u64
+    printer_id: str
+}
+/// What lies where on the plate, `d` away from where the parts' own coordinates put it.
+priv fn plate_summary(s: Sheet, objects: [Object3mf], printer: sc.print.Printer, d: sc.V3) -> str {
+    let all = sc.Aabb.empty()
+    for o in objects {
+        all.include(o.box.min.add(d))
+        all.include(o.box.max.add(d))
+    }
+    std.json.encode_pretty(PlateSummary {
+        bbox_max_mm: numbers(all.max), bbox_min_mm: numbers(all.min), build_volume_mm: printer.build_volume_mm.clone()
+        bbox_objects: [
+            PlateObject { area: o.area, bbox: [o.box.min.x + d.x, o.box.min.y + d.y, o.box.max.x + d.x, o.box.max.y + d.y], id: o.id, layer_height: s.layer_mm, name: o.name.clone() }
+            for o in objects
+        ]
+        filament_colors: s.colors.clone(), filament_ids: s.plastics.clone(), is_seq_print: false, nozzle_diameter: s.nozzle_mm
+        plate_id: 1, printer_id: printer.id.clone()
+    })
+}

@@ -1,0 +1,79 @@
+namespace sc.sdf
+
+/// The most cubes along the longest side.
+priv const MAX_CUBES: f64 = 96.0
+priv const NOTHING_LEFT: str = "smooth boolean produced an empty mesh"
+
+/// Combine two solids with soft edges where they meet, like a boolean with a fillet about `radius` wide. The result
+/// is one closed skin with faces about `voxel_size` across, 0 to choose from the radius and the size.
+///
+/// Edges of the solids themselves stay sharp and flat faces stay flat. Skins that do not touch but come closer than
+/// about `radius` grow together. Faces of `b` in the result have the materials of `b`.
+pub fn smooth_boolean(a: sc.Mesh, b: sc.Mesh, op: sc.bool.Op, radius: f64, voxel_size: f64, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    for (name, v) in [("radius", radius), ("voxel_size", voxel_size)] {
+        if !(v >= 0.0 && v.is_finite()) { fail sc.err("smooth boolean: $name must be finite and >= 0 (got ${sc.num(v)})") }
+    }
+    if a.faces.is_empty() || b.faces.is_empty() { fail sc.err("smooth boolean: empty mesh") }
+    let (ba, bb) = (a.aabb(), b.aabb())
+    let room = match op {
+        .Union => ba.join(bb)
+        .Difference => ba
+        .Intersect => sc.Aabb { min: ba.min.max(bb.min), max: ba.max.min(bb.max) }
+    }
+    let size = room.max.sub(room.min).add(sc.V3.splat(if op is .Difference { 1.25 * radius } else { 2.5 * radius }))
+    if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0 && size.len().is_finite()) { fail sc.err("smooth boolean: empty domain") }
+    if op is .Intersect && !ba.overlaps(bb, 0.0) { fail sc.err(NOTHING_LEFT.clone()) }
+    let h = cube_size(size, radius, voxel_size)
+
+    // Only a union grows past its boxes, and by at most half the radius.
+    let spare = if op is .Union { std.f64.ceil(0.5 * radius / h).to_u64() } else { 0 }
+    let grid = sc.remesh.grid_over(room, h, spare)
+    let (sharp, of_tool) = plain_boolean(a, b, op, h, op_id)?
+    let d = sc.remesh.drawn_clear(grid) { place =>
+        let m = melt(place.holding(sharp), of_tool.clone(), !(op is .Union), 2.0 * radius / h)
+        let hits = softened(m, place.size)
+        let skin = sc.remesh.weave(hits, op_id, "smooth", .None, m)
+        sc.remesh.Drawn { skin: move skin, hits: move hits, grid: place }
+    }
+    if d.skin.mesh.faces.is_empty() { fail sc.err(NOTHING_LEFT.clone()) }
+    d.dressed(sharp)
+}
+impl sc.remesh.Surface for Melt {
+    fn settle(s: Self, p: sc.V3, room: sc.Aabb) -> (sc.V3, bool) { settled(s, p, room) }
+    fn missed(s: Self, low: sc.V3, seen: [sc.remesh.Facet]) -> Vec<sc.remesh.Facet> { bare_faces(s, low, seen) }
+}
+/// The boolean without soft edges, and which of its faces come from `b`. Solids that have no exact one, such as
+/// those with holes in their skin, are drawn anew with faces about `h` across first.
+priv fn plain_boolean(a: sc.Mesh, b: sc.Mesh, op: sc.bool.Op, h: f64, op_id: u32) -> (sc.Mesh, Vec<bool>) needs { std.tasks.Tasks } fails { sc.Error } {
+    let made = try { sc.bool.op_with_corner_map(a, b, op, "", op_id) { _, _ => }? } catch { _ =>
+        sc.bool.op_with_corner_map(sc.remesh.voxel(a, h, op_id)?, sc.remesh.voxel(b, h, op_id)?, op, "", op_id) { _, _ => }?
+    }
+    (made.0, [s is .Tool(_) for s in made.1])
+}
+priv fn cube_size(size: sc.V3, radius: f64, voxel_size: f64) -> f64 {
+    let (side, diag) = (size.largest(), size.len())
+    let h = if voxel_size > 0.0 { voxel_size } else if radius > 0.0 { std.f64.clamp(radius / 2.5, side / 72.0, diag / 28.0) } else { diag / 32.0 }
+    std.f64.clamp(h, side / MAX_CUBES, 2.0 * diag)
+}
+
+/// The point of the softened skin near a point, and whether it is clear of soft edges, which run out level with
+/// the faces they join, so that points past them would stand out from flat faces. Clear of those it is in `room`.
+priv fn settled(m: Melt, p: sc.V3, room: sc.Aabb) -> (sc.V3, bool) {
+    let q = p
+    let clear = true
+    for _ in 0..5 {
+        let d = m.depth(q, m.fills(q))
+        let steep = d.n.len_sq()
+        clear = clear && !d.near
+        // Beyond the plane where a soft edge ends, the way to the skin is not the shortest one.
+        if std.f64.abs(d.g) < 1e-9 || steep < 1e-6 || (!d.melts && d.stop != sc.ZERO) { break }
+        q = q.sub(d.n.scale(std.f64.clamp(d.g / steep, -0.5, 0.5)))
+    }
+    if clear { (sc.remesh.on_skin(m.whole, p, room), true) } else { (q, false) }
+}
+/// Faces of the plain boolean in the cube at `lo` that no line of the grid crosses, where they are not softened.
+priv fn bare_faces(m: Melt, lo: sc.V3, seen: [sc.remesh.Facet]) -> Vec<sc.remesh.Facet> {
+    let out: Vec<sc.remesh.Facet> = []
+    for f in sc.remesh.missed_in(m.whole, lo, seen) { if !m.depth(f.at, false).melts { out.push(f) } }
+    out
+}

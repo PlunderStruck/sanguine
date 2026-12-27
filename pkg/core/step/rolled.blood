@@ -1,0 +1,476 @@
+namespace sc.step
+
+// Fillets that a ball left which rolled neither along a line nor along a circle. They are drawn over the middle line of
+// that ball: how far along it, and the angle around it. CAD files have no name for such a face, so they get it as a
+// spline surface: arcs across, which it holds exactly, and along the line a curve that follows it to the last few digits.
+
+/// Draw a walk on a rolled fillet flat: the way along the middle line against the angle around it, seen from outside.
+fn flatten_rolled(s: sc.Surface, walk: [sc.V3]) -> Flat {
+    let out = Flat { points: Vec.with_capacity(walk.len() + 1) }
+    let last: Option<sc.Mid> = .None
+    let u = 0.0
+    for i in 0..walk.len() + 1 {
+        let p = walk[i % walk.len()]
+        let .Some(m) = s.middle_near(p) else { continue }
+        if last is .Some(l) { u += way_between(l, m) }
+        last = .Some(m)
+        let (x, y) = frame_at(s, m)
+        let d = p.sub(m.at)
+        out.points.push(sc.v2(u, std.f64.atan2(d.dot(y), d.dot(x))))
+    }
+    out
+}
+/// Length of the middle line between two places not far apart, below 0 for the way back.
+priv fn way_between(a: sc.Mid, b: sc.Mid) -> f64 {
+    let d = b.at.sub(a.at)
+    let l = d.len()
+    let bend = 0.5 * (a.bow.len() + b.bow.len()) * l
+    std.f64.copysign(l * (1.0 + bend * bend / 24.0), d.dot(a.dir.add(b.dir)))
+}
+/// Across a rolled fillet: the direction half way between the walls it touches, and the one a quarter turn on.
+priv fn frame_at(s: sc.Surface, m: sc.Mid) -> (sc.V3, sc.V3) {
+    let x = if s.rolled_arc(m) is .Some((mid, _)) { mid } else { sc.ortho_ref_dir(m.dir, .None) }
+    (x, x.cross(m.dir))
+}
+
+/// The two surfaces beside a border in the order (fillet, wall), when the wall is one that the ball touched all along it.
+fn rolls_along(a: sc.Surface, b: sc.Surface, points: [sc.V3], size: f64) -> Option<bool> {
+    for first in [true, false] {
+        let (roll, wall) = if first { (a, b) } else { (b, a) }
+        let .Rolled { radius, .. } = roll.shape else { continue }
+        let touches = points.all { p =>
+            if roll.middle_near(p) is .Some(m) {
+                let q = wall.project_point(m.at)
+                std.f64.abs(q.sub(m.at).len() - radius) <= 10.0 * FINE * size && q.sub(p).len() <= 0.1 * radius
+            } else { false }
+        }
+        if touches { return .Some(first) }
+    }
+    .None
+}
+
+/// What is carried along the middle line at one place of it: points with their first and second change for each step.
+priv struct Station { mid: sc.Mid, nodes: Vec<Node> }
+/// The changes come from five places `d` apart. Their distance along the line's direction at the middle one stands for
+/// the way along the line itself: the two only part company in the third order.
+priv fn station(s: sc.Surface, m: sc.Mid, d: f64, rows: |sc.Mid| -> Vec<sc.V3>) -> Option<Station> {
+    let here = rows(m)
+    let nodes: Vec<Node> = [Node { p, dir: sc.ZERO, bow: sc.ZERO } for p in here]
+    let far: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let beside: Vec<Vec<sc.V3>> = []
+    for i in 0..4u64 {
+        let x = d * [-2.0f64, -1.0, 1.0, 2.0][i]
+        let .Some(o) = s.middle_near(m.at.add_scaled(m.dir, x).add_scaled(m.bow, 0.5 * x * x)) else { return .None }
+        far[i] = o.at.sub(m.at).dot(m.dir)
+        if !(far[i] > (if i == 0 { -std.f64.INFINITY } else { far[i - 1] })) { return .None }
+        beside.push(rows(o))
+    }
+    if !(far[1] < 0.0 && far[2] > 0.0) { return .None }
+    for i in 0..4u64 {
+        // The polynomial that is 1 at this place, and 0 at the other three and the middle, is t (a + b t + ...).
+        let (a, b, below) = (1.0f64, 0.0f64, far[i])
+        for j in 0..4u64 {
+            if j == i { continue }
+            b = a - b * far[j]
+            a = -a * far[j]
+            below *= far[i] - far[j]
+        }
+        for k in 0..here.len() {
+            let v = beside[i][k].sub(here[k])
+            nodes[k].dir = nodes[k].dir.add_scaled(v, a / below)
+            nodes[k].bow = nodes[k].bow.add_scaled(v, 2.0 * b / below)
+        }
+    }
+    .Some(Station { mid: m, nodes: move nodes })
+}
+/// Follow the middle line of a rolled fillet from one place on it to another, the way it points, and draw a curve
+/// through each of the `rows` of points that go with it. All of them have the same knots, close enough together for
+/// `miss` to stay below `slack` in between. None when the line does not get there within `room`.
+priv fn ride(s: sc.Surface, from: sc.Mid, to: sc.Mid, room: f64, slack: f64, size: f64, rows: |sc.Mid| -> Vec<sc.V3>, miss: |[sc.V3]| -> f64) -> Option<Vec<sc.step.Spline>> {
+    let radius = if s.shape is .Rolled { radius, .. } { radius } else { return .None }
+    let near: fn(sc.Mid, f64) -> f64 = { m, r => 4e-3 * sc.lesser(10.0 * r, 1.0 / sc.greater(m.bow.len(), 1e-100)) }
+    let .Some(end) = station(s, to, near(to, radius), rows) else { return .None }
+    let .Some(first) = station(s, from, near(from, radius), rows) else { return .None }
+    let done: Vec<Station> = [first]
+    let steps: Vec<f64> = []
+    let left_over = room
+    let on = 0.5 * room
+    while true {
+        let m = done[done.len() - 1].mid
+        on = sc.lesser(on, 0.4 / sc.greater(m.bow.len(), 1e-9 / size))
+        if left_over < 0.0 || on < 1e-9 * size || done.len() > 4000 { return .None }
+        let left = to.at.sub(m.at)
+        let ends = left.len() <= 1.3 * on && left.dot(m.dir) > 0.0 && m.dir.dot(to.dir) > 0.5
+        let next = end.clone()
+        if !ends {
+            let found = s.middle_near(m.at.add_scaled(m.dir, on).add_scaled(m.bow, 0.5 * on * on))
+            let ok = found is .Some(x) && x.at.sub(m.at).dot(m.dir) > 0.0 && m.dir.dot(x.dir) > 0.5
+            let made: Option<Station> = .None
+            if ok { if found is .Some(x) { made = station(s, x, near(x, radius), rows) } }
+            if made is .Some(k) { next = k.clone() } else {
+                on *= 0.5
+                continue
+            }
+        }
+        let h = length_between(node_of(m), node_of(next.mid))
+        let worst = 0.0
+        let was = done[done.len() - 1].nodes.clone()
+        for u in [0.2f64, 0.35, 0.5, 0.65, 0.8] { worst = sc.greater(worst, miss([blend(was[i], next.nodes[i], h, u) for i in 0..was.len()])) }
+        let grow = sc.within(std.f64.pow(0.3 * slack / sc.greater(worst, 1e-6 * slack), 1.0 / 6.0), 0.3, 2.0)
+        if !(worst <= slack) {
+            on *= grow
+            continue
+        }
+        done.push(next)
+        steps.push(h)
+        if ends { break }
+        left_over -= h
+        on *= grow
+    }
+    .Some([knotted([k.nodes[i] for k in done], steps) for i in 0..end.nodes.len()])
+}
+priv fn node_of(m: sc.Mid) -> Node { Node { p: m.at, dir: m.dir, bow: m.bow } }
+
+/// The border between a rolled fillet and a wall that its ball touched, along a rough path whose ends are final.
+fn rail(roll: sc.Surface, wall: sc.Surface, path: [sc.V3], size: f64) -> Option<sc.step.Spline> {
+    let mids: Vec<sc.Mid> = []
+    for p in path { if roll.middle_near(p) is .Some(m) { mids.push(m) } else { return .None } }
+    let (way, room) = (0.0f64, 0.0f64)
+    for i in 1..mids.len() {
+        let d = way_between(mids[i - 1], mids[i])
+        way += d
+        room += std.f64.abs(d)
+    }
+    let (from, to) = if way > 0.0 { (mids[0], mids[mids.len() - 1]) } else { (mids[mids.len() - 1], mids[0]) }
+    let found = ride(roll, from, to, 2.0 * room, 0.5 * FINE * size, size, { m => [wall.project_point(m.at)] }, { q => sc.greater(std.f64.abs(roll.signed_distance(q[0])), std.f64.abs(wall.signed_distance(q[0]))) })
+    let .Some(curves) = found else { return .None }
+    let out = if way > 0.0 { curves[0].clone() } else { curves[0].reversed() }
+    let last = out.points.len() - 1
+    let slack = 1e-8 * size
+    if out.points[0].sub(path[0]).len() > slack || out.points[last].sub(path[path.len() - 1]).len() > slack { return .None }
+    out.points[0] = path[0]
+    out.points[last] = path[path.len() - 1]
+    .Some(out)
+}
+priv fn Spline.reversed(c: sc.step.Spline) -> sc.step.Spline {
+    let points = c.points.clone()
+    points.reverse()
+    let all = c.knots[c.knots.len() - 1]
+    let knots = [all - k for k in c.knots]
+    knots.reverse()
+    sc.step.Spline { points, knots }
+}
+
+/// Where a fillet that comes back to itself is cut in two: each vertex on its borders that becomes a corner for that,
+/// and the place on the middle line that the cut goes through.
+fn Skin.band_cuts(s: Skin, lay: Layout) -> Map<u64, sc.Mid> {
+    let out: Map<u64, sc.Mid> = Map.new()
+    if !lay.patches.any({ p => p.is_exact() && p.surface.shape is .Rolled { .. } }) { return out }
+    // How many borders meet at each vertex.
+    let ends: Vec<u64> = Vec.filled(s.verts.len(), 0)
+    for h in 0..s.from.len() { if lay.cut[h] { ends[s.from[h]] += 1 } }
+    let bands: Vec<Vec<Vec<(u64, sc.Mid)>>> = [Vec.new() for _ in lay.patches]
+    let done = Vec.filled(s.from.len(), false)
+    for h in 0..s.from.len() {
+        let i = lay.of[s.face[h]]
+        if !lay.cut[h] || done[h] || !lay.patches[i].is_exact() || !(lay.patches[i].surface.shape is .Rolled { .. }) { continue }
+        let walk: Vec<(u64, sc.Mid)> = []
+        let g = h
+        while !done[g] {
+            done[g] = true
+            if lay.patches[i].surface.middle_near(s.verts[s.from[g]]) is .Some(m) { walk.push((s.from[g], m)) }
+            g = s.onward(lay.cut, g)
+        }
+        let (way, all) = (0.0f64, 0.0f64)
+        for k in 0..walk.len() {
+            let d = way_between(walk[k].1, walk[(k + 1) % walk.len()].1)
+            way += d
+            all += std.f64.abs(d)
+        }
+        if std.f64.abs(way) > 0.5 * all { bands[i].push(move walk) }
+    }
+    for b in bands {
+        if b.len() != 2 { continue }
+        let (one, two) = ([k for k in b[0] if ends[k.0] == 2], [k for k in b[1] if ends[k.0] == 2])
+        if one.len() < 2 || two.len() < 2 { continue }
+        let from = one[0]
+        let to = one[0]
+        for k in one { if k.1.at.sub(from.1.at).len_sq() > to.1.at.sub(from.1.at).len_sq() { to = k } }
+        let pairs = [(k, nearest_mid(two, k.1.at)) for k in [from, to]]
+        if pairs[0].1 == pairs[1].1 || pairs.any({ p => out.contains(p.0.0) || out.contains(p.1) }) { continue }
+        for (k, v) in pairs {
+            out.insert(k.0, k.1)
+            out.insert(v, k.1)
+        }
+    }
+    out
+}
+priv fn nearest_mid(some: [(u64, sc.Mid)], p: sc.V3) -> u64 {
+    let best = some[0]
+    for k in some { if k.1.at.sub(p).len_sq() < best.1.at.sub(p).len_sq() { best = k } }
+    best.0
+}
+
+/// The place of a corner where the border between a rolled fillet and a wall it touches ends. The two have one direction
+/// there, so something else has to say how far along: a cut, the round section where the next fillet begins, or a third
+/// surface that crosses both. `here` are all the surfaces around it.
+fn rail_end(roll: sc.Surface, wall: sc.Surface, seed: sc.V3, cut: Option<sc.Mid>, onto: [Track], here: [sc.Surface], size: f64) -> (sc.V3, f64) {
+    let .Rolled { radius, .. } = roll.shape else { return (seed, std.f64.INFINITY) }
+    let .Some(m) = roll.middle_near(seed) else { return (seed, std.f64.INFINITY) }
+    let is_set = false
+    if cut is .Some(c) {
+        m = c
+        is_set = true
+    }
+    for t in onto { if t is .Round(o) { if !is_set && std.f64.abs(o.a - radius) <= FINE * size && o.is_circle() { if roll.middle_near(o.center) is .Some(c) { if c.at.sub(o.center).len() <= 10.0 * FINE * size {
+        m = c
+        is_set = true
+    } } } } }
+    let n = wall.unit_normal(seed)
+    for x in here {
+        if is_set || x.unit_normal(seed).cross(n).len() < 1e-2 { continue }
+        is_set = true
+        let gap = x.signed_distance(wall.project_point(m.at))
+        let step = 1e-4 * radius
+        for _ in 0..40 {
+            let .Some(ahead) = roll.middle_near(m.at.add_scaled(m.dir, step)) else { break }
+            let change = (x.signed_distance(wall.project_point(ahead.at)) - gap) / way_between(m, ahead)
+            if !(std.f64.abs(change) > 1e-6) { break }
+            let .Some(next) = roll.middle_near(m.at.add_scaled(m.dir, sc.within(-gap / change, -0.2 * radius, 0.2 * radius))) else { break }
+            m = next
+            gap = x.signed_distance(wall.project_point(m.at))
+            if std.f64.abs(gap) <= 1e-15 * size { break }
+        }
+    }
+    let p = wall.project_point(m.at)
+    let off = std.f64.abs(roll.signed_distance(p))
+    for x in here { off = sc.greater(off, std.f64.abs(x.signed_distance(p))) }
+    (p, off)
+}
+
+/// A piece of a spline surface: rows of control points that run along it, one row for each step across. It has degree 5
+/// along, with inner knots that count three times, and degree 2 across, where they count twice.
+@derive(Eq) pub struct Net { pub rows: Vec<Vec<sc.V3>>, pub weights: Vec<f64>, pub along: Vec<f64>, pub across: Vec<f64> }
+
+/// The part of a rolled fillet that holds a walk around it, and a little more on every side.
+priv fn net_around(s: sc.Surface, walk: [sc.V3], size: f64) -> Option<sc.step.Net> {
+    let .Rolled { radius, .. } = s.shape else { return .None }
+    let flat = flatten_rolled(s, walk)
+    if flat.points.len() != walk.len() + 1 { return .None }
+    let (low, high) = (0u64, 0u64)
+    let wide = 0.0
+    for i in 0..walk.len() {
+        if flat.points[i].x < flat.points[low].x { low = i }
+        if flat.points[i].x > flat.points[high].x { high = i }
+        wide = sc.greater(wide, std.f64.abs(flat.points[i].y))
+    }
+    // The ball touches both walls on its near side. Farther round than that, these are scraps around a place where it jumped.
+    if wide > 0.55 * std.f64.PI { return .None }
+    let long = flat.points[high].x - flat.points[low].x
+    let more = 0.01 * long
+    let (.Some(a), .Some(b)) = (s.middle_near(walk[low]), s.middle_near(walk[high])) else { return .None }
+    let (.Some(from), .Some(to)) = (s.middle_near(a.at.add_scaled(a.dir, -more)), s.middle_near(b.at.add_scaled(b.dir, more))) else { return .None }
+    wide += 0.02
+    let pieces = std.f64.ceil(2.0 * wide / 1.1).to_u64()
+    let half = wide / pieces.to_f64()
+    let cos = std.f64.cos(half)
+    let count = 2 * pieces + 1
+    let weights = [if j % 2 == 0 { 1.0 } else { cos } for j in 0..count]
+    let rows = ride(s, from, to, 1.5 * long + 4.0 * more, FINE * size, size, { m =>
+        let (x, y) = frame_at(s, m)
+        let out: Vec<sc.V3> = []
+        for j in 0..count {
+            let t = half * j.to_f64() - wide
+            let r = if j % 2 == 0 { radius } else { radius / cos }
+            out.push(m.at.add_scaled(x, r * std.f64.cos(t)).add_scaled(y, r * std.f64.sin(t)))
+        }
+        out
+    }, { q =>
+        let worst = 0.0
+        for k in 0..pieces { for t in [0.0f64, 0.3, 0.5, 0.7, 1.0] {
+            let (u, v, w) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * cos, t * t)
+            let p = q[2 * k].scale(u).add_scaled(q[2 * k + 1], v).add_scaled(q[2 * k + 2], w).scale(1.0 / (u + v + w))
+            worst = sc.greater(worst, std.f64.abs(s.signed_distance(p)))
+        } }
+        worst
+    })
+    let .Some(curves) = rows else { return .None }
+    .Some(sc.step.Net { rows: [c.points.clone() for c in curves], weights, along: curves[0].knots.clone(), across: [2.0 * half * k.to_f64() - wide for k in 0..pieces + 1] })
+}
+
+/// Make the face of a rolled fillet, or the two of one that comes back to itself. False when its loops do not enclose a
+/// proper piece of it.
+fn fill_rolled(p: Patch, loops: [Vec<sc.step.Use>], size: f64, mut out: sc.step.Shell) -> bool {
+    let walks = [walk_of(out, l) for l in loops]
+    let round = [k for k in 0..loops.len() if turns(flatten_rolled(p.surface, walks[k]), p.surface).0 != 0]
+    if round.is_empty() { return add_rolled(p, loops, size, mut out) }
+    if round.len() != 2 { return false }
+    let starts: fn(sc.step.Shell, sc.step.Use) -> u64 = { s, u => if u.forward { s.edges[u.edge].from } else { s.edges[u.edge].to } }
+    let (one, two) = (loops[round[0]].clone(), loops[round[1]].clone())
+    // Corners across from each other.
+    let pairs: Vec<(u64, u64, sc.Mid)> = []
+    for i in 0..one.len() {
+        let .Some(m) = p.surface.middle_near(out.verts[starts(out, one[i])]) else { return false }
+        for j in 0..two.len() { if p.surface.middle_near(out.verts[starts(out, two[j])]) is .Some(n) { if n.at.sub(m.at).len() <= 1e-8 * size { pairs.push((i, j, m)) } } }
+    }
+    if pairs.len() < 2 { return false }
+    let a = pairs[0]
+    let b = pairs[1]
+    for x in pairs { if x.2.at.sub(a.2.at).len_sq() > b.2.at.sub(a.2.at).len_sq() { b = x } }
+    let cuts: Vec<u64> = []
+    for x in [a, b] {
+        let (v, w) = (starts(out, one[x.0]), starts(out, two[x.1]))
+        let (c, d, e) = (x.2.at, out.verts[v].sub(x.2.at), out.verts[w].sub(x.2.at))
+        let axis = if d.cross(e).dot(x.2.dir) > 0.0 { x.2.dir } else { x.2.dir.neg() }
+        cuts.push(out.edges.len())
+        out.edges.push(sc.step.Edge { from: v, to: w, curve: .Arc(sc.step.Oval { center: c, axis, long: sc.ortho_ref_dir(axis, .Some(d)), a: d.len(), b: d.len() }) })
+    }
+    let (early, late) = (some_of(one, a.0, b.0), some_of(one, b.0, a.0))
+    let sets: Vec<Vec<Vec<sc.step.Use>>> = []
+    for (side, there, back, i, j) in [(early.clone(), cuts[1], cuts[0], b.1, a.1), (late.clone(), cuts[0], cuts[1], a.1, b.1)] {
+        let l = side.clone()
+        l.push(sc.step.Use { edge: there, forward: true })
+        l.append_move(some_of(two, i, j))
+        l.push(sc.step.Use { edge: back, forward: false })
+        sets.push([l])
+    }
+    // Each hole goes with the side it is on.
+    let sides = [[p.surface.middle_near(q) for q in walk_of(out, l)] for l in [early, late]]
+    for k in 0..loops.len() {
+        if round.contains(k) { continue }
+        let .Some(m) = p.surface.middle_near(walks[k][0]) else { return false }
+        let far = [std.f64.INFINITY, std.f64.INFINITY]
+        for i in 0..2u64 { for x in sides[i] { if x is .Some(n) { far[i] = sc.lesser(far[i], n.at.sub(m.at).len_sq()) } } }
+        sets[if far[0] <= far[1] { 0u64 } else { 1 }].push(loops[k].clone())
+    }
+    sets.all { l => add_rolled(p, l, size, mut out) }
+}
+/// The uses of a loop from one place in it up to another.
+priv fn some_of(l: [sc.step.Use], from: u64, to: u64) -> Vec<sc.step.Use> { [l[(from + k) % l.len()] for k in 0..(to + l.len() - from) % l.len()] }
+/// Points around a loop.
+priv fn walk_of(s: sc.step.Shell, l: [sc.step.Use]) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    for u in l { out.append_move(s.along(u)) }
+    out
+}
+priv fn add_rolled(p: Patch, loops: [Vec<sc.step.Use>], size: f64, mut out: sc.step.Shell) -> bool {
+    let bounds: Vec<sc.step.Bound> = []
+    let net: Option<sc.step.Net> = .None
+    for l in loops {
+        let walk = walk_of(out, l)
+        let flat = flatten_rolled(p.surface, walk)
+        let area = if p.same_sense { flat_area(flat) } else { -flat_area(flat) }
+        let is_outer = area > 0.0
+        if is_outer {
+            if net.is_some() { return false }
+            net = net_around(p.surface, walk, size)
+            if net.is_none() { return false }
+        }
+        bounds.push(.Loop { uses: l.clone(), outer: is_outer })
+    }
+    let .Some(made) = net else { return false }
+    // Between facets the ball may have jumped from one place to another. Then the borders are not all on one piece.
+    for l in loops { if !made.holds(out, l, 1e-8 * size) { return false } }
+    net = .Some(move made)
+    // The outer one comes first.
+    bounds.sort_by { (a: sc.step.Bound, b: sc.step.Bound) -> Ordering =>
+        let first: fn(sc.step.Bound) -> u64 = { x => if x is .Loop { outer, .. } && outer { 0 } else { 1 } }
+        first(a).cmp(first(b))
+    }
+    out.faces.push(sc.step.Face { surface: p.surface, same_sense: p.same_sense, bounds: move bounds, mat: p.mat, net: move net })
+    true
+}
+
+/// Whether a loop lies on the surface all along.
+priv fn Net.holds(n: sc.step.Net, s: sc.step.Shell, l: [sc.step.Use], slack: f64) -> bool {
+    let rows = [sc.step.Spline { points: n.rows[j].clone(), knots: n.along.clone() } for j in 0..3u64]
+    let all = 0.9999 * n.along[n.along.len() - 1]
+    let u = 0.5 * all
+    for e in l {
+        let here = s.along(e)
+        if s.edges[e.edge].curve is .Spline(c) {
+            here = [c.at(c.knots[i / 4] + (i % 4).to_f64() * 0.25 * (c.knots[i / 4 + 1] - c.knots[i / 4])) for i in 0..4 * (c.knots.len() - 1)]
+            if !e.forward { here.reverse() }
+        }
+        for p in here {
+            u = plane_near(rows, n.weights[1], u, all, p)
+            let (ahead, off) = arc_at(rows, n.weights[1], u, p)
+            if std.f64.abs(ahead) <= slack && off <= slack { continue }
+            // Where the ball rolled round a bend, the planes of several arcs pass through one point.
+            let .Some(v) = arc_through(rows, n.weights[1], all, p, slack) else { return false }
+            u = v
+        }
+    }
+    true
+}
+/// The place near `u` whose arc's plane passes through `p`.
+priv fn plane_near(rows: [sc.step.Spline], cos: f64, u: f64, all: f64, p: sc.V3) -> f64 {
+    let here = u
+    for _ in 0..40u64 {
+        let (at, then) = (arc_at(rows, cos, here, p).0, arc_at(rows, cos, here + 1e-5 * all, p).0)
+        let next = sc.within(here - at * 1e-5 * all / (then - at), 0.0, all)
+        if !std.f64.is_finite(next) || std.f64.abs(next - here) <= 1e-13 * all { break }
+        here = next
+    }
+    here
+}
+/// The place whose arc passes through `p`, looked for all along.
+priv fn arc_through(rows: [sc.step.Spline], cos: f64, all: f64, p: sc.V3, slack: f64) -> Option<f64> {
+    let steps = 64u64
+    let ahead = [arc_at(rows, cos, all * i.to_f64() / steps.to_f64(), p).0 for i in 0..steps + 1]
+    for i in 0..steps {
+        if ahead[i] * ahead[i + 1] > 0.0 { continue }
+        let (low, high) = (all * i.to_f64() / steps.to_f64(), all * (i + 1).to_f64() / steps.to_f64())
+        for _ in 0..60u64 {
+            let mid = 0.5 * (low + high)
+            if arc_at(rows, cos, mid, p).0 * ahead[i] > 0.0 { low = mid } else { high = mid }
+        }
+        if arc_at(rows, cos, low, p).1 <= slack { return .Some(low) }
+    }
+    .None
+}
+/// How far `p` is ahead of the plane of the arc at `u`, and how far from its circle within that plane.
+priv fn arc_at(rows: [sc.step.Spline], cos: f64, u: f64, p: sc.V3) -> (f64, f64) {
+    let (a, b, c) = (rows[0].at(u), rows[1].at(u), rows[2].at(u))
+    let middle = b.lerp(a.lerp(c, 0.5), 1.0 / (1.0 - cos * cos))
+    let (x, w) = (a.sub(middle), p.sub(middle))
+    let axis = x.cross(c.sub(middle)).normalized()
+    let ahead = w.dot(axis)
+    (ahead, std.f64.abs(w.sub(axis.scale(ahead)).len() - x.len()))
+}
+
+/// How many entities `write_net` takes.
+fn Net.entities(n: sc.step.Net) -> u64 { n.rows.len() * n.rows[0].len() + 1 }
+fn write_net(mut o: Out, n: sc.step.Net) -> u64 {
+    let ids: Vec<Vec<u64>> = [[o.point(p) for p in row] for row in n.rows]
+    let id = o.begin("(BOUNDED_SURFACE()B_SPLINE_SURFACE(5,2,(")
+    for i in 0..n.rows[0].len() {
+        o.say(if i > 0 { ",(" } else { "(" })
+        o.refs([row[i] for row in ids])
+        o.say(")")
+    }
+    o.say("),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((")
+    for i in 0..n.along.len() { o.say(if i == 0 { "6" } else if i + 1 == n.along.len() { ",6" } else { ",3" }) }
+    o.say("),(")
+    for i in 0..n.across.len() { o.say(if i == 0 { "3" } else if i + 1 == n.across.len() { ",3" } else { ",2" }) }
+    for knots in [n.along.clone(), n.across.clone()] {
+        o.say("),(")
+        for i in 0..knots.len() {
+            if i > 0 { o.say(",") }
+            o.real(knots[i])
+        }
+    }
+    o.say("),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE((")
+    for i in 0..n.rows[0].len() {
+        o.say(if i > 0 { ",(" } else { "(" })
+        for j in 0..n.weights.len() {
+            if j > 0 { o.say(",") }
+            o.real(n.weights[j])
+        }
+        o.say(")")
+    }
+    // `end` closes the last of them and the whole entity.
+    o.say("))REPRESENTATION_ITEM('')SURFACE()")
+    o.end()
+    id
+}

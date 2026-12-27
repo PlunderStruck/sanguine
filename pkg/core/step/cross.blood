@@ -1,0 +1,392 @@
+namespace sc.step
+
+/// An edge as seen from one of its faces, ready to be compared with the face's other edges.
+@derive(Copy) struct Span {
+    edge: u64
+    /// Where an arc starts and how far it turns.
+    from: f64 = 0.0
+    sweep: f64 = 0.0
+    /// Its first and last point, and a box around all of it.
+    a: sc.V3
+    b: sc.V3
+    lo: sc.V3
+    hi: sc.V3
+    /// Another surface it lies on, besides the face's own.
+    other: sc.Surface
+}
+
+/// Look at every face for edges that cross each other, or end on one another. The mesh cannot have such edges, but its
+/// flat pieces can hide that the exact solid is pinched off or cut through at that place.
+fn find_crossings(s: Skin, lay: Layout, runs: [Run], sides: [u64], loops: [Vec<Vec<sc.step.Use>>], out: sc.step.Shell, size: f64, mut stuck: Vec<Snag>) {
+    for i in 0..lay.patches.len() {
+        let on = lay.patches[i].surface
+        let edges: Vec<u64> = []
+        // The straight sides of a facet are the mesh's own, and loose ones do not lie in its plane.
+        let exact = lay.patches[i].is_exact()
+        for l in loops[i] { for u in l { if exact || !out.edges[u.edge].loose { edges.push(u.edge) } } }
+        let over = false
+        for l in loops[i] {
+            if !out.is_turned_over(s, lay.patches[i], l, runs, sides, size) && !out.is_squeezed(s, lay.patches[i], l, runs) { continue }
+            over = true
+            // A small patch goes as a whole.
+            for u in l { stuck.push(Snag { patch: if exact { i } else { if out.edges[u.edge].curve is .Line { i } else { weaker(lay, runs[u.edge].at) } }, at: if exact && lay.patches[i].count < 20 { NONE } else { s.from[sides[runs[u.edge].at.first]] } }) }
+        }
+        if over || !exact && edges.all({ e => out.edges[e].curve is .Line }) { continue }
+        let spans = [out.span(e, i, lay, runs[e].at, size) for e in edges]
+        spans.sort_by { (a: Span, b: Span) -> Ordering => if a.lo.x < b.lo.x { .Less } else if a.lo.x > b.lo.x { .Greater } else { .Equal } }
+        for j in 0..spans.len() {
+            for k in j + 1..spans.len() {
+                let a = spans[j]
+                let b = spans[k]
+                if b.lo.x > a.hi.x { break }
+                if b.lo.y > a.hi.y || a.lo.y > b.hi.y || b.lo.z > a.hi.z || a.lo.z > b.hi.z || a.edge == b.edge { continue }
+                let met = out.crossing(on, a, b, size)
+                if met.is_none() { met = out.crossing(on, b, a, size) }
+                if met.is_none() { met = out.touch(a, b, size) }
+                if met.is_none() { met = out.touch(b, a, size) }
+                let .Some(p) = met else { continue }
+                // The smallest round surface of the three gives way, since a plane stays the same without its claim.
+                let pick = NONE
+                for c in [i, lay.across(runs[a.edge].at, i), lay.across(runs[b.edge].at, i)] {
+                    if c == NONE || !lay.patches[c].is_exact() || lay.patches[c].surface.shape is .Plane { continue }
+                    if pick == NONE || lay.patches[c].count < lay.patches[pick].count { pick = c }
+                }
+                for e in [a.edge, b.edge] {
+                    let r = runs[e].at
+                    let at = NONE
+                    for v in s.path(sides[r.first..r.first + r.count], r.closed) {
+                        if at == NONE || s.verts[v].sub(p).len_sq() < s.verts[at].sub(p).len_sq() { at = v }
+                    }
+                    stuck.push(Snag { patch: if pick == NONE { i } else { pick }, at })
+                }
+            }
+        }
+    }
+}
+/// Whether a loop goes round the other way than the corners of the mesh along it do: the bow of an edge can be wider
+/// than a thin face.
+priv fn Shell.is_turned_over(s: sc.step.Shell, skin: Skin, p: Patch, uses: [sc.step.Use], runs: [Run], sides: [u64], size: f64) -> bool {
+    let (drawn, plain): (Vec<sc.V3>, Vec<sc.V3>) = ([], [])
+    for u in uses {
+        let e = s.edges[u.edge]
+        let (a, b) = (s.verts[e.from], s.verts[e.to])
+        let sweep = 0.0
+        let from = 0.0
+        // Even, so that every other point draws the loop too.
+        let n: u64 = 2
+        match e.curve {
+            .Line => {}
+            .Arc(o) => {
+                from = o.angle_of(a)
+                sweep = if e.from == e.to { std.f64.TAU } else { turn_between(from, o.angle_of(b)) }
+                n = 8 + 2 * (sweep * 16.0).to_u64()
+            }
+            .Spline(c) => n = 4 * c.knots.len()
+        }
+        // Each edge leaves its last point to the next one.
+        for i in 0..n {
+            let k = if u.forward { i } else { n - i }
+            let t = k.to_f64() / n.to_f64()
+            drawn.push(if k == 0 { a } else if k == n { b } else { match e.curve {
+                .Line => a.lerp(b, t)
+                .Arc(o) => o.at(from + sweep * t)
+                .Spline(c) => c.at(c.knots[c.knots.len() - 1] * t)
+            } })
+        }
+        let r = runs[u.edge].at
+        let path = skin.path(sides[r.first..r.first + r.count], r.closed)
+        if !u.forward { path.reverse() }
+        let last = if r.closed { path.len() } else { path.len() - 1 }
+        for v in path[0..last] { plain.push(skin.verts[v]) }
+    }
+    let on = if p.is_exact() { p.surface } else { sc.Surface.plane(plain[0], sc.loop_normal(skin.verts, skin.loop_of(p.lead)).normalized()) }
+    let (f, g) = (flatten(on, drawn, p.same_sense, size), flatten(on, plain, p.same_sense, size))
+    let (a, b) = (turns(f, on), turns(g, on))
+    if a != b { return true }
+    let was = flat_area(g)
+    if a != (0, 0) || was == 0.0 { return false }
+    // Edges along a facet bow more or less at will, and must leave the face its shape.
+    if uses.any({ u => runs[u.edge].way is .Bridge && !(s.edges[u.edge].curve is .Line) }) && !(sc.within(flat_area(f) / was, 0.5, 2.0) == flat_area(f) / was) { return true }
+    // How much the area changes with twice the points tells how well it is known.
+    let now = flat_area(f)
+    let rough = flat_area(flatten(on, [drawn[2 * i] for i in 0..drawn.len() / 2], p.same_sense, size))
+    now * std.f64.copysign(1.0, was) <= std.f64.abs(now - rough) + 1e-6 * std.f64.abs(was)
+}
+/// Whether an edge that bows along a facet leaves too little of the face: it moves within the plane of the facet by a
+/// good part of the facet's height, or runs almost into the next edge at a corner.
+priv fn Shell.is_squeezed(s: sc.step.Shell, skin: Skin, p: Patch, uses: [sc.step.Use], runs: [Run]) -> bool {
+    let bows = [runs[u.edge].way is .Bridge && !(s.edges[u.edge].curve is .Line) for u in uses]
+    if !bows.contains(true) { return false }
+    if !p.is_exact() {
+        // An edge that is bent out of the facet's plane is no trouble. Only what it moves within the plane is.
+        let room = 0.25 * skin.thinness(p.lead).0
+        for u in uses {
+            let e = s.edges[u.edge]
+            if !e.loose { continue }
+            let (a, b) = (s.verts[e.from], s.verts[e.to])
+            let side = b.sub(a).cross(p.surface.axis).normalized()
+            if s.along(u).any({ q => std.f64.abs(q.sub(a).dot(side)) > room }) { return true }
+        }
+    }
+    for i in 0..uses.len() {
+        let j = (i + 1) % uses.len()
+        if i == j || !bows[i] && !bows[j] { continue }
+        let e = s.edges[uses[j].edge]
+        let at = s.verts[if uses[j].forward { e.from } else { e.to }]
+        let (back, on) = (s.near_end(uses[i], true).sub(at).normalized(), s.near_end(uses[j], false).sub(at).normalized())
+        if back.dot(on) > 0.9962 { return true }
+    }
+    false
+}
+/// A point of an edge very close to its last corner as the face walks it, or to its first.
+priv fn Shell.near_end(s: sc.step.Shell, u: sc.step.Use, last: bool) -> sc.V3 {
+    let e = s.edges[u.edge]
+    let (a, b) = (s.verts[e.from], s.verts[e.to])
+    let t = if u.forward == last { 0.999 } else { 0.001 }
+    match e.curve {
+        .Line => a.lerp(b, t)
+        .Arc(o) => {
+            let from = o.angle_of(a)
+            o.at(from + t * (if e.from == e.to { std.f64.TAU } else { turn_between(from, o.angle_of(b)) }))
+        }
+        .Spline(c) => c.at(c.knots[c.knots.len() - 1] * t)
+    }
+}
+/// The patch on the other side of a border.
+fn Layout.across(lay: Layout, r: Stretch, i: u64) -> u64 { if r.left == i { r.right } else { r.left } }
+
+priv fn Shell.span(s: sc.step.Shell, e: u64, i: u64, lay: Layout, r: Stretch, size: f64) -> Span {
+    let edge = s.edges[e]
+    let on = lay.patches[i].surface
+    let j = lay.across(r, i)
+    let a = s.verts[edge.from]
+    let b = s.verts[edge.to]
+    let out = Span { edge: e, a, b, lo: sc.ZERO, hi: sc.ZERO, other: on }
+    let box = sc.Aabb.empty()
+    match edge.curve {
+        .Line => {
+            box = sc.Aabb.of([a, b])
+            out.other = sc.Surface.plane(a, b.sub(a).cross(on.unit_normal(a.lerp(b, 0.5))).normalized())
+        }
+        .Arc(o) => {
+            out.from = o.angle_of(a)
+            out.sweep = if edge.from == edge.to { std.f64.TAU } else { turn_between(out.from, o.angle_of(b)) }
+            // Between samples the arc bulges out a little.
+            let n = (out.sweep / 0.4).to_u64() + 1
+            for k in 0..n + 1 { box.include(o.at(out.from + out.sweep * k.to_f64() / n.to_f64())) }
+            let more = sc.V3.splat(0.021 * o.a)
+            box = sc.Aabb.of([box.min.sub(more), box.max.add(more)])
+            out.other = sc.Surface.plane(o.center, o.axis)
+        }
+        .Spline(c) => {
+            box = sc.Aabb.of(c.points)
+            out.other = if j == NONE || lay.patches[j].on == lay.patches[i].on {
+                sc.Surface.plane(a, b.sub(a).cross(on.unit_normal(a.lerp(b, 0.5))).normalized())
+            } else { lay.patches[j].surface }
+        }
+    }
+    // Edges in one plane must not miss each other by rounding.
+    let hair = sc.V3.splat(1e-7 * size)
+    out.lo = box.min.sub(hair)
+    out.hi = box.max.add(hair)
+    out
+}
+/// The point at a share of the way along.
+fn Shell.point_on(s: sc.step.Shell, k: Span, t: f64) -> sc.V3 {
+    match s.edges[k.edge].curve {
+        .Line => k.a.lerp(k.b, t)
+        .Arc(o) => o.at(k.from + k.sweep * t)
+        .Spline(c) => c.at(c.knots[c.knots.len() - 1] * t)
+    }
+}
+/// How far a point of the face `on` lies beside the whole curve that edge `k` is a part of.
+fn Shell.beside(s: sc.step.Shell, on: sc.Surface, k: Span, p: sc.V3) -> f64 {
+    if on.shape is .Plane && s.edges[k.edge].curve is .Arc(o) {
+        let d = p.sub(o.center)
+        return (std.f64.hypot(d.dot(o.long) / o.a, d.dot(o.axis.cross(o.long)) / o.b) - 1.0) * o.b
+    }
+    // One that lies loosely beside a facet follows no second surface. Its own course says where its sides are.
+    if s.edges[k.edge].loose && s.edges[k.edge].curve is .Spline(c) {
+        let t = s.nearest_to(k, c.knots.len() * 4, p)
+        let q = s.point_on(k, t)
+        let along = s.point_on(k, std.f64.min(t + 1e-4, 1.0)).sub(s.point_on(k, std.f64.max(t - 1e-4, 0.0)))
+        return p.sub(q).dot(along.cross(on.unit_normal(q)).normalized())
+    }
+    k.other.signed_distance(p)
+}
+/// Shares of the way along an edge where it is compared with others: enough to see every bend, and
+/// close together at the ends, where edges leave a common corner.
+priv fn Shell.samples(s: sc.step.Shell, k: Span) -> Vec<f64> {
+    let out = [0.0005f64, 0.002, 0.008, 0.03]
+    if s.edges[k.edge].curve is .Spline(c) {
+        let all = c.knots[c.knots.len() - 1]
+        for i in 0..c.knots.len() - 1 {
+            for x in [0.25f64, 0.75] {
+                let t = (c.knots[i] + x * (c.knots[i + 1] - c.knots[i])) / all
+                if t > 0.04 && t < 0.96 { out.push(t) }
+            }
+        }
+        if c.knots.len() < 6 { for i in 0..9u64 { out.push(0.1 + 0.1 * i.to_f64()) } }
+        out.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    } else {
+        let n = 6 + (k.sweep * 4.0).to_u64()
+        for i in 0..n { out.push(0.06 + 0.88 * i.to_f64() / (n - 1).to_f64()) }
+    }
+    for t in [0.97f64, 0.992, 0.998, 0.9995] { out.push(t) }
+    out
+}
+
+/// Whether edge `a` surely keeps to one side of the whole curve that `b` is a part of, seen from
+/// its ends and its closest point alone. That saves most pairs the samples.
+fn Shell.keeps_side(s: sc.step.Shell, on: sc.Surface, a: Span, b: Span, sure: f64) -> bool {
+    let start = s.beside(on, b, s.point_on(a, 0.0005))
+    let end = s.beside(on, b, s.point_on(a, 0.9995))
+    if !(std.f64.abs(start) > sure && std.f64.abs(end) > sure && (start < 0.0) == (end < 0.0)) { return false }
+    let flat: Option<sc.step.Oval> = .None
+    if on.shape is .Plane && s.edges[b.edge].curve is .Arc(o) { flat = .Some(o) }
+    if flat.is_none() && (!(b.other.shape is .Plane) || s.edges[b.edge].loose) { return false }
+    match s.edges[a.edge].curve {
+        .Line => {
+            // The distance to a plane changes evenly along a line. Beside an oval it is largest at
+            // an end, so a line can come in from outside only where it gets closer at both ends.
+            flat.is_none() || start < 0.0 || start <= s.beside(on, b, s.point_on(a, 0.002)) || end <= s.beside(on, b, s.point_on(a, 0.998))
+        }
+        .Arc(o) => {
+            // Around a circle the distance to a plane or to another circle rises to one point and
+            // falls again. Only the point nearest to the other side can lie beyond.
+            let pull = b.other.axis
+            if flat is .Some(c) {
+                if !c.is_circle() || !o.is_circle() { return false }
+                pull = o.center.sub(c.center)
+            }
+            let x = pull.dot(o.long) * o.a
+            let y = pull.dot(o.axis.cross(o.long)) * o.b
+            let nearest = if start > 0.0 { std.f64.atan2(-y, -x) } else { std.f64.atan2(y, x) }
+            let gap = s.beside(on, b, o.at(nearest))
+            if std.f64.abs(gap) > sure && (gap < 0.0) == (start < 0.0) { return true }
+            let way = std.f64.rem_euclid(nearest - a.from, std.f64.TAU)
+            way > a.sweep
+        }
+        .Spline(_) => false
+    }
+}
+
+/// A point where edge `a` passes from one side of edge `b` to the other, or comes so close that the two touch, away from
+/// the ends of both.
+fn Shell.crossing(s: sc.step.Shell, on: sc.Surface, a: Span, b: Span, size: f64) -> Option<sc.V3> {
+    let sure = 1e-9 * size
+    if s.keeps_side(on, a, b, TOUCHING * size) { return .None }
+    let last_t = 0.0
+    let last = 0.0
+    // The sample before that, for finding a dip between samples.
+    let first_t = 0.0
+    let first = 0.0
+    // The last sample that lies on `b`.
+    let touch = 0.0
+    for t in s.samples(a) {
+        let g = s.beside(on, b, s.point_on(a, t))
+        if std.f64.abs(g) <= sure {
+            touch = t
+            continue
+        }
+        if last * g < 0.0 {
+            let found = s.narrow(on, a, b, last_t, t, last, size)
+            if found.is_some() { return found }
+        } else if last != 0.0 && touch > last_t {
+            if s.meets_at(b, a, touch, size) is .Some(p) { return .Some(p) }
+        } else if first * last > 0.0 && std.f64.abs(last) <= std.f64.abs(g) && std.f64.abs(last) < std.f64.abs(first) {
+            let (dip, low) = s.dip(on, a, b, first_t, t, last)
+            if low < -sure {
+                for (from, to, side) in [(first_t, dip, first), (dip, t, -g)] {
+                    let found = s.narrow(on, a, b, from, to, side, size)
+                    if found.is_some() { return found }
+                }
+            } else if low <= TOUCHING * size {
+                if s.meets_at(b, a, dip, size) is .Some(p) { return .Some(p) }
+            }
+        }
+        first_t = last_t
+        first = last
+        last_t = t
+        last = g
+    }
+    .None
+}
+/// Where `a` comes closest to the other side between two shares, and how far it stays on this one.
+priv fn Shell.dip(s: sc.step.Shell, on: sc.Surface, a: Span, b: Span, from: f64, to: f64, side: f64) -> (f64, f64) {
+    let sign = if side < 0.0 { -1.0 } else { 1.0 }
+    let lo = from
+    let hi = to
+    for _ in 0..30 {
+        let x = lo + (hi - lo) / 3.0
+        let y = hi - (hi - lo) / 3.0
+        if sign * s.beside(on, b, s.point_on(a, x)) < sign * s.beside(on, b, s.point_on(a, y)) { hi = y } else { lo = x }
+    }
+    (0.5 * (lo + hi), sign * s.beside(on, b, s.point_on(a, 0.5 * (lo + hi))))
+}
+/// Halve the way between two shares on different sides, and see whether `b` is really there.
+priv fn Shell.narrow(s: sc.step.Shell, on: sc.Surface, a: Span, b: Span, from: f64, to: f64, side: f64, size: f64) -> Option<sc.V3> {
+    let lo = from
+    let hi = to
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi)
+        if side * s.beside(on, b, s.point_on(a, mid)) > 0.0 { lo = mid } else { hi = mid }
+    }
+    s.meets_at(b, a, hi, size)
+}
+/// The point at a share of the way along `a`, if `b` is there too and it is not an end of either.
+priv fn Shell.meets_at(s: sc.step.Shell, b: Span, a: Span, t: f64, size: f64) -> Option<sc.V3> {
+    let p = s.point_on(a, t)
+    let near = 1e-6 * size
+    if [a.a, a.b, b.a, b.b].any({ q => q.sub(p).len() <= near }) { return .None }
+    if s.passes(b, p, near) { .Some(p) } else { .None }
+}
+/// Edges closer than this share of the size have no face between them.
+priv const TOUCHING: f64 = 1e-7
+/// An end of edge `a` that lies on edge `b`, away from the ends of that one.
+fn Shell.touch(s: sc.step.Shell, a: Span, b: Span, size: f64) -> Option<sc.V3> {
+    let near = 1e-6 * size
+    for p in [a.a, a.b] {
+        if p.x < b.lo.x || p.y < b.lo.y || p.z < b.lo.z || p.x > b.hi.x || p.y > b.hi.y || p.z > b.hi.z { continue }
+        if p.sub(b.a).len() > near && p.sub(b.b).len() > near && s.passes(b, p, near) { return .Some(p) }
+    }
+    .None
+}
+/// Whether edge `b` comes this near to a point.
+priv fn Shell.passes(s: sc.step.Shell, b: Span, p: sc.V3, near: f64) -> bool {
+    let gap = match s.edges[b.edge].curve {
+        .Line => {
+            let way = b.b.sub(b.a)
+            let t = p.sub(b.a).dot(way) / way.len_sq()
+            if t < 0.0 || t > 1.0 { return false }
+            b.a.lerp(b.b, t).sub(p).len()
+        }
+        .Arc(o) => {
+            let t = o.angle_of(p)
+            if std.f64.rem_euclid(t - b.from, std.f64.TAU) > b.sweep { return false }
+            o.at(t).sub(p).len()
+        }
+        .Spline(c) => s.point_on(b, s.nearest_to(b, c.knots.len() * 4, p)).sub(p).len()
+    }
+    gap <= near
+}
+/// The share of the way along an edge where it is nearest to a point, found from `n` samples.
+fn Shell.nearest_to(s: sc.step.Shell, k: Span, n: u64, p: sc.V3) -> f64 {
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for i in 0..n + 1 {
+        let d = s.point_on(k, i.to_f64() / n.to_f64()).sub(p).len_sq()
+        if d < least {
+            least = d
+            best = i
+        }
+    }
+    let lo = std.f64.max(best.to_f64() - 1.0, 0.0) / n.to_f64()
+    let hi = std.f64.min(best.to_f64() + 1.0, n.to_f64()) / n.to_f64()
+    for _ in 0..40 {
+        let x = lo + (hi - lo) / 3.0
+        let y = hi - (hi - lo) / 3.0
+        if s.point_on(k, x).sub(p).len_sq() < s.point_on(k, y).sub(p).len_sq() { hi = y } else { lo = x }
+    }
+    0.5 * (lo + hi)
+}

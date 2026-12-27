@@ -1,0 +1,190 @@
+namespace sc.scene
+
+/// A scene the slow way: every step is a full copy.
+struct Slow {
+    /// Name, mesh and group, the part set last at the end.
+    parts: Vec<(str, sc.Mesh, str)> = []
+    /// Name, how many, group and the points of the mesh, in name order.
+    copies: Vec<(str, u64, str, Vec<sc.V3>)> = []
+    scalars: Vec<(str, f64)> = []
+    unit: sc.units.Unit = .Meter
+    smooth: Option<f64> = .None
+}
+priv struct SlowOpen { before: Slow, revision: u64, undo: Vec<Slow>, tags: Vec<(str, Slow)> }
+priv struct SlowScene { now: Slow, revision: u64 = 0, undo: Vec<Slow> = [], tags: Vec<(str, Slow)> = [] }
+
+priv const NAMES: [str; 5] = ["a", "b", "b_0", "b_1", "c d"]
+priv fn any_box(mut t: std.Tape) -> sc.Mesh {
+    let m = sc.prim.box(1.0 + t.pick(9).to_f64(), 1.0 + t.pick(9).to_f64(), 1.0, 0)
+    m.translate(sc.v3(t.pick(50).to_f64(), 0.0, 0.0))
+    m
+}
+/// One edit of both scenes. An edit the scene refuses must leave it as it was, so the slow one is not told.
+priv fn edit(mut t: std.Tape, mut s: Scene, mut m: SlowScene) needs { std.tasks.Tasks } {
+    let name = NAMES[t.pick(NAMES.len())].clone()
+    match t.pick(8) {
+        0 | 1 | 2 => {
+            let mesh = any_box(mut t)
+            // A strict scene must refuse this one.
+            if t.pick(6) == 0 { mesh.faces.truncate(4) }
+            let kept = mesh.clone()
+            if (try s.set_part(name, move mesh)) is .Err(_) { return }
+            let group = if m.now.parts.find_index({ p => p.0 == name }) is .Some(i) { m.now.parts[i].2.clone() } else { "" }
+            m.now.parts.retain({ p => p.0 != name })
+            m.now.scalars.retain({ r => r.0 != name })
+            m.now.parts.push((move name, move kept, move group))
+            m.revision += 1
+        }
+        3 => {
+            if (try s.remove_part(name)) is .Err(_) { return }
+            m.now.parts.retain({ p => p.0 != name })
+            m.now.copies.retain({ c => c.0 != name })
+            m.revision += 1
+        }
+        4 => {
+            let group = ["", "x", "x/y"][t.pick(3)].clone()
+            if (try s.set_part_group(name, group)) is .Err(_) { return }
+            for p in mut m.now.parts { if p.0 == name { p.2 = group.clone() } }
+            for c in mut m.now.copies { if c.0 == name { c.2 = group.clone() } }
+            m.revision += 1
+        }
+        5 => {
+            let count = 1 + t.pick(3)
+            let mesh = any_box(mut t)
+            let verts = mesh.verts.clone()
+            if (try s.add_instances(name, move mesh, [sc.inst.Trs.from_translation(sc.v3(0.0, 9.0 * i.to_f64(), 0.0)) for i in 0..count], "g")) is .Err(_) { return }
+            m.now.copies.retain({ c => c.0 != name })
+            m.now.copies.push((move name, count, "g", move verts))
+            m.now.copies.sort_by { a, b => a.0.cmp(b.0) }
+            m.revision += 1
+        }
+        6 => {
+            let v = t.pick(4).to_f64()
+            s.set_scalar(name, v)
+            m.now.scalars.retain({ r => r.0 != name })
+            m.now.scalars.push((move name, v))
+            m.now.scalars.sort_by { a, b => a.0.cmp(b.0) }
+        }
+        _ => {
+            let a = 10.0 * t.pick(3).to_f64()
+            s.now.settings.smooth_deg = .Some(a)
+            m.now.smooth = .Some(a)
+        }
+    }
+}
+/// Any step: an edit, a step of the history, or a whole edit that is kept or dropped.
+priv fn step(mut t: std.Tape, mut s: Scene, mut m: SlowScene, depth: u64) needs { std.tasks.Tasks } {
+    let tag = ["one", "two", "three"][t.pick(3)].clone()
+    match t.pick(9) {
+        0 => {
+            s.checkpoint(tag)
+            m.tags.retain({ g => g.0 != tag })
+            m.tags.push((move tag, m.now.clone()))
+        }
+        1 | 2 => {
+            let was = m.undo.try_pop()
+            assert (try s.undo()).is_ok() == was.is_some()
+            if move was is .Some(w) {
+                m.now = move w
+                m.revision += 1
+            }
+        }
+        3 => {
+            let i = m.tags.find_index({ g => g.0 == tag })
+            assert (try s.rollback(tag)).is_ok() == i.is_some()
+            if i is .Some(k) {
+                m.undo.push(m.now.clone())
+                m.now = m.tags[k].1.clone()
+                m.revision += 1
+            }
+        }
+        4 => {
+            let unit: sc.units.Unit = if t.pick(2) == 0 { .Inch } else { .Meter }
+            s.set_unit(unit)
+            if m.now.unit != unit {
+                m.undo.push(m.now.clone())
+                m.now.unit = unit
+                m.revision += 1
+            }
+        }
+        5 | 6 => {
+            if depth < 3 { whole_edit(mut t, mut s, mut m, depth + 1) }
+        }
+        _ => {
+            s.push_undo()
+            m.undo.push(m.now.clone())
+            edit(mut t, mut s, mut m)
+        }
+    }
+    if m.undo.len() > 64 { drop_at(mut m.undo, 0) }
+}
+priv fn whole_edit(mut t: std.Tape, mut s: Scene, mut m: SlowScene, depth: u64) needs { std.tasks.Tasks } {
+    let o = SlowOpen { before: m.now.clone(), revision: m.revision, undo: m.undo.clone(), tags: m.tags.clone() }
+    let tx = s.begin_transaction()
+    for _ in 0..t.pick(5) { if t.pick(3) == 0 { step(mut t, mut s, mut m, depth) } else { edit(mut t, mut s, mut m) } }
+    if t.pick(3) == 0 {
+        s.abort_transaction(move tx)
+        m.now = move o.before
+        m.revision = o.revision
+        m.undo = move o.undo
+        m.tags = move o.tags
+        return
+    }
+    s.commit_transaction(move tx)
+    // An edit that only took steps back is no new step.
+    let left = m.undo.len()
+    let popped = if left < o.undo.len() { o.undo.len() - left } else { 0 }
+    let base = if popped > 0 { o.undo[left].clone() } else { o.before.clone() }
+    let changed = m.revision - o.revision > popped || m.now.unit != base.unit || m.now.smooth != base.smooth || m.now.scalars != base.scalars
+    if !changed { return }
+    m.revision = o.revision + 1
+    m.undo = move o.undo
+    m.undo.push(move o.before)
+}
+/// The first thing in which the two scenes differ, or nothing.
+priv fn difference(s: Scene, m: SlowScene) -> str {
+    let names = [p.0.clone() for p in m.now.parts]
+    if s.last_part_name() != (if names.is_empty() { .None } else { .Some(names[names.len() - 1].clone()) }) { return "part set last" }
+    names.sort()
+    if s.part_names() != names { return "names" }
+    for p in m.now.parts {
+        let .Ok(mesh) = (try s.mesh(.One { name: p.0.clone() })) else { return "missing ${p.0}" }
+        if mesh.verts != p.1.verts || mesh.faces != p.1.faces { return "mesh of ${p.0}" }
+        if (s.part_group(p.0) ?? "") != p.2 { return "group of ${p.0}" }
+    }
+    if [(c.name.clone(), c.places.len(), c.group.clone(), s.stored(c.mesh).mesh.verts.clone()) for c in s.now.copies] != m.now.copies { return "copies" }
+    if s.now.scalars != m.now.scalars { return "scalars" }
+    if s.now.unit != m.now.unit || s.now.settings.smooth_deg != m.now.smooth { return "style" }
+    let tags = [g.0.clone() for g in m.tags]
+    if s.latest_checkpoint_tag() != (if tags.is_empty() { .None } else { .Some(tags[tags.len() - 1].clone()) }) { return "latest checkpoint" }
+    tags.sort()
+    if s.checkpoint_tags() != tags { return "checkpoints" }
+    if s.history.undo.len() != m.undo.len() { return "steps back" }
+    ""
+}
+
+test "a scene behaves as if every step were a full copy" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } { verify.property(seed: 73, trials: 150) { mut t =>
+            let s = Scene.new()
+            s.strict_manifold = t.pick(3) > 0
+            // A store that is cleared all the time.
+            s.store.slack = 200
+            s.store.full = 200
+            s.store.full_steps = 3
+            let m = SlowScene { now: Slow {} }
+            for _ in 0..5 + t.pick(60) {
+                step(mut t, mut s, mut m, 0)
+                let d = difference(s, m)
+                if !d.is_empty() { std.sys.Stdio.eprintln("$d differs"); return false }
+            }
+            // Go all the way back.
+            while m.undo.try_pop() is .Some(w) {
+                m.now = move w
+                if (try s.undo()) is .Err(_) { return false }
+                if !difference(s, m).is_empty() { return false }
+            }
+            true
+        } }
+    }
+}

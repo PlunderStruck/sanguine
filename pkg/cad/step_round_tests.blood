@@ -1,0 +1,232 @@
+namespace sc.cad.step
+
+/// How a ball or ring is cut into faces: at angles `us` round the axis and `vs` round the profile, in degrees.
+struct Cuts {
+    us: Vec<f64>
+    vs: Vec<f64>
+    /// Leave out seams: a face that goes all the way round is bounded by whole circles, or by nothing.
+    seamless: bool
+}
+
+/// What a ball or ring is written as.
+@derive(Copy, Eq, Show) enum Written { Exact, Spline, Revolved }
+
+/// The surface of a ball (`major` zero) or a ring.
+fn Pen.round_surface(mut p: sc.cad.step.Pen, f: sc.cad.Frame, major: f64, minor: f64, as_: sc.cad.step.Written) -> u64 {
+    match as_ {
+        .Exact => if major == 0.0 { p.shape("SPHERICAL_SURFACE", f, [minor]) } else { p.shape("TOROIDAL_SURFACE", f, [major, minor]) }
+        .Spline => p.spline(round_net(f, major, minor))
+        .Revolved => {
+            let side = upright(f, 71.0)
+            side.origin = f.origin.add_scaled(side.x, major)
+            let circle = p.shape("CIRCLE", side, [minor])
+            let at = p.point(f.origin)
+            let z = p.put("DIRECTION('',${triple(f.z)})")
+            let axis = p.put("AXIS1_PLACEMENT('',#$at,#$z)")
+            p.put("SURFACE_OF_REVOLUTION('',#$circle,#$axis)")
+        }
+    }
+}
+/// A ball or ring as a rational surface: the ball from pole to pole, the ring closed both ways.
+fn round_net(f: sc.cad.Frame, major: f64, minor: f64) -> sc.cad.nurbs.Surface {
+    let profile: Vec<(f64, f64, f64)> = if major == 0.0 { [(RING[i].1, -RING[i].0, RING[i].2) for i in 0..5u64] } else { [(major / minor + x, y, w) for (x, y, w) in RING] }
+    let points: Vec<sc.V3> = []
+    let weights: Vec<f64> = []
+    for (x, y, w) in RING { for (r, z, k) in profile {
+        points.push(f.point_out(sc.v3(x * r * minor, y * r * minor, z * minor)))
+        weights.push(w * k)
+    } }
+    let knots_v: Vec<f64> = if major == 0.0 { [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0] } else { RING_KNOTS.to_vec() }
+    sc.cad.nurbs.Surface { degree_u: 2, degree_v: 2, knots_u: RING_KNOTS.to_vec(), knots_v: move knots_v, nu: 9, nv: profile.len(), points: move points, weights: move weights }
+}
+
+/// The faces of a ball or ring. With `lone`, only two: one patch, and all the rest with that patch as a hole.
+fn Pen.round_faces(mut p: sc.cad.step.Pen, f: sc.cad.Frame, major: f64, minor: f64, cuts: sc.cad.step.Cuts, surface: u64, lone: bool) -> Vec<u64> {
+    let ball = major == 0.0
+    let (n, k) = (cuts.us.len(), cuts.vs.len())
+    let rows = if ball { k + 1 } else { k }
+    let bare = cuts.seamless && n == 1
+    let at: Vec<Vec<u64>> = []
+    let level: Vec<Vec<u64>> = []
+    for v in cuts.vs {
+        let (s, c) = sc.cad.sin_cos_deg(v)
+        let own = lifted(f, minor * s)
+        let r = major + minor * c
+        let ring: Vec<u64> = []
+        for u in cuts.us {
+            let (su, cu) = sc.cad.sin_cos_deg(u)
+            ring.push(p.vertex(own.point_out(sc.v3(r * cu, r * su, 0.0))))
+        }
+        let circle = p.shape("CIRCLE", own, [r])
+        level.push([p.edge(ring[i], ring[(i + 1) % n], circle, true) for i in 0..n])
+        at.push(move ring)
+    }
+    let (south, north) = if ball { (p.vertex(f.origin.add_scaled(f.z, -minor)), p.vertex(f.origin.add_scaled(f.z, minor))) } else { (0u64, 0u64) }
+    let up: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let side = upright(f, cuts.us[i])
+        side.origin = f.origin.add_scaled(side.x, major)
+        let circle = p.shape("CIRCLE", side, [minor])
+        let own: Vec<u64> = []
+        for j in 0..rows {
+            let from = if ball { if j == 0 { south } else { at[j - 1][i] } } else { at[j][i] }
+            let to = if ball { if j == k { north } else { at[j][i] } } else { at[(j + 1) % k][i] }
+            own.push(p.edge(from, to, circle, true))
+        }
+        up.push(move own)
+    }
+    let faces: Vec<u64> = []
+    for j in 0..rows {
+        // The circles below and above this row, if any.
+        let under = if ball { if j > 0 { j - 1 } else { NEW } } else { j }
+        let over = if ball { if j < k { j } else { NEW } } else { (j + 1) % k }
+        if bare {
+            let bounds: Vec<u64> = []
+            if under != NEW { bounds.push(p.bound([(level[under][0], true)])) }
+            if over != NEW { bounds.push(p.bound([(level[over][0], false)])) }
+            if ball && bounds.is_empty() {
+                let ring = p.put("VERTEX_LOOP('',#$south)")
+                bounds.push(p.put("FACE_BOUND('',#$ring,.T.)"))
+            }
+            // A ring with a single cut is its whole surface.
+            if !ball && k == 1 { bounds.clear() }
+            faces.push(p.face(bounds, surface, true))
+            continue
+        }
+        for i in 0..n {
+            let steps: Vec<(u64, bool)> = []
+            if under != NEW { steps.push((level[under][i], true)) }
+            steps.push((up[(i + 1) % n][j], true))
+            if over != NEW { steps.push((level[over][i], false)) }
+            steps.push((up[i][j], false))
+            if lone {
+                let hole = p.bound([(steps[steps.len() - 1 - s].0, !steps[steps.len() - 1 - s].1) for s in 0..steps.len()])
+                let patch = p.bound(steps)
+                return [p.face([patch], surface, true), p.face([hole], surface, true)]
+            }
+            if !ball && k == 1 && cuts.seamless {
+                // A length of tube between two circles, without the line that joins them.
+                let bounds = [p.bound([(up[(i + 1) % n][j], true)]), p.bound([(up[i][j], false)])]
+                faces.push(p.face(bounds, surface, true))
+                continue
+            }
+            let ring = p.bound(steps)
+            faces.push(p.face([ring], surface, true))
+        }
+    }
+    faces
+}
+
+priv fn any_cuts(mut t: std.Tape, ball: bool) -> sc.cad.step.Cuts {
+    let n = 1 + t.pick(4)
+    let k = if ball { t.pick(4) } else { 1 + t.pick(4) }
+    let square = t.pick(2) == 0
+    let us = [360.0 * (i.to_f64() + (if square { 0.0 } else { 0.7 * t.pick(100).to_f64() / 100.0 })) / n.to_f64() for i in 0..n]
+    let vs = if ball { [-80.0 + 160.0 * (j.to_f64() + (if square { 0.5 } else { 0.8 * t.pick(100).to_f64() / 100.0 })) / k.to_f64() for j in 0..k] } else { [360.0 * (j.to_f64() + (if square { 0.0 } else { 0.7 * t.pick(100).to_f64() / 100.0 })) / k.to_f64() for j in 0..k] }
+    sc.cad.step.Cuts { us: move us, vs: move vs, seamless: t.pick(3) == 0 }
+}
+
+priv fn ball_is_sound(mut t: std.Tape, as_: sc.cad.step.Written) -> bool {
+    let r = [0.02f64, 1.0, 35.0, 4000.0][t.pick(4)]
+    let f = any_frame(mut t, r)
+    let p = Pen.new()
+    // The surface has its own poles, which need not be those of the cuts.
+    let own = if t.pick(2) == 0 { f } else { sc.cad.Frame { origin: f.origin, ..any_frame(mut t, r) } }
+    let surface = p.round_surface(own, 0.0, r, as_)
+    let cuts = any_cuts(mut t, true)
+    let faces = p.round_faces(f, 0.0, r, cuts, surface, cuts.us.len() > 1 && t.pick(4) == 0)
+    p.solid("body", faces)
+    is_sound(p, 4.0 / 3.0 * std.f64.PI * r * r * r, 0.04, 6.0 * r)
+}
+test "balls come in whole however they are cut and turned" { verify.property(seed: 12, trials: 120) { mut t => ball_is_sound(mut t, .Exact) } }
+test "balls written as splines come in whole" { verify.property(seed: 22, trials: 100) { mut t => ball_is_sound(mut t, .Spline) } }
+test "balls written as turned arcs come in whole" { verify.property(seed: 32, trials: 100) { mut t => ball_is_sound(mut t, .Revolved) } }
+
+test "a ball whose only loop runs along an edge and back is the whole ball" {
+    let f = sc.cad.Frame { origin: sc.ZERO, x: sc.AXIS_X, y: sc.AXIS_Y, z: sc.AXIS_Z }
+    for as_ in [Written.Exact, .Spline, .Revolved] {
+        for tilt in [0.0f64, 31.0, 90.0] {
+            let g = spun(sc.cad.Frame.along(sc.ZERO, sc.v3(std.f64.sin(sc.radians(tilt)), 0.0, std.f64.cos(sc.radians(tilt))), .Some(sc.AXIS_Y)), 20.0)
+            let p = Pen.new()
+            let surface = p.round_surface(f, 0.0, 1.0, as_)
+            let faces = p.round_faces(g, 0.0, 1.0, sc.cad.step.Cuts { us: [0.0], vs: [], seamless: false }, surface, false)
+            p.solid("body", faces)
+            assert is_sound(p, 4.0 / 3.0 * std.f64.PI, 0.04, 6.0)
+        }
+    }
+}
+
+priv fn ring_is_sound(mut t: std.Tape, as_: sc.cad.step.Written) -> bool {
+    let major = [0.02f64, 1.0, 35.0, 4000.0][t.pick(4)]
+    let minor = major * [0.03f64, 0.3, 0.8, 0.99][t.pick(4)]
+    let f = any_frame(mut t, major)
+    let p = Pen.new()
+    let surface = p.round_surface(if t.pick(2) == 0 { f } else { spun(f, 77.0) }, major, minor, as_)
+    let cuts = any_cuts(mut t, false)
+    let faces = p.round_faces(f, major, minor, cuts, surface, cuts.us.len() > 1 && cuts.vs.len() > 1 && t.pick(4) == 0)
+    p.solid("body", faces)
+    // In the throat of a ring that nearly closes, one step goes from a hundredth of the radius to four.
+    is_nearly(p, 2.0 * std.f64.PI * std.f64.PI * major * minor * minor, 0.05, 6.0 * major, if minor > 0.9 * major { 0.5 } else { 0.8 })
+}
+test "rings come in whole however they are cut and turned" { verify.property(seed: 13, trials: 120) { mut t => ring_is_sound(mut t, .Exact) } }
+test "rings written as splines come in whole" { verify.property(seed: 23, trials: 100) { mut t => ring_is_sound(mut t, .Spline) } }
+test "rings written as turned circles come in whole" { verify.property(seed: 33, trials: 100) { mut t => ring_is_sound(mut t, .Revolved) } }
+
+/// A ball with flat cuts at a distance from its middle along the axes of `g`.
+priv fn Pen.cut_ball(mut p: sc.cad.step.Pen, own: sc.cad.Frame, r: f64, g: sc.cad.Frame, at: [(u64, f64)], as_: sc.cad.step.Written, start: f64) -> f64 {
+    let left = 4.0 / 3.0 * std.f64.PI * r * r * r
+    let holes: Vec<u64> = []
+    let faces: Vec<u64> = []
+    for (which, c) in at {
+        let axes = [g.z, g.z.neg(), g.x, g.x.neg(), g.y, g.y.neg()]
+        let lid = spun(sc.cad.Frame.along(g.origin.add_scaled(axes[which], c), axes[which], .Some(if which < 2 { g.x } else { g.z })), start)
+        let rim = std.f64.sqrt(r * r - c * c)
+        let v = p.vertex(lid.point_out(sc.v3(rim, 0.0, 0.0)))
+        let circle = p.shape("CIRCLE", lid, [rim])
+        let edge = p.edge(v, v, circle, true)
+        let over = p.bound([(edge, true)])
+        faces.push(p.lid(lid, [over], which % 2 == 0))
+        holes.push(p.bound([(edge, false)]))
+        let h = r - c
+        left -= std.f64.PI * h * h * (3.0 * r - h) / 3.0
+    }
+    let surface = p.round_surface(own, 0.0, r, as_)
+    faces.push(p.face(holes, surface, true))
+    p.solid("body", faces)
+    left
+}
+
+test "a ball with flat cuts in any direction keeps the right side of each" {
+    verify.property(seed: 14, trials: 300) { mut t =>
+        let r = [0.02f64, 1.0, 35.0, 4000.0][t.pick(4)]
+        let g = any_frame(mut t, r)
+        let own = if t.pick(3) == 0 { g } else { sc.cad.Frame { origin: g.origin, ..any_frame(mut t, r) } }
+        let p = Pen.new()
+        let count = 1 + t.pick(6)
+        let at: Vec<(u64, f64)> = [(i, r * (0.72 + 0.27 * t.pick(100).to_f64() / 100.0)) for i in 0..count]
+        // A single cut may take more than half.
+        if count == 1 { at = [(0, r * (0.95 - 1.8 * t.pick(100).to_f64() / 100.0))] }
+        let left = p.cut_ball(own, r, g, at, [Written.Exact, .Spline, .Revolved][t.pick(3)], 360.0 * t.pick(100).to_f64() / 100.0)
+        // Flat faces cut off about a hundredth of the radius all over, which is a lot of a shallow cap.
+        let h = r + at[0].1
+        is_sound(p, left, if count == 1 { 0.02 + 0.066 * r * r / (h * (3.0 * r - h)) } else { 0.05 }, 6.0 * r)
+    }
+}
+
+test "a rim that runs through or just past a pole of its ball does not confuse the sides" {
+    let f = sc.cad.Frame { origin: sc.ZERO, x: sc.AXIS_X, y: sc.AXIS_Y, z: sc.AXIS_Z }
+    for as_ in [Written.Exact, .Spline, .Revolved] {
+        for c in [0.8f64, 0.0, -0.6] {
+            // Tilted so far that the rim touches the pole, or misses it by a little on either side.
+            for off in [0.0f64, 1e-9, -1e-9, 1e-4, -1e-4, 0.02, -0.02] {
+                for start in [0.0f64, 180.0, 90.0, 97.0] {
+                    let tilt = std.f64.acos(c) + off
+                    let g = sc.cad.Frame.along(sc.ZERO, sc.v3(std.f64.sin(tilt), 0.0, std.f64.cos(tilt)), .Some(sc.AXIS_Z))
+                    let p = Pen.new()
+                    let left = p.cut_ball(f, 1.0, g, [(0, c)], as_, start)
+                    assert is_sound(p, left, 0.06, 6.0)
+                }
+            }
+        }
+    }
+}

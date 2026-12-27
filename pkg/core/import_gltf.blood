@@ -1,0 +1,77 @@
+namespace sc.import
+
+/// Read a binary glTF file (`.glb`) as one mesh in model space, Z up.
+pub fn glb(bytes: [u8], options: Options) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { glb_noted(bytes, options)?.0 }
+/// Like [`glb`], with one line naming the texture features that were dropped, if any were.
+pub fn glb_noted(bytes: [u8], options: Options) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } { only(glb_whole(bytes, options)?) }
+/// Read a `.glb` file as a single part without a name.
+pub fn glb_whole(bytes: [u8], options: Options) -> Scene needs { std.tasks.Tasks } fails { sc.Error } { read_glb(bytes, options, false)? }
+/// Read the scene of a `.glb` file as named parts with their groups. Collision shapes and distant
+/// stand-ins (`UCX_...`, `..._LOD1`) are left out.
+pub fn glb_parts(bytes: [u8], options: Options) -> Scene needs { std.tasks.Tasks } fails { sc.Error } { read_glb(bytes, options, true)? }
+
+/// Read a glTF file (`.gltf`) as one mesh. Its data must be inside it as `data:` URIs; to load files
+/// beside it use [`gltf_file`].
+pub fn gltf(bytes: [u8], options: Options) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { gltf_noted(bytes, options)?.0 }
+/// Like [`gltf`], with one line naming the texture features that were dropped, if any were.
+pub fn gltf_noted(bytes: [u8], options: Options) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } { only(gltf_whole(bytes, options)?) }
+/// Read a `.gltf` file as a single part without a name.
+pub fn gltf_whole(bytes: [u8], options: Options) -> Scene needs { std.tasks.Tasks } fails { sc.Error } { read_gltf(read_document(bytes, options)?, bytes, Beside.new(), options, false)? }
+/// Read the scene of a `.gltf` file as named parts with their groups.
+pub fn gltf_parts(bytes: [u8], options: Options) -> Scene needs { std.tasks.Tasks } fails { sc.Error } { read_gltf(read_document(bytes, options)?, bytes, Beside.new(), options, true)? }
+
+priv fn only(move s: Scene) -> (sc.Mesh, Option<str>) {
+    let Scene { parts, note, .. } = move s
+    for p in move parts { return (move p.mesh, note) }
+    (sc.Mesh.new(), note)
+}
+
+priv fn read_glb(bytes: [u8], options: Options, apart: bool) -> Scene needs { std.tasks.Tasks } fails { sc.Error } {
+    if bytes.len() < 20 { fail sc.err("GLB too short") }
+    if bytes.len() > options.max_bytes { fail sc.err("GLB exceeds max size (${options.max_bytes} bytes)") }
+    if !std.bytes.starts_with(bytes, "glTF") { fail sc.err("GLB invalid magic header (expected 'glTF')") }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != 2 { fail sc.err("unsupported GLB version $version (expected 2)") }
+    let json: Option<(u64, u64)> = .None
+    let data: Option<(u64, u64)> = .None
+    let at: u64 = 12
+    while bytes.len() - at >= 8 {
+        let len = std.bytes.load_u32_le(bytes, at).to_u64()
+        let kind = std.bytes.load_u32_le(bytes, at + 4)
+        at += 8
+        if len > bytes.len() - at { fail sc.err("GLB chunk length out of bounds") }
+        if kind == 0x4E4F534A { json = .Some((at, len)) } else if kind == 0x004E4942 { data = .Some((at, len)) }
+        at += len
+    }
+    let .Some(j) = json else { fail sc.err("GLB missing JSON chunk") }
+    let .Some(d) = data else { fail sc.err("GLB missing BIN chunk") }
+    let g = parse_gltf(bytes[j.0..j.0 + j.1], "GLB")?
+    let bin = Bin { data: bytes[d.0..d.0 + d.1], buffers: [(0, d.1)] }
+    build_scene(g, bin, mut Pictures.new(d.1, options.max_bytes), bytes, options, apart)?
+}
+
+/// Files a `.gltf` names, by the name it gives them, and how many of their bytes are pictures.
+struct Beside { files: Map<str, Vec<u8>>, picture_bytes: u64 }
+fn Beside.new() -> Beside { Beside { files: Map.new(), picture_bytes: 0 } }
+
+/// The text of a `.gltf` may be twice the size limit, because `data:` URIs take a third more room than their bytes.
+fn read_document(bytes: [u8], options: Options) -> Gltf fails { sc.Error } {
+    if bytes.len() / 2 > options.max_bytes { fail sc.err("glTF JSON exceeds max size (${options.max_bytes * 2} bytes)") }
+    parse_gltf(bytes, "glTF")?
+}
+fn read_gltf(g: Gltf, bytes: [u8], move beside: Beside, options: Options, apart: bool) -> Scene needs { std.tasks.Tasks } fails { sc.Error } {
+    let data = std.bytes.Bytes.new()
+    let buffers: Vec<(u64, u64)> = []
+    for i in 0..g.buffer_uris.len() {
+        let .Some(uri) = g.buffer_uris[i] else { fail sc.err("glTF buffer[$i] missing 'uri'") }
+        let start = data.len()
+        if beside.files.get_view(uri) is .Some(f) { data.push_bytes(f.view_of()) } else if uri.starts_with("data:") { data.push_bytes(data_uri(uri, options.max_bytes - start)?) } else {
+            fail sc.err("glTF external URI '$uri' cannot be loaded from raw bytes; embed as a data URI or load from a file path")
+        }
+        if data.len() > options.max_bytes { fail sc.err("glTF buffers exceed max import size (${options.max_bytes} bytes)") }
+        buffers.push((start, data.len() - start))
+    }
+    let pictures = Pictures.new(std.num.min(std.num.max(data.len(), bytes.len()) + beside.picture_bytes, options.max_bytes), options.max_bytes)
+    pictures.files = move beside.files
+    build_scene(g, Bin { data: data.view_of(), buffers: move buffers }, mut pictures, bytes, options, apart)?
+}

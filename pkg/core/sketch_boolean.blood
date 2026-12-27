@@ -1,0 +1,192 @@
+namespace sc.sketch
+
+@derive(Copy, Eq, Show) pub enum BoolOp { Union, Difference, Intersection }
+
+/// Combine two flat regions. Each is a list of outlines; an outline inside another is a hole.
+/// Returns outlines counter-clockwise and holes clockwise, largest outline first.
+pub fn boolean(a: [Vec<sc.V2>], b: [Vec<sc.V2>], op: sc.sketch.BoolOp) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    let lines: Vec<Line> = []
+    for l in clean_region(a, 1e-12) { push_lines(mut lines, l, 0) }
+    for l in clean_region(b, 1e-12) { push_lines(mut lines, l, 1) }
+    if lines.is_empty() { fail sc.err("boolean2d: both 2D regions are empty") }
+    let out = arrange(lines, []) { wa, wb =>
+        let in_a = wa & 1 != 0
+        let in_b = wb & 1 != 0
+        match op {
+            .Union => in_a || in_b
+            .Difference => in_a && !in_b
+            .Intersection => in_a && in_b
+        }
+    }
+    if out.is_empty() {
+        let word = match op { .Union => "Union", .Difference => "Difference", .Intersection => "Intersection" }
+        fail sc.err("boolean2d ($word): result is empty")
+    }
+    out
+}
+
+/// How often the outlines given to [`filled`] may meet. Past this they are noise, not a drawing.
+priv const MAX_MEETINGS: u64 = 50_000
+
+/// The region that directed contours enclose the way fonts and SVG draw them: everything they go round
+/// more often one way than the other. Overlapping contours become one. Tidy ones keep their order and points.
+pub fn filled(contours: [Vec<sc.V2>]) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    let met = meetings(contours)
+    if met > MAX_MEETINGS { fail sc.err("the outlines cross each other too often to make a region") }
+    if met > 0 {
+        let lines: Vec<Line> = []
+        for l in contours { push_lines(mut lines, l, 0) }
+        return arrange(lines, []) { w, _ => w != 0 }
+    }
+    let out: Vec<Vec<sc.V2>> = []
+    let turns: Vec<i64> = [if sc.sketch.signed_area(l) > 0.0 { 1 } else { -1 } for l in contours]
+    for i in 0..contours.len() {
+        let probe = contours[i][0].lerp(contours[i][1], 0.5)
+        let outside: i64 = 0
+        for j in 0..contours.len() { if i != j && sc.sketch.point_in_loop(probe, contours[j]) { outside += turns[j] } }
+        let inside = outside + turns[i]
+        if (inside != 0) == (outside != 0) { continue }
+        let l = contours[i].clone()
+        if (inside != 0) != (turns[i] > 0) { l.reverse() }
+        out.push(move l)
+    }
+    out
+}
+
+/// Untangle a region whose outlines cross or touch. A tidy region comes back as it was.
+priv fn untangled(move outlines: Vec<Vec<sc.V2>>) -> Vec<Vec<sc.V2>> {
+    if meetings(outlines) == 0 { return outlines }
+    let lines: Vec<Line> = []
+    for l in outlines { push_lines(mut lines, l, 0) }
+    arrange(lines, []) { w, _ => w & 1 != 0 }
+}
+/// How many pairs of sides cross or touch, in one outline or between two.
+priv fn meetings(outlines: [Vec<sc.V2>]) -> u64 {
+    let lines: Vec<Line> = []
+    // The line that follows each line in its outline.
+    let after: Vec<u64> = []
+    for l in outlines {
+        let first = lines.len()
+        push_lines(mut lines, l, 0)
+        for i in 0..l.len() { after.push(first + (i + 1) % l.len()) }
+    }
+    let boxes = [box_of(l.a, l.b) for l in lines]
+    let tree = sc.bvh.build(move boxes)
+    let size = tree.bounds().size()
+    let eps = 1e-9 * std.f64.max(std.f64.max(size.x, size.y), 1.0)
+    let met: u64 = 0
+    tree.each_self_pair(eps) { i, j =>
+        let p = lines[i]
+        let q = lines[j]
+        // Neighbours share a corner, so only folding back onto each other counts.
+        if (if after[i] == j { folds(p, q, eps) } else if after[j] == i { folds(q, p, eps) } else { sc.sketch.segments_touch(p.a, p.b, q.a, q.b, eps) }) { met += 1 }
+    }
+    met
+}
+priv fn folds(p: Line, q: Line, eps: f64) -> bool {
+    p.b.sub(p.a).dot(q.b.sub(q.a)) < 0.0 && (within(q.b, p, eps) || within(p.a, q, eps))
+}
+@inline priv fn within(p: sc.V2, l: Line, eps: f64) -> bool { sc.sketch.closest_on_segment(p, l.a, l.b).sub(p).len() <= eps }
+
+/// Do two segments cross, or come within `eps` of each other?
+pub fn segments_touch(a: sc.V2, b: sc.V2, c: sc.V2, d: sc.V2, eps: f64) -> bool {
+    let s1 = sc.sketch.turn(c, d, a)
+    let s2 = sc.sketch.turn(c, d, b)
+    let s3 = sc.sketch.turn(a, b, c)
+    let s4 = sc.sketch.turn(a, b, d)
+    if ((s1 > 0.0 && s2 < 0.0) || (s1 < 0.0 && s2 > 0.0)) && ((s3 > 0.0 && s4 < 0.0) || (s3 < 0.0 && s4 > 0.0)) { return true }
+    let p = Line { a, b, source: 0 }
+    let q = Line { a: c, b: d, source: 0 }
+    within(a, q, eps) || within(b, q, eps) || within(c, p, eps) || within(d, p, eps)
+}
+
+/// Extrude a region from `z0` to `z1`. An outline inside another is a hole, one inside that a part again.
+pub fn extrude_region(outlines: [Vec<sc.V2>], z0: f64, z1: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if !std.f64.is_finite(z0) || !std.f64.is_finite(z1) || std.f64.abs(z1 - z0) <= 1e-9 {
+        fail sc.err("extrude2d: z0 and z1 must be finite and distinct (got z0=${sc.num(z0)}, z1=${sc.num(z1)})")
+    }
+    let loops = untangled(clean_region(outlines, 1e-10))
+    if loops.is_empty() { fail sc.err("extrude2d: no closed non-degenerate 2D contours found") }
+    let nest = nest_of(loops)
+    let out = sc.Mesh.new()
+    for i in 0..loops.len() {
+        if nest[i].depth % 2 != 0 { continue }
+        let holes = [loops[j].clone() for j in 0..loops.len() if nest[j].parent == .Some(i)]
+        let id = op_id.wrapping_add(i.to_u32())
+        let part = if holes.is_empty() { sc.prim.extrude_2d(loops[i], z0, z1, id)? } else { sc.curve.extrude_2d_with_holes(loops[i], holes, z0, z1, id)? }
+        if out.faces.is_empty() { out = move part } else { out.append(part) }
+    }
+    out
+}
+
+/// Where an outline sits among the others: the smallest one around it, and how many are around it.
+@derive(Copy, Eq, Show) pub struct Nest { pub parent: Option<u64>, pub depth: u64 }
+
+/// Work out which outlines lie inside which. They must not cross.
+pub fn nest_of(loops: [Vec<sc.V2>]) -> Vec<sc.sketch.Nest> {
+    let areas = [std.f64.abs(sc.sketch.signed_area(l)) for l in loops]
+    let out: Vec<sc.sketch.Nest> = []
+    for i in 0..loops.len() {
+        let nest = sc.sketch.Nest { parent: .None, depth: 0 }
+        // The middle of a side stays clear of outlines that only share a corner.
+        let probe = loops[i][0].lerp(loops[i][1], 0.5)
+        let least = std.f64.INFINITY
+        for j in 0..loops.len() {
+            if i == j || areas[j] <= areas[i] || !sc.sketch.point_in_loop(probe, loops[j]) { continue }
+            nest.depth += 1
+            if areas[j] < least {
+                least = areas[j]
+                nest.parent = .Some(j)
+            }
+        }
+        out.push(nest)
+    }
+    out
+}
+
+/// Cut a grid of bars `width` wide to the shape of `region`. Bars across U repeat every `du`, bars
+/// across V every `dv`, both counted from the origin. No bar in reach gives an empty result.
+pub fn clip_grid_on_region(outlines: [Vec<sc.V2>], du: Option<f64>, dv: Option<f64>, width: f64) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    if !std.f64.is_finite(width) || width <= 1e-6 {
+        fail sc.err("grid_on: bar width 'w' must be finite and > 0 (got ${sc.num(width)})")
+    }
+    if du.is_none() && dv.is_none() { fail sc.err("grid_on: specify at least one spacing ('du' and/or 'dv')") }
+    check_spacing("du", du)?
+    check_spacing("dv", dv)?
+    let clean = clean_region(outlines, 1e-12)
+    if clean.is_empty() { fail sc.err("grid_on: face region is empty or degenerate") }
+    let bb = sc.Aabb.empty()
+    let lines: Vec<Line> = []
+    for l in clean {
+        for p in l { bb.include(p.at_z(0.0)) }
+        push_lines(mut lines, l, 0)
+    }
+    let size = bb.size()
+    let pad = std.f64.max(std.f64.max(size.x, size.y), width) * 0.05 + width
+    let lo = bb.min.sub(sc.V3.splat(pad))
+    let hi = bb.max.add(sc.V3.splat(pad))
+    let half = 0.5 * width
+    let us = bars(du, bb.min.x, bb.max.x, half, "du")?
+    let vs = bars(dv, bb.min.y, bb.max.y, half, "dv")?
+    if us.is_empty() && vs.is_empty() { return [] }
+    for u in us { push_lines(mut lines, box_loop(u.x, lo.y, u.y, hi.y), 1) }
+    for v in vs { push_lines(mut lines, box_loop(lo.x, v.x, hi.x, v.y), 1) }
+    arrange(lines, []) { w, bar => w & 1 != 0 && bar > 0 }
+}
+priv fn check_spacing(name: str, step: Option<f64>) fails { sc.Error } {
+    let .Some(s) = step else { return }
+    if !std.f64.is_finite(s) || s <= 1e-6 { fail sc.err("grid_on: spacing '${name}' must be finite and > 0 (got ${sc.num(s)})") }
+}
+priv fn box_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<sc.V2> { [sc.v2(x0, y0), sc.v2(x1, y0), sc.v2(x1, y1), sc.v2(x0, y1)] }
+/// Where the bars that reach into `lo..hi` start and end.
+priv fn bars(step: Option<f64>, lo: f64, hi: f64, half: f64, name: str) -> Vec<sc.V2> fails { sc.Error } {
+    let .Some(s) = step else { return [] }
+    let first = std.f64.floor((lo - half) / s)
+    let count = std.f64.ceil((hi + half) / s) - first + 1.0
+    if count > 256.0 { fail sc.err("grid_on: ${sc.num(count)} '${name}' bars across face exceeds limit (256); increase '${name}'") }
+    let all = [(first + k.to_f64()) * s for k in 0..count.to_u64()]
+    let near = [c for c in all if c + half > lo + 1e-9 && c - half < hi - 1e-9]
+    // Bars that touch or overlap are one wide band. Drawn one by one, each would cross all the others.
+    if near.len() > 1 && 2.0 * half >= s { return [sc.v2(near[0] - half, near[near.len() - 1] + half)] }
+    [sc.v2(c - half, c + half) for c in near]
+}

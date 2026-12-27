@@ -1,0 +1,124 @@
+namespace sc.cad.step
+
+/// One link of an assembly: `child` is used in `parent`.
+@derive(Eq, Show, std.Json) pub struct AssemblyLink { pub parent: str, pub child: str, pub instance_name: str }
+
+/// What one solid is made of. Surfaces and curves are counted by kind.
+@derive(Eq, Show, std.Json) pub struct SolidSummary {
+    pub name: str
+    pub face_count: u64
+    pub surfaces: Map<str, u64>
+    pub curves: Map<str, u64>
+    pub color: Option<sc.cad.step.Color>
+}
+
+/// What a STEP file holds.
+@derive(Eq, Show, std.Json) pub struct Summary {
+    pub schema: str
+    /// Short name of the length unit, such as `mm`.
+    pub unit: str
+    pub entity_count: u64
+    pub products: Vec<str>
+    pub assembly: Vec<sc.cad.step.AssemblyLink>
+    pub colors: Vec<sc.cad.step.Color>
+    pub solids: Vec<sc.cad.step.SolidSummary>
+    pub total_surfaces: Map<str, u64>
+    pub total_curves: Map<str, u64>
+}
+
+fn count_one(mut m: Map<str, u64>, kind: str) { m.insert(kind.clone(), (m.get(kind) ?? 0) + 1) }
+/// Counts by name in alphabetical order.
+fn by_name(m: Map<str, u64>) -> Map<str, u64> {
+    let names = m.keys()
+    names.sort()
+    let out: Map<str, u64> = Map.new()
+    for n in names { out.insert(n.clone(), m.get(n) ?? 0) }
+    out
+}
+
+fn File.name_of(f: sc.cad.step.File, id: u64, fallback: str) -> str {
+    let name = f.words_at(id, 0)
+    if name.len() > 0 { name } else { "${fallback}_$id" }
+}
+
+/// The product names, and for every product definition the name of its product.
+priv fn File.products(f: sc.cad.step.File) -> (Vec<str>, Map<u64, str>) {
+    let names: Vec<str> = []
+    for id in f.ids_of_kind(["PRODUCT"]) { names.push(f.name_of(id, "product")) }
+    let of: Map<u64, str> = Map.new()
+    for id in f.ids_of_kind(["PRODUCT_DEFINITION", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"]) {
+        // PRODUCT_DEFINITION(id, description, #formation, #context) and PRODUCT_DEFINITION_FORMATION(id, description, #product)
+        let product = f.link_at(f.link_at(id, 2) ?? NEW, 2) ?? NEW
+        if f.kind(product) == "PRODUCT" { of.insert(id, f.name_of(product, "product")) }
+    }
+    (move names, move of)
+}
+
+fn File.summary(f: sc.cad.step.File, unit: sc.cad.step.Length, colors: std.OrderedMap<u64, sc.cad.step.Color>, mut work: sc.cad.step.Work) -> sc.cad.step.Summary fails { sc.Error } {
+    let (products, product_of) = f.products()
+    let assembly: Vec<sc.cad.step.AssemblyLink> = []
+    for id in f.ids_of_kind(["NEXT_ASSEMBLY_USAGE_OCCURRENCE"]) {
+        assembly.push(sc.cad.step.AssemblyLink {
+            parent: product_of.get(f.link_at(id, 3) ?? NEW) ?? ""
+            child: product_of.get(f.link_at(id, 4) ?? NEW) ?? ""
+            instance_name: f.words_at(id, if f.arity(id) > 1 { 1 } else { 0 })
+        })
+    }
+    let solids: Vec<sc.cad.step.SolidSummary> = []
+    let total_surfaces: Map<str, u64> = Map.new()
+    let total_curves: Map<str, u64> = Map.new()
+    for id in f.solids() {
+        let shells = f.shells(id)
+        if shells.is_empty() { continue }
+        let faces: Vec<u64> = []
+        let seen: Map<u64, bool> = Map.new()
+        for shell in shells {
+            for face in f.shell_faces(shell.id) {
+                work.spend(1)?
+                if !seen.contains(face) { faces.push(face) }
+                seen.insert(face, true)
+            }
+        }
+        let surfaces: Map<str, u64> = Map.new()
+        let curves: Map<str, u64> = Map.new()
+        let edges: Map<u64, bool> = Map.new()
+        for face in faces {
+            let .Some(parts) = f.face(face) else { continue }
+            let kind = f.surface_kind(parts.surface)
+            count_one(mut surfaces, kind)
+            count_one(mut total_surfaces, kind)
+            for bound in parts.bounds {
+                work.spend(1)?
+                let .Some(.Edges(steps)) = f.bound(bound) else { continue }
+                work.spend(steps.len())?
+                for s in steps {
+                    if edges.contains(s.edge) { continue }
+                    edges.insert(s.edge, true)
+                    if f.edge(s.edge) is .Some(e) {
+                        let curve = f.curve_kind(e.curve)
+                        count_one(mut curves, curve)
+                        count_one(mut total_curves, curve)
+                    }
+                }
+            }
+        }
+        let own = colors.get_cloned(id)
+        let color = if own.is_some() || faces.is_empty() { move own } else { colors.get_cloned(faces[0]) }
+        solids.push(sc.cad.step.SolidSummary { name: f.name_of(id, "solid"), face_count: faces.len(), surfaces: by_name(surfaces), curves: by_name(curves), color: move color })
+    }
+    sc.cad.step.Summary {
+        schema: f.schema.clone(), unit: unit.symbol(), entity_count: f.entities.len(), products: move products, assembly: move assembly
+        colors: distinct_colors(colors.values()), solids: move solids, total_surfaces: by_name(total_surfaces), total_curves: by_name(total_curves)
+    }
+}
+
+/// Work allowed for listing what a file holds.
+priv const LOOK: u64 = 20_000_000
+
+/// List what a STEP file holds without building its shapes.
+pub fn inspect(bytes: [u8]) -> sc.cad.step.Summary fails { sc.Error } {
+    let f = File.read(bytes)?
+    let work = sc.cad.step.Work { left: LOOK }
+    let colors = f.item_colors(mut work)?
+    f.summary(f.assembly().main.symbol, colors, mut work)?
+}

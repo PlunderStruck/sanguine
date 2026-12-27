@@ -1,0 +1,192 @@
+namespace sc.lang
+
+/// A small reader and matcher of GBNF, to check the grammar the way a decoder uses it.
+pub enum Form {
+    Lit(Vec<u8>)
+    Class { negated: bool, ranges: Vec<(u8, u8)> }
+    Rule(str)
+    Seq(Vec<u64>)
+    Alt(Vec<u64>)
+    /// At least `least` times, and at most once unless `many`.
+    Repeat { form: u64, least: u64, many: bool }
+}
+
+pub struct Gbnf {
+    forms: Vec<sc.lang.Form> = []
+    rules: Map<str, u64> = Map.new()
+    text: Vec<u8> = []
+    at: u64 = 0
+    /// Where a rule that starts at a place can end.
+    known: Map<(str, u64), Vec<u64>> = Map.new()
+    /// The furthest place that anything matched up to.
+    pub furthest: u64 = 0
+}
+
+pub fn Gbnf.read(src: str) -> sc.lang.Gbnf fails { sc.lang.Error } {
+    let bodies: Vec<(str, str)> = []
+    for line in src.lines() {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        if std.text.find_sub_in(line, 0, line.len(), "::=") is .Some(i) && !line.starts_with(" ") {
+            bodies.push((line[..i].trim(), line[i + 3..].clone()))
+        } else { bodies[bodies.len() - 1].1.push(" $line") }
+    }
+    let g = Gbnf {}
+    for (name, body) in bodies {
+        g.text = std.bytes.of_str(body)
+        g.at = 0
+        let form = g.alt()?
+        if g.at < g.text.len() { fail bad("rule '$name': something is left at ${g.at}") }
+        if g.rules.contains(name) { fail bad("rule '$name' is there twice") }
+        g.rules.insert(name.clone(), form)
+    }
+    for f in g.forms { if f is .Rule(name) { if !g.rules.contains(name) { fail bad("no rule '$name'") } } }
+    g
+}
+
+pub fn Gbnf.peek(mut g: sc.lang.Gbnf) -> u8 {
+    while g.at < g.text.len() && g.text[g.at] == ' ' { g.at += 1 }
+    if g.at < g.text.len() { g.text[g.at] } else { 0 }
+}
+pub fn Gbnf.add(mut g: sc.lang.Gbnf, move f: sc.lang.Form) -> u64 { g.forms.push(move f); g.forms.len() - 1 }
+pub fn Gbnf.alt(mut g: sc.lang.Gbnf) -> u64 fails { sc.lang.Error } {
+    let ways: Vec<u64> = [g.seq()?]
+    while g.peek() == '|' {
+        g.at += 1
+        ways.push(g.seq()?)
+    }
+    if ways.len() == 1 { ways[0] } else { g.add(.Alt(move ways)) }
+}
+pub fn Gbnf.seq(mut g: sc.lang.Gbnf) -> u64 fails { sc.lang.Error } {
+    let items: Vec<u64> = []
+    while !(g.peek() is 0 | '|' | ')') {
+        let item = g.item()?
+        while g.peek() is '*' | '+' | '?' {
+            let sign = g.text[g.at]
+            g.at += 1
+            item = g.add(.Repeat { form: item, least: if sign == '+' { 1 } else { 0 }, many: sign != '?' })
+        }
+        items.push(item)
+    }
+    if items.len() == 1 { items[0] } else { g.add(.Seq(move items)) }
+}
+pub fn Gbnf.item(mut g: sc.lang.Gbnf) -> u64 fails { sc.lang.Error } {
+    let b = g.peek()
+    if b == '(' {
+        g.at += 1
+        let inner = g.alt()?
+        if g.peek() != ')' { fail bad("expected ')' at ${g.at}") }
+        g.at += 1
+        return inner
+    }
+    if b == '"' {
+        g.at += 1
+        let lit: Vec<u8> = []
+        while g.text[g.at] != '"' { lit.push(g.letter()) }
+        g.at += 1
+        return g.add(.Lit(move lit))
+    }
+    if b == '[' {
+        g.at += 1
+        let negated = g.text[g.at] == '^'
+        if negated { g.at += 1 }
+        let ranges: Vec<(u8, u8)> = []
+        while g.text[g.at] != ']' {
+            let lo = g.letter()
+            let hi = lo
+            if g.text[g.at] == '-' && g.text[g.at + 1] != ']' {
+                g.at += 1
+                hi = g.letter()
+            }
+            ranges.push((lo, hi))
+        }
+        g.at += 1
+        return g.add(.Class { negated, ranges })
+    }
+    let name = ""
+    while g.at < g.text.len() {
+        let c = g.text[g.at]
+        if c >= 128 || !(std.text.is_ascii_alnum(c) || c == '-') { break }
+        name.push_byte(c)
+        g.at += 1
+    }
+    if name.is_empty() { fail bad("unexpected '$b' at ${g.at}") }
+    g.add(.Rule(name))
+}
+/// One character of a literal or class.
+pub fn Gbnf.letter(mut g: sc.lang.Gbnf) -> u8 {
+    let b = g.text[g.at]
+    g.at += 1
+    if b != '\\' { return b }
+    g.at += 1
+    match g.text[g.at - 1] { 'n' => '\n', 'r' => '\r', 't' => '\t', c => c }
+}
+
+/// All places where `form` can end when it starts at `at`, in rising order.
+pub fn Gbnf.ends(mut g: sc.lang.Gbnf, form: u64, at: u64) -> Vec<u64> {
+    match g.forms[form].clone() {
+        .Lit(lit) => {
+            if at + lit.len() > g.text.len() { return [] }
+            for i in 0..lit.len() { if g.text[at + i] != lit[i] { return [] } }
+            g.furthest = std.num.max(g.furthest, at + lit.len())
+            [at + lit.len()]
+        }
+        .Class { negated, ranges } => {
+            if at >= g.text.len() { return [] }
+            let b = g.text[at]
+            let hit = false
+            for (lo, hi) in ranges { if b >= lo && b <= hi { hit = true } }
+            if hit == negated { return [] }
+            g.furthest = std.num.max(g.furthest, at + 1)
+            [at + 1]
+        }
+        .Rule(name) => {
+            if g.known.get_view((name.clone(), at)) is .Some(v) { return v.to_owned() }
+            let out = g.ends(g.rules.get(name) ?? 0, at)
+            g.known.insert((name.clone(), at), out.clone())
+            out
+        }
+        .Seq(items) => {
+            let from: Vec<u64> = [at]
+            for item in items {
+                let next: Vec<u64> = []
+                for a in from { next.append_copy(g.ends(item, a)) }
+                from = sorted_once(move next)
+                if from.len() == 0 { break }
+            }
+            from
+        }
+        .Alt(ways) => {
+            let out: Vec<u64> = []
+            for w in ways { out.append_copy(g.ends(w, at)) }
+            sorted_once(move out)
+        }
+        .Repeat { form: inner, least, many } => {
+            let out: Vec<u64> = []
+            if least == 0 { out.push(at) }
+            let fresh = g.ends(inner, at)
+            while fresh.len() > 0 {
+                let next: Vec<u64> = []
+                for e in fresh {
+                    if e == at || (out.len() > 0 && out.contains(e)) { continue }
+                    out.push(e)
+                    if many { next.append_copy(g.ends(inner, e)) }
+                }
+                fresh = sorted_once(move next)
+            }
+            sorted_once(move out)
+        }
+    }
+}
+priv fn sorted_once(move xs: Vec<u64>) -> Vec<u64> {
+    xs.sort()
+    [xs[i] for i in 0..xs.len() if i == 0 || xs[i] != xs[i - 1]]
+}
+
+/// Whether the grammar accepts all of `text`.
+pub fn Gbnf.accepts(mut g: sc.lang.Gbnf, text: str) -> bool {
+    g.text = std.bytes.of_str(text)
+    g.known = Map.new()
+    g.furthest = 0
+    let root = g.rules.get("root") ?? 0
+    g.ends(root, 0).contains(text.len())
+}

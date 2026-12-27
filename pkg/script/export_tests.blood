@@ -1,0 +1,205 @@
+/// What a script says about files: origins, smoothing, groups, copies, exact arcs, drawings.
+namespace sc.script
+
+/// How many corners a node's mesh has in the file. Corners that are shaded alike are written once.
+priv fn corners_in(doc: std.json.Value, name: str) -> u64 {
+    let mesh = "meshes.${sc.export.whole_at(node_of(doc, name), "mesh")}.primitives"
+    let n = 0u64
+    let i = 0u64
+    while sc.export.has(doc, "$mesh.$i") {
+        n += sc.export.whole_at(doc, "accessors.${sc.export.whole_at(doc, "$mesh.$i.attributes.POSITION")}.count")
+        i += 1
+    }
+    n
+}
+priv fn count_of(text: str, piece: str) -> u64 { text.split(piece).len() - 1 }
+
+test "a part alone keeps its origin and unit in a file, and the file says how sound it is" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("units(\"mm\")\npivot(\"base\")\nbolt = cyl(5, 40) | move(100, 0, 20)")
+        let doc = sc.export.doc_of(st.scene.export_mesh(st.scene.get_part("bolt")?, "glb")?)?
+        assert sc.export.text_at(doc, "nodes.0.name") == "sanguine_mesh" && near3(place_of(sc.export.find(doc, "nodes.0")), sc.v3(0.1, 0.0, 0.0))
+
+        let whole = file_of(staged("units(\"mm\")\npivot(\"base\")\nbolt = cyl(5, 40)"))?
+        assert sc.export.text_at(whole, "asset.extras.sanguine_unit") == "mm" && !sc.export.text_at(whole, "asset.extras.sanguine_version").is_empty()
+        assert sc.export.text_at(whole, "asset.generator") == "sanguine ${sc.export.VERSION}"
+        let known = sc.export.find(node_of(whole, "bolt"), "extras.sanguine")
+        assert sc.export.yes_at(known, "watertight") && sc.export.whole_at(known, "non_manifold_edges") == 0 && sc.export.whole_at(known, "components") == 1
+        // The size is in the units of the model, the file in metres.
+        assert sc.export.text_at(known, "pivot") == "base" && is_near(sc.export.find(known, "size.2").as_f64() ?? 0.0, 40.0)
+    }
+}
+
+test "how the scene is shaded holds for parts that say nothing themselves" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let flat = corners_in(file_of(staged("ball = sphere(1) | flat()"))?, "ball")
+        // Every side of a flat ball has corners of its own.
+        assert flat == 32 * 14 * 4 + 32 * 2 * 3
+        for (script, angle, round, straight) in [
+            ("ball = sphere(1)", Option.None<f64>, "ball", ""), ("smooth(50)\nball = sphere(1)\nfacet = sphere(1) | flat()", .Some(50.0), "ball", "facet")
+            ("smooth(40)\nflat()\nball = sphere(1)\nround = sphere(1) | smooth(60)", .Some(0.0), "round", "ball")
+        ] {
+            let st = staged(script)
+            assert st.scene.now.settings.smooth_deg == angle
+            let doc = file_of(st)?
+            assert corners_in(doc, round) * 2 < flat && (straight.is_empty() || corners_in(doc, straight) == flat)
+        }
+    }
+}
+
+test "a group stands where its pivot says, and all below it stays where it was" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("""
+            units("mm")
+            foot = box(2000,2000,2000,at=(1000,2000,3000)) | pivot("base") | group(" rig /",pivot="base")
+            top = box(2000,2000,2000,at=(-5000,4000,7000)) | mirror("x", union=false) | pivot("center")
+            group("rig/arm/head", ["top"], pivot=(4000,3000,6000))
+            far = box(1,1,1,at=(90000,0,0)) | group("rig2")
+            """)
+        // The rig fills [0,1,2] to [6,5,8] metres. Each place is told from the group above, as (x, z, -y).
+        let doc = file_of(st)?
+        for (node, at) in [("rig", sc.v3(3.0, 2.0, -3.0)), ("foot", sc.v3(-2.0, 0.0, 1.0)), ("arm", sc.v3(-3.0, -2.0, 3.0)), ("head", sc.v3(4.0, 6.0, -3.0)), ("top", sc.v3(1.0, 1.0, -1.0))] {
+            std.test.assert_eq("$node", near3(place_of(node_of(doc, node)), at, 1e-12), true)
+        }
+        assert near3(place_of(node_of(sc.export.doc_of(st.scene.glb(yup: false)?)?, "rig")), sc.v3(3.0, 3.0, 2.0), 1e-12)
+    }
+}
+
+test "merged parts are one mesh with one piece for each material" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("""
+            _wall = box(4, 2, 3) | mat("brick", color=(0.7, 0.25, 0.2))
+            _trim = box(4.2, 2.2, 0.2, z0=3.0) | mat("concrete", color=(0.6, 0.6, 0.6))
+            building = merge([_wall, _trim])
+            """)
+        assert st.scene.get_invariants("building")?.is_valid_solid()
+        let doc = file_of(st)?
+        assert sc.export.has(doc, "meshes.0.primitives.1") && !sc.export.has(doc, "meshes.0.primitives.2") && !sc.export.has(doc, "meshes.1")
+    }
+}
+
+test "a drawing of a part as PDF and SVG, and a plate with sixteen holes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let st = staged("units(\"mm\")\nflange = box(40, 20, 6) | cut(cyl(5, 10))")
+        let pdf = st.scene.export_part(.Some("flange"), "pdf")?
+        assert pdf.view_of().starts_with("%PDF-1.4") && pdf.view_of().trim_ascii_end().ends_with("%%EOF")
+        let text = "" ; for b in pdf { if b < 128 { text.push_byte(b) } }
+        assert text.contains(" m ") && text.contains(" l S\n") && text.contains(" Tj ET\n")
+
+        let plate = staged("plate = box(12, 12, 1) | cut(cyl(0.4, 2, segs=16), at=[(3 * i - 4.5, 3 * j - 4.5, 0) for i in range(4) for j in range(4)])")
+        assert plate.scene.get_invariants("plate")?.is_valid_solid() && plate.scene.get_invariants("plate")?.genus == 16
+        let step = std.text.from_utf8(plate.scene.export_part(.Some("plate"), "step")?)?
+        assert step.contains("CLOSED_SHELL") && step.contains("ADVANCED_FACE") && count_of(step, "=CYLINDRICAL_SURFACE(") == 16
+        sc.render.save("/plate.svg", std.bytes.of_str(plate.scene.blueprint_svg(.One("plate"))?))?
+        let svg = std.sys.Fs.read_text("/plate.svg")?
+        assert svg.contains("<svg") && svg.trim_end().ends_with("</svg>")
+    }
+}
+
+test "circles in an outline are exact cylinders in a STEP file" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (script, planes, cylinders, volume) in [
+            ("rect2d(40, 30) | cut2d(circle2d(3, at=(5, 4)))", 6u64, 1u64, 7200.0 - 54.0 * std.f64.PI), ("rect2d(40, 30, r=3)", 6, 4, 7200.0 - 6.0 * 9.0 * (4.0 - std.f64.PI))
+        ] {
+            let st = staged("units(\"mm\")\npart = $script | extrude2d(0, 6)")
+            assert st.scene.get_invariants("part")?.is_valid_solid()
+            let step = std.text.from_utf8(st.scene.export_part(.Some("part"), "step")?)?
+            std.test.assert_eq("$script", (count_of(step, "=PLANE("), count_of(step, "=CYLINDRICAL_SURFACE(")), (planes, cylinders))
+            assert count_of(step, "=CIRCLE(") >= 2
+            // Another reader finds one closed solid in it, as large as the drawing says.
+            let seen = sc.step.examine(step)
+            assert seen.problems == [] && seen.solids.len() == 1 && is_near(seen.volume(), volume, 1e-9 * volume)
+        }
+    }
+}
+
+test "a round part is cut fine enough for its tolerance, or the script is told" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "units(\"mm\")\nchord_tol(0.01)\nring = cyl(16, 8) | cut(cyl(10, 12, segs=32))")?
+        assert o.ok && o.chord_features.any({ f => f.kind == "bore" }) && o.chord_features.any({ f => f.kind == "shaft" })
+        assert o.chord_features.all { f => f.met && f.achieved_dev <= 0.01 + 1e-9 }
+        // A gauge of 19.98 must pass through the hole in the file.
+        let file = sc.import.stl(st.scene.export_part(.Some("ring"), "stl")?, .{})?
+        let least = std.f64.INFINITY
+        for f in file.faces {
+            for i in 0..f.ring.len() {
+                let (p, q) = (file.verts[f.ring.at(i)], file.verts[f.ring.at((i + 1) % f.ring.len())])
+                let r = p.add(q).scale(0.5).xy().len()
+                if std.f64.abs(p.z - q.z) < 1e-3 && p.xy().len() < 12.0 && q.xy().len() < 12.0 && r > 5.0 { least = std.f64.min(least, r) }
+            }
+        }
+        assert least < 10.0 && 2.0 * least >= 19.98
+
+        let tight = stage(true)
+        let pin = look(mut tight, "units(\"mm\")\nchord_tol(0.001)\npin = cyl(10, 8, segs=32)")?
+        assert pin.ok && pin.chord_features[0].met && pin.chord_features[0].achieved_dev <= 0.001 + 1e-9 && tight.scene.get_invariants("pin")?.faces > 130
+        let capped = stage(true)
+        let short = look(mut capped, "units(\"mm\")\nchord_tol(0.000001)\npin = cyl(10, 8, segs=32)")?
+        assert !short.ok && all_warnings(short).contains("chord_tol")
+    }
+}
+
+test "a surface that is open is refused or warned about, with its edges and the way to close it" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let sheet = stage(true)
+        sheet.scene.insert_asset("sheet.obj", std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"))
+        let e = outcome(mut sheet, "p = load(\"sheet.obj\")")
+        assert e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter") && sheet.scene.part_names().is_empty()
+        assert outcome(mut sheet, "p = load(\"sheet.obj\") | solidify(0.05)") == "ok" && sheet.scene.part_names() == ["p"]
+
+        let cup = stage(true)
+        cup.scene.insert_asset("open_box.obj", std.bytes.of_str("""
+            v 0 0 0
+            v 1 0 0
+            v 1 1 0
+            v 0 1 0
+            v 0 0 1
+            v 1 0 1
+            v 1 1 1
+            v 0 1 1
+            f 1 4 3 2
+            f 1 2 6 5
+            f 2 3 7 6
+            f 3 4 8 7
+            f 4 1 5 8
+            """))
+        let refused = outcome(mut cup, "cup = load(\"open_box.obj\")")
+        cup.scene.strict_manifold = false
+        let o = look(mut cup, "cup = load(\"open_box.obj\")")?
+        let place = "at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]"
+        assert all_warnings(o).contains("part 'cup' invalid solid") && all_warnings(o).contains("B=4")
+        for said in [refused, all_warnings(o)] { assert said.contains(place) && said.contains("| solidify(t)") }
+        assert cup.scene.observe(0.0).warnings == o.warnings
+        let moved = all_warnings(look(mut cup, "cup = cup | move(0,0,2)")?)
+        assert moved.contains("coplanar at z=3.000") && !moved.contains(place)
+    }
+}
+
+test "a material called by its name alone is not the one that has colours" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let wood = "a = box(1,1,1) | mat(\"wood\", color=(0.6,0.4,0.2))"
+        let first = stage(true)
+        assert all_warnings(look(mut first, "$wood\nb = box(1,1,1, at=(2,0,0)) | mat(\"wood\")")?).contains("line 2: mat(\"wood\") with only a name creates a default material. To reuse the material on a")
+        assert first.scene.part_names() == ["a", "b"]
+        for (before, script, owner) in [
+            ("", "b = box(1,1,1) | mat(\"wood\")\na = box(1,1,1, at=(2,0,0)) | mat(\"wood\", color=(0.6,0.4,0.2))", "on a")
+            ("", "c = box(1,1,1) | mat(\"wood\", color=(1,0,0), faces=\"top\") | mat(\"wood\", faces=\"side\")", "on c")
+            ("", "$wood\nb = mat(box(1,1,1, at=(2,0,0)), \"wood\")", "on a"), (wood.clone(), "b = box(1,1,1, at=(2,0,0)) | mat(\"wood\")", "on a")
+        ] {
+            let st = if before.is_empty() { stage() } else { staged(before) }
+            let said = all_warnings(look(mut st, script)?)
+            std.test.assert_eq("$script\n$said", said.contains("with only a name") && said.contains(owner), true)
+        }
+        assert count_of(std.text.join(warned("$wood\nb = box(1,1,1) | mat(\"wood\")\nc = box(1,1,1) | material(name=\"wood\")")?, " | "), "with only a name") == 1
+        // Only what a face shows in the end counts, and saying the same twice is no mistake.
+        for script in [
+            "$wood\nb = box(1,1,1) | mat(\"wood\") | mat(\"steel\")", "$wood\nb = box(1,1,1) | mat(\"wood\", faces=\"missing\")", "$wood\nb = box(1,1,1) | mat(\"wood\")\ndel(\"b\")"
+            "$wood\nb = box(1,1,1) | mat(\"wood\")\na = box(1,1,1)", "a = box(1,1,1) | mat(\"mat\", color=(1,0,0))\nb = box(1,1,1) | mat()"
+            "$wood\nb = box(1,1,1, at=(2,0,0)) | mat(\"wood\", color=(0.6,0.4,0.2))", "a = box(1,1,1) | mat(\"wood\")\nb = box(1,1,1, at=(2,0,0)) | mat(\"wood\")"
+            "$wood\nb = box(1,1,1, at=(2,0,0)) | mat(\"steel\")", "$wood\na = box(1,1,1) | mat(\"wood\")"
+            "def book(c) = box(1,1,1) | mat(\"book\", color=c)\nb1 = book((1,0,0))\nb2 = book((0,0,1)) | move(2,0,0)"
+        ] { std.test.assert_eq(script, warned(script)?.any({ w => w.contains("with only a name") }), false) }
+        assert !all_warnings(look(mut first, "d = sphere(0.5, at=(4,0,0))")?).contains("mat(")
+    }
+}

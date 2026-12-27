@@ -1,0 +1,97 @@
+namespace sc.import
+
+/// The bytes a glTF document talks about: all buffers in a row, and where each starts and how long it is.
+struct Bin { data: view [u8], buffers: Vec<(u64, u64)> }
+
+/// Values in a buffer: the first byte, the bytes from one value to the next, and how many there are.
+@derive(Copy) struct Lane { at: u64, step: u64, count: u64, component: u64, normalized: bool }
+
+/// Bytes one number of a component type takes, or 0 for an unknown type.
+fn component_size(component: u64) -> u64 {
+    if component == 5120 || component == 5121 { 1 } else if component == 5122 || component == 5123 { 2 } else if component == 5125 || component == 5126 { 4 } else { 0 }
+}
+/// The number at `at`. Normalized integers stand for fractions of their largest value.
+@inline fn number(b: [u8], at: u64, component: u64, normalized: bool) -> f64 {
+    if component == 5126 { return f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64() }
+    if component == 5125 { return std.bytes.load_u32_le(b, at).to_f64() }
+    let most: f64 = 0.0
+    let x: f64 = 0.0
+    if component == 5120 { x = b[at].to_i8().to_f64(); most = 127.0 }
+    if component == 5121 { x = b[at].to_f64(); most = 255.0 }
+    if component == 5122 { x = std.bytes.load_u16_le(b, at).to_i16().to_f64(); most = 32767.0 }
+    if component == 5123 { x = std.bytes.load_u16_le(b, at).to_f64(); most = 65535.0 }
+    if normalized { std.f64.max(x / most, -1.0) } else { x }
+}
+@inline fn Lane.number(l: Lane, b: [u8], i: u64, k: u64) -> f64 { number(b, l.at + i * l.step + k * component_size(l.component), l.component, l.normalized) }
+
+/// The buffer a view is in, as its first byte and its length.
+priv fn Bin.buffer_of(bin: Bin, v: BufferView) -> (u64, u64) fails { sc.Error } {
+    if v.buffer >= bin.buffers.len() { fail sc.err("glTF bufferView references missing buffer ${v.buffer}") }
+    bin.buffers[v.buffer]
+}
+/// The accessor numbered `id`. `what` names it in errors.
+fn Gltf.accessor(g: Gltf, id: u64, what: str) -> Accessor fails { sc.Error } {
+    if id >= g.accessors.len() { fail sc.err("GLB $what accessor OOB") }
+    g.accessors[id]
+}
+/// Where the values of `a` are, each `lanes` numbers wide. `.None` when they do not fit in their buffer.
+/// `packed` ignores the view's own spacing, which only vertex data has.
+fn Gltf.lane(g: Gltf, bin: Bin, a: Accessor, what: str, lanes: u64, packed: bool) -> Option<Lane> fails { sc.Error } {
+    let .Some(id) = a.view_id else { fail sc.err("GLB $what missing bufferView") }
+    if id >= g.views.len() { fail sc.err("GLB $what bufferView OOB") }
+    let v = g.views[id]
+    let (start, len) = bin.buffer_of(v)?
+    let size = lanes * component_size(a.component)
+    let step = if packed { size } else { v.step ?? size }
+    if size == 0 || step < size || a.count == 0 || v.offset > len || a.offset > len - v.offset { return .None }
+    let room = len - v.offset - a.offset
+    if size > room || a.count - 1 > (room - size) / step { return .None }
+    .Some(Lane { at: start + v.offset + a.offset, step, count: a.count, component: a.component, normalized: a.normalized })
+}
+
+/// The bytes of a picture that lies in a buffer.
+fn Gltf.view_bytes(g: Gltf, bin: Bin, id: u64) -> Option<(u64, u64)> {
+    if id >= g.views.len() { return .None }
+    let v = g.views[id]
+    let .Ok(b) = (try { bin.buffer_of(v)? }) else { return .None }
+    let .Some(len) = v.len else { return .None }
+    if v.offset > b.1 || len > b.1 - v.offset { return .None }
+    .Some((b.0 + v.offset, len))
+}
+
+/// Where the copies of one GPU-instanced node stand, relative to the node. `room` is how many may still come.
+fn Gltf.copies(g: Gltf, bin: Bin, parts: [(CopyPart, Option<u64>)], room: u64) -> Vec<Affine> fails { sc.Error } {
+    if parts.len() == 0 { fail sc.err("missing GPU instance attributes") }
+    let count: u64 = 0
+    let moves: Vec<sc.V3> = []
+    let turns: Vec<sc.inst.Quat> = []
+    let sizes: Vec<sc.V3> = []
+    for (part, id) in parts {
+        let .Some(i) = id else { fail sc.err("invalid instance accessor") }
+        if i >= g.accessors.len() { fail sc.err("missing instance accessor") }
+        let a = g.accessors[i]
+        if a.count == 0 || a.count > room { fail sc.err("GLB instance count outside import budget") }
+        if count != 0 && a.count != count { fail sc.err("inconsistent GPU instance counts") }
+        count = a.count
+        if part == .Other { continue }
+        let name = if part == .Move { "TRANSLATION" } else if part == .Turn { "ROTATION" } else { "SCALE" }
+        let lanes: u64 = if part == .Turn { 4 } else { 3 }
+        if !(a.component == 5126 || part == .Turn && a.normalized && (a.component == 5120 || a.component == 5122)) { fail sc.err("unsupported $name component type") }
+        if a.lanes != lanes || a.sparse { fail sc.err("unsupported $name accessor layout") }
+        let .Some(l) = g.lane(bin, a, "instance", lanes, false)? else { fail sc.err("instance accessor out of bounds") }
+        for i in 0..count {
+            let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for k in 0..lanes {
+                v[k] = l.number(bin.data, i, k)
+                if !std.f64.is_finite(v[k]) { fail sc.err("non-finite GPU instance transform") }
+            }
+            if part == .Move { moves.push(sc.v3(v[0], v[1], v[2])) } else if part == .Turn { turns.push(sc.inst.Quat { x: v[0], y: v[1], z: v[2], w: v[3] }) } else { sizes.push(sc.v3(v[0], v[1], v[2])) }
+        }
+    }
+    // A name given twice has two lists behind each other; the first counts.
+    [Affine.of(sc.inst.Trs {
+        translation: if moves.len() > 0 { moves[i] } else { sc.ZERO }
+        rotation: if turns.len() > 0 { turns[i] } else { sc.inst.Quat {} }
+        scale: if sizes.len() > 0 { sizes[i] } else { sc.v3(1.0, 1.0, 1.0) }
+    }) for i in 0..count]
+}

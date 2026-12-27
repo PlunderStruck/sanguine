@@ -1,0 +1,247 @@
+namespace sc.export
+
+/// One line of the glTF node list. `at` is already in glTF space.
+struct Node {
+    name: str
+    mesh: Option<u64> = .None
+    camera: Option<u64> = .None
+    light: Option<u64> = .None
+    at: sc.inst.Trs = sc.inst.Trs {}
+    children: Vec<u64> = []
+    copies: Option<Copies> = .None
+    extras: str = ""
+}
+/// Accessors holding the places of many copies of one mesh.
+@derive(Copy) struct Copies { translation: u64, rotation: Option<u64>, scale: Option<u64> }
+
+/// Where a node goes. `group` is a path such as `engine/bolts`; its nodes are made as needed.
+/// `extras` is JSON kept on the node, or empty.
+pub struct Place { pub at: sc.inst.Trs = sc.inst.Trs {}, pub group: str = "", pub extras: str = "" }
+
+/// Give the group at `path` a place of its own in the world. Nodes inside it are written relative
+/// to it but stay where they are. Call this before adding nodes to the group.
+pub fn GlbWriter.set_frame(mut w: GlbWriter, path: str, at: sc.inst.Trs) { w.frames.insert(group_key(path), sc.inst.Trs { rotation: at.rotation.unit(), ..at }) }
+
+/// Show mesh `mesh` once under the name `name`.
+pub fn GlbWriter.add_node(mut w: GlbWriter, mesh: u64, name: str, move place: Place) {
+    let group = group_key(place.group)
+    let at = w.local(place.at, group)
+    w.attach(Node { name: name.clone(), mesh: .Some(mesh), at, extras: move place.extras }, group)
+}
+
+/// Show mesh `mesh` once for each of `places` with a single node, through `EXT_mesh_gpu_instancing`.
+/// Programs that lack that extension refuse the file, so use it only when asked to.
+pub fn GlbWriter.add_copies(mut w: GlbWriter, mesh: u64, name: str, places: [sc.inst.Trs], group: str) {
+    let path = group_key(group)
+    if places.len < 2 {
+        for p in places { w.add_node(mesh, name, at: p, group: path.clone()) }
+        return
+    }
+    let moves: Vec<[f32; 3]> = []
+    let turned: Vec<[f32; 4]> = []
+    let sizes: Vec<[f32; 3]> = []
+    let any_turn = false
+    let any_size = false
+    for p in places {
+        let t = w.local(p, path)
+        any_turn = any_turn || t.has_rotation()
+        any_size = any_size || t.has_scale()
+        moves.push(t.translation.to_f32_array())
+        turned.push(quat_f32(t.rotation))
+        sizes.push(t.scale.to_f32_array())
+    }
+    let copies = Copies { translation: w.bin.add_vec3(moves, 0, .None), rotation: .None, scale: .None }
+    if any_turn { copies.rotation = .Some(w.bin.add_vec4(turned, 0)) }
+    if any_size { copies.scale = .Some(w.bin.add_vec3(sizes, 0, .None)) }
+    w.attach(Node { name: name.clone(), mesh: .Some(mesh), copies: .Some(copies) }, path)
+}
+priv fn quat_f32(q: sc.inst.Quat) -> [f32; 4] { [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()] }
+
+/// A group path without stray spaces and empty steps, so one group is never made twice.
+priv fn group_key(path: str) -> str {
+    let steps: Vec<str> = []
+    for s in path.split("/") { if s.trim().len() > 0 { steps.push(s.trim().clone()) } }
+    std.text.join(steps, "/")
+}
+priv fn GlbWriter.local(w: GlbWriter, at: sc.inst.Trs, group: str) -> sc.inst.Trs {
+    let t = sc.inst.Trs { rotation: at.rotation.unit(), ..at }
+    if w.frames.lookup(group) is .Some(f) { t = t.relative_to_rigid(f) }
+    t.to_gltf_space(w.options.yup, w.options.unit.meters_per_unit())
+}
+fn GlbWriter.attach(mut w: GlbWriter, move node: Node, group: str) {
+    let parent = w.group_node(group)
+    w.nodes.push(move node)
+    let id = w.nodes.len() - 1
+    if parent is .Some(p) { w.nodes[p].children.push(id) } else { w.roots.push(id) }
+}
+/// Node of the group at `path`, making it and the groups around it first when needed.
+priv fn GlbWriter.group_node(mut w: GlbWriter, path: str) -> Option<u64> {
+    let above: Option<u64> = .None
+    let done = ""
+    for step in path.split("/") {
+        if step.len() == 0 { continue }
+        let outer = done.clone()
+        if done.len() > 0 { done.push("/") }
+        done.push(step)
+        let known = w.groups.lookup(done)
+        if known.is_none() {
+            // A group without a frame sits at the world's origin, also inside one that has a frame.
+            let at = w.local(w.frames.lookup(done) ?? sc.inst.Trs {}, outer)
+            w.nodes.push(Node { name: step.clone(), at })
+            let id = w.nodes.len() - 1
+            if above is .Some(p) { w.nodes[p].children.push(id) } else { w.roots.push(id) }
+            w.groups.insert(done.clone(), id)
+            known = .Some(id)
+        }
+        above = known
+    }
+    above
+}
+
+fn Node.write(n: Node, mut j: std.json.Writer) fails { sc.Error } {
+    j.begin_object()
+    j.field_str("name", n.name)
+    if n.mesh is .Some(m) { j.field_u64("mesh", m) }
+    if n.camera is .Some(c) { j.field_u64("camera", c) }
+    if n.children.len() > 0 { put_ids(mut j, "children", n.children) }
+    if n.at.translation != sc.ZERO { put_f32s(mut j, "translation", n.at.translation.to_f32_array()) }
+    if n.at.has_rotation() { put_f32s(mut j, "rotation", quat_f32(n.at.rotation)) }
+    if n.at.has_scale() { put_f32s(mut j, "scale", n.at.scale.to_f32_array()) }
+    if n.copies is .Some(c) {
+        j.key("extensions")
+        j.begin_object()
+        j.key("EXT_mesh_gpu_instancing")
+        j.begin_object()
+        j.key("attributes")
+        j.begin_object()
+        j.field_u64("TRANSLATION", c.translation)
+        if c.rotation is .Some(r) { j.field_u64("ROTATION", r) }
+        if c.scale is .Some(s) { j.field_u64("SCALE", s) }
+        j.end_object()
+        j.end_object()
+        j.end_object()
+    }
+    if n.light is .Some(l) {
+        j.key("extensions")
+        j.begin_object()
+        j.key("KHR_lights_punctual")
+        j.begin_object()
+        j.field_u64("light", l)
+        j.end_object()
+        j.end_object()
+    }
+    if n.extras.len() > 0 {
+        j.key("extras")
+        put_json(mut j, n.extras)?
+    }
+    j.end_object()
+}
+fn put_ids(mut j: std.json.Writer, key: str, ids: [u64]) {
+    j.key(key)
+    j.begin_array()
+    for i in ids { j.u64(i) }
+    j.end_array()
+}
+
+/// List `m`'s decals at the top of the file as belonging to `part`, where `m` stands in the world.
+pub fn GlbWriter.add_decals(mut w: GlbWriter, m: sc.Mesh, part: str) {
+    for d in m.decals { w.decals.push(decal_json(d, w.space(), .Some(part.clone()))) }
+}
+
+/// Finish the file. Fails when no node was added, or when it would pass the 4 GiB a GLB can hold.
+pub fn GlbWriter.finish(move w: GlbWriter) -> Vec<u8> fails { sc.Error } {
+    if w.nodes.is_empty() { fail sc.err("scene had no non-empty meshes to export") }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key("asset")
+    j.begin_object()
+    j.field_str("version", "2.0")
+    j.field_str("generator", sc.fmt.PRODUCER)
+    j.key("extras")
+    j.begin_object()
+    j.field_bool("sanguine_yup", w.options.yup)
+    j.field_str("sanguine_unit", w.options.unit.symbol())
+    j.field_str("sanguine_version", VERSION)
+    if w.approximate { j.field_bool("boolean_approximate", true) }
+    put_list(mut j, "sanguine_decals", w.decals)?
+    j.end_object()
+    j.end_object()
+    if (w.nodes.any { n => n.copies.is_some() }) {
+        w.used.push("EXT_mesh_gpu_instancing")
+        j.key("extensionsRequired")
+        j.begin_array()
+        j.str("EXT_mesh_gpu_instancing")
+        j.end_array()
+    }
+    if w.used.len() > 0 {
+        w.used.sort()
+        j.key("extensionsUsed")
+        j.begin_array()
+        for name in w.used { j.str(name) }
+        j.end_array()
+    }
+    if w.lights.len() > 0 {
+        j.key("extensions")
+        j.begin_object()
+        j.key("KHR_lights_punctual")
+        j.begin_object()
+        put_list(mut j, "lights", w.lights)?
+        j.end_object()
+        j.end_object()
+    }
+    put_list(mut j, "cameras", w.cameras)?
+    j.field_u64("scene", 0)
+    j.key("scenes")
+    j.begin_array()
+    j.begin_object()
+    put_ids(mut j, "nodes", w.roots)
+    j.end_object()
+    j.end_array()
+    j.key("nodes")
+    j.begin_array()
+    for n in w.nodes { n.write(mut j)? }
+    j.end_array()
+    let GlbWriter { bin, meshes, materials, images, .. } = move w
+    meshes.end_array()
+    j.key("meshes")
+    put_json(mut j, meshes.finish())?
+    put_list(mut j, "materials", materials.keys_view())?
+    put_list(mut j, "textures", images.textures.keys_view())?
+    put_list(mut j, "images", images.images)?
+    put_list(mut j, "samplers", images.samplers.keys_view())?
+    let Buffer { bytes, views, accessors, .. } = move bin
+    j.key("buffers")
+    j.begin_array()
+    j.begin_object()
+    j.field_u64("byteLength", bytes.len())
+    j.end_object()
+    j.end_array()
+    views.end_array()
+    j.key("bufferViews")
+    put_json(mut j, views.finish())?
+    accessors.end_array()
+    j.key("accessors")
+    put_json(mut j, accessors.finish())?
+    j.end_object()
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(bytes.len().to_u32())
+    head.push_u32_le(0x004E4942)
+    join_chunks(j.finish_bytes(), head, bytes)?
+}
+/// A GLB file from its JSON, and its binary chunk as an eight-byte head and the bytes after it.
+fn join_chunks(json: [u8], head: [u8], bin: [u8]) -> Vec<u8> fails { sc.Error } {
+    let pad = (4 - json.len % 4) % 4
+    let total = 20 + json.len + pad + head.len + bin.len
+    if total > 0xFFFFFFFF { fail sc.err("cannot export to GLB: the file would be $total bytes and a GLB holds at most 4 GiB") }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le((json.len + pad).to_u32())
+    out.push_str("JSON")
+    out.push_bytes(json)
+    for _ in 0..pad { out.push_str(" ") }
+    out.push_bytes(head)
+    out.push_bytes(bin)
+    out.into_vec()
+}

@@ -1,0 +1,281 @@
+namespace sc.convert
+
+fn why<T>(move r: Result<T, Error>) -> str { match move r { .Ok(_) => "", .Err(e) => e.text() } }
+/// A box with a side of its own along each axis, painted.
+priv fn steel_box(x: f64, y: f64, z: f64) -> sc.Mesh {
+    let m = sc.prim.box(x, y, z, 1)
+    m.materials.push(sc.Material { name: "steel", color: [0.2f32, 0.5, 0.85, 1.0], metallic: 0.8, roughness: 0.25, ..sc.Material.standard() })
+    for f in mut m.faces { f.mat_id = 0 }
+    m
+}
+fn near(a: sc.V3, b: sc.V3, eps: f64) -> bool { sc.fmt.near(a, b, eps) }
+/// The model a file holds, in the file's own unit, but for AMF, which has millimetres whatever it is given.
+fn model(bytes: [u8], f: sc.io.Format) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let m = sc.io.read_mesh(bytes, f.extension(), .{})?
+    if f == .Amf { m.scale(sc.v3(0.001, 0.001, 0.001)) }
+    m
+}
+/// The names and groups in a file.
+fn names_in(bytes: [u8], f: sc.io.Format) -> Vec<(str, str)> needs { std.tasks.Tasks } fails { sc.Error } {
+    let out = [(p.name.clone(), p.group.clone()) for p in sc.io.read_parts(bytes, f, .{})?.parts]
+    out.sort()
+    out
+}
+
+/// Formats that hold the exact shape.
+const EXACT: [sc.io.Format; 13] = [.Glb, .Gltf, .Obj, .Stl, .ThreeMf, .Ply, .Off, .Usda, .Usdz, .Dae, .Amf, .X3d, .Wrl]
+priv const FLAT: [(sc.io.Format, str); 7] = [(.Vox, "VOX "), (.Dxf, "3DFACE"), (.Step, "ISO-10303-21;"), (.Svg, "<svg"), (.Png, "PNG\r\n\x1a\n"), (.Jpeg, "JFIF"), (.Pdf, "%PDF-")]
+
+test "a box keeps its shape from every format to every other" {
+    provide { std.tasks.PoolTasks } {
+        let steel = steel_box(2.0, 4.0, 6.0)
+        let o = Options { to_unit: .Some(.Meter), write: .{ size: 64 } }
+        let two_four_six = sc.v3(2.0, 4.0, 6.0)
+        for from in EXACT {
+            let bytes = sc.io.write_mesh(steel, from.extension(), .{})?
+            for to in EXACT {
+                let (out, r) = convert(bytes, from, to, o)?
+                assert r.watertight && r.non_manifold_edges == 0 && near(r.size.v3(), two_four_six, 1e-6) && r.bytes_written == out.len()
+                let back = model(out, to)?
+                assert back.is_closed() && std.f64.abs(back.signed_volume() - 48.0) < 1e-5 && near(back.aabb().size(), two_four_six, 1e-6)
+            }
+            for (to, mark) in FLAT {
+                let (out, r) = convert(bytes, from, to, o)?
+                assert r.watertight && near(r.size.v3(), two_four_six, 1e-6) && std.text.from_utf8_lossy(out).contains(mark)
+                if to == .Vox { assert model(out, to)?.is_closed() }
+            }
+        }
+    }
+}
+
+test "a model keeps its real size when the unit changes" {
+    provide { std.tasks.PoolTasks } {
+        // A 3MF file says it is in millimetres. GLB is always in metres.
+        let mm = sc.io.write_mesh(sc.prim.box(40.0, 30.0, 10.0, 1), "3mf", .{ unit: .Millimeter })?
+        let (glb, r) = convert(mm, .ThreeMf, .Glb, .{})?
+        assert r.source_unit == "mm" && r.target_unit == "mm" && near(model(glb, .Glb)?.aabb().size(), sc.v3(0.04, 0.03, 0.01), 1e-8)
+        let (back, r2) = convert(glb, .Glb, .ThreeMf, .{ to_unit: .Some(.Millimeter) })?
+        assert r2.source_unit == "m" && r2.target_unit == "mm" && near(r2.size.v3(), sc.v3(40.0, 30.0, 10.0), 1e-5)
+        let file = sc.io.read_parts(back, .ThreeMf, .{})?
+        assert file.unit == .Some(.Millimeter) && near(file.parts[0].mesh.aabb().size(), sc.v3(40.0, 30.0, 10.0), 1e-5)
+
+        // STL names no unit, so the caller does.
+        let inch = sc.io.write_mesh(sc.prim.box(1.0, 1.0, 1.0, 1), "stl", .{})?
+        let (stl, r3) = convert(inch, .Stl, .Stl, .{ from_unit: .Some(.Inch), to_unit: .Some(.Millimeter) })?
+        assert r3.source_unit == "in" && r3.target_unit == "mm" && std.f64.abs(model(stl, .Stl)?.aabb().size().x - 25.4) < 1e-5
+        // With the new unit alone the numbers stay.
+        let (tagged, r4) = convert(stl, .Stl, .ThreeMf, .{ to_unit: .Some(.Millimeter) })?
+        let file = sc.io.read_parts(tagged, .ThreeMf, .{})?
+        assert r4.source_unit == "mm" && file.unit == .Some(.Millimeter) && std.f64.abs(file.parts[0].mesh.aabb().size().x - 25.4) < 1e-5
+        // With the old unit alone the numbers stay too, whatever the file says.
+        let (other, r5) = convert(mm, .ThreeMf, .ThreeMf, .{ from_unit: .Some(.Foot) })?
+        assert r5.source_unit == "ft" && r5.target_unit == "ft" && sc.io.read_parts(other, .ThreeMf, .{})?.parts[0].mesh.aabb().size() == sc.v3(40.0, 30.0, 10.0)
+    }
+}
+
+test "files with Y up and with Z up" {
+    provide { std.tasks.PoolTasks } {
+        let z_up = sc.io.write_mesh(sc.prim.box(2.0, 4.0, 6.0, 1), "obj", .{})?
+        let (y_up, r) = convert(z_up, .Obj, .Obj, .{ write: .{ yup: .Some(true) } })?
+        assert r.source_up == "z" && r.target_up == "y"
+        assert sc.io.read_mesh(y_up, "obj", .{ yup: .Some(false) })?.aabb().size() == sc.v3(2.0, 6.0, 4.0)
+        let (stl, r2) = convert(y_up, .Obj, .Stl, .{ read: .{ yup: .Some(true) } })?
+        assert r2.source_up == "y" && r2.target_up == "z" && model(stl, .Stl)?.aabb().size() == sc.v3(2.0, 4.0, 6.0)
+        // The OBJ file says itself which axis points up.
+        let (stl, r3) = convert(y_up, .Obj, .Stl, .{})?
+        assert r3.source_up == "y" && model(stl, .Stl)?.aabb().size() == sc.v3(2.0, 4.0, 6.0)
+        // A caller who knows better than the file is believed.
+        for f in EXACT {
+            let bytes = sc.io.write_mesh(sc.prim.box(2.0, 4.0, 6.0, 1), f.extension(), .{ yup: .Some(true) })?
+            assert near(convert(bytes, f, .Off, .{ to_unit: .Some(.Meter), read: .{ yup: .Some(true) } })?.1.size.v3(), sc.v3(2.0, 4.0, 6.0), 1e-6)
+            assert near(convert(bytes, f, .Off, .{ to_unit: .Some(.Meter), read: .{ yup: .Some(false) } })?.1.size.v3(), sc.v3(2.0, 6.0, 4.0), 1e-6)
+        }
+    }
+}
+
+test "parts keep their names and groups, or become one" {
+    provide { std.tasks.PoolTasks } {
+        let s = sc.scene.Scene.new()
+        s.now.unit = .Millimeter
+        let base = sc.prim.box(40.0, 30.0, 5.0, 1)
+        let pin = sc.prim.box(6.0, 6.0, 10.0, 2)
+        pin.translate(sc.v3(0.0, 0.0, 7.5))
+        let _ = s.set_part("base", base.clone())?
+        let _ = s.set_part("pin", pin.clone())?
+        s.set_part_group("base", "assembly")?
+        s.set_part_group("pin", "assembly")?
+        let (gltf, r) = convert(s.glb()?, .Glb, .Gltf, .{})?
+        assert r.parts == 2 && r.part_names == ["base", "pin"]
+        assert names_in(gltf, .Gltf)? == [("base", "assembly"), ("pin", "assembly")]
+
+        let both: Vec<sc.fmt.Part> = [sc.fmt.Part { name: "base", mesh: move base }, sc.fmt.Part { name: "pin", mesh: move pin }]
+        let mf = sc.io.write_parts(sc.fmt.views(both), .ThreeMf, .{ unit: .Millimeter })?
+        let (obj, r) = convert(mf, .ThreeMf, .Obj, .{})?
+        assert r.parts == 2 && names_in(obj, .Obj)? == [("base", ""), ("pin", "")]
+        let (glb, r) = convert(obj, .Obj, .Glb, .{})?
+        assert r.parts == 2 && names_in(glb, .Glb)? == [("base", ""), ("pin", "")]
+
+        for from in EXACT {
+            let bytes = sc.io.write_parts(sc.fmt.views(both), from, .{})?
+            let (one, r) = convert(bytes, from, .Glb, .{ merge: true })?
+            assert r.parts == 1 && names_in(one, .Glb)?.len() == 1 && std.f64.abs(model(one, .Glb)?.signed_volume() - 6360.0) < 1e-2
+        }
+    }
+}
+
+test "a glTF file with its points beside it, and one that reaches out of its folder" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let gltf = std.text.from_utf8(sc.io.write_mesh(sc.prim.box(2.0, 3.0, 4.0, 1), "gltf", .{})?)?
+        let start = gltf.find("data:application/octet-stream;base64,") ?? 0
+        let end = start + (gltf[start..].find("\"") ?? 0)
+        let data = sc.codec.base64_decode(gltf[start + 37..end], 100_000)?
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/mesh.bin", data)?
+        std.sys.write_text("/in/mesh.gltf", "${gltf[..start]}mesh.bin${gltf[end..]}")?
+        std.sys.write_text("/in/bad.gltf", "${gltf[..start]}../secret.bin${gltf[end..]}")?
+        let r = convert_file("/in/mesh.gltf", "/out/nested/dir/mesh.obj", .{}, .{})?
+        assert r.watertight && near(r.size.v3(), sc.v3(2.0, 3.0, 4.0), 1e-6) && r.input_format == "gltf" && r.output_format == "obj" && r.part_names == ["sanguine_mesh"]
+        assert std.sys.Fs.stat("/out/nested/dir/mesh.obj")?.len == r.bytes_written
+        assert why(try convert_file("/in/bad.gltf", "/out/bad.obj", .{}, .{})).contains("safe relative path")
+        assert !std.sys.Fs.exists("/out/bad.obj")?
+    }
+}
+
+test "the origin and the smoothing asked for" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(2.0, 2.0, 4.0, 1)
+        m.translate(sc.v3(1.0, 0.0, 2.0))
+        let stl = sc.io.write_mesh(m, "stl", .{})?
+        let (glb, _) = convert(stl, .Stl, .Glb, .{ write: .{ settings: .{ pivot: .Base, smooth_deg: .Some(180.0) } } })?
+        let doc = sc.export.doc_of(glb)?
+        assert std.f64.abs((sc.export.find(doc, "nodes.0.translation.0").as_f64() ?? 0.0) - 1.0) < 1e-6
+        // Rounded corners share their points, sharp ones need three each.
+        let sharp = convert(stl, .Stl, .Glb, .{ write: .{ settings: .{ smooth_deg: .Some(0.0) } } })?.0
+        assert sc.export.find(doc, "accessors.0.count").as_u64() == .Some(8) && sc.export.find(sc.export.doc_of(sharp)?, "accessors.0.count").as_u64() == .Some(24)
+    }
+}
+
+test "what cannot be converted is refused with a reason" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let lists = "(import: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg, .blend; export: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .step, .stp, .svg, .png, .jpg, .jpeg, .pdf, .blend, .fbx)"
+        assert why(try format_of(" .3DS")) == "unsupported format '.3ds' $lists"
+        assert why(try format_of_path("/a.b/file")) == "unsupported format '.' $lists"
+        assert format_of("VRML")? == .Wrl && format_of_path("part.STP")? == .Step && format_of("PDF")? == .Pdf && format_of_path("a.JPEG")? == .Jpeg
+        let inputs = ".glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg, .blend"
+        assert why(try convert(sc.fmt.bytes_of("ISO-10303-21;"), .Step, .Glb, .{})) == "format '.step' is export-only (supported inputs: $inputs). Convert STEP with the optional CLI `sanguine-cad import-step part.step --out part.glb` or run `sanguine-cad convert`"
+        for (f, name) in [(sc.io.Format.Png, "png"), (.Jpeg, "jpg"), (.Pdf, "pdf")] { assert why(try convert(sc.fmt.bytes_of("x"), f, .Glb, .{})) == "format '.$name' is export-only (supported inputs: $inputs)" }
+        assert up_axis("Y-Up")? == .Some(true) && up_axis("zup")? == .Some(false) && up_axis(" auto ")?.is_none()
+        assert why(try up_axis("w")) == "invalid conversion option: unknown up-axis 'w' (valid: auto, y, z)"
+
+        let box = sc.io.write_mesh(sc.prim.box(1.0, 1.0, 1.0, 1), "stl", .{})?
+        assert why(try convert(box, .Blend, .Glb, .{})).starts_with("import failed: .blend import requires a filesystem path")
+        assert why(try convert(box, .Stl, .Fbx, .{})).starts_with("export failed: .fbx export requires an output file path via local Blender bridge")
+        assert why(try convert(box, .Glb, .Stl, .{})).starts_with("import failed: ") && why(try convert(sc.fmt.bytes_of("solid x\nendsolid x\n"), .Stl, .Glb, .{})).starts_with("import failed: ")
+        std.sys.Fs.write("/box.stl", box)?
+        assert why(try convert_file("/none.stl", "/a.glb", .{}, .{})) == "I/O error on '/none.stl': no such file"
+        assert why(try convert_file("/none.stl", "/a.3ds", .{}, .{})) == "unsupported format '.3ds' $lists"
+        assert why(try convert_file("/box.stl", "/box.stl/a.glb", .{}, .{})).starts_with("I/O error on '/box.stl")
+        // The name of a file says nothing when the format is given.
+        std.sys.Fs.write("/box.dat", box)?
+        let r = load_file("/box.dat", .Some(.Stl), .{}, .{})?.write_file("/box.out", .Some(.Glb), .{}, .{})?
+        assert r.part_names == ["box"] && r.output_format == "glb" && names_in(std.sys.Fs.read("/box.out")?, .Glb)? == [("box", "")]
+    }
+}
+
+test "FBX files as text and in binary form" {
+    provide { std.tasks.PoolTasks } {
+        for (bytes, name) in [(sc.fmt.bytes_of(sc.fmt.fbx.text_tetra()), "Tet"), (sc.fmt.fbx.binary_tetra()?, "BinTet")] {
+            let (out, r) = convert(bytes, .Fbx, .Off, .{})?
+            assert r.part_names == [name.clone()] && r.watertight && r.source_unit == "cm" && r.source_up == "y"
+            assert std.f64.abs(model(out, .Off)?.signed_volume() - 8.0 / 6.0) < 1e-5
+        }
+    }
+}
+
+test "text files, blocks, cuts and drawings" {
+    provide { std.tasks.PoolTasks } {
+        let obj = sc.io.write_parts(sc.fmt.views([sc.fmt.Part { name: "cube", mesh: sc.prim.box(4.0, 4.0, 4.0, 1) }]), .Obj, .{})?
+        let (stl, _) = convert(obj, .Obj, .Stl, .{ write: .{ ascii: true } })?
+        assert std.text.from_utf8(stl)?.starts_with("solid cube\n") && model(stl, .Stl)?.is_closed()
+        let (ply, _) = convert(obj, .Obj, .Ply, .{ write: .{ ascii: true } })?
+        assert std.text.from_utf8(ply)?.contains("format ascii 1.0")
+
+        let (vox, _) = convert(obj, .Obj, .Vox, .{ write: .{ voxel_res: 8 } })?
+        let (_, r) = convert(vox, .Vox, .Glb, .{})?
+        assert r.watertight && r.size.x == r.size.y && r.size.y == r.size.z
+
+        let (dxf, _) = convert(obj, .Obj, .Dxf, .{ write: .{ section_z: .Some(0.0) } })?
+        assert std.text.from_utf8(dxf)?.contains("LWPOLYLINE")
+        let (glb, r) = convert(dxf, .Dxf, .Glb, .{ read: .{ depth: 5.0 } })?
+        assert r.watertight && near(r.size.v3(), sc.v3(4.0, 4.0, 5.0), 1e-6) && std.f64.abs(model(glb, .Glb)?.signed_volume() - 80.0) < 1e-4
+        assert why(try convert(obj, .Obj, .Dxf, .{ write: .{ section_z: .Some(9.0) } })) == "export failed: no 2D cross-section loops found at z=9"
+        // The cut is made in the model, whichever axis of the file points up.
+        assert convert(obj, .Obj, .Dxf, .{ write: .{ section_z: .Some(1.0), yup: .Some(true) } })?.0 == convert(obj, .Obj, .Dxf, .{ write: .{ section_z: .Some(1.0) } })?.0
+
+        let plate = sc.fmt.bytes_of("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\"/><circle cx=\"10\" cy=\"10\" r=\"4\"/></svg>")
+        let (glb, r) = convert(plate, .Svg, .Glb, .{ read: .{ depth: 2.0 } })?
+        assert r.watertight && std.f64.abs(model(glb, .Glb)?.signed_volume() - (400.0 - 3.14159 * 16.0) * 2.0) < 3.0
+    }
+}
+
+test "an open box is closed when asked" {
+    provide { std.tasks.PoolTasks } {
+        let open = sc.fmt.bytes_of("v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\nf 1 4 3 2\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n")
+        let (_, r) = convert(open, .Obj, .Glb, .{})?
+        assert !r.watertight && r.boundary_edges == 4 && r.warnings.is_empty()
+        let (glb, r) = convert(open, .Obj, .Glb, .{ repair: true })?
+        assert r.watertight && r.boundary_edges == 0 && r.non_manifold_edges == 0 && r.warnings.is_empty() && model(glb, .Glb)?.signed_volume() > 7.999
+        // What cannot be closed is named.
+        let sheet = sc.fmt.bytes_of("o flag\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+        let (_, r) = convert(sheet, .Obj, .Glb, .{ repair: true })?
+        assert r.watertight || r.warnings.len() == 1 && r.warnings[0].starts_with("repair(flag): WT=OPEN")
+    }
+}
+
+/// What a script may leave behind: a part, copies, a camera, a unit.
+priv fn drawer() -> sc.scene.Scene needs { std.tasks.Tasks } fails { sc.scene.Error } {
+    let s = sc.scene.Scene.new()
+    s.now.unit = .Millimeter
+    s.strict_manifold = true
+    s.now.settings.smooth_deg = .Some(30.0)
+    let _ = s.set_part("base", sc.prim.box(40.0, 30.0, 5.0, 1))?
+    let _ = s.add_instances("nut", sc.prim.cylinder(3.0, 4.0, 12, 2), [sc.inst.Trs.from_translation(sc.v3(50.0 * i.to_f64(), 0.0, 0.0)) for i in 1..4])?
+    s.now.cameras.push(sc.export.Camera { name: "eye", eye: sc.v3(0.0, -100.0, 0.0), target: sc.ZERO, fov_deg: 45.0, znear: 1.0 })
+    s
+}
+test "a scene from a script keeps its copies, views and size" {
+    provide { std.tasks.PoolTasks } {
+        let (plain, r) = of_scene(drawer()?, "sang", .{})?.write(.Glb, .{})?
+        // Nothing asked, nothing changed.
+        assert plain == drawer()?.glb()? && r.input_format == "sang" && r.source_unit == "mm" && r.parts == 4 && r.part_names == ["base", "nut_0", "nut_1", "nut_2"] && r.source_up == "z"
+        let (inches, r) = of_scene(drawer()?, "sang", .{ to_unit: .Some(.Inch) })?.write(.Glb, .{})?
+        assert r.target_unit == "in" && std.f64.abs(r.size.y - 30.0 / 25.4) < 1e-12
+        let doc = sc.export.doc_of(inches)?
+        assert sc.export.find(doc, "meshes").len() == 2 && std.f64.abs((sc.export.find(doc, "nodes.4.translation.2").as_f64() ?? 0.0) - 0.1) < 1e-8
+        assert near(model(inches, .Glb)?.aabb().size(), model(plain, .Glb)?.aabb().size(), 1e-7)
+        let (one, r) = of_scene(drawer()?, "sang", .{ merge: true })?.write(.ThreeMf, .{})?
+        assert r.part_names == ["base"] && names_in(one, .ThreeMf)? == [("base", "")]
+        // Numbers written with Y up are stood up.
+        let r = of_scene(drawer()?, "sang", .{ read: .{ yup: .Some(true) } })?.write(.Stl, .{})?.1
+        assert r.source_up == "y" && near(r.size.v3(), sc.v3(r.size.x, 5.0, 30.0), 1.0)
+        assert why(try of_scene(sc.scene.Scene.new(), "sang", .{})) == "input produced no geometry"
+    }
+}
+
+test "a conversion gives the same bytes on every run and any number of threads" {
+    let all = EXACT.to_vec()
+    for f in FLAT { all.push(f.0) }
+    provide { std.tasks.PoolTasks } {
+        // More faces than one thread takes on alone.
+        let part = sc.bool.op(sc.prim.torus(1.0, 0.3, 96, 48, 1), sc.prim.box(1.0, 1.1, 1.2, 2), .Union, "", 3)?
+        part.materials.push(sc.Material { name: "brass", color: [0.8f32, 0.6, 0.2, 1.0], ..sc.Material.standard() })
+        let o = Options { to_unit: .Some(.Millimeter), repair: true, write: .{ size: 96, voxel_res: 24 } }
+        for from in [sc.io.Format.Glb, .Obj, .Stl] {
+            let bytes = sc.io.write_mesh(part, from.extension(), .{})?
+            let first = [convert(bytes, from, to, o)?.0.clone() for to in all]
+            let again = std.tasks.par_map_dynamic(all, 1) { to => (try { convert(bytes, from, to, o)?.0.clone() }) }
+            let alone = provide { std.tasks.Tasks.Deterministic } { [convert(bytes, from, to, o)?.0.clone() for to in all] }
+            for i in 0..all.len() { assert first[i].len() > 80 && again[i] is .Ok(x) && x == first[i] && first[i] == alone[i] }
+        }
+    }
+}

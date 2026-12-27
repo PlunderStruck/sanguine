@@ -1,0 +1,431 @@
+namespace sc.fmt.usd
+
+/// How deep prims may hold prims.
+priv const MAX_DEPTH: u64 = 64
+@derive(Copy, Eq) priv enum Token { Open, Shut, List, Unlist, Equals, Text, Path, Word, End }
+
+/// One `def` or `over`, with the attributes we use. Numbers and words of a list are kept flat.
+/// A list it does not have reads as `nothing`.
+priv struct Prim { kind: str, name: str, parent: u64, numbers: Vec<(str, Vec<f64>)> = [], words: Vec<(str, Vec<str>)> = [], nothing: Vec<f64> = [] }
+priv struct Reading { src: view str, at: u64 = 0, from: u64 = 0, to: u64 = 0, prims: Vec<Prim> }
+
+priv fn byte_of(s: Reading, at: u64) -> u8 { if at < s.src.len() { s.src.byte(at) } else { 0 } }
+priv fn ends_word(c: u8) -> bool {
+    std.text.is_ascii_space(c) || c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' || c == '=' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '<' || c == '@' || c == '#'
+}
+/// Everything up to the next `mark`, which may stand once or three times on each side.
+priv fn Reading.quoted(mut s: Reading, mark: u8) {
+    let n = s.src.len()
+    let wide: u64 = if byte_of(s, s.at) == mark && byte_of(s, s.at + 1) == mark { 3 } else { 1 }
+    s.at += wide - 1
+    s.from = s.at
+    while s.at < n {
+        let c = byte_of(s, s.at)
+        if c == '\\' && mark != '@' { s.at += 1 } else if c == mark && (wide == 1 || (byte_of(s, s.at + 1) == mark && byte_of(s, s.at + 2) == mark)) { break }
+        s.at += 1
+    }
+    s.to = std.num.min(s.at, n)
+    s.at = std.num.min(s.at + wide, n)
+}
+priv fn Reading.next(mut s: Reading) -> Token {
+    let n = s.src.len()
+    while s.at < n {
+        let c = byte_of(s, s.at)
+        if c == '#' { s.at = std.bytes.find_byte(s.src, s.at, n, '\n') } else if c == ',' || c == ';' || std.text.is_ascii_space(c) { s.at += 1 } else { break }
+    }
+    if s.at >= n { return .End }
+    let c = byte_of(s, s.at)
+    s.from = s.at
+    s.at += 1
+    match c {
+        '{' => return .Open,
+        '}' => return .Shut,
+        '(' | '[' => return .List,
+        ')' | ']' => return .Unlist,
+        '=' => return .Equals,
+        '"' | '\'' => {
+            s.quoted(c)
+            return .Text
+        },
+        '@' => {
+            s.quoted(c)
+            return .Path
+        },
+        '<' => {
+            s.from = s.at
+            s.to = std.bytes.find_byte(s.src, s.at, n, '>')
+            s.at = std.num.min(s.to + 1, n)
+            return .Path
+        },
+        _ => {},
+    }
+    while s.at < n && !ends_word(byte_of(s, s.at)) { s.at += 1 }
+    s.to = s.at
+    .Word
+}
+priv fn Reading.held(s: Reading) -> view str { s.src[s.from..s.to] }
+/// The text of a quoted string without its escapes.
+priv fn plain_text(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c != '\\' || i >= s.len() {
+            out.push_byte(c)
+            continue
+        }
+        let e = s.byte(i)
+        i += 1
+        out.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else { e })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn holds_numbers(name: view str) -> bool {
+    if name.starts_with("xformOp:") { return true }
+    match name {
+        "points" | "faceVertexCounts" | "faceVertexIndices" | "indices" | "metersPerUnit" => true,
+        "primvars:displayColor" | "primvars:displayColor:indices" | "primvars:displayOpacity" => true,
+        "inputs:diffuseColor" | "inputs:emissiveColor" | "inputs:metallic" | "inputs:roughness" | "inputs:opacity" | "inputs:ior" => true,
+        _ => false,
+    }
+}
+priv fn holds_words(name: view str) -> bool {
+    name == "xformOpOrder" || name == "orientation" || name == "material:binding" || name == "upAxis" || name == "displayName" || name == "interpolation" || name == "inputs:diffuseColor.connect" || name == "inputs:varname"
+}
+/// Read what follows `name =` and keep it if it is of use. `about` is the attribute whose notes we are in.
+priv fn Reading.value(mut s: Reading, name: str, about: str, prim: u64) fails { sc.Error } {
+    let numbers: Vec<f64> = []
+    let words: Vec<str> = []
+    let depth: u64 = 0
+    let real = holds_numbers(name)
+    let text = holds_words(name)
+    loop {
+        match s.next() {
+            .End => fail sc.err("USDA ends in the middle of a value"),
+            .Open | .List => depth += 1,
+            .Shut | .Unlist => {
+                if depth == 0 { fail sc.err("USDA has no value for $name") }
+                depth -= 1
+            },
+            .Word => if real {
+                let v = std.num.parse_f64(s.held()) ?? std.f64.NAN
+                if std.f64.is_finite(v) { numbers.push(v) } else if depth > 0 { fail sc.err("USDA $name has something that is not a number") }
+            },
+            .Text | .Path => if text { words.push(plain_text(s.held())) },
+            .Equals => {},
+        }
+        if depth == 0 { break }
+    }
+    if real && !numbers.is_empty() { s.prims[prim].numbers.push((name.clone(), numbers)) }
+    // A list of no steps still says that there are none.
+    if text && (!words.is_empty() || name == "xformOpOrder") { s.prims[prim].words.push((if name == "interpolation" { "$about $name" } else { name.clone() }, words)) }
+}
+/// Read all prims. The first stands for the file itself.
+priv fn Reading.all(mut s: Reading, mut budget: sc.fmt.Budget) fails { sc.Error } {
+    let open: Vec<u64> = [0]
+    // The prim whose header we are in, and whether it is a class, which draws nothing by itself.
+    let coming: Option<u64> = .None
+    let class = false
+    let last = ""
+    let about = ""
+    let notes: u64 = 0
+    loop {
+        let here = coming ?? open[open.len() - 1]
+        match s.next() {
+            .End => {
+                if open.len() > 1 { fail sc.err("USDA ends inside a prim") }
+                return
+            },
+            .List => notes += 1,
+            .Unlist => notes = std.u64.saturating_sub(notes, 1),
+            .Equals => {
+                // The choices of a variant set are read like prims without a name.
+                if last == "variantSet" { continue }
+                s.value(last, about, here)?
+                if notes == 0 { about = last.clone() }
+            },
+            .Open => {
+                if open.len() > MAX_DEPTH { fail sc.err("USDA prim hierarchy exceeds max nesting depth") }
+                if class { s.skip()? } else { open.push(here) }
+                class = false
+                coming = .None
+            },
+            .Shut => if open.len() > 1 { let _ = open.try_pop() },
+            .Word => {
+                let word = s.held()
+                if notes == 0 && (word == "def" || word == "over" || word == "class") {
+                    class = word == "class"
+                    let kind = ""
+                    let t = s.next()
+                    if t is .Word {
+                        kind = s.held().to_owned()
+                        t = s.next()
+                    }
+                    if !(t is .Text) { fail sc.err("USDA has a prim without a name") }
+                    // Only real files hold many prims for each face.
+                    budget.step(16)?
+                    s.prims.push(Prim { kind, name: plain_text(s.held()), parent: open[open.len() - 1] })
+                    coming = .Some(s.prims.len() - 1)
+                } else { last = word.to_owned() }
+            },
+            _ => {},
+        }
+    }
+}
+priv fn Reading.skip(mut s: Reading) fails { sc.Error } {
+    let depth: u64 = 1
+    while depth > 0 {
+        match s.next() {
+            .Open => depth += 1,
+            .Shut => depth -= 1,
+            .End => fail sc.err("USDA ends inside a prim"),
+            _ => {},
+        }
+    }
+}
+
+/// The numbers of an attribute. Empty when the prim does not have it.
+priv fn numbers_of(p: Prim, name: str) -> [f64] from { p } {
+    for a in p.numbers { if a.0 == name { return a.1 } }
+    p.nothing
+}
+priv fn word_of(p: Prim, name: str) -> Option<str> {
+    for a in p.words { if a.0 == name { return .Some(a.1[0].clone()) } }
+    .None
+}
+priv fn number_of(p: Prim, name: str, plain: f64) -> f64 {
+    let v = numbers_of(p, name)
+    if v.len > 0 { v[0] } else { plain }
+}
+
+/// What one step of a transform does. `.None` for steps we do not know or that have no value.
+priv fn step_of(p: Prim, op: str) -> Option<sc.fmt.Place> {
+    let v = numbers_of(p, op)
+    if v.len == 0 { return .None }
+    let kind = op[8..]
+    kind = kind[..std.bytes.find_byte(kind, 0, kind.len(), ':')]
+    if kind == "transform" {
+        // The file writes the matrix for points that are rows.
+        return if v.len == 16 { .Some(sc.fmt.Place.from_rows([v[0], v[4], v[8], v[12], v[1], v[5], v[9], v[13], v[2], v[6], v[10], v[14], v[3], v[7], v[11], v[15]])) } else { .None }
+    }
+    if kind == "orient" {
+        if v.len != 4 { return .None }
+        let axis = sc.v3(v[1], v[2], v[3])
+        if axis.len() == 0.0 { return .Some(sc.fmt.Place.identity()) }
+        return .Some(sc.fmt.Place.turn(axis.normalized(), 2.0 * std.f64.atan2(axis.len(), v[0])))
+    }
+    if v.len == 1 && kind.len() == 7 && kind.starts_with("rotate") { return .Some(sc.fmt.Place.turns(kind[6..], sc.v3(v[0], v[0], v[0]))) }
+    if v.len < 3 { return .None }
+    match kind {
+        "translate" => .Some(sc.fmt.Place.shift(v[0], v[1], v[2])),
+        "scale" => .Some(sc.fmt.Place.stretch(v[0], v[1], v[2])),
+        "rotateXYZ" | "rotateXZY" | "rotateYXZ" | "rotateYZX" | "rotateZXY" | "rotateZYX" => .Some(sc.fmt.Place.turns(kind[6..], sc.v3(v[0], v[1], v[2]))),
+        _ => .None,
+    }
+}
+/// Where a prim sits, with the prims around it at `outer`.
+priv fn place_of(p: Prim, outer: sc.fmt.Place, mut budget: sc.fmt.Budget) -> sc.fmt.Place fails { sc.Error } {
+    let out = outer
+    for a in p.words {
+        if a.0 != "xformOpOrder" { continue }
+        for op in a.1 {
+            budget.step(p.numbers.len())?
+            if op == "!resetXformStack!" {
+                out = sc.fmt.Place.identity()
+                continue
+            }
+            let back = op.starts_with("!invert!")
+            let name: str = if back { op[8..].clone() } else { op.clone() }
+            if !name.starts_with("xformOp:") { continue }
+            let step = step_of(p, name) ?? { continue }
+            out = out.mul(if back { step.inverse() ?? { continue } } else { step })
+        }
+        return out
+    }
+    // Without an order only the usual names count, in the usual order.
+    if step_of(p, "xformOp:transform") is .Some(step) { return out.mul(step) }
+    for name in ["translate", "rotateXYZ", "rotateZ", "rotateY", "rotateX", "scale"] {
+        if step_of(p, "xformOp:$name") is .Some(step) { out = out.mul(step) }
+    }
+    out
+}
+
+priv fn shade(v: [f64], at: u64) -> f32 { if at < v.len { from_linear(v[at].to_f32()) } else { 0.0 } }
+priv fn alpha(x: f64) -> f32 { std.f64.clamp(x, 0.0, 1.0).to_f32() }
+/// The material a shader describes, called `name`. One that is `open` takes its colour from the mesh.
+priv fn material_of(p: Prim, name: str, open: bool) -> Option<sc.Material> {
+    let c = numbers_of(p, "inputs:diffuseColor")
+    if c.len < 3 && !open { return .None }
+    let m = sc.fmt.painted(name.clone(), if open { [1.0, 1.0, 1.0, 1.0] } else { [shade(c, 0), shade(c, 1), shade(c, 2), alpha(number_of(p, "inputs:opacity", 1.0))] })
+    m.metallic = alpha(number_of(p, "inputs:metallic", 0.0))
+    m.roughness = alpha(number_of(p, "inputs:roughness", 0.5))
+    m.ior = std.f64.clamp(number_of(p, "inputs:ior", 1.5), 1.0, 10.0).to_f32()
+    let e = numbers_of(p, "inputs:emissiveColor")
+    m.emissive = [shade(e, 0), shade(e, 1), shade(e, 2)]
+    .Some(m)
+}
+
+/// The prims by where they are, to follow paths, and the material each `Material` prim stands for. Those in `open` take
+/// their colour from the mesh.
+priv struct Looks { children: Map<(u64, str), u64>, materials: Map<u64, sc.Material>, open: std.Set<u64> }
+priv fn looks_of(prims: Vec<Prim>) -> Looks {
+    let out = Looks { children: Map.new(), materials: Map.new(), open: std.Set.new() }
+    for i in 1..prims.len() { let _ = out.children.insert((prims[i].parent, prims[i].name.clone()), i) }
+    for i in 1..prims.len() {
+        let p = prims[i]
+        if p.kind != "Material" && p.kind != "Shader" { continue }
+        let at = i
+        for _ in 0..MAX_DEPTH { if at > 0 && prims[at].kind != "Material" { at = prims[at].parent } }
+        if at == 0 || out.materials.contains(at) { continue }
+        let source = out.prim_at((word_of(p, "inputs:diffuseColor.connect") ?? "").split(".")[0])
+        let open = if source is .Some(s) { word_of(prims[s], "inputs:varname") == .Some("displayColor") } else { false }
+        if material_of(p, word_of(prims[at], "displayName") ?? prims[at].name.clone(), open) is .Some(m) {
+            out.materials.insert(at, m)
+            if open { out.open.insert(at) }
+        }
+    }
+    out
+}
+priv fn Looks.prim_at(l: Looks, path: str) -> Option<u64> {
+    let to: u64 = 0
+    for name in path.split("/") { if !name.is_empty() { to = l.children.get_cloned((to, name.clone())) ?? { return .None } } }
+    if to == 0 { .None } else { .Some(to) }
+}
+/// The material bound to a prim, or to one around it, and whether it takes its colour from the mesh.
+priv fn Looks.bound(l: Looks, prims: Vec<Prim>, prim: u64) -> Option<(sc.Material, bool)> {
+    let at = prim
+    for _ in 0..MAX_DEPTH + 1 {
+        if word_of(prims[at], "material:binding") is .Some(path) {
+            let to = l.prim_at(path) ?? { return .None }
+            return .Some((l.materials.get_cloned(to) ?? { return .None }, l.open.contains(to)))
+        }
+        if at == 0 { break }
+        at = prims[at].parent
+    }
+    .None
+}
+
+/// The colours a mesh lists for its corners. `.None` when it has none, or one for all.
+priv struct Paint { colors: Vec<[f32; 4]>, index: Vec<f64>, by: str }
+priv fn paint_of(p: Prim) -> Option<Paint> {
+    let c = numbers_of(p, "primvars:displayColor")
+    let by = word_of(p, "primvars:displayColor interpolation") ?? "constant"
+    if c.len < 3 || by == "constant" { return .None }
+    let a = numbers_of(p, "primvars:displayOpacity")
+    let colors: Vec<[f32; 4]> = [[shade(c, 3 * i), shade(c, 3 * i + 1), shade(c, 3 * i + 2), alpha(if i < a.len { a[i] } else if a.len > 0 { a[0] } else { 1.0 })] for i in 0..c.len / 3]
+    .Some(Paint { colors, index: numbers_of(p, "primvars:displayColor:indices").to_vec(), by })
+}
+priv fn Paint.at(p: Paint, face: u64, point: u64, corner: u64) -> Option<[f32; 4]> {
+    let i = if p.by == "uniform" { face } else if p.by == "faceVarying" { corner } else { point }
+    if !p.index.is_empty() {
+        if i >= p.index.len() || !(p.index[i] >= 0.0 && p.index[i] < p.colors.len().to_f64()) { return .None }
+        i = p.index[i].to_u64()
+    }
+    if i < p.colors.len() { .Some(p.colors[i]) } else { .None }
+}
+
+priv struct Setting { y_up: bool, scale: f64, looks: Looks, subsets: Map<u64, Vec<u64>> }
+priv fn mesh_of(prims: Vec<Prim>, i: u64, place: sc.fmt.Place, set: Setting, mut budget: sc.fmt.Budget) -> Option<sc.Mesh> fails { sc.Error } {
+    let p = prims[i]
+    let points = numbers_of(p, "points")
+    let counts = numbers_of(p, "faceVertexCounts")
+    let index = numbers_of(p, "faceVertexIndices")
+    if points.len == 0 || counts.len == 0 || index.len == 0 { return .None }
+    let n = points.len / 3
+    if n > sc.fmt.MAX_VERTS { fail sc.err("USDA exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+    let one: Option<sc.Material> = .None
+    // Which looks show the colours of the mesh. A material that has its own hides them.
+    let open: Vec<bool> = [true]
+    if set.looks.bound(prims, i) is .Some(b) {
+        one = .Some(b.0.clone())
+        open[0] = b.1
+    }
+    let paint = paint_of(p)
+    let c = numbers_of(p, "primvars:displayColor")
+    if paint.is_none() && c.len >= 3 {
+        let all = [shade(c, 0), shade(c, 1), shade(c, 2), alpha(number_of(p, "primvars:displayOpacity", 1.0))]
+        if one.is_none() { one = .Some(sc.fmt.painted(if p.name.is_empty() { "usd_mat" } else { p.name.clone() }, all)) } else if open[0] && one is .Some(m) {
+            let m = m.clone()
+            m.color = all
+            one = .Some(m)
+        }
+    }
+    // Parts of the mesh may have a material of their own.
+    let looks: Vec<Option<sc.Material>> = [one]
+    let slots: Map<u64, u16> = Map.new()
+    for s in set.subsets.get_cloned(i) ?? [] {
+        if word_of(prims[s], "material:binding").is_none() || looks.len() > 65_000 { continue }
+        let b = set.looks.bound(prims, s)
+        open.push(if b is .Some(x) { x.1 } else { true })
+        looks.push(if b is .Some(x) { .Some(x.0.clone()) } else { .None })
+        for f in numbers_of(prims[s], "indices") { if f >= 0.0 && f < counts.len.to_f64() { let _ = slots.insert(f.to_u64(), (looks.len() - 1).to_u16()) } }
+    }
+    let flip = place.mirrors() != ((word_of(p, "orientation") ?? "") == "leftHanded")
+    let b = sc.fmt.Builder.new()
+    let at: u64 = 0
+    let ring: Vec<u64> = []
+    let colors: Vec<[f32; 4]> = []
+    for f in 0..counts.len {
+        let count = if counts[f] > 0.0 { counts[f].to_u64() } else { 0 }
+        if count > index.len - at { fail sc.err("USDA faceVertexIndices truncated") }
+        ring.clear()
+        colors.clear()
+        let slot = slots.get_cloned(f) ?? 0
+        if count >= 3 { for c in at..at + count {
+            if index[c] < 0.0 { fail sc.err("USDA negative face vertex index") }
+            if index[c] >= n.to_f64() { fail sc.err("USDA face vertex index out of bounds") }
+            let v = index[c].to_u64()
+            ring.push(b.point(sc.fmt.from_y_up(place.apply(sc.v3(points[3 * v], points[3 * v + 1], points[3 * v + 2])), set.y_up).scale(set.scale)))
+            if paint is .Some(all) && open[slot.to_u64()] { if all.at(f, v, c) is .Some(x) { colors.push(x) } }
+        } }
+        at += count
+        if colors.len() != ring.len() { colors.clear() }
+        let _ = b.face(mut budget, ring, colors, slot, flip)?
+    }
+    let mesh = b.finish("USDA")? ?? { return .None }
+    sc.fmt.set_materials(mut mesh, looks)
+    .Some(mesh)
+}
+
+/// Read a USD file written as text, one part for each `Mesh`.
+pub fn read_usda(bytes: [u8]) -> sc.fmt.Scene fails { sc.Error } {
+    sc.fmt.check_size(bytes, "USDA")?
+    let text = sc.fmt.text_of(bytes, "USDA")?
+    let from: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while from < text.len() && std.text.is_ascii_space(text.byte(from)) { from += 1 }
+    if !std.bytes.starts_with(bytes[from..], "#usda") { fail sc.err("USDA file must start with '#usda'") }
+    let budget = sc.fmt.Budget.new("USDA")
+    let s = Reading { src: text, at: from, prims: [Prim { kind: "", name: "", parent: 0 }] }
+    s.all(mut budget)?
+    let prims = move s.prims
+    // The defaults are those of the format.
+    let meters = number_of(prims[0], "metersPerUnit", 0.01)
+    let (unit, scale) = sc.fmt.unit_and_scale(if meters > 0.0 { meters } else { 0.01 })
+    let set = Setting { y_up: !std.text.eq_ignore_ascii_case(word_of(prims[0], "upAxis") ?? "Y", "z"), scale, looks: looks_of(prims), subsets: Map.new() }
+    for i in 1..prims.len() { if prims[i].kind == "GeomSubset" { set.subsets.push_entry(prims[i].parent, i) } }
+    let places: Vec<sc.fmt.Place> = [sc.fmt.Place.identity()]
+    let names = sc.fmt.Names.new()
+    let parts: Vec<sc.fmt.Part> = []
+    for i in 1..prims.len() {
+        let p = prims[i]
+        places.push(place_of(p, places[p.parent], mut budget)?)
+        if p.kind != "Mesh" { continue }
+        if mesh_of(prims, i, places[i], set, mut budget)? is .Some(mesh) { parts.push(sc.fmt.Part { name: names.unique(word_of(p, "displayName") ?? p.name.clone()), mesh }) }
+    }
+    if parts.is_empty() { fail sc.err("USDA contained no valid Mesh prims") }
+    sc.fmt.Scene { unit, y_up: set.y_up, parts }
+}
+/// Read the text layer of a USDZ archive.
+pub fn read_usdz(bytes: [u8]) -> sc.fmt.Scene fails { sc.Error } {
+    sc.fmt.check_size(bytes, "USDZ")?
+    let packed = false
+    let entries = sc.codec.read_zip(bytes, 2 * sc.fmt.MAX_BYTES)?
+    for e in entries {
+        let name = std.text.ascii_lower_str(e.name)
+        if name.ends_with(".usda") || (name.ends_with(".usd") && std.bytes.starts_with(e.data, "#usda")) { return read_usda(e.data)? }
+        packed = packed || name.ends_with(".usdc") || name.ends_with(".usd")
+    }
+    fail sc.err(if packed { "USDZ contains a binary Crate (.usdc) layer; convert it to ASCII first with `usdcat in.usdz -o out.usda`" } else { "USDZ archive does not contain a .usda layer" })
+}

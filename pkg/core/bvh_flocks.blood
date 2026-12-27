@@ -1,0 +1,206 @@
+namespace sc.bvh
+
+// To find all pairs of boxes that touch, a tree goes down to every few boxes again and again. Here they are only sorted
+// into groups of neighbours, and those are compared eight boxes at a time.
+
+/// Eight boxes, side by side. A place without one holds a box that is near nothing.
+@derive(Copy) priv struct Eight { lo: [[f32; 8]; 3], far: [[f32; 8]; 3] }
+priv const EIGHT_NOWHERE: Eight = Eight { lo: [[3.0e38; 8]; 3], far: [[3.0e38; 8]; 3] }
+@inline(always) priv fn put8(mut e: Eight, k: u64, b: Coarse) {
+    for x in 0..3u64 {
+        e.lo[x][k] = b.lo[x]
+        e.far[x][k] = b.far[x]
+    }
+}
+/// One box, ready to be compared with eight.
+@derive(Copy) priv struct One { lo: [simd<f32, 8>; 3], far: [simd<f32, 8>; 3] }
+@inline(always) priv fn one(e: Eight, k: u64) -> One {
+    let all: fn(f32) -> simd<f32, 8> = { x => std.simd.f32x8.splat(x) }
+    One { lo: [all(e.lo[0][k]), all(e.lo[1][k]), all(e.lo[2][k])], far: [all(e.far[0][k]), all(e.far[1][k]), all(e.far[2][k])] }
+}
+@inline(always) priv fn larger8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+/// How far a box is from eight others along `x`, at most the true gap.
+@inline(always) priv fn gaps(a: One, b: Eight, x: u64) -> simd<f32, 8> {
+    larger8(a.lo[x] + std.simd.f32x8.from_array(b.far[x]), a.far[x] + std.simd.f32x8.from_array(b.lo[x]))
+}
+/// Which of the eight may be within `eps`, a bit for each.
+@inline(always) priv fn meets8(a: One, b: Eight, eps: simd<f32, 8>) -> u32 {
+    std.simd.boolx8.bitmask(larger8(larger8(gaps(a, b, 0), gaps(a, b, 1)), gaps(a, b, 2)) <= eps)
+}
+
+/// Boxes in groups of neighbours, for asking which of them touch each other. A box is known by its place:
+/// eight times the number of its block, and which of the eight it is.
+pub struct Flocks {
+    priv blocks: Vec<Eight>
+    /// What stands at each place, or `NOBODY`.
+    pub items: Vec<u32>
+    /// First block of each flock, and past the last one.
+    priv first: Vec<u32>
+    /// The box round each flock, and round each eight of those.
+    priv round: Vec<Eight>
+    priv top: Vec<Eight>
+}
+pub const NOBODY: u32 = 4294967295
+/// Boxes in one flock at most.
+priv const FLOCK: u64 = 64
+/// The middle of a box, twice over, and its longest side; and which box it is.
+@derive(Copy) priv struct Bird { at: [f32; 4], item: u32 }
+@inline(always) priv fn bird(b: Coarse, item: u64) -> Bird {
+    let size = std.num.max(std.num.max(-b.far[0] - b.lo[0], -b.far[1] - b.lo[1]), -b.far[2] - b.lo[2])
+    Bird { at: [b.lo[0] - b.far[0], b.lo[1] - b.far[1], b.lo[2] - b.far[2], size], item: item.to_u32() }
+}
+
+/// Boxes that one thread sorts.
+priv const BIRDS: u64 = 8192
+pub fn flocks(boxes: [sc.bvh.Coarse]) -> sc.bvh.Flocks needs { std.tasks.Tasks } {
+    let n = boxes.len
+    let birds: Vec<Bird> = Vec.with_capacity(n)
+    for i in 0..n { birds.push(bird(boxes[i], i)) }
+    // Large groups are cut one after the other, then every thread takes one that is left.
+    let parts: Vec<(u64, u64)> = []
+    let most = if n < 2 * BIRDS { n } else { BIRDS }
+    let todo: Vec<(u64, u64)> = [(0, n)]
+    while todo.try_pop() is .Some(x) {
+        if x.1 - x.0 <= most { parts.push(x); continue }
+        let mid = part_birds(mut birds, x.0, x.1)
+        todo.push((mid, x.1))
+        todo.push((x.0, mid))
+    }
+    let f = sc.bvh.Flocks { blocks: [], items: [], first: [0], round: [], top: [] }
+    let done = std.tasks.par_map_dynamic(parts, 1) { x => flocks_of(birds[x.0..x.1].to_vec(), boxes) }
+    for g in done {
+        let base = f.blocks.len().to_u32()
+        f.blocks.append_copy(g.blocks)
+        f.items.append_copy(g.items)
+        for b in g.first[1..] { f.first.push(base + b) }
+    }
+    let near: Vec<Coarse> = Vec.with_capacity(f.len())
+    for k in 0..f.len() {
+        let all = sc.bvh.NOWHERE
+        for b in f.first[k].to_u64()..f.first[k + 1].to_u64() { all = all.join(f.blocks[b].whole()) }
+        near.push(all)
+    }
+    f.round = in_eights(near)
+    f.top = in_eights([e.whole() for e in f.round])
+    f
+}
+/// The box round eight boxes.
+priv fn Eight.whole(e: Eight) -> Coarse {
+    let out = sc.bvh.NOWHERE
+    for x in 0..3u64 {
+        out.lo[x] = std.simd.f32x8.reduce_min(std.simd.f32x8.from_array(e.lo[x]))
+        out.far[x] = std.simd.f32x8.reduce_min(std.simd.f32x8.from_array(e.far[x]))
+    }
+    out
+}
+priv fn in_eights(boxes: [Coarse]) -> Vec<Eight> {
+    let out: Vec<Eight> = Vec.filled((boxes.len + 7) / 8, EIGHT_NOWHERE)
+    for i in 0..boxes.len { put8(mut out[i / 8], i % 8, boxes[i]) }
+    out
+}
+priv fn flocks_of(move birds: Vec<Bird>, boxes: [Coarse]) -> sc.bvh.Flocks {
+    let f = sc.bvh.Flocks { blocks: Vec.with_capacity(birds.len() / 5 + 1), items: Vec.with_capacity(birds.len() / 5 * 8 + 8), first: [0], round: [], top: [] }
+    let todo: Vec<(u64, u64)> = [(0, birds.len())]
+    while todo.try_pop() is .Some(x) {
+        let (from, to) = x
+        if to - from > FLOCK {
+            let mid = part_birds(mut birds, from, to)
+            todo.push((mid, to))
+            todo.push((from, mid))
+            continue
+        }
+        let i = from
+        while i < to {
+            let e = EIGHT_NOWHERE
+            for k in 0..8u64 {
+                if i + k < to {
+                    let item = birds[i + k].item
+                    put8(mut e, k, boxes[item.to_u64()])
+                    f.items.push(item)
+                } else { f.items.push(sc.bvh.NOBODY) }
+            }
+            f.blocks.push(e)
+            i += 8
+        }
+        f.first.push(f.blocks.len().to_u32())
+    }
+    f
+}
+/// Reorder `birds[from..to]` into two groups, each closer together, and answer where the second one starts.
+priv fn part_birds(mut birds: Vec<Bird>, from: u64, to: u64) -> u64 {
+    let lo = std.simd.f32x4.from_array(birds[from].at)
+    let hi = lo
+    for b in birds[from..to] {
+        let p = std.simd.f32x4.from_array(b.at)
+        lo = std.simd.f32x4.select(p < lo, p, lo)
+        hi = std.simd.f32x4.select(p > hi, p, hi)
+    }
+    let (a, z) = (std.simd.f32x4.to_array(lo), std.simd.f32x4.to_array(hi))
+    let side: u64 = if z[0] - a[0] >= z[1] - a[1] && z[0] - a[0] >= z[2] - a[2] { 0 } else if z[1] - a[1] >= z[2] - a[2] { 1 } else { 2 }
+    let cut = 0.5f32 * a[side] + 0.5f32 * z[side]
+    // One large box among small ones would bring its flock near everything, so those of a size stay together.
+    if 2.0f32 * z[3] > z[side] - a[side] && a[3] < 0.5f32 * z[3] {
+        side = 3
+        cut = 0.5f32 * z[3]
+    }
+    let mid = from
+    for i in from..to {
+        let b = birds[i]
+        birds[i] = birds[mid]
+        birds[mid] = b
+        mid += if b.at[side] < cut { 1 } else { 0 }
+    }
+    if mid == from || mid == to { (from + to) / 2 } else { mid }
+}
+
+/// How many flocks there are.
+pub fn Flocks.len(f: sc.bvh.Flocks) -> u64 { f.first.len() - 1 }
+/// Call `visit(place, block, bits)` for the boxes of flock `k` and those that may come within `eps`, in this flock or one
+/// after it, until it answers true: `bits` says which of the eight boxes of the block. All flocks together show every pair
+/// once. `eps` must be small beside 1e38, where the empty places are.
+pub fn Flocks.any_near(f: sc.bvh.Flocks, k: u64, eps: simd<f32, 4>, visit: (u64, u64, u32) -> bool) -> bool {
+    let room = std.simd.f32x8.splat(std.simd.f32x4.to_array(eps)[0])
+    let (from, to) = (f.first[k].to_u64(), f.first[k + 1].to_u64())
+    for b in from..to {
+        for i in 0..8u64 {
+            if f.items[8 * b + i] == sc.bvh.NOBODY { break }
+            let a = one(f.blocks[b], i)
+            let bits = meets8(a, f.blocks[b], room) & (4294967294u32 << i.to_u32())
+            if bits != 0 && visit(8 * b + i, b, bits) { return true }
+            for c in b + 1..to {
+                let bits = meets8(a, f.blocks[c], room)
+                if bits != 0 && visit(8 * b + i, c, bits) { return true }
+            }
+        }
+    }
+    let me = one(f.round[k / 8], k % 8)
+    for t in k / 64..f.top.len() {
+        let rows = meets8(me, f.top[t], room)
+        while rows != 0 {
+            let r = 8 * t + std.u32.trailing_zeros(rows).to_u64()
+            rows = rows & (rows - 1)
+            if r < k / 8 { continue }
+            let others = meets8(me, f.round[r], room)
+            if r == k / 8 { others = others & (4294967294u32 << (k % 8).to_u32()) }
+            while others != 0 {
+                let o = 8 * r + std.u32.trailing_zeros(others).to_u64()
+                others = others & (others - 1)
+                let it = one(f.round[r], o % 8)
+                let (first, last) = (f.first[o].to_u64(), f.first[o + 1].to_u64())
+                for b in from..to {
+                    let mine = meets8(it, f.blocks[b], room)
+                    while mine != 0 {
+                        let i = std.u32.trailing_zeros(mine).to_u64()
+                        mine = mine & (mine - 1)
+                        let a = one(f.blocks[b], i)
+                        for c in first..last {
+                            let bits = meets8(a, f.blocks[c], room)
+                            if bits != 0 && visit(8 * b + i, c, bits) { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

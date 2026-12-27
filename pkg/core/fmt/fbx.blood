@@ -1,0 +1,185 @@
+namespace sc.fmt.fbx
+
+/// The name without its class: `Class::Name` in text files, `Name\0\x01Class` in binary ones.
+priv fn clean_name(raw: str) -> str {
+    let from: u64 = 0
+    let to = std.bytes.find_byte(raw, 0, raw.len(), 0)
+    let at = std.bytes.find(raw, 0, to, "::")
+    while at < to {
+        from = at + 2
+        at = std.bytes.find(raw, from, to, "::")
+    }
+    let name = raw[from..to].trim()
+    if name.is_empty() { "mesh" } else { name }
+}
+
+/// The settings of a node by name, the first number of each last wins.
+priv fn settings(n: Node) -> Map<str, Vec<f64>> {
+    let out: Map<str, Vec<f64>> = Map.new()
+    let at = if child(n, "Properties70").is_some() { "Properties70" } else { "Properties60" }
+    if child(n, at) is .Some(list) { for p in list.inside {
+        let name = text_at(p, 0) ?? { continue }
+        let values: Vec<f64> = []
+        for i in 4..std.num.min(p.props.len(), 7) { values.push(number_at(p, i) ?? { break }) }
+        if !values.is_empty() { out.insert(name, values) }
+    } }
+    out
+}
+priv fn three(s: Map<str, Vec<f64>>, name: str, plain: sc.V3) -> sc.V3 {
+    let v = s.get_cloned(name) ?? { return plain }
+    if v.len() >= 3 { sc.v3(v[0], v[1], v[2]) } else { plain }
+}
+priv fn one(s: Map<str, Vec<f64>>, name: str, plain: f64) -> f64 { (s.get_cloned(name) ?? [plain])[0] }
+
+priv fn moved(by: sc.V3) -> sc.fmt.Place { sc.fmt.Place.shift(by.x, by.y, by.z) }
+/// Where a model sits in the one around it. The order of the steps is Autodesk's.
+priv fn place_of(s: Map<str, Vec<f64>>) -> sc.fmt.Place {
+    let zero = sc.ZERO
+    let order = ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX", "XYZ"][std.f64.clamp(one(s, "RotationOrder", 0.0), 0.0, 6.0).to_u64()]
+    let out = sc.fmt.Place.identity()
+    let pivot = three(s, "RotationPivot", zero)
+    let anchor = three(s, "ScalingPivot", zero)
+    let size = three(s, "Lcl Scaling", sc.v3(1.0, 1.0, 1.0))
+    let after = sc.fmt.Place.turns("XYZ", three(s, "PostRotation", zero)).inverse() ?? sc.fmt.Place.identity()
+    for step in [
+        moved(three(s, "Lcl Translation", zero)), moved(three(s, "RotationOffset", zero).add(pivot)),
+        sc.fmt.Place.turns("XYZ", three(s, "PreRotation", zero)), sc.fmt.Place.turns(order, three(s, "Lcl Rotation", zero)), after,
+        moved(three(s, "ScalingOffset", zero).add(anchor).sub(pivot)), sc.fmt.Place.stretch(size.x, size.y, size.z), moved(sc.ZERO.sub(anchor)),
+    ] { if step != sc.fmt.Place.identity() { out = out.mul(step) } }
+    out
+}
+/// Where a model's own mesh sits in it. Models inside the model do not move with this.
+priv fn inner_place(s: Map<str, Vec<f64>>) -> sc.fmt.Place {
+    let k = three(s, "GeometricScaling", sc.v3(1.0, 1.0, 1.0))
+    moved(three(s, "GeometricTranslation", sc.ZERO)).mul(sc.fmt.Place.turns("XYZ", three(s, "GeometricRotation", sc.ZERO))).mul(sc.fmt.Place.stretch(k.x, k.y, k.z))
+}
+priv fn material_of(n: Node, id: i64) -> Option<sc.Material> {
+    let s = settings(n)
+    let c = s.get_cloned("DiffuseColor") ?? (s.get_cloned("Diffuse") ?? { return .None })
+    if c.len() < 3 { return .None }
+    let alpha = if s.contains("Opacity") { one(s, "Opacity", 1.0) } else { 1.0 - one(s, "TransparencyFactor", 0.0) }
+    let name = if text_at(n, 1) is .Some(raw) { clean_name(raw) } else { "fbx_mat_$id" }
+    .Some(sc.fmt.painted(name, [std.f64.clamp(c[0], 0.0, 1.0).to_f32(), std.f64.clamp(c[1], 0.0, 1.0).to_f32(), std.f64.clamp(c[2], 0.0, 1.0).to_f32(), std.f64.clamp(alpha, 0.0, 1.0).to_f32()]))
+}
+
+priv struct Geometry { name: str, points: Vec<sc.V3>, corners: Vec<f64>, materials: Vec<f64>, by_face: bool, models: Vec<i64> = [] }
+priv struct Model { name: str, place: sc.fmt.Place, inner: sc.fmt.Place, parent: Option<i64> = .None, materials: Vec<i64> = [] }
+priv struct Scene { geometries: Vec<Geometry> = [], numbers: Map<i64, u64>, models: Map<i64, Model>, materials: Map<i64, Option<sc.Material>> }
+
+priv fn geometry_of(n: Node) -> Option<Geometry> fails { sc.Error } {
+    let v = list_in(n, "Vertices")
+    let corners = list_in(n, "PolygonVertexIndex")
+    if v.is_empty() || corners.is_empty() { return .None }
+    for x in v { if !std.f64.is_finite(x) { fail sc.err("FBX contains non-finite vertex coordinate") } }
+    if v.len() / 3 > sc.fmt.MAX_VERTS { fail sc.err("FBX exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+    let name = text_at(n, if id_at(n, 0).is_some() { 1 } else { 0 })
+    let g = Geometry { name: if name is .Some(raw) { clean_name(raw) } else { "mesh" }, points: [sc.v3(v[3 * i], v[3 * i + 1], v[3 * i + 2]) for i in 0..v.len() / 3], corners, materials: [], by_face: false }
+    if child(n, "LayerElementMaterial") is .Some(layer) {
+        g.materials = list_in(layer, "Materials")
+        if child(layer, "MappingInformationType") is .Some(kind) { g.by_face = (text_at(kind, 0) ?? "") == "ByPolygon" }
+    }
+    .Some(g)
+}
+priv fn scene_of(roots: Vec<Node>) -> Scene fails { sc.Error } {
+    let s = Scene { numbers: Map.new(), models: Map.new(), materials: Map.new() }
+    for root in roots { if root.name == "Objects" { for n in root.inside {
+        let id = id_at(n, 0)
+        if n.name == "Geometry" {
+            let g = geometry_of(n)? ?? { continue }
+            let known: Option<u64> = if id is .Some(k) { s.numbers.get_cloned(k) } else { .None }
+            if known is .Some(i) { s.geometries[i] = g } else {
+                if id is .Some(k) { s.numbers.insert(k, s.geometries.len()) }
+                s.geometries.push(g)
+            }
+        } else if id is .Some(k) {
+            if n.name == "Material" { s.materials.insert(k, material_of(n, k)) } else {
+                let set = settings(n)
+                s.models.insert(k, Model { name: if text_at(n, 1) is .Some(raw) { clean_name(raw) } else { "model_$k" }, place: place_of(set), inner: inner_place(set) })
+            }
+        }
+    } } }
+    let done: std.Set<(i64, i64)> = std.Set.new()
+    for root in roots { if root.name == "Connections" { for c in root.inside {
+        if (text_at(c, 0) ?? "") != "OO" { continue }
+        let from = id_at(c, 1) ?? { continue }
+        let to = id_at(c, 2) ?? { continue }
+        if !s.models.contains(to) || !done.insert((from, to)) { continue }
+        if s.numbers.get_cloned(from) is .Some(i) { s.geometries[i].models.push(to) } else if s.materials.contains(from) {
+            let _ = s.models.modify(to, { m => m.materials.push(from) })
+        } else if s.models.contains(from) { let _ = s.models.modify(from, { m => m.parent = .Some(to) }) }
+    } } }
+    s
+}
+/// Where a model sits in the scene.
+priv fn Scene.place(s: Scene, id: i64, mut budget: sc.fmt.Budget) -> sc.fmt.Place fails { sc.Error } {
+    let out = sc.fmt.Place.identity()
+    let at: Option<i64> = .Some(id)
+    // A file can make a model its own parent.
+    for _ in 0..64 {
+        let k = at ?? { break }
+        let m = s.models.get_view(k) ?? { break }
+        budget.step(1)?
+        out = m.place.mul(out)
+        at = m.parent
+        if at == .Some(id) { break }
+    }
+    out
+}
+
+priv fn mesh_of(g: Geometry, place: sc.fmt.Place, looks: Vec<Option<sc.Material>>, up: sc.fmt.Up, scale: f64, mut budget: sc.fmt.Budget) -> Option<sc.Mesh> fails { sc.Error } {
+    budget.step(g.corners.len())?
+    let b = sc.fmt.Builder.new()
+    let flip = place.mirrors()
+    let ring: Vec<u64> = []
+    let face: u64 = 0
+    for x in g.corners {
+        let last = x < 0.0
+        let v = if last { 0.0 - x - 1.0 } else { x }
+        if !(v < g.points.len().to_f64()) { fail sc.err("FBX PolygonVertexIndex out of bounds") }
+        let p = up.level(place.apply(g.points[v.to_u64()]))
+        ring.push(b.point(if scale == 1.0 { p } else { p.scale(scale) }))
+        if !last { continue }
+        let at = if g.by_face { face } else { 0 }
+        let slot = if at < g.materials.len() { g.materials[at] } else { 0.0 }
+        // The last look stands for numbers that mean no material.
+        let _ = b.face(mut budget, ring, [], if slot >= 0.0 && slot < (looks.len() - 1).to_f64() { slot.to_u16() } else { (looks.len() - 1).to_u16() }, flip)?
+        ring.clear()
+        face += 1
+    }
+    let mesh = b.finish("FBX")? ?? { return .None }
+    sc.fmt.set_materials(mut mesh, looks)
+    .Some(mesh)
+}
+
+/// Read an FBX file, text or binary from version 7.1, as one part for each place a mesh is used.
+pub fn read(bytes: [u8]) -> sc.fmt.Scene fails { sc.Error } {
+    sc.fmt.check_size(bytes, "FBX")?
+    let roots = read_tree(bytes)?
+    let centimeters = 1.0
+    let up = sc.fmt.Up.Y
+    for root in roots { if root.name == "GlobalSettings" {
+        let s = settings(root)
+        if one(s, "UnitScaleFactor", 1.0) > 0.0 { centimeters = one(s, "UnitScaleFactor", 1.0) }
+        let axis = one(s, "UpAxis", 1.0)
+        up = if axis == 1.0 { .Y } else if axis == 0.0 { .X } else { .Z }
+    } }
+    let s = scene_of(roots)?
+    let (unit, scale) = sc.fmt.unit_and_scale(centimeters * 0.01)
+    let names = sc.fmt.Names.new()
+    let budget = sc.fmt.Budget.new("FBX")
+    let parts: Vec<sc.fmt.Part> = []
+    for g in s.geometries {
+        if g.models.is_empty() {
+            if mesh_of(g, sc.fmt.Place.identity(), [.None], up, scale, mut budget)? is .Some(mesh) { parts.push(sc.fmt.Part { name: names.unique(g.name), mesh }) }
+        }
+        for id in g.models {
+            let m = s.models.get_view(id) ?? { continue }
+            if m.materials.len() > 65_535 { fail sc.err("FBX model uses more than 65535 materials") }
+            let looks: Vec<Option<sc.Material>> = [s.materials.get_cloned(k) ?? .None for k in m.materials]
+            looks.push(.None)
+            if mesh_of(g, s.place(id, mut budget)?.mul(m.inner), looks, up, scale, mut budget)? is .Some(mesh) { parts.push(sc.fmt.Part { name: names.unique(m.name), mesh }) }
+        }
+    }
+    if parts.is_empty() { fail sc.err("FBX contained no valid polygon meshes") }
+    sc.fmt.Scene { unit, y_up: up is .Y, parts }
+}

@@ -1,0 +1,93 @@
+namespace sc.lang
+
+/// Where a colour or a share must lie, and what the warning adds.
+priv struct Span32 { lo: f32, hi: f32, hint: str = "" }
+
+/// Warns when some of `values` had to be moved into the range.
+priv fn warn_outside(ctx: str, param: str, values: [f32], r: sc.lang.Span32) needs { sc.lang.Host } {
+    let inside = true
+    for v in values { if !(v >= r.lo && v <= r.hi) { inside = false } }
+    if inside { return }
+    let got = std.text.join([sc.num32(v) for v in values], ", ")
+    let held = std.text.join([sc.num32(std.f32.clamp(v, r.lo, r.hi)) for v in values], ", ")
+    if values.len() > 1 {
+        got = "($got)"
+        held = "($held)"
+    }
+    let range = if std.f32.is_finite(r.hi) { "supported range ${sc.num32(r.lo)}..${sc.num32(r.hi)}" } else { "must be >= ${sc.num32(r.lo)}" }
+    sc.lang.Host.warn("$ctx: $param=$got clamped to $held ($range${r.hint})")
+}
+
+priv fn warn_outside_unit(ctx: str, param: str, values: [f32]) needs { sc.lang.Host } {
+    let over = false
+    for v in values { if v > 1.0 { over = true } }
+    let hint = match param {
+        "color" | "low" | "high" | "shadow" => "; divide 0-255 values by 255"
+        "emissive" => "; use emissive_strength= for a brighter glow"
+        _ => ""
+    }
+    warn_outside(ctx, param, values, .{ lo: 0.0, hi: 1.0, hint: if over { hint } else { "" } })
+}
+
+priv fn warn_color(ctx: str, param: str, c: [f32; 4]) needs { sc.lang.Host } {
+    warn_outside_unit(ctx, param, c[0..3])
+    warn_outside_unit(ctx, "alpha", c[3..4])
+}
+
+priv fn unit32(v: f32) -> f32 { std.f32.clamp(v, 0.0, 1.0) }
+priv fn unit_color(c: [f32; 4]) -> [f32; 4] { [unit32(c[0]), unit32(c[1]), unit32(c[2]), unit32(c[3])] }
+
+/// Builds the material of `mat(...)`. A call that only names one is marked: it may mean a material the
+/// script has described before.
+priv fn fix_paint(c: sc.lang.Call, mut a: sc.lang.Args) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = a.ctx.clone()
+    let color: [f32; 4] = if a.has("color") { a.color("color")? } else { [0.78, 0.80, 0.84, 1.0] }
+    if a.has("alpha") { color[3] = a.num("alpha")?.to_f32() }
+    let metallic = a.num("metallic")?.to_f32()
+    let roughness = a.num("roughness")?.to_f32()
+    let glow = a.point("emissive")?
+    let emissive: [f32; 3] = [glow.x.to_f32(), glow.y.to_f32(), glow.z.to_f32()]
+    let strength = a.num("emissive_strength")?.to_f32()
+    let transmission = a.num("transmission")?.to_f32()
+    let ior = a.num("ior")?.to_f32()
+    warn_color(ctx, "color", color)
+    warn_outside_unit(ctx, "metallic", [metallic])
+    warn_outside_unit(ctx, "roughness", [roughness])
+    warn_outside_unit(ctx, "emissive", emissive)
+    warn_outside(ctx, "emissive_strength", [strength], .{ lo: 0.0, hi: std.f32.INFINITY })
+    warn_outside_unit(ctx, "transmission", [transmission])
+    warn_outside(ctx, "ior", [ior], .{ lo: 1.0, hi: 3.0 })
+    let soak = a.num("soak")?.to_f32()
+    warn_outside(ctx, "soak", [soak], .{ lo: 0.0, hi: std.f32.INFINITY })
+    let material = sc.Material {
+        name: a.text("name")?.to_owned(), color: unit_color(color), metallic: unit32(metallic), roughness: unit32(roughness)
+        emissive: [unit32(emissive[0]), unit32(emissive[1]), unit32(emissive[2])], emissive_strength: std.f32.max(strength, 0.0)
+        transmission: unit32(transmission), ior: std.f32.clamp(ior, 1.0, 3.0), soak: std.f32.max(soak, 0.0), double_sided: a.flag("double_sided")?
+    }
+    let named = c.pos.len() == 1 || (c.pos.len() == 0 && c.has_keyword("name"))
+    for k in c.keys { if k.keyword != "name" && k.keyword != "faces" && k.keyword != "tag" { named = false } }
+    set_arg(mut a, "material", .Material(move material))
+    set_arg(mut a, "name_only", .Flag(named))
+}
+
+/// Builds the material of `color(...)`, named after its numbers.
+priv fn fix_tint(mut a: sc.lang.Args) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let color: [f32; 4] = if a.has("rgba") { a.color("rgba")? } else {
+        [a.num("red")?.to_f32(), a.num("green")?.to_f32(), a.num("blue")?.to_f32(), a.num("fourth")?.to_f32()]
+    }
+    if a.has("alpha") { color[3] = a.num("alpha")?.to_f32() }
+    let ctx = a.ctx.clone()
+    warn_color(ctx, "color", color)
+    let held = unit_color(color)
+    let parts = [sc.fixed(v.to_f64(), 2) for v in held]
+    let name = if held[3] < 0.9999 { "rgba_${std.text.join(parts, "_")}" } else { "rgb_${parts[0]}_${parts[1]}_${parts[2]}" }
+    set_arg(mut a, "material", .Material(sc.Material { name, color: held, metallic: 0.0, roughness: 0.5 }))
+    set_arg(mut a, "name_only", .Flag(false))
+}
+
+priv fn warn_vertex_colors(a: sc.lang.Args) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = a.ctx.clone()
+    for name in ["color", "low", "high"] { if a.has(name) { warn_color(ctx, name, a.color(name)?) } }
+    if a.has("ramp") { if a.bound("ramp")? is .Ramp(stops) { for s in stops { warn_color(ctx, "ramp", s.color) } } }
+    if a.has("shadow") { warn_color(ctx, "shadow", a.color("shadow")?) }
+}

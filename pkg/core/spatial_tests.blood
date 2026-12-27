@@ -1,0 +1,353 @@
+namespace sc.spatial
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+priv fn spot(mut t: std.Tape, r: f64) -> sc.V3 { sc.v3(real(mut t, -r, r), real(mut t, -r, r), real(mut t, -r, r)) }
+priv fn bar(x: f64, y: f64, z: f64, at: sc.V3) -> sc.Mesh { sc.check.box_at(x, y, z, at) }
+/// A closed shape of some kind, about two units across and turned any way.
+priv fn some_shape(mut t: std.Tape) -> sc.Mesh {
+    let n = t.pick(20) + 3
+    let m = match t.pick(6) {
+        0 => sc.check.shape_box(real(mut t, 0.1, 2.0), real(mut t, 0.1, 2.0), real(mut t, 0.1, 2.0))
+        1 => sc.check.shape_cylinder(real(mut t, 0.1, 1.0), real(mut t, 0.1, 2.0), n)
+        2 => sc.check.shape_cone(real(mut t, 0.1, 1.0), real(mut t, 0.1, 1.0), real(mut t, 0.1, 2.0), n)
+        3 => sc.check.shape_sphere(real(mut t, 0.1, 1.0), n, 7)
+        4 => sc.check.shape_pipe(1.0, real(mut t, 0.1, 0.9), real(mut t, 0.1, 2.0), n)
+        _ => sc.check.shape_torus(1.0, real(mut t, 0.1, 0.4), n, 6)
+    }
+    if t.pick(2) == 0 { m.rotate_deg(real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0)) }
+    m
+}
+
+test "inside, outside and on, for points on every corner, edge and wall" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 101, trials: 1500) { mut t =>
+            // Boxes on whole numbers, one inside out within the other: every upward line runs along walls and edges.
+            let lo: fn(mut std.Tape) -> f64 = { mut t => t.pick(3).to_f64() }
+            let a = sc.v3(lo(mut t), lo(mut t), lo(mut t))
+            let b = a.add(sc.v3(4.0 + lo(mut t), 4.0 + lo(mut t), 4.0 + lo(mut t)))
+            let c = a.add(sc.v3(1.0, 1.0, 1.0))
+            let d = c.add(sc.v3(1.0 + t.pick(2).to_f64(), 1.0 + t.pick(2).to_f64(), 1.0 + t.pick(2).to_f64()))
+            let m = bar(b.x - a.x, b.y - a.y, b.z - a.z, a.add(b).scale(0.5))
+            let hole = bar(d.x - c.x, d.y - c.y, d.z - c.z, c.add(d).scale(0.5))
+            hole.flip_winding()
+            m.append(hole)
+            if t.pick(2) == 0 { m = m.triangulated() }
+            let s = sc.spatial.shape(m)
+            let ok = true
+            for _ in 0..20 {
+                let p = sc.v3(t.pick(20).to_f64() * 0.5, t.pick(20).to_f64() * 0.5, t.pick(20).to_f64() * 0.5)
+                // Steps from the nearest wall, above zero inside the box.
+                let deep: fn(sc.V3, sc.V3, sc.V3) -> f64 = { p, a, b =>
+                    let q = p.sub(a).min(b.sub(p))
+                    std.f64.min(std.f64.min(q.x, q.y), q.z)
+                }
+                let out = deep(p, a, b)
+                let in = deep(p, c, d)
+                let want: sc.spatial.Side = if out == 0.0 || in == 0.0 { .On } else if out > 0.0 && in < 0.0 { .Inside } else { .Outside }
+                ok = ok && s.side(p) == want
+            }
+            ok
+        }
+    }
+}
+test "points and rays agree with looking at every triangle" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 102, trials: 600) { mut t =>
+            let m = some_shape(mut t)
+            if t.pick(4) == 0 { m.faces.truncate(m.faces.len() - 1) }
+            let s = sc.spatial.shape(m)
+            let ok = true
+            for _ in 0..8 {
+                let p = spot(mut t, 1.6)
+                let dir = spot(mut t, 1.0).add(sc.v3(0.0, 0.0, 1e-3))
+                let seen = 0.0
+                let first = std.f64.INFINITY
+                let near = std.f64.INFINITY
+                for q in s.tris {
+                    seen += sc.solid_angle(q[0], q[1], q[2], p)
+                    near = std.f64.min(near, sc.closest_on_triangle(p, q[0], q[1], q[2]).sub(p).len())
+                    if sc.ray_triangle(p, dir, q[0], q[1], q[2]) is .Some(h) { if h.t >= 0.0 { first = std.f64.min(first, h.t) } }
+                }
+                // The angle sum is only a clear answer away from the skin.
+                if near > 1e-6 { ok = ok && s.contains(p) == (std.f64.abs(seen) > 2.0 * std.f64.PI) }
+                ok = ok && (match s.cast(p, dir) { .Some(h) => h.t == first && s.face_of[h.tri].to_u64() == h.face, .None => first == std.f64.INFINITY })
+                ok = ok && (match s.nearest(p) { .Some(q) => std.f64.abs(q.0.sub(p).len() - near) < 1e-12, .None => false })
+                ok = ok && s.near(p, near * 1.0001) && !s.near(p, near * 0.9999)
+            }
+            ok
+        }
+    }
+}
+
+test "the gap between two shapes is the smallest over every pair of triangles" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 103, trials: 400) { mut t =>
+            let a = sc.spatial.shape(some_shape(mut t))
+            let off = spot(mut t, 3.0)
+            let b = sc.spatial.shape(some_shape(mut t)).moved({ p => p.add(off) })
+            let best = std.f64.INFINITY
+            for x in a.tris { for y in b.tris {
+                let (p, q) = sc.closest_between_triangles(x, y)
+                best = std.f64.min(best, p.sub(q).len())
+            } }
+            let r = a.clearance(b)
+            let back = b.clearance(a)
+            let inside = (b.tris.any { y => a.contains(y[0]) }) || (a.tris.any { x => b.contains(x[0]) })
+            // Skins that cross by a hair may pass as touching.
+            let shallow = best == 0.0 && r.flush_contact
+            std.f64.abs(r.min_distance - back.min_distance) < 1e-12 && r.intersecting == back.intersecting
+                && (if best > 0.0 { r.intersecting == inside && (inside || std.f64.abs(r.min_distance - best) < 1e-12) } else { r.intersecting || shallow })
+        }
+    }
+}
+test "a plane shows that two walls are apart" {
+    let floor = [sc.v3(0.0, 0.0, 0.0), sc.v3(4.0, 0.0, 0.0), sc.v3(0.0, 4.0, 0.0)]
+    let roof = [sc.v3(1.0, 1.0, 1.0), sc.v3(9.0, 1.0, 1.0), sc.v3(1.0, 9.0, 2.0)]
+    assert sc.surely_apart(floor, roof, 0.99) && sc.surely_apart(roof, floor, 0.99)
+    assert !sc.surely_apart(floor, roof, 1.0)
+}
+test "triangles: the nearest points beat every sampled pair" {
+    verify.property(seed: 104, trials: 3000) { mut t =>
+        let grid = t.pick(2) == 0
+        let v: Vec<sc.V3> = [if grid { sc.v3(t.pick(4).to_f64(), t.pick(4).to_f64(), t.pick(4).to_f64()) } else { spot(mut t, 2.0) } for _ in 0..6]
+        let a = [v[0], v[1], v[2]]
+        let b = [v[3], v[4], v[5]]
+        let (p, q) = sc.closest_between_triangles(a, b)
+        let d = p.sub(q).len()
+        let on = sc.closest_on_triangle(p, a[0], a[1], a[2]).sub(p).len() < 1e-9 && sc.closest_on_triangle(q, b[0], b[1], b[2]).sub(q).len() < 1e-9
+        // Nothing nearer than this may be passed over, whatever the triangles look like.
+        let thin = [v[0], v[1], v[0].add(v[1].sub(v[0]).scale(0.3)).add(v[2].scale(1e-13))]
+        let (r, s) = sc.closest_between_triangles(thin, b)
+        let ok = on && !sc.surely_apart(a, b, d * d) && !sc.surely_apart(thin, b, r.sub(s).len_sq())
+        for i in 0..5u64 { for j in 0..5 - i {
+            let x = a[0].add(a[1].sub(a[0]).scale(i.to_f64() / 4.0)).add(a[2].sub(a[0]).scale(j.to_f64() / 4.0))
+            ok = ok && d <= sc.closest_on_triangle(x, b[0], b[1], b[2]).sub(x).len() + 1e-9
+            let y = b[0].add(b[1].sub(b[0]).scale(i.to_f64() / 4.0)).add(b[2].sub(b[0]).scale(j.to_f64() / 4.0))
+            ok = ok && d <= sc.closest_on_triangle(y, a[0], a[1], a[2]).sub(y).len() + 1e-9
+        } }
+        ok
+    }
+}
+
+test "boxes and balls against their formulas" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 105, trials: 2000) { mut t =>
+            // Whole steps give exact touches, flush walls and shared edges.
+            let step = [1.0f64, 0.1, 1e-3, 1e4][t.pick(4)]
+            let pick: fn(mut std.Tape, f64) -> sc.V3 = { mut t, step => sc.v3(t.pick(5).to_f64() + 1.0, t.pick(5).to_f64() + 1.0, t.pick(5).to_f64() + 1.0).scale(step) }
+            let sa = pick(mut t, step)
+            let sb = pick(mut t, step)
+            let at = sc.v3(t.pick(15).to_f64() - 7.0, t.pick(15).to_f64() - 7.0, t.pick(15).to_f64() - 7.0).scale(0.5 * step)
+            let gap = sc.v3(std.f64.abs(at.x), std.f64.abs(at.y), std.f64.abs(at.z)).sub(sa.add(sb).scale(0.5))
+            let want = gap.max(sc.ZERO).len()
+            let sunk = gap.x < -1e-9 * step && gap.y < -1e-9 * step && gap.z < -1e-9 * step
+            let a = bar(sa.x, sa.y, sa.z, sc.ZERO)
+            let b = bar(sb.x, sb.y, sb.z, at)
+            if t.pick(2) == 0 {
+                let turn = [real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0)]
+                a.rotate_deg(turn[0], turn[1], turn[2])
+                for v in mut b.verts { v = v.rotate_euler_xyz_deg(turn[0], turn[1], turn[2]) }
+            }
+            let r = sc.spatial.clearance(a, b)
+            let touch = !sunk && want < 1e-9 * step
+            let (kind, _) = sc.spatial.classify_contact(a, b, 1e-6, .None)
+            let kind_ok = if sunk { kind == .Intersecting } else if touch { kind == .FlushContact } else { kind == .Disjoint }
+            r.intersecting == sunk && r.flush_contact == touch && std.f64.abs(r.min_distance - (if touch { 0.0 } else { want })) < 1e-9 * step && kind_ok
+        }
+        verify.property(seed: 106, trials: 150) { mut t =>
+            let ra = real(mut t, 0.1, 2.0)
+            let rb = real(mut t, 0.1, 2.0)
+            let at = spot(mut t, 3.0)
+            let b = sc.check.shape_sphere(rb, 32, 24)
+            b.translate(at)
+            let r = sc.spatial.clearance(sc.check.shape_sphere(ra, 32, 24), b)
+            // Flat faces lie at most this far below the ball.
+            let sag = (ra + rb) * 0.02
+            let gap = at.len() - ra - rb
+            let held = at.len() + std.f64.min(ra, rb) < std.f64.max(ra, rb)
+            if r.intersecting { gap < 0.0 } else if held { false } else { r.min_distance >= gap - 1e-12 && r.min_distance <= std.f64.max(gap, 0.0) + sag }
+        }
+    }
+}
+
+test "bars that pierce each other share a point" {
+    provide { std.tasks.PoolTasks } {
+        let a = bar(1.0, 0.08, 0.10, sc.ZERO)
+        let b = bar(0.08, 1.0, 0.06, sc.v3(0.08, 0.10, 0.005))
+        for deg in [0.0f64, 17.0, 82.0] {
+            a.rotate_deg(deg, 7.0, 3.0)
+            b.rotate_deg(deg, 7.0, 3.0)
+            for hit in [sc.spatial.clearance(a, b), sc.spatial.clearance(b, a)] {
+                assert hit.intersecting && hit.min_distance == 0.0 && hit.closest_a == hit.closest_b
+            }
+        }
+    }
+}
+test "planks of one thickness that cross at one level sink into each other" {
+    provide { std.tasks.PoolTasks } {
+        // No edge goes through a wall and no triangle has its middle in the other plank.
+        let a = bar(3.0, 1.0, 1.0, sc.v3(1.5, 0.5, 0.5))
+        for len in [3.0f64, 7.0, 12.0] {
+            let b = bar(0.7, len, 1.0, sc.v3(1.55, 0.5, 0.5))
+            assert sc.spatial.clearance(a, b).intersecting && sc.spatial.clearance(b, a).intersecting
+            assert sc.spatial.classify_contact(a, b, 3e-4, .None).0 == .Intersecting
+        }
+        // A sheet thinner than the touching band still cuts through a block.
+        let sheet = bar(4.0, 4.0, 1e-5, sc.v3(0.0, 0.0, 0.1))
+        assert sc.spatial.clearance(sheet, bar(1.0, 1.0, 1.0, sc.ZERO)).intersecting
+    }
+}
+test "a tiny part deep inside a big one is not merely touching" {
+    provide { std.tasks.PoolTasks } {
+        let block = bar(1.0, 1.0, 1.0, sc.ZERO)
+        let bead = bar(2e-5, 2e-5, 2e-5, sc.v3(0.1, 0.2, 0.1))
+        assert sc.spatial.clearance(block, bead).intersecting
+        assert sc.spatial.classify_contact(block, bead, 3e-4, .None).0 == .Intersecting
+    }
+}
+
+test "stacked parts touch" {
+    provide { std.tasks.PoolTasks } {
+        let a = bar(1.0, 0.08, 0.10, sc.ZERO)
+        for (z, gap) in [(0.08f64, 0.0f64), (0.081, 0.001), (0.09, 0.01)] {
+            let hit = sc.spatial.clearance(a, bar(0.08, 1.0, 0.06, sc.v3(0.08, 0.10, z)))
+            assert !hit.intersecting && hit.flush_contact == (gap == 0.0) && std.f64.abs(hit.min_distance - gap) < 1e-10
+        }
+        let base = bar(10.0, 10.0, 2.0, sc.v3(0.0, 0.0, 1.0))
+        let on = sc.spatial.clearance(base, bar(10.0, 10.0, 2.0, sc.v3(0.0, 0.0, 3.0)))
+        assert !on.intersecting && on.flush_contact && on.min_distance == 0.0
+        assert on.summary("a", "b") == "clearance(a, b): CONTACT (min_dist=0.0000, aabb_gap=[-10.000,-10.000,0.000])"
+        let post = sc.check.shape_cylinder(2.0, 5.0, 32)
+        sc.spatial.place_on_mesh(mut post, base, 0.0)
+        let stands = sc.spatial.clearance(base, post)
+        assert !stands.intersecting && stands.flush_contact && stands.min_distance == 0.0
+        let sunk = sc.spatial.clearance(base, bar(10.0, 10.0, 2.0, sc.v3(0.0, 0.0, 2.5)))
+        assert sunk.intersecting && !sunk.flush_contact
+        assert sunk.summary("a", "pen") == "clearance(a, pen): INTERSECTING (min_dist=0.0000, aabb_gap=[-10.000,-10.000,-0.500])"
+        let clear = sc.spatial.clearance(base, bar(1.0, 1.0, 1.0, sc.v3(0.0, 0.0, 3.0)))
+        assert clear.summary("a", "b").starts_with("clearance(a, b): CLEAR min_dist=0.5000 closest_a=[")
+    }
+}
+
+test "the touching band grows with the parts" {
+    provide { std.tasks.PoolTasks } {
+        for (size, gap) in [(1e-3f64, 1e-6f64), (1.0, 1e-6), (1e6, 1e-3)] {
+            let a = bar(size, size, size, sc.ZERO)
+            let hit = sc.spatial.clearance(a, bar(size, size, size, sc.v3(size + gap, 0.0, 0.0)))
+            assert !hit.intersecting && std.f64.abs(hit.min_distance - gap) / gap < 1e-6
+            assert sc.spatial.clearance(a, bar(size, size, size, sc.v3(size, 0.0, 0.0))).min_distance == 0.0
+        }
+    }
+}
+
+test "loose pieces count one by one, and nothing is far from everything" {
+    provide { std.tasks.PoolTasks } {
+        let outer = bar(0.5, 0.5, 0.5, sc.ZERO)
+        let pieces = bar(0.05, 0.05, 0.05, sc.v3(1.0, 0.0, 0.0))
+        assert !sc.spatial.clearance(pieces, outer).intersecting
+        pieces.append(bar(0.03, 0.08, 0.01, sc.v3(0.1, 0.1, 0.1)))
+        assert sc.spatial.clearance(pieces, outer).intersecting && sc.spatial.clearance(outer, pieces).intersecting
+        let none = sc.Mesh.new()
+        for hit in [sc.spatial.clearance(none, outer), sc.spatial.clearance(outer, none)] { assert !hit.intersecting && hit.min_distance == std.f64.INFINITY }
+        assert sc.spatial.classify_contact(none, outer, 1e-3, .None) == (sc.spatial.ContactKind.Disjoint, std.f64.INFINITY)
+    }
+}
+
+test "two balls: sunk, touching, near and apart" {
+    provide { std.tasks.PoolTasks } {
+        let a = sc.spatial.shape(sc.check.shape_sphere(1.0, 20, 14))
+        for (x, want) in [(1.5f64, sc.spatial.ContactKind.Intersecting), (2.0, sc.spatial.ContactKind.FlushContact), (2.005, sc.spatial.ContactKind.NearGap), (3.5, sc.spatial.ContactKind.Disjoint)] {
+            let b = a.moved({ p => p.add(sc.v3(x, 0.0, 0.0)) })
+            let (kind, dist) = sc.spatial.contact(a, b, 0.01, .None)
+            let (fast, fast_dist) = sc.spatial.contact(a, b, 0.01, .None, false)
+            assert kind == want && fast == want
+            if want == .NearGap { assert std.f64.abs(dist - 0.005) < 1e-12 && dist == fast_dist }
+            let r = a.clearance(b)
+            assert r.intersecting == (want == .Intersecting) && r.flush_contact == (want == .FlushContact)
+            if x > 2.0 { assert std.f64.abs(r.min_distance - (x - 2.0)) < 1e-12 }
+        }
+        assert sc.spatial.contact(a, a.moved({ p => p.add(sc.v3(2.005, 0.0, 0.0)) }), 1e-9, .Some(0.01)).0 == .NearGap
+    }
+}
+
+test "swinging, sliding and hanging together" {
+    provide { std.tasks.PoolTasks } {
+        let arm = bar(4.0, 0.5, 0.5, sc.v3(2.0, 0.0, 0.0))
+        let free = sc.spatial.swing_clearance(arm, bar(1.0, 1.0, 2.0, sc.v3(0.0, 6.0, 0.0)), sc.ZERO, sc.AXIS_Z, sc.spatial.Sweep { to: 90.0, steps: 24, over: 2.0 })?
+        assert !free.colliding && free.min_clearance > 1.0 && free.samples_tested == 27
+        let hit = sc.spatial.swing_clearance(arm, bar(0.8, 0.8, 2.0, sc.v3(2.0, 2.0, 0.0)), sc.ZERO, sc.AXIS_Z, sc.spatial.Sweep { to: 90.0, steps: 24 })?
+        assert hit.colliding && hit.min_clearance < 0.0 && hit.worst_param > 15.0 && hit.worst_param < 75.0
+        assert hit.summary("swing_clear", "arm", "post", "deg").starts_with("swing_clear(arm, post): COLLIDING at ")
+        let drawer = bar(2.0, 2.0, 1.0, sc.ZERO)
+        let stop = bar(1.0, 2.0, 1.0, sc.v3(7.0, 0.0, 0.0))
+        let ok = sc.spatial.slide_clearance(drawer, stop, sc.AXIS_X, sc.spatial.Sweep { to: 5.0, steps: 20 })?
+        assert !ok.colliding && std.f64.abs(ok.min_clearance - 0.5) < 1e-4
+        assert ok.summary("slide", "drawer", "stop", "mm") == "slide(drawer, stop): CLEAR min_dist=0.5000 at 5.00mm (samples=21)"
+        assert sc.spatial.slide_clearance(drawer, stop, sc.AXIS_X, sc.spatial.Sweep { to: 5.0, steps: 20, over: 1.0 })?.colliding
+        let bad: Vec<str> = []
+        for s in [sc.spatial.Sweep { to: std.f64.NAN, steps: 2 }, sc.spatial.Sweep { to: 1.0, steps: 2, over: -1.0 }] {
+            try { let _ = sc.spatial.slide_clearance(drawer, stop, sc.AXIS_X, s)? } catch { sc.Error { msg } => bad.push(msg) }
+        }
+        try { let _ = sc.spatial.swing_clearance(drawer, stop, sc.ZERO, sc.ZERO, sc.spatial.Sweep { to: 1.0, steps: 2 })? } catch { sc.Error { msg } => bad.push(msg) }
+        assert bad == ["slide_clear: dist must be finite and tol >= 0", "slide_clear: dist must be finite and tol >= 0", "swing_clear: axis must be a non-zero finite vector"]
+
+        let base = sc.spatial.shape(bar(4.0, 4.0, 1.0, sc.ZERO))
+        let mid = sc.spatial.shape(bar(2.0, 2.0, 1.0, sc.v3(0.0, 0.0, 1.0)))
+        let cap = sc.spatial.shape(bar(1.0, 1.0, 1.0, sc.v3(0.0, 0.0, 2.0)))
+        let adrift = sc.spatial.shape(bar(1.0, 1.0, 1.0, sc.v3(0.0, 0.0, 5.0)))
+        let up = cap.moved({ p => p })
+        assert sc.spatial.is_assembly_connected([base.moved({ p => p }), mid.moved({ p => p }), up], .None) == (true, 1)
+        assert sc.spatial.is_assembly_connected([base, mid, adrift], .None) == (false, 2)
+        assert sc.spatial.is_assembly_connected([], .None) == (true, 0) && sc.spatial.is_assembly_connected([cap], .None) == (true, 1)
+    }
+}
+
+test "placing by a side" {
+    let m = bar(2.0, 4.0, 6.0, sc.v3(1.0, 1.0, 1.0))
+    sc.spatial.align_mesh(mut m, "x", "min", 5.0)?
+    sc.spatial.align_mesh(mut m, "Y", "Top", 5.0)?
+    sc.spatial.align_mesh(mut m, "z", "center", 5.0)?
+    assert m.aabb().min == sc.v3(5.0, 1.0, 2.0) && m.aabb().max == sc.v3(7.0, 5.0, 8.0)
+    let bad: Vec<str> = []
+    try { sc.spatial.align_mesh(mut m, "w", "min", 0.0)? } catch { sc.Error { msg } => bad.push(msg) }
+    try { sc.spatial.align_mesh(mut m, "x", "most", 0.0)? } catch { sc.Error { msg } => bad.push(msg) }
+    assert bad == ["invalid align axis 'w' (use x, y, z)", "invalid align mode 'most' (use min, center, max)"]
+}
+
+test "colours carry over to new faces, and seams stay sharp" {
+    provide { std.tasks.PoolTasks } {
+        let m = bar(2.0, 2.0, 2.0, sc.ZERO)
+        let red: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+        let blue: [f32; 4] = [0.0, 0.0, 1.0, 0.5]
+        assert !(sc.spatial.corner_colors(m) is .Some(_))
+        for fi in 0..6u64 {
+            let up = m.face_normal(fi).z
+            if up > 0.5 { m.faces[fi].colors = [red, red, red, red] } else if up < -0.5 {
+                // Red at x = -1 fading to blue at x = 1.
+                m.faces[fi].colors = [if m.verts[v].x < 0.0 { red } else { blue } for v in m.faces[fi].ring.view()]
+            }
+        }
+        let .Some(field) = sc.spatial.corner_colors(m) else { assert false; return }
+        // The same box cut finer.
+        let fine = sc.Mesh.new()
+        for f in m.faces { for i in 0..4u64 {
+            let mid = m.verts[f.ring.at(0)].add(m.verts[f.ring.at(2)]).scale(0.5)
+            let n = fine.verts.len()
+            for p in [mid, m.verts[f.ring.at(i)], m.verts[f.ring.at((i + 1) % 4)]] { fine.verts.push(p) }
+            let _ = fine.add_face([n, n + 1, n + 2], 0, "")
+            fine.faces[fine.faces.len() - 1].colors = [blue, blue, blue]
+        } }
+        field.paint(mut fine)
+        for fi in 0..fine.faces.len() {
+            let up = fine.face_normal(fi).z
+            let f = fine.faces[fi]
+            if up > 0.5 { assert f.colors.len() == 3 && (f.colors.all { c => c == red }) }
+            else if up < -0.5 {
+                for k in 0..3u64 {
+                    let share = (fine.verts[f.ring.at(k)].x + 1.0) / 2.0
+                    assert std.f64.abs(f.colors[k][2].to_f64() - share) < 1e-6 && std.f64.abs(f.colors[k][3].to_f64() - (1.0 - 0.5 * share)) < 1e-6
+                }
+            } else { assert f.colors.is_empty() }
+        }
+    }
+}

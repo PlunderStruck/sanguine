@@ -1,0 +1,328 @@
+namespace sc.remesh
+
+/// The new skin while it is put together. Slots are numbered as in `Threads`.
+priv struct Weave {
+    points: Vec<sc.V3>
+    /// The point of the loop that each crossing has in each cube round it.
+    point_of: Vec<u32>
+    /// Points in the middle of threads, for the few that need one.
+    split: Vec<u32>
+    /// Crossings that get a point of their own with triangles all round it, instead of one face.
+    fan: Vec<bool>
+    /// Crossings of specks that one line of the grid runs through and no other: they would give flat nothings.
+    speck: Vec<bool>
+}
+/// A finished skin in grid cells, the crossing that each face goes round, and whether no faces run through each other.
+struct Woven { mesh: sc.Mesh, hit_of: Vec<u32>, is_clear: bool = false }
+
+/// The surface that a grid was laid over.
+pub trait Surface {
+    /// The point of the surface in a box, or else about there, near a point. Also whether a point there may lie past the
+    /// surface to make up for lost volume.
+    fn settle(s: Self, p: sc.V3, room: sc.Aabb) -> (sc.V3, bool)
+    /// Faces of the surface in the cube with this low corner that no line of the grid crosses.
+    fn missed(s: Self, low: sc.V3, seen: [Facet]) -> Vec<Facet>
+}
+/// A loop of crossings round a cube: its point, where that would be on the skin itself, and the middle of the crossings.
+@derive(Copy) priv struct Seat { p: sc.V3, on: sc.V3, middle: sc.V3, home: sc.Aabb }
+/// Cubes that one thread takes at a time.
+priv const CUBES: u64 = 256
+
+/// Join the crossings of a grid into a closed skin, which holds `volume` if possible.
+fn weave<S: Surface + std.Shareable>(h: Hits, op_id: u32, tag: str, volume: Option<f64>, on: S) -> Woven needs { std.tasks.Tasks } {
+    let cubes = busy_cubes(h)
+    let t = threads(h, cubes)
+    let parts = std.tasks.par_map_dynamic(sc.shares(cubes.len(), CUBES), 1) { r => seats_in(h, t, cubes[r.0..r.1], on) }
+    let w = Weave { points: [], point_of: Vec.filled(t.mate.len(), UNSET), split: Vec.filled(t.mate.len(), UNSET), fan: Vec.filled(h.hits.len(), false), speck: [is_speck(t, i) for i in 0..h.hits.len()] }
+    let seats: Vec<Seat> = []
+    for part in parts {
+        let from: u64 = 0
+        for i in 0..part.1.len() {
+            let slots = part.0.slots.view_of()[from..part.0.ends[i].to_u64()]
+            for s in slots {
+                w.point_of[s.to_u64()] = seats.len().to_u32()
+                // Two crossings on one line would give two faces on top of each other.
+                if slots.len == 2 { w.fan[s.to_u64() / 4] = true }
+            }
+            seats.push(part.1[i])
+            from = part.0.ends[i].to_u64()
+        }
+    }
+    w.points = [s.p for s in seats]
+    if volume is .Some(v) { fit_volume(h, mut w, [s.on for s in seats], v) }
+    split_doubles(h, t, mut w, on)
+    let out = assembled(h, w, op_id, tag)
+    // Faces round a crossing may reach into other cubes. Where two of them run into each other, take ones that
+    // stay in their own cubes. If pieces of skin in one cube are still in each other's way, give up their creases,
+    // and in the end the skin between the crossings: straight threads never cross.
+    let effort: Vec<u8> = [if f { 1 } else { 0 } for f in w.fan]
+    for _ in 0..12 {
+        out.is_clear = !sc.check.has_self_intersections(out.mesh)
+        if out.is_clear { break }
+        let fresh = false
+        for i in crossing_hits(out) {
+            if effort[i] == 3 { continue }
+            effort[i] += 1
+            fresh = true
+            w.fan[i] = true
+            for place in 0..4u64 {
+                let slot = 4 * i + place
+                split_thread(h, t, mut w, slot, on)
+                if effort[i] == 1 { continue }
+                let (loop_id, thread_id) = (w.point_of[slot].to_u64(), w.split[slot].to_u64())
+                let r = thread_at(h, t, slot)
+                w.points[thread_id] = if effort[i] == 2 { r.settled(r.middle, on) } else { r.middle }
+                w.points[loop_id] = if effort[i] == 2 { settle_in(seats[loop_id].middle, seats[loop_id].middle, seats[loop_id].home, on).0 } else { seats[loop_id].middle }
+            }
+        }
+        if !fresh { break }
+        out = assembled(h, w, op_id, tag)
+    }
+    tidy(mut out)
+    out
+}
+
+/// The loops round some cubes, all slots in one list, and a seat for each loop.
+priv fn seats_in<S: Surface>(h: Hits, t: Threads, cubes: [[u64; 3]], surface: S) -> (Loops, Vec<Seat>) {
+    let all = Loops { slots: [], ends: [] }
+    let seats: Vec<Seat> = []
+    let rim: Vec<u32> = []
+    let round = Loops { slots: [], ends: [] }
+    for c in cubes {
+        loops_of(h, t, c, mut rim, mut round)
+        let home = cube_at(c)
+        let from: u64 = 0
+        for end in round.ends {
+            let facets = [Facet { at: h.hits[s.to_u64() / 4].at, n: h.hits[s.to_u64() / 4].n } for s in round.slots[from..end.to_u64()]]
+            let middle = middle_of(facets)
+            let seat = Seat { p: middle, on: middle, middle, home }
+            if !on_one_face(facets) {
+                let creased = is_creased(facets)
+                if creased { seat.p = crease_point(facets, surface.missed(home.min, facets)) }
+                let (skin, may_pass) = settle_in(middle, seat.p, home, surface)
+                seat.on = skin
+                seat.p = if !may_pass { skin } else { kept_in(skin, toward(skin, if creased { seat.p } else { skin.add(skin.sub(middle).scale(BULGE)) }, facets), home) }
+            }
+            seats.push(seat)
+            for s in round.slots[from..end.to_u64()] { all.slots.push(s) }
+            all.ends.push(all.slots.len().to_u32())
+            from = end.to_u64()
+        }
+    }
+    (move all, move seats)
+}
+
+fn cube_at(low: [u64; 3]) -> sc.Aabb {
+    let lo = sc.v3(low[0].to_f64(), low[1].to_f64(), low[2].to_f64())
+    sc.Aabb { min: lo, max: lo.add(sc.V3.splat(1.0)) }
+}
+/// The point of the skin near `p` in a cube, or as near to it as a few steps get. `middle` is in the cube.
+priv fn settle_in<S: Surface>(middle: sc.V3, p: sc.V3, cube: sc.Aabb, on: S) -> (sc.V3, bool) {
+    let at = p
+    let may_pass = false
+    for _ in 0..4 {
+        let (skin, may) = on.settle(at, cube)
+        may_pass = may
+        at = kept_in(middle, skin, cube)
+        if at == skin { break }
+    }
+    (at, may_pass)
+}
+/// Move the points that lie past the skin back toward it as far as it takes to hold `volume`.
+priv fn fit_volume(h: Hits, mut w: Weave, ons: [sc.V3], volume: f64) needs { std.tasks.Tasks } {
+    let both = std.tasks.par_map_dynamic([w.points.view_of(), ons], 1) { points => held(h, w, points) }
+    let (most, least) = (both[0], both[1])
+    if std.f64.abs(most - least) < 1e-9 * volume { return }
+    let share = std.f64.clamp((volume - least) / (most - least), 0.0, 1.0)
+    for i in 0..ons.len() { w.points[i] = ons[i].lerp(w.points[i], share) }
+}
+/// The volume that the faces between `points` hold.
+priv fn held(h: Hits, w: Weave, points: [sc.V3]) -> f64 {
+    let sum = 0.0
+    for i in 0..h.hits.len() {
+        let p = [points[w.point_of[4 * i + k].to_u64()] for k in 0..4u64]
+        // Each of the two ways to cut the face counts half.
+        let six = p[0].dot(p[1].cross(p[2])) + p[0].dot(p[2].cross(p[3])) + p[1].dot(p[2].cross(p[3])) + p[1].dot(p[3].cross(p[0]))
+        sum += (if h.hits[i].enters { -six } else { six }) / 12.0
+    }
+    sum
+}
+priv fn is_speck(t: Threads, i: u64) -> bool {
+    let other = t.mate[4 * i] / 4
+    t.mate[4 * i + 1] / 4 == other && t.mate[4 * i + 2] / 4 == other && t.mate[4 * i + 3] / 4 == other
+}
+
+/// The cubes that have a crossing on their rim, in order.
+priv fn busy_cubes(h: Hits) -> Vec<[u64; 3]> {
+    let size = h.size
+    let stride = strides(size)
+    let busy = Vec.filled(size[0] * size[1] * size[2], false)
+    for axis in 0..3u64 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        let e: u64 = 0
+        for iv in 0..size[v] { for iu in 0..size[u] { for k in 0..size[axis] - 1 {
+            if h.starts[axis][e] != h.starts[axis][e + 1] {
+                let at = k * stride[axis] + iu * stride[u] + iv * stride[v]
+                for back in [0u64, stride[u], stride[v], stride[u] + stride[v]] { busy[at - back] = true }
+            }
+            e += 1
+        } } }
+    }
+    let out: Vec<[u64; 3]> = []
+    for z in 0..size[2] { for y in 0..size[1] { for x in 0..size[0] { if busy[x + size[0] * (y + size[1] * z)] { out.push([x, y, z]) } } } }
+    out
+}
+/// Two threads on one face can join the same two loops. Their edges need different ends, so all but one get a
+/// point of their own.
+priv fn split_doubles<S: Surface>(h: Hits, t: Threads, mut w: Weave, on: S) {
+    for rim in t.crowded {
+        let seen: Vec<(u32, u32)> = []
+        for s in rim {
+            let at = s.to_u64()
+            if t.mate[at].to_u64() < at { continue }
+            let (a, b) = (w.point_of[at], w.point_of[at - at % 4 + (at + 1) % 4])
+            let key = if a < b { (a, b) } else { (b, a) }
+            if (seen.any { k => k == key }) { split_thread(h, t, mut w, at, on) } else { seen.push(key) }
+        }
+    }
+}
+priv fn split_thread<S: Surface>(h: Hits, t: Threads, mut w: Weave, slot: u64, on: S) {
+    if w.split[slot] != UNSET { return }
+    let r = thread_at(h, t, slot)
+    let id = w.points.len().to_u32()
+    w.points.push(r.settled(thread_point(r.a, r.b, r.across, r.cube), on))
+    w.split[slot] = id
+    w.split[t.mate[slot].to_u64()] = id
+}
+/// A thread over the face of `cube` across an axis, from crossing `a` to `b`.
+priv struct Thread { a: Hit, b: Hit, across: u64, cube: sc.Aabb, middle: sc.V3 }
+priv fn thread_at(h: Hits, t: Threads, slot: u64) -> Thread {
+    let (a, b) = (h.hits[slot / 4], h.hits[t.mate[slot].to_u64() / 4])
+    // The face lies across the first axis after the line for places 0 and 2, across the second for 1 and 3, and
+    // on the low side of the line for 0 and 3.
+    let along = a.axis.to_u64()
+    let place = slot % 4
+    let low = [a.low[0].to_u64(), a.low[1].to_u64(), a.low[2].to_u64()]
+    if place == 0 { low[(along + 2) % 3] -= 1 }
+    if place == 3 { low[(along + 1) % 3] -= 1 }
+    Thread { a, b, across: (along + 1 + place % 2) % 3, cube: cube_at(low), middle: a.at.add(b.at).scale(0.5) }
+}
+/// Half the thickness given to a face of the grid when looking for skin in it.
+priv const THIN: f64 = 1e-10
+/// A point of the skin near `p` in the grid face of a thread. Near a corner another surface can cut the thread
+/// short, so this goes to the skin and back into the face in turns.
+priv fn Thread.settled<S: Surface>(r: Thread, p: sc.V3, surface: S) -> sc.V3 {
+    let wall = part_of(r.middle, r.across)
+    let into_wall: fn(sc.V3, u64, f64) -> sc.V3 = { q, axis, at => q.add(from_axis(axis, 0.0, 0.0, at - part_of(q, axis))) }
+    let face = sc.Aabb { min: into_wall(r.cube.min, r.across, wall - THIN), max: into_wall(r.cube.max, r.across, wall + THIN) }
+    let at = p
+    for _ in 0..10 {
+        let (on, _) = surface.settle(at, face)
+        let next = kept_in(r.middle, into_wall(on, r.across, wall), r.cube)
+        let step = next.sub(at).len()
+        at = next
+        if step < 1e-9 { break }
+    }
+    at
+}
+
+/// Faces this far from flat (5 degrees) are cut along the better diagonal.
+priv const FLAT_COS: f64 = 0.996
+/// Crossings that one thread takes at a time.
+priv const CROSSINGS: u64 = 512
+/// How the face of four points round a crossing is cut: not at all, or from its first or its second point.
+@derive(Copy) priv enum Diagonal { Neither, First, Second }
+priv fn diagonal_of(hit: Hit, w: Weave, i: u64) -> Diagonal {
+    let p = [w.points[w.point_of[4 * i + if hit.enters { 3 - k } else { k }].to_u64()] for k in 0..4u64]
+    let turn: fn(sc.V3, sc.V3, sc.V3) -> sc.V3 = { a, b, c => b.sub(a).cross(c.sub(a)).normalized() }
+    let one = turn(p[0], p[1], p[2]).dot(turn(p[0], p[2], p[3]))
+    let other = turn(p[1], p[2], p[3]).dot(turn(p[1], p[3], p[0]))
+    if one > FLAT_COS && other > FLAT_COS { return .Neither }
+    // The crossing itself is on the true skin, so the diagonal that passes nearer to it is right.
+    let near: fn(sc.V3, [sc.V3; 3], [sc.V3; 3]) -> f64 = { q, s, t => std.f64.min(sc.closest_on_triangle(q, s[0], s[1], s[2]).sub(q).len(), sc.closest_on_triangle(q, t[0], t[1], t[2]).sub(q).len()) }
+    let first = near(hit.at, [p[0], p[1], p[2]], [p[0], p[2], p[3]]) - 1e-6 * one
+    let second = near(hit.at, [p[1], p[2], p[3]], [p[1], p[3], p[0]]) - 1e-6 * other
+    if first <= second { .First } else { .Second }
+}
+priv fn assembled(h: Hits, w: Weave, op_id: u32, tag: str) -> Woven needs { std.tasks.Tasks } {
+    let out = Woven { mesh: sc.Mesh.new(), hit_of: [] }
+    out.mesh.verts = w.points.clone()
+    // Most crossings give two triangles.
+    out.mesh.faces.reserve(2 * h.hits.len())
+    out.hit_of.reserve(2 * h.hits.len())
+    let cuts = std.tasks.par_map_dynamic([i for i in 0..h.hits.len()], CROSSINGS) { i => if w.speck[i] || w.fan[i] { Diagonal.Neither } else { diagonal_of(h.hits[i], w, i) } }
+    let ids: Vec<u64> = []
+    // The diagonals drawn for the crossings before this one on the same stretch of a line. Two of those can have the
+    // same points across from each other, and a diagonal that both had would be an edge of four faces.
+    let drawn: Vec<(u64, u64)> = []
+    for i in 0..h.hits.len() {
+        if i > 0 && (h.hits[i].axis != h.hits[i - 1].axis || h.hits[i].low != h.hits[i - 1].low) { drawn.clear() }
+        if w.speck[i] { continue }
+        let hit = h.hits[i]
+        ids.clear()
+        for k in 0..4u64 {
+            ids.push(w.point_of[4 * i + k].to_u64())
+            if w.split[4 * i + k] != UNSET { ids.push(w.split[4 * i + k].to_u64()) }
+        }
+        if hit.enters { ids.reverse() }
+        if w.fan[i] || ids.len() > 4 {
+            add_fan(mut out, hit.at, ids, i, op_id, tag)
+            continue
+        }
+        if cuts[i] is .Neither {
+            add_piece(mut out, ids, i, op_id, tag)
+            continue
+        }
+        let from: u64 = if cuts[i] is .First { 0 } else { 1 }
+        let ends = (std.num.min(ids[from], ids[from + 2]), std.num.max(ids[from], ids[from + 2]))
+        if drawn.contains(ends) {
+            add_fan(mut out, hit.at, ids, i, op_id, tag)
+            continue
+        }
+        drawn.push(ends)
+        add_piece(mut out, [ids[from], ids[from + 1], ids[from + 2]], i, op_id, tag)
+        add_piece(mut out, [ids[from], ids[from + 2], ids[(from + 3) % 4]], i, op_id, tag)
+    }
+    out
+}
+/// Triangles all round a point.
+priv fn add_fan(mut w: Woven, middle: sc.V3, ids: [u64], hit: u64, op_id: u32, tag: str) {
+    let c = w.mesh.add_vert(middle)
+    for k in 0..ids.len() { add_piece(mut w, [c, ids[k], ids[(k + 1) % ids.len()]], hit, op_id, tag) }
+}
+priv fn add_piece(mut w: Woven, ids: [u64], hit: u64, op_id: u32, tag: str) {
+    let _ = w.mesh.add_face(ids, op_id, tag)
+    w.hit_of.push(hit.to_u32())
+}
+/// The crossings whose faces run through others, each once, in order.
+priv fn crossing_hits(w: Woven) -> Vec<u64> {
+    let tris: Vec<sc.FlatTri> = []
+    let ids: Vec<[u64; 3]> = []
+    let hit: Vec<u32> = []
+    for fi in 0..w.mesh.faces.len() { for t in w.mesh.triangulate_face(fi) {
+        tris.push(sc.flat_tri([w.mesh.verts[t[0]], w.mesh.verts[t[1]], w.mesh.verts[t[2]]]))
+        ids.push(t)
+        hit.push(w.hit_of[fi])
+    } }
+    let bad: Vec<u64> = []
+    let tree = sc.bvh.build([sc.tri_box(t.p) for t in tris])
+    tree.each_self_pair(1e-9) { i, j =>
+        if (ids[i].any { a => ids[j].any { b => a == b } }) || !meets(tris[i], tris[j]) { return }
+        bad.push(hit[i].to_u64())
+        bad.push(hit[j].to_u64())
+    }
+    bad.sort()
+    bad.dedup()
+    bad
+}
+/// Whether two triangles without a common corner touch or cross.
+priv fn meets(a: sc.FlatTri, b: sc.FlatTri) -> bool {
+    if a.twice == 0.0 || b.twice == 0.0 { return false }
+    let touch = 1e-9
+    let hb = a.heights(b)
+    if hb.lo > touch || hb.hi < -touch { return false }
+    let ha = b.heights(a)
+    if ha.lo > touch || ha.hi < -touch { return false }
+    if hb.lo >= -touch && hb.hi <= touch { return a.shared_area(b) > 0.0 }
+    a.stretch(ha, b, hb, touch).is_some()
+}

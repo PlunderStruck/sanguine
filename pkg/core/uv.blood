@@ -1,0 +1,102 @@
+namespace sc.uv
+
+/// How good a layout is.
+@derive(Copy, Eq, Show, std.Json) pub struct Stats {
+    /// Pieces the surface was cut into.
+    pub charts: u64
+    /// Share of the page that is covered.
+    pub utilization: f64
+    /// How much triangles are bent out of shape: 1 is not at all.
+    pub mean_stretch: f64
+    pub max_stretch: f64
+    /// Triangles that came out mirrored.
+    pub inverted_tris: u64
+    /// How unevenly the texture's pixels are spread over the surface: 0 is evenly.
+    pub texel_cv: f64
+}
+
+/// Lay the whole surface out on one square texture page, as pieces that do not overlap, and store the
+/// result in the faces. Edges bent by more than `angle_deg` are always cut. `margin` is the free space
+/// between pieces, as a share of the page. The model's size does not matter.
+pub fn unwrap_lscm(mut m: sc.Mesh, angle_deg: f64, margin: f64) -> sc.uv.Stats needs { std.tasks.Tasks } fails { sc.Error } {
+    let skin = skin_of(m)?
+    let taken = Vec.filled(m.faces.len(), false)
+    // A shape turned from a curve is a stack of thin rings, each its own exact surface. One grid over
+    // all of them wastes less than a long arc for each.
+    let islands = grid_islands(skin, mut taken, angle_deg, 4)
+    for i in exact_islands(skin, mut taken) { islands.push(i.clone()) }
+    for i in grid_islands(skin, mut taken, angle_deg, 0) { islands.push(i.clone()) }
+    islands = torn(skin, move islands)
+    for i in cut_to_fit(skin, smooth_groups(skin, taken, angle_deg)) { islands.push(i.clone()) }
+    let pieces = shorten(skin, move islands)
+    // More space than this between so many pieces would leave no room for them.
+    let most = std.f64.sqrt(0.45 / pieces.len().to_f64())
+    let gap = if std.f64.is_finite(margin) { std.f64.min(std.f64.clamp(margin, 0.0, 0.05), most) } else { 0.0 }
+    let (side, spots) = pack([sc.v2(i.w, i.h) for i in pieces], gap)
+    let page = page_of(pieces, spots, side, m.faces.len())
+    let stats = measure(skin, page, pieces.len())
+    for f in 0..m.faces.len() { m.faces[f].uvs = page[f].clone() }
+    stats
+}
+
+/// The texture coordinates of every face, once its island has been put in its place.
+priv fn page_of(islands: [Island], spots: [Spot], side: f64, faces: u64) -> Vec<Vec<[f32; 2]>> {
+    let out: Vec<Vec<[f32; 2]>> = [[] for _ in 0..faces]
+    for k in 0..islands.len() {
+        let i = islands[k]
+        let s = spots[k]
+        for f in 0..i.faces.len() {
+            for p in i.loops[f].view() {
+                let at = if s.turned { sc.v2(i.pts[p].y, i.w - i.pts[p].x) } else { i.pts[p] }
+                let u = std.f64.clamp((s.x + at.x) / side, 0.0, 1.0)
+                let v = std.f64.clamp((s.y + at.y) / side, 0.0, 1.0)
+                out[i.faces[f]].push([u.to_f32(), v.to_f32()])
+            }
+        }
+    }
+    out
+}
+
+/// Judge the finished layout by the numbers that were stored.
+priv fn measure(skin: Skin, page: Vec<Vec<[f32; 2]>>, charts: u64) -> sc.uv.Stats {
+    let covered = 0.0
+    let sum = 0.0
+    let worst = 1.0
+    let count: f64 = 0.0
+    let inverted: u64 = 0
+    let (weight, dense, dense_sq) = (0.0f64, 0.0f64, 0.0f64)
+    for f in 0..page.len() {
+        let ids = skin.mesh.faces[f].ring.view()
+        for t in skin.first[f]..skin.first[f + 1] {
+            let c = skin.tris[t]
+            let p = [sc.v2(page[f][c[k]][0].to_f64(), page[f][c[k]][1].to_f64()) for k in 0..3u64]
+            let q = [skin.pts[ids[c[k]]] for k in 0..3u64]
+            let flat = 0.5 * twice(p[0], p[1], p[2])
+            if flat < -1e-10 { inverted += 1 }
+            flat = std.f64.abs(flat)
+            covered += flat
+            let area = skin.tri_area[t]
+            if area <= 1e-12 || flat <= 1e-12 { continue }
+            let density = std.f64.sqrt(flat / area)
+            weight += area
+            dense += area * density
+            dense_sq += area * density * density
+            // Side lengths squared over area: least for an equal-sided triangle, so the ratio of both shapes tells the bend.
+            let round = (q[1].sub(q[0]).len_sq() + q[2].sub(q[0]).len_sq() + q[2].sub(q[1]).len_sq()) / area
+            let level = (p[1].sub(p[0]).len_sq() + p[2].sub(p[0]).len_sq() + p[2].sub(p[1]).len_sq()) / flat
+            let bend = std.f64.min(std.f64.max(level / round, round / level), 20.0)
+            sum += bend
+            worst = std.f64.max(worst, bend)
+            count += 1.0
+        }
+    }
+    let mean = if weight > 0.0 { dense / weight } else { 0.0 }
+    sc.uv.Stats {
+        charts
+        utilization: std.f64.min(covered, 1.0)
+        mean_stretch: if count > 0.0 { sum / count } else { 1.0 }
+        max_stretch: worst
+        inverted_tris: inverted
+        texel_cv: if mean > 0.0 { std.f64.sqrt(std.f64.max(dense_sq / weight - mean * mean, 0.0)) / mean } else { 0.0 }
+    }
+}

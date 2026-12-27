@@ -1,0 +1,132 @@
+namespace sc.ops
+
+/// How `sc.ops.op_vcolor` paints the corners of faces. Colours are display sRGB with alpha, from 0 to 1.
+pub struct VColor {
+    /// The faces to paint, or all of them.
+    pub faces: Option<sc.sel.Face> = .None
+    /// One colour for all corners. `low` with `high`, or `ramp`, take its place.
+    pub color: Option<[f32; 4]> = .None
+    /// Colours at the two ends of the part along `axis`, blended between them.
+    pub low: Option<[f32; 4]> = .None
+    pub high: Option<[f32; 4]> = .None
+    /// Colours at given places along `axis`, in rising order. Two stops at one place make a hard step.
+    pub ramp: Option<Vec<(f64, [f32; 4])>> = .None
+    pub axis: sc.sel.Axis = .Z
+    /// The direction towards a light to shade the colours by.
+    pub sun: Option<sc.V3> = .None
+    /// The colour of the unlit side. Without it that side is the same colour, dimmed to `ambient`.
+    pub shadow: Option<[f32; 4]> = .None
+    pub ambient: f64 = 0.35
+    /// 0 shades smoothly. 2 or more shade in that many even bands, as in a cartoon.
+    pub steps: u64 = 0
+    /// How much to darken undersides and the foot of the part, from 0 to 1.
+    pub ao: f64 = 0.0
+    /// Multiply into the colours that are there instead of replacing them.
+    pub multiply: bool = false
+}
+
+/// Paint the corners of faces: one colour, a gradient or ramp along an axis, light and shade.
+pub fn op_vcolor(m: sc.Mesh, paint: sc.ops.VColor = sc.ops.VColor {}) -> sc.Mesh fails { sc.Error } {
+    let light = light_of(paint)?
+    let bb = m.aabb()
+    let on = Vec.filled(m.faces.len(), paint.faces is .None)
+    if paint.faces is .Some(which) { for fi in which.select(m) { on[fi] = true } }
+    let normals = m.corner_normals()
+    let out = m.clone()
+    for fi in 0..m.faces.len() {
+        if !on[fi] { continue }
+        let f = m.faces[fi]
+        let old = f.has_colors()
+        out.faces[fi].colors = [ {
+            let p = m.verts[f.ring.at(i)]
+            let was = if old { f.colors[i] } else { WHITE }
+            let c = shaded(paint, base_color(paint, bb, p, if paint.multiply { WHITE } else { was }), light, bb, p, normals.of(fi)[i])
+            if paint.multiply { for k in 0..4u64 { c[k] = c[k] * was[k] } }
+            [unit(c[0]), unit(c[1]), unit(c[2]), unit(c[3])]
+        } for i in 0..f.ring.len()]
+    }
+    out
+}
+
+priv const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+priv fn along(a: sc.sel.Axis, p: sc.V3) -> f64 {
+    match a {
+        .X => p.x
+        .Y => p.y
+        .Z => p.z
+    }
+}
+
+/// Check the settings. Gives the direction of the light if there is any shading to do.
+priv fn light_of(p: sc.ops.VColor) -> Option<sc.V3> fails { sc.Error } {
+    if !(p.ambient >= 0.0 && p.ambient <= 1.0) { fail sc.err("vcolor: ambient must be in [0, 1] (got ${sc.num(p.ambient)})") }
+    if !(p.ao >= 0.0 && p.ao <= 1.0) { fail sc.err("vcolor: ao must be in [0, 1] (got ${sc.num(p.ao)})") }
+    if p.steps == 1 { fail sc.err("vcolor: steps must be 0 (smooth) or >= 2 (toon bands)") }
+    for (name, c) in [("color", p.color), ("low", p.low), ("high", p.high), ("shadow", p.shadow)] {
+        if c is .Some(x) { if !is_color(x) { fail sc.err("vcolor: $name color is not finite") } }
+    }
+    if p.ramp is .Some(stops) {
+        if p.low.is_some() || p.high.is_some() { fail sc.err("vcolor: use ramp= or low=/high=, not both") }
+        if stops.len() < 2 { fail sc.err("vcolor: ramp needs at least 2 stops (got ${stops.len()})") }
+        for i in 0..stops.len() {
+            let (at, c) = stops[i]
+            if !std.f64.is_finite(at) { fail sc.err("vcolor: ramp stop ${i + 1} position is not finite") }
+            if !is_color(c) { fail sc.err("vcolor: ramp stop ${i + 1} color is not finite") }
+            if i > 0 && at < stops[i - 1].0 {
+                fail sc.err("vcolor: ramp positions must not decrease (stop ${i + 1} at ${sc.num(at)} is below stop $i at ${sc.num(stops[i - 1].0)})")
+            }
+        }
+    }
+    if p.low.is_some() != p.high.is_some() { fail sc.err("vcolor: gradient requires both low= and high= colors") }
+    if p.sun is .None && p.steps < 2 && p.shadow is .None { return .None }
+    let to = p.sun ?? sc.v3(0.4, -0.4, 0.8)
+    if !to.is_finite() || to.len_sq() <= 1e-12 { fail sc.err("vcolor: sun direction must be a finite non-zero vector") }
+    .Some(to.normalized())
+}
+priv fn is_color(c: [f32; 4]) -> bool { std.f32.is_finite(c[0]) && std.f32.is_finite(c[1]) && std.f32.is_finite(c[2]) && std.f32.is_finite(c[3]) }
+
+/// The colour at `p` before shading.
+priv fn base_color(paint: sc.ops.VColor, bb: sc.Aabb, p: sc.V3, was: [f32; 4]) -> [f32; 4] {
+    let x = along(paint.axis, p)
+    if paint.ramp is .Some(stops) { return on_ramp(stops, x) }
+    if paint.low is .Some(low) {
+        let lo = along(paint.axis, bb.min)
+        return color_between(low, paint.high ?? low, (x - lo) / std.f64.max(along(paint.axis, bb.max) - lo, 1e-300))
+    }
+    paint.color ?? was
+}
+priv fn on_ramp(stops: [(f64, [f32; 4])], x: f64) -> [f32; 4] {
+    // The last stop at or below, so that a hard step takes its upper colour.
+    let below: u64 = 0
+    for i in 0..stops.len() { if stops[i].0 <= x { below = i } }
+    if x < stops[0].0 || below + 1 == stops.len() { return stops[below].1 }
+    let (a, b) = (stops[below], stops[below + 1])
+    color_between(a.1, b.1, (x - a.0) / (b.0 - a.0))
+}
+priv fn color_between(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    let t = std.f64.clamp(t, 0.0, 1.0)
+    [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t), mix(a[3], b[3], t)]
+}
+
+priv fn shaded(paint: sc.ops.VColor, c: [f32; 4], light: Option<sc.V3>, bb: sc.Aabb, p: sc.V3, n: sc.V3) -> [f32; 4] {
+    let out = c
+    if light is .Some(to) {
+        // The half-Lambert curve: 0 facing away from the light, 1 facing it.
+        let lit = std.f64.clamp(0.5 * n.dot(to) + 0.5, 0.0, 1.0)
+        if paint.steps >= 2 {
+            let bands = paint.steps.to_f64()
+            lit = std.f64.min(std.f64.floor(lit * bands), bands - 1.0) / (bands - 1.0)
+        }
+        for k in 0..3u64 {
+            out[k] = if paint.shadow is .Some(dark) { mix(dark[k], out[k], lit) } else { (out[k].to_f64() * (paint.ambient + (1.0 - paint.ambient) * lit)).to_f32() }
+        }
+    }
+    if paint.ao > 0.0 {
+        let under = std.f64.clamp(0.5 * (1.0 - n.z), 0.0, 1.0)
+        let height = std.f64.clamp((p.z - bb.min.z) / std.f64.max(bb.max.z - bb.min.z, 1e-300), 0.0, 1.0)
+        let dim = 1.0 - paint.ao * (0.55 * under + 0.45 * (1.0 - std.f64.pow(height, 0.6)))
+        for k in 0..3u64 { out[k] = (out[k].to_f64() * dim).to_f32() }
+    }
+    out
+}

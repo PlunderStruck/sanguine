@@ -1,0 +1,200 @@
+namespace sc.cli
+
+test "a file that cannot be written is an error, and the ones before it stay" {
+    provide { Desk } {
+        // A file where a folder should be. Files in memory make a folder that is not there.
+        std.sys.Fs.write("/wall", [1])?
+        let cases: Vec<(str, str, str)> = [
+            ("--out /wall/part.glb", "export failed", "")
+            ("--scene --out /wall/scene.glb", "scene export failed", "")
+            ("--out /part.glb --render /wall/preview.png", "render failed", "/part.glb")
+            ("--scene --out /part.glb --render /shot.png --draw /wall/drawing.svg", "draw failed", "/part.glb /shot.png")
+        ]
+        for (words, message, kept) in cases {
+            for json in [false, true] {
+                let r = sanguine(split("eval --size 128 ${if json { "--json " } else { "" }}$words -"), "part=box(1,1,1)\n")?
+                assert r.code == 1
+                if json { assert r.err == "" && shown(r.out, "ok")? == "false" && says(r.out, "error")?.starts_with(message) }
+                else { assert r.out == "" && r.err.starts_with("ERR: $message:") }
+                for path in split(kept) {
+                    if path.is_empty() { continue }
+                    assert begins(path, if path == "/shot.png" { PNG.to_vec() } else { std.bytes.of_str("glTF") })?
+                    std.sys.Fs.remove(path)?
+                }
+            }
+        }
+        assert std.sys.Fs.read("/wall")? == [1]
+    }
+}
+
+test "a picture or drawing with another ending is refused before anything is written" {
+    provide { Desk } {
+        for (line, why) in [
+            ("eval --render /shot.bmp -", "--render expects a .png path"), ("eval --render /shot -", "--render expects a .png path"), ("eval --draw /sheet.png -", "--draw expects a .svg, .pdf, or .dxf path")
+            ("eval --scene --draw /scene.jpg -", "--draw expects a .svg, .pdf, or .dxf path"), ("render --out /r.gif -", "--out expects a .png path"), ("draw --out /d.png -", "--out expects a .svg, .pdf, or .dxf path")
+        ] {
+            let r = sanguine(split(line), "a = box(1, 1, 1)\n")?
+            assert r.code == 2 && r.err.contains(why) && std.sys.Fs.list("/")?.is_empty()
+        }
+        for line in ["eval --render /shot.jpg -", "render --out /shot.JPEG -", "eval -o /shot.jpeg -"] {
+            assert sanguine(split(line), "a = box(1,1,1)\n")?.code == 0
+            let path = split(line)[2].clone()
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[bytes.len() - 2] == 0xff && bytes[bytes.len() - 1] == 0xd9
+        }
+        assert sanguine(split("eval --render /ok.PNG --draw /ok.Svg -"), "a = box(1, 1, 1)\n")?.code == 0
+        assert begins("/ok.PNG", PNG)? && text_of("/ok.Svg")?.contains("<svg")
+        assert sanguine(split("eval --draw /ok.PDF -"), "a = box(1, 1, 1)\n")?.code == 0 && begins("/ok.PDF", std.bytes.of_str("%PDF-1.4"))?
+    }
+}
+
+test "what Blender says when it fails is passed on, and no file is left" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "sanguine-blend")?
+        defer dir.close_quiet()
+        let near = "testdata/blender-python-error.sh"
+        std.sys.Env.TestControl.set("BLENDER_BIN", std.sys.Fs.resolve(if exists(near) { near } else { "pkg/cli/$near" })?)
+        let part = dir.join("part.blend")?
+        let cases: Vec<Vec<str>> = [[], ["--scene"], ["-o", dir.join("part.glb")?]]
+        for more in cases {
+            let args: Vec<str> = ["eval", "--json"]
+            args.append_move(more.clone())
+            for w in ["--out", part.clone(), "-"] { args.push(w.clone()) }
+            let r = sanguine(args, TWO)?
+            assert r.code == 1 && shown(r.out, "ok")? == "false" && says(r.out, "error")?.contains("Simulated Blender Python exception")
+            assert !exists(part)
+        }
+    }
+}
+
+test "--pivot and --smooth are defaults that a script may change" {
+    provide { Desk } {
+        let crate = "crate = box(2, 2, 1) | move(0, 0, 3)\n"
+        assert sanguine(split("eval --strict --scene --pivot base --smooth 35 --out /base.glb -"), crate)?.code == 0
+        let base = glb_of("/base.glb")?
+        for (i, x) in [(0u64, 0.0f64), (1, 2.5), (2, 0.0)] { assert find(base, "nodes.0.translation.$i").as_f64() == .Some(x) }
+        assert find(base, "nodes.0.extras.sanguine.pivot").as_str() == .Some("base")
+        assert find(base, "asset.extras.sanguine_version").as_str() == .Some(sc.export.VERSION)
+        assert sanguine(split("eval --scene --pivot base --out /own.glb -"), "pivot(\"origin\")\n$crate")?.code == 0
+        assert find(glb_of("/own.glb")?, "nodes.0.translation").is_null()
+    }
+}
+test "a pivot or angle that is none is a wrong command line" {
+    provide { Desk } {
+        for line in ["eval --pivot sideways -", "eval --pivot", "eval --smooth -5 -", "eval --smooth soft -", "eval --smooth nan -", "eval --smooth"] { assert sanguine(split(line), "a = box(1, 1, 1)\n")?.code == 2 }
+    }
+}
+test "--out may be given again or name several files" {
+    provide { Desk } {
+        for line in ["eval --strict --out /a.glb --out /a.stl --out /a.obj -", "eval --strict --out /a.glb,/a.stl,/a.obj -"] {
+            assert sanguine(split(line), "b = box(1, 1, 1)\n")?.code == 0
+            for path in ["/a.glb", "/a.stl", "/a.obj"] { std.sys.Fs.remove(path)? }
+        }
+        assert sanguine(split("eval --out a.glb, -"), "b = box(1, 1, 1)\n")?.code == 2
+        for (more, nodes) in [("--out /part.glb -o /part.png", 1u64), ("--scene --out /part.glb,/part.png", 2)] {
+            assert sanguine(split("eval --size 192 --view top $more"), TWO)?.code == 0
+            assert find(glb_of("/part.glb")?, "nodes").len() == nodes && width_of(std.sys.Fs.read("/part.png")?) == 192
+        }
+        std.sys.Fs.remove("/part.glb")?
+        std.sys.Fs.remove("/part.png")?
+        assert sanguine(split("eval -o /part.glb --out /bad.stl,,/part.png"), TWO)?.code == 2 && std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "the JSON answer says once that only the last part was written" {
+    provide { Desk } {
+        for verb in ["eval", "lint"] {
+            for (scene, nodes) in [("", 1u64), ("--scene ", 2)] {
+                let r = sanguine(split("$verb --json $scene--out /part.glb,/part.stl -"), TWO)?
+                let warnings = find(std.json.Value.parse(r.out)?, "warnings")
+                assert r.code == 0 && find(glb_of("/part.glb")?, "nodes").len() == nodes && warnings.len() == (if nodes == 1 { 1 } else { 0 })
+                if nodes == 1 { assert says(r.out, "warnings.0")?.contains("only the last part ('b')") && says(r.out, "warnings.0")?.contains("--scene") }
+            }
+        }
+    }
+}
+test "a format nobody can write is refused before the first file is replaced" {
+    provide { Desk } {
+        let before = std.bytes.of_str("previous export")
+        std.sys.Fs.write("/saved.STL", before)?
+        for (more, bad) in [("--strict -o /saved.STL,/bad.fbx", "/bad.fbx"), ("--scene -o /saved.STL,/new.glb,/bad.fbx", "/bad.fbx"), ("-o /saved.STL -o /new.glb -o /bad.fbx", "/bad.fbx"), ("--scene -o /saved.STL -o /new.glb -o /none", "/none"), ("-o /saved.STL,/new.glb,/none", "/none")] {
+            for verb in ["eval", "lint"] {
+                let r = sanguine(split("$verb --json $more"), "p = box(1,2,3)\n")?
+                assert r.code == 1 && says(r.out, "error")?.contains(bad) && (bad == "/none" || r.out.contains("export .glb"))
+                assert std.sys.Fs.read("/saved.STL")?.view_of() == before && std.sys.Fs.list("/")?.len() == 1
+            }
+        }
+    }
+}
+test "the note names the parts and copies that are not in the file" {
+    provide { Desk } {
+        let some = sanguine(split("eval --strict --out /a.glb -"), "a = box(1,1,1)\n_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n")?
+        assert some.code == 0 && some.err.contains("only the last part ('a')") && some.err.contains("omitted: s_0, s_1") && some.err.contains("--scene")
+        // When there are only copies, all of them are written.
+        let all = sanguine(split("eval --strict --out /a.glb -"), "_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n")?
+        assert all.code == 0 && !all.err.contains("NOTE:")
+    }
+}
+test "a list of meshes is warned about even when there is nothing to write" {
+    provide { Desk } {
+        let posts = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n"
+        let r = sanguine(split("eval --scene --out /a.obj -"), posts)?
+        assert r.code == 1 && r.err.contains("WARN:") && r.err.contains("holds a list of meshes") && r.err.contains("union([...])") && r.err.contains("scene has no parts to export")
+        let j = sanguine(split("eval --scene --json --out /a.obj -"), posts)?
+        assert j.code == 1 && shown(j.out, "ok")? == "false" && shown(j.out, "warnings")?.contains("holds a list of meshes")
+    }
+}
+
+test "a script reads only from where it may" {
+    provide { Desk } {
+        for path in ["/w/project/inside.obj", "/w/elsewhere/outside.obj"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.Fs.write(path, std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"))?
+        }
+        let inside = "a = load(\"/w/project/inside.obj\")\n"
+        let none = sanguine(split("eval --strict --no-fs -"), inside)?
+        assert none.code == 1 && none.err.contains("filesystem import disabled")
+        for option in ["--allow-import-dir", "--fs-root"] {
+            assert sanguine(split("eval --strict $option /w/project -"), inside)?.code == 0
+            for path in ["/w/elsewhere/outside.obj", "/w/project/../elsewhere/outside.obj", "../elsewhere/outside.obj"] {
+                let out = sanguine(split("eval --strict $option /w/project -"), "a = load(\"$path\")\n")?
+                assert out.code == 1 && out.err.contains("escapes allowed directory")
+            }
+        }
+    }
+}
+
+test "a turntable is one picture for each step" {
+    provide { Desk } {
+        let r = sanguine(split("render --turntable 4 --size 128 --out /frames -"), "p = box(2, 1, 1) | mat(\"steel\", color=(0.5, 0.7, 0.9))\n")?
+        assert r.code == 0
+        let seen: Vec<Vec<u8>> = []
+        for i in 0..4u64 {
+            let bytes = std.sys.Fs.read("/frames/frame_000$i.png")?
+            assert bytes.view_of().starts_with(PNG) && width_of(bytes) == 128 && !seen.any({ b => b.view_of() == bytes.view_of() })
+            seen.push(move bytes)
+        }
+        assert std.sys.Fs.list("/frames")?.len() == 4
+    }
+}
+
+const FLANGE: str = """
+    units("mm")
+    flange = cyl(24, 8, segs=48)
+      | cut(cyl(10, 16, segs=32))
+      | cut(cyl(2.5, 16, segs=24), at=[(18*cos(2*pi*i/4), 18*sin(2*pi*i/4), 0) for i in range(4)])
+    """
+test "a drawing names its holes only when asked, and a fit only where one was given" {
+    provide { Desk } {
+        std.sys.Fs.write("/flange.sang", std.bytes.of_str(FLANGE))?
+        let drawn: Vec<str> = []
+        for more in ["", "--callouts ", "--callouts --fit H7 ", "--callouts --fit 20=H7 "] {
+            assert sanguine(split("draw --out /d.svg $more/flange.sang"))?.code == 0
+            drawn.push(text_of("/d.svg")?)
+        }
+        for word in ["feature-callouts", "bolt circle", "Ø"] { assert !drawn[0].contains(word) && drawn[1].contains(word) }
+        for i in 1..4 { assert drawn[i].contains(">4 × Ø5 on Ø36 bolt circle<") }
+        assert drawn[1].contains(">Ø20<") && !drawn[1].contains("H7")
+        assert drawn[2].contains(">Ø20 H7<") && drawn[3].contains(">Ø20 H7<")
+    }
+}

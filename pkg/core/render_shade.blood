@@ -1,0 +1,164 @@
+namespace sc.render
+
+@inline priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+@inline priv fn unit(v: [f32; 3]) -> [f32; 3] {
+    let l2 = dot(v, v)
+    if l2 <= 1e-12 { return [0.0, 0.0, 1.0] }
+    let k = 1.0 / std.f32.sqrt(l2)
+    [v[0] * k, v[1] * k, v[2] * k]
+}
+@inline priv fn unit_f32(v: sc.V3) -> [f32; 3] { unit(v.to_f32_array()) }
+@inline priv fn flipped(v: [f32; 3]) -> [f32; 3] { [-v[0], -v[1], -v[2]] }
+@inline priv fn clamp01(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+priv fn srgb_to_linear(c: f32) -> f32 {
+    let x = clamp01(c)
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+priv fn display_table() -> [u8; 1025] {
+    let t: [u8; 1025] = [0; 1025]
+    for i in 0..1025 {
+        let x = i.to_f32() / 1024.0
+        let s = if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+        t[i] = (clamp01(s) * 255.0 + 0.5).to_u8()
+    }
+    t
+}
+/// Linear light in 1024 steps to the sRGB byte that shows it.
+priv const DISPLAY: [u8; 1025] = display_table()
+
+// Triangles are lit three corners at a time: a direction or colour is three groups of lanes, x, y and z or
+// red, green and blue, with corner `k` in lane `k`. The fourth lane repeats the last corner.
+@inline priv fn along(n: [simd<f32, 4>; 3], d: [f32; 3]) -> simd<f32, 4> { n[0] * all4(d[0]) + n[1] * all4(d[1]) + n[2] * all4(d[2]) }
+priv fn lanes_of(v: [[f32; 3]; 3]) -> [simd<f32, 4>; 3] {
+    let one: fn([[f32; 3]; 3], u64) -> simd<f32, 4> = { v, i => std.simd.f32x4.from_array([v[0][i], v[1][i], v[2][i], v[2][i]]) }
+    [one(v, 0), one(v, 1), one(v, 2)]
+}
+@inline priv fn smoothstep(from: f32, to: f32, x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = min4(max4((x - all4(from)) / all4(to - from), 0.0), 1.0)
+    t * t * (all4(3.0) - all4(2.0) * t)
+}
+/// Film-like curve (Narkowicz ACES) that rolls bright light off to white, then the byte that shows it.
+@inline priv fn to_display(light: simd<f32, 4>) -> [f32; 4] {
+    let x = max4(light, 0.0)
+    let tone = (x * (all4(2.51) * x + all4(0.03))) / (x * (all4(2.43) * x + all4(0.59)) + all4(0.14))
+    let at = std.simd.u32x4.to_array(whole4(min4(tone, 1.0) * all4(1024.0) + all4(0.5)))
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4 { out[i] = DISPLAY[at[i].to_u64()].to_f32() }
+    out
+}
+
+/// Unit axes of a camera. `fwd` points from the camera into the scene.
+@derive(Copy) priv struct Axes { right: sc.V3, up: sc.V3, fwd: sc.V3 }
+priv fn axes(look: sc.V3, up: sc.V3) -> Axes {
+    let fwd = look.normalized()
+    let right = fwd.cross(up).normalized()
+    Axes { right, up: right.cross(fwd).normalized(), fwd }
+}
+
+@derive(Copy) priv struct Lamp { dir: [f32; 3], power: f32 }
+/// Studio lights that move with the camera: a key, a fill and a rim light, and soft boxes to reflect.
+@derive(Copy) priv struct Rig { right: [f32; 3], up: [f32; 3], lamps: [Lamp; 3] }
+priv fn rig(a: Axes) -> Rig {
+    let lamp: fn(Axes, f64, f64, f64, f32) -> Lamp = { a, r, u, f, power =>
+        Lamp { dir: a.right.scale(r).add(a.up.scale(u)).add(a.fwd.scale(f)).normalized().to_f32_array(), power }
+    }
+    Rig {
+        right: a.right.to_f32_array(), up: a.up.to_f32_array()
+        lamps: [lamp(a, 0.48, 0.62, -0.62, 2.35), lamp(a, -0.66, 0.30, -0.52, 0.48), lamp(a, -0.32, 0.72, 0.62, 0.85)]
+    }
+}
+
+@inline priv fn pow5(x: f32) -> f32 { x * x * x * x * x }
+/// The direction to the viewer, and per lamp the direction halfway to it and the extra shine at that angle.
+@derive(Copy) priv struct Viewer { dir: [f32; 3], half: [[f32; 3]; 3], edge: [f32; 3] }
+priv fn viewer(g: Rig, dir: [f32; 3]) -> Viewer {
+    let out = Viewer { dir, half: [dir; 3], edge: [0.0; 3] }
+    for i in 0..3 {
+        let l = g.lamps[i].dir
+        out.half[i] = unit([l[0] + dir[0], l[1] + dir[1], l[2] + dir[2]])
+        out.edge[i] = pow5(1.0 - std.f32.max(dot(dir, out.half[i]), 0.0))
+    }
+    out
+}
+
+/// Light the surroundings send along direction `r`, blurred by roughness.
+priv fn reflected(g: Rig, r: [simd<f32, 4>; 3], roughness: f32) -> simd<f32, 4> {
+    let one = all4(1.0)
+    let side = along(r, g.right)
+    let high = along(r, g.up)
+    let sky = all4(0.24) + all4(0.52) * smoothstep(-0.18, 0.65, high)
+    let top_box = all4(1.35) * smoothstep(0.42, 0.84, high) * (one - all4(0.35) * smoothstep(0.55, 0.95, size4(side)))
+    let key_card = all4(0.78) * smoothstep(0.24, 0.78, side) * smoothstep(-0.08, 0.48, high)
+    let fill_card = all4(0.34) * smoothstep(0.30, 0.85, all4(0.0) - side) * smoothstep(-0.15, 0.45, high)
+    let horizon = all4(0.14) * (one - smoothstep(0.0, 0.22, size4(high)))
+    let sharp = max4(sky + top_box + key_card + fill_card - horizon, 0.10)
+    sharp + (all4(0.56) - sharp) * all4(clamp01(roughness * roughness))
+}
+
+/// A surface finish with everything that does not depend on the light worked out.
+@derive(Copy) priv struct Finish {
+    diffuse: [simd<f32, 4>; 3]
+    /// Share of light mirrored head on.
+    f0: [simd<f32, 4>; 3]
+    /// Share of the surroundings mirrored at a grazing angle.
+    grazing: [simd<f32, 4>; 3]
+    glow: [f32; 3]
+    metallic: f32
+    roughness: f32
+    a2: f32
+    k: f32
+}
+priv fn finish(l: Look) -> Finish {
+    let r = std.f32.clamp(l.roughness, 0.08, 1.0)
+    let out = Finish {
+        diffuse: [all4(0.0); 3], f0: [all4(0.0); 3], grazing: [all4(0.0); 3], glow: [0.0; 3], metallic: clamp01(l.metallic), roughness: r
+        a2: std.f32.max(r * r * r * r, 1e-4), k: (r + 1.0) * (r + 1.0) * 0.125
+    }
+    for c in 0..3 { out.glow[c] = if l.emissive[c] <= 1.0 { srgb_to_linear(l.emissive[c]) } else { l.emissive[c] * l.emissive[c] } }
+    coloured(out, [[srgb_to_linear(l.base[0]), srgb_to_linear(l.base[1]), srgb_to_linear(l.base[2])]; 3])
+}
+/// The same finish with a colour of its own at each corner, in linear light.
+priv fn coloured(f: Finish, linear: [[f32; 3]; 3]) -> Finish {
+    let out = f
+    let albedo = lanes_of(linear)
+    for c in 0..3 {
+        out.f0[c] = all4(0.04) + (albedo[c] - all4(0.04)) * all4(f.metallic)
+        out.diffuse[c] = albedo[c] * all4(1.0 - f.metallic)
+        out.grazing[c] = max4(out.f0[c], 1.0 - f.roughness)
+    }
+    out
+}
+
+priv const INV_PI: f32 = 1.0 / std.f32.PI
+/// Red, green and blue (whole numbers up to 255) at each corner of a triangle with unit normals `n`.
+priv fn lit(s: Finish, n: [simd<f32, 4>; 3], v: Viewer, g: Rig) -> [[f32; 4]; 3] {
+    let one = all4(1.0)
+    let nv = max4(along(n, v.dir), 0.001)
+    let shadow_v = nv * all4(1.0 - s.k) + all4(s.k)
+    let sum = [all4(0.0); 3]
+    for i in 0..3 {
+        let nl = max4(along(n, g.lamps[i].dir), 0.0)
+        let nh = max4(along(n, v.half[i]), 0.0)
+        let d = nh * nh * all4(s.a2 - 1.0) + one
+        let shadow_l = nl * all4(1.0 - s.k) + all4(s.k)
+        let shine = min4(all4(0.25 * s.a2) / (max4(all4(std.f32.PI) * d * d, 1e-6) * max4(shadow_v * shadow_l, 1e-5)), 12.0)
+        let power = nl * all4(g.lamps[i].power)
+        for c in 0..3 {
+            let f = s.f0[c] + (one - s.f0[c]) * all4(v.edge[i])
+            sum[c] = sum[c] + ((one - f) * s.diffuse[c] * all4(INV_PI) + f * shine) * power
+        }
+    }
+    let ambient = all4(0.37) + all4(0.21) * along(n, g.up)
+    let e = one - nv
+    let edge = e * e * e * e * e
+    let turn = nv + nv
+    let mirrored = reflected(g, [turn * n[0] - all4(v.dir[0]), turn * n[1] - all4(v.dir[1]), turn * n[2] - all4(v.dir[2])], s.roughness)
+        * all4(1.0 / (1.0 + 0.65 * s.roughness * s.roughness))
+    let out: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for c in 0..3 {
+        let f = s.f0[c] + (s.grazing[c] - s.f0[c]) * edge
+        out[c] = to_display((sum[c] + (one - f) * s.diffuse[c] * ambient + f * mirrored + all4(s.glow[c])) * all4(1.15))
+    }
+    out
+}

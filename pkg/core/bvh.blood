@@ -1,0 +1,673 @@
+namespace sc.bvh
+
+/// A tree of nested boxes over `n` items, for asking which items are near a box, a ray or a point
+/// without looking at them all. Items are named by their position in the list the tree was built from.
+///
+/// Queries only ever report an item whose own box passes the test, but they judge boxes, not shapes:
+/// the caller checks the real shape.
+pub struct Tree {
+    priv nodes: Vec<Node>
+    /// Items in the order the leaves hold them.
+    priv items: Vec<u32>
+    /// Boxes by item.
+    priv boxes: Vec<sc.Aabb>
+    /// Coarse boxes of the nodes, and of the items in the order the leaves hold them, seen from `middle`.
+    priv coarse: Vec<Coarse>
+    priv row: Vec<Coarse>
+    priv middle: sc.V3
+    /// How far rounding may have moved a side of a coarse box.
+    priv blur: f64
+}
+
+/// A leaf holds `count` items from `first`; a branch has `count` 0 and children `first` and `first + 1`.
+@derive(Copy) priv struct Node { bounds: sc.Aabb, first: u32, count: u32 }
+
+/// A box in single precision, rounded outwards, with the upper corner negated: two boxes are apart where a sum of the
+/// one's `lo` and the other's `far` is above zero. It only turns down what is surely apart; the box itself decides.
+@derive(Copy, Eq) pub struct Coarse { lo: [f32; 4], far: [f32; 4] }
+pub const NOWHERE: sc.bvh.Coarse = sc.bvh.Coarse { lo: [3.0e38; 4], far: [3.0e38; 4] }
+@inline(always) pub fn coarse_of(b: sc.Aabb, middle: sc.V3) -> Coarse {
+    let lo = b.min.sub(middle)
+    let far = middle.sub(b.max)
+    Coarse { lo: [below(lo.x), below(lo.y), below(lo.z), 0.0], far: [below(far.x), below(far.y), below(far.z), 0.0] }
+}
+/// A single-precision number that is no higher than `x`.
+@inline(always) priv fn below(x: f64) -> f32 {
+    let f = sc.lesser(3.0e38, x).to_f32()
+    f - std.f32.abs(f) * 1.1920929e-7 - 1.0e-37
+}
+@inline(always) pub fn may_meet(a: Coarse, b: Coarse, eps: simd<f32, 4>) -> bool {
+    let x = std.simd.f32x4.add(std.simd.f32x4.from_array(a.lo), std.simd.f32x4.from_array(b.far))
+    let y = std.simd.f32x4.add(std.simd.f32x4.from_array(b.lo), std.simd.f32x4.from_array(a.far))
+    // The fourth place is not used, and a negative `eps` would fail there.
+    std.simd.boolx4.bitmask(std.simd.f32x4.max(x, y) <= eps) & 7 == 7
+}
+/// The box round two others.
+@inline(always) pub fn Coarse.join(a: sc.bvh.Coarse, b: sc.bvh.Coarse) -> sc.bvh.Coarse {
+    let lo = std.simd.f32x4.min(std.simd.f32x4.from_array(a.lo), std.simd.f32x4.from_array(b.lo))
+    let far = std.simd.f32x4.min(std.simd.f32x4.from_array(a.far), std.simd.f32x4.from_array(b.far))
+    sc.bvh.Coarse { lo: std.simd.f32x4.to_array(lo), far: std.simd.f32x4.to_array(far) }
+}
+/// `eps` for coarse boxes, with room for the rounding of the sides.
+pub fn room_for(eps: f64, blur: f64) -> simd<f32, 4> { std.simd.f32x4.splat(-below(-(eps + blur))) }
+
+priv const LEAF: u64 = 4
+priv const BINS: u64 = 12
+/// Groups up to this size are cut halfway between their outermost centres: searching for a better place takes
+/// longer than it saves.
+priv const FEW: u64 = 32
+
+pub fn build(move boxes: Vec<sc.Aabb>) -> sc.bvh.Tree {
+    let t = empty_tree(move boxes)
+    let n = t.items.len()
+    if n == 0 { return t }
+    let all = none()
+    for b in t.boxes { all.add(b) }
+    let bin_at: Vec<u8> = Vec.filled(n, 0)
+    let spare: Vec<u32> = []
+    t.nodes = grow(mut t.items, t.boxes, all, mut bin_at, mut spare)
+    t.look_from()
+    t.coarse = [coarse_of(x.bounds, t.middle) for x in t.nodes]
+    t.row = [coarse_of(t.boxes[i.to_u64()], t.middle) for i in t.items]
+    t
+}
+priv fn empty_tree(move boxes: Vec<sc.Aabb>) -> sc.bvh.Tree {
+    sc.bvh.Tree { nodes: [], items: [i.to_u32() for i in 0..boxes.len()], boxes: move boxes, coarse: [], row: [], middle: sc.ZERO, blur: 0.0 }
+}
+priv fn Tree.look_from(mut t: sc.bvh.Tree) {
+    let bb = t.nodes[0].bounds
+    let middle = bb.center()
+    if middle.is_finite() { t.middle = middle }
+    t.blur = 1e-15 * sc.greater(bb.min.largest(), bb.max.largest())
+}
+/// The nodes over all of `items`, the root first. Puts the items in the order of the leaves.
+priv fn grow(mut items: Vec<u32>, boxes: [sc.Aabb], all: Bin, mut bin_at: Vec<u8>, mut spare: Vec<u32>) -> Vec<Node> {
+    let nodes: Vec<Node> = Vec.with_capacity(items.len())
+    nodes.push(Node { bounds: all.bounds(), first: 0, count: items.len().to_u32() })
+    let todo: Vec<(u64, sc.Aabb)> = [(0, all.centers())]
+    while todo.try_pop() is .Some(next) {
+        let (at, centers) = next
+        let count = nodes[at].count.to_u64()
+        if count <= LEAF { continue }
+        let from = nodes[at].first.to_u64()
+        let (a, b) = split(mut items, boxes, centers, from, from + count, mut bin_at, mut spare)
+        let left = divide(mut nodes, at, a, b)
+        if a.count > LEAF { todo.push((left, a.centers())) }
+        if b.count > LEAF { todo.push((left + 1, b.centers())) }
+    }
+    nodes
+}
+/// Give node `at` its two halves and answer where the first one is.
+@inline(always) priv fn divide(mut nodes: Vec<Node>, at: u64, a: Bin, b: Bin) -> u64 {
+    let from = nodes[at].first
+    let left = nodes.len()
+    nodes.push(Node { bounds: a.bounds(), first: from, count: a.count.to_u32() })
+    nodes.push(Node { bounds: b.bounds(), first: from + a.count.to_u32(), count: b.count.to_u32() })
+    nodes[at].first = left.to_u32()
+    nodes[at].count = 0
+    left
+}
+
+/// Trees of fewer items than this are built by one thread, and so are the parts of larger ones.
+priv const SHARE: u64 = 8192
+/// The same tree as [`build`] makes, built by several threads when there are many items.
+pub fn build_wide(move boxes: Vec<sc.Aabb>) -> sc.bvh.Tree needs { std.tasks.Tasks } {
+    let n = boxes.len()
+    if n < 2 * SHARE { return sc.bvh.build(move boxes) }
+    let t = empty_tree(move boxes)
+    let shares = [i for i in 0..(n + SHARE - 1) / SHARE]
+    let all = none()
+    let groups = std.tasks.par_map_dynamic(shares, 1) { k =>
+        let g = none()
+        for b in t.boxes[k * SHARE..std.num.min((k + 1) * SHARE, n)] { g.add(b) }
+        g
+    }
+    for g in groups { all = all.join(g) }
+    t.nodes.push(Node { bounds: all.bounds(), first: 0, count: n.to_u32() })
+    // Large groups one after the other, each by all threads; then the small ones, each by one thread.
+    let todo: Vec<(u64, Bin)> = [(0, all)]
+    let small: Vec<(u64, Bin)> = []
+    while todo.try_pop() is .Some(next) {
+        let (at, whole) = next
+        if whole.count <= SHARE { small.push((at, whole)); continue }
+        let from = t.nodes[at].first.to_u64()
+        let (a, b) = split_wide(mut t.items, t.boxes, whole.centers(), from, from + whole.count)
+        let left = divide(mut t.nodes, at, a, b)
+        todo.push((left, a))
+        todo.push((left + 1, b))
+    }
+    let grown = std.tasks.par_map_dynamic(small, 1) { x =>
+        let from = t.nodes[x.0].first.to_u64()
+        let items = t.items[from..from + x.1.count].to_vec()
+        let bin_at: Vec<u8> = Vec.filled(items.len(), 0)
+        let spare: Vec<u32> = []
+        let nodes = grow(mut items, t.boxes, x.1, mut bin_at, mut spare)
+        (move nodes, move items)
+    }
+    let more: u64 = 0
+    for g in grown { more += g.0.len() }
+    t.nodes.reserve(more)
+    for k in 0..small.len() {
+        let at = small[k].0
+        let from = t.nodes[at].first
+        let base = t.nodes.len().to_u32()
+        for i in 0..grown[k].1.len() { t.items[from.to_u64() + i] = grown[k].1[i] }
+        for i in 0..grown[k].0.len() {
+            let x = grown[k].0[i]
+            // Children follow their root, which has its place already.
+            if x.count > 0 { x.first += from } else { x.first += base - 1 }
+            if i == 0 { t.nodes[at] = x } else { t.nodes.push(x) }
+        }
+    }
+    t.look_from()
+    let blank = Coarse { lo: [0.0; 4], far: [0.0; 4] }
+    t.coarse = Vec.filled(t.nodes.len(), blank)
+    t.row = Vec.filled(n, blank)
+    let (nodes, items, bxs, middle) = (t.nodes.view_of(), t.items.view_of(), t.boxes.view_of(), t.middle)
+    std.tasks.par_for_chunks_mut(mut t.coarse, SHARE) { k, mut part => for i in 0..part.len { part[i] = coarse_of(nodes[k * SHARE + i].bounds, middle) } }
+    std.tasks.par_for_chunks_mut(mut t.row, SHARE) { k, mut part => for i in 0..part.len { part[i] = coarse_of(bxs[items[k * SHARE + i].to_u64()], middle) } }
+    t
+}
+/// A group of items: how many, the corners of the box round them, and of the box round their centres.
+@derive(Copy) priv struct Bin { count: u64, lo: simd<f64, 4>, hi: simd<f64, 4>, low: simd<f64, 4>, high: simd<f64, 4> }
+@inline(always) priv fn none() -> Bin {
+    let (lo, hi) = (std.simd.f64x4.splat(std.f64.INFINITY), std.simd.f64x4.splat(-std.f64.INFINITY))
+    Bin { count: 0, lo, hi, low: lo, high: hi }
+}
+@inline(always) priv fn Bin.add(mut g: Bin, b: sc.Aabb) {
+    let lo = std.simd.f64x4.from_array([b.min.x, b.min.y, b.min.z, 0.0])
+    let hi = std.simd.f64x4.from_array([b.max.x, b.max.y, b.max.z, 0.0])
+    let c = std.simd.f64x4.mul(std.simd.f64x4.add(lo, hi), std.simd.f64x4.splat(0.5))
+    g.count += 1
+    // The second operand wins where the first is no number.
+    g.lo = std.simd.f64x4.min(lo, g.lo)
+    g.hi = std.simd.f64x4.max(hi, g.hi)
+    g.low = std.simd.f64x4.min(c, g.low)
+    g.high = std.simd.f64x4.max(c, g.high)
+}
+@inline(always) priv fn Bin.join(a: Bin, b: Bin) -> Bin {
+    Bin {
+        count: a.count + b.count, lo: std.simd.f64x4.min(b.lo, a.lo), hi: std.simd.f64x4.max(b.hi, a.hi)
+        low: std.simd.f64x4.min(b.low, a.low), high: std.simd.f64x4.max(b.high, a.high)
+    }
+}
+@inline(always) priv fn corners(lo: simd<f64, 4>, hi: simd<f64, 4>) -> sc.Aabb {
+    let (a, b) = (std.simd.f64x4.to_array(lo), std.simd.f64x4.to_array(hi))
+    sc.Aabb { min: sc.v3(a[0], a[1], a[2]), max: sc.v3(b[0], b[1], b[2]) }
+}
+@inline(always) priv fn Bin.bounds(g: Bin) -> sc.Aabb { corners(g.lo, g.hi) }
+@inline(always) priv fn Bin.centers(g: Bin) -> sc.Aabb { corners(g.low, g.high) }
+
+@inline(always) priv fn along(p: sc.V3, axis: u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+@inline(always) priv fn half_area(b: sc.Aabb) -> f64 {
+    if !b.is_valid() { return 0.0 }
+    let s = b.max.sub(b.min)
+    s.x * s.y + s.y * s.z + s.z * s.x
+}
+/// Where to cut a group: along which axis, from where, and how many bins fit in one unit.
+@derive(Copy) priv struct Ruler { axis: u64, lo: f64, bin_of: f64 }
+/// `.None` when all centres lie in one place.
+@inline(always) priv fn ruler_of(centers: sc.Aabb) -> Option<Ruler> {
+    let size = centers.size()
+    let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let span = along(size, axis)
+    let bin_of = BINS.to_f64() / span
+    if span > 0.0 && std.f64.is_finite(bin_of) { .Some(Ruler { axis, lo: along(centers.min, axis), bin_of }) } else { .None }
+}
+/// How many bins along the centre of a box lies.
+@inline(always) priv fn Ruler.at(r: Ruler, b: sc.Aabb) -> f64 { (0.5 * (along(b.min, r.axis) + along(b.max, r.axis)) - r.lo) * r.bin_of }
+/// Sort the centres of `items` into bins, noting the bin of each.
+@inline(always) priv fn fill_bins(items: [u32], boxes: [sc.Aabb], r: Ruler, mut bins: [Bin; 12], note: (u64, u8) -> ()) {
+    for i in 0..items.len {
+        let x = boxes[items[i].to_u64()]
+        let k = std.num.min(r.at(x).to_u64(), BINS - 1)
+        note(i, k.to_u8())
+        bins[k].add(x)
+    }
+}
+/// The groups before and after the cut.
+priv fn sides_of(bins: [Bin; 12], cut: u64) -> (Bin, Bin) {
+    let (a, b) = (none(), none())
+    for k in 0..BINS { if k < cut { a = a.join(bins[k]) } else { b = b.join(bins[k]) } }
+    (a, b)
+}
+
+/// Reorder `items[from..to]` into two groups that cost little to search, and answer both. `centers` is the box round
+/// the centres of the items.
+priv fn split(mut items: Vec<u32>, boxes: [sc.Aabb], centers: sc.Aabb, from: u64, to: u64, mut bin_at: Vec<u8>, mut spare: Vec<u32>) -> (Bin, Bin) {
+    let .Some(r) = ruler_of(centers) else { return split_even(items, boxes, from, to) }
+    let (a, b) = (none(), none())
+    let cut: u64 = 1
+    if to - from > FEW {
+        let bins: [Bin; 12] = [none(); 12]
+        fill_bins(items[from..to], boxes, r, mut bins) { i, k => bin_at[from + i] = k }
+        cut = best_cut(bins)
+        let sides = sides_of(bins, cut)
+        a = sides.0
+        b = sides.1
+    } else {
+        for i in from..to {
+            let x = boxes[items[i].to_u64()]
+            if r.at(x) < 0.5 * BINS.to_f64() {
+                bin_at[i] = 0
+                a.add(x)
+            } else {
+                bin_at[i] = 1
+                b.add(x)
+            }
+        }
+    }
+    if a.count == 0 || b.count == 0 { return split_even(items, boxes, from, to) }
+    // Stable, so the tree depends only on the boxes and their order.
+    spare.clear()
+    let mid = from
+    for i in from..to {
+        if bin_at[i].to_u64() < cut {
+            items[mid] = items[i]
+            mid += 1
+        } else { spare.push(items[i]) }
+    }
+    for k in 0..spare.len() { items[mid + k] = spare[k] }
+    (a, b)
+}
+/// The same for a large group, by several threads.
+priv fn split_wide(mut items: Vec<u32>, boxes: [sc.Aabb], centers: sc.Aabb, from: u64, to: u64) -> (Bin, Bin) needs { std.tasks.Tasks } {
+    let .Some(r) = ruler_of(centers) else { return split_even(items, boxes, from, to) }
+    let shares = [i for i in 0..(to - from + SHARE - 1) / SHARE]
+    let filled = std.tasks.par_map_dynamic(shares, 1) { k =>
+        let part = items[from + k * SHARE..std.num.min(from + (k + 1) * SHARE, to)]
+        let bin_at: Vec<u8> = Vec.filled(part.len, 0)
+        let bins: [Bin; 12] = [none(); 12]
+        fill_bins(part, boxes, r, mut bins) { i, k => bin_at[i] = k }
+        (bins, move bin_at)
+    }
+    let bins: [Bin; 12] = [none(); 12]
+    for f in filled { for k in 0..BINS { bins[k] = bins[k].join(f.0[k]) } }
+    let cut = best_cut(bins)
+    let (a, b) = sides_of(bins, cut)
+    if a.count == 0 || b.count == 0 { return split_even(items, boxes, from, to) }
+    let spare: Vec<u32> = Vec.with_capacity(b.count)
+    let mid = from
+    let i = from
+    for f in filled {
+        for k in f.1 {
+            if k.to_u64() < cut {
+                items[mid] = items[i]
+                mid += 1
+            } else { spare.push(items[i]) }
+            i += 1
+        }
+    }
+    for k in 0..spare.len() { items[mid + k] = spare[k] }
+    (a, b)
+}
+/// Centres that no cut tells apart.
+priv fn split_even(items: [u32], boxes: [sc.Aabb], from: u64, to: u64) -> (Bin, Bin) {
+    let (a, b) = (none(), none())
+    let mid = (from + to) / 2
+    for i in from..mid { a.add(boxes[items[i].to_u64()]) }
+    for i in mid..to { b.add(boxes[items[i].to_u64()]) }
+    (a, b)
+}
+/// The bin to cut before for the least work.
+priv fn best_cut(bins: [Bin; 12]) -> u64 {
+    // Cost of stopping the first group after each bin.
+    let right_cost: [f64; 12] = [0.0; 12]
+    let bb = sc.Aabb.empty()
+    let n: u64 = 0
+    for back in 1..BINS {
+        let b = BINS - back
+        bb = bb.join(bins[b].bounds())
+        n += bins[b].count
+        right_cost[b - 1] = half_area(bb) * n.to_f64()
+    }
+    bb = sc.Aabb.empty()
+    n = 0
+    let best = std.f64.INFINITY
+    // The first and the last bin are never empty, so any cut leaves something on both sides.
+    let cut: u64 = BINS / 2
+    for b in 0..BINS - 1 {
+        bb = bb.join(bins[b].bounds())
+        n += bins[b].count
+        let cost = half_area(bb) * n.to_f64() + right_cost[b]
+        if cost < best {
+            best = cost
+            cut = b + 1
+        }
+    }
+    cut
+}
+
+pub fn Tree.len(t: sc.bvh.Tree) -> u64 { t.items.len() }
+pub fn Tree.bounds(t: sc.bvh.Tree) -> sc.Aabb { if t.nodes.is_empty() { sc.Aabb.empty() } else { t.nodes[0].bounds } }
+pub fn Tree.box_of(t: sc.bvh.Tree, item: u64) -> sc.Aabb { t.boxes[item] }
+
+/// Call `visit` for every item whose box comes within `eps` of `q`, until it answers true.
+/// Answers whether it stopped early.
+pub fn Tree.any_near_box(t: sc.bvh.Tree, q: sc.Aabb, eps: f64, visit: (u64) -> bool) -> bool {
+    if t.nodes.is_empty() { return false }
+    let near = coarse_of(q, t.middle)
+    let room = room_for(eps, t.blur)
+    if !may_meet(t.coarse[0], near, room) { return false }
+    let stack: Vec<u32> = [0]
+    while stack.try_pop() is .Some(at) {
+        let first = t.nodes[at.to_u64()].first
+        let count = t.nodes[at.to_u64()].count
+        if count == 0 {
+            if may_meet(t.coarse[first.to_u64() + 1], near, room) { stack.push(first + 1) }
+            if may_meet(t.coarse[first.to_u64()], near, room) { stack.push(first) }
+            continue
+        }
+        for i in first.to_u64()..(first + count).to_u64() {
+            if !may_meet(t.row[i], near, room) { continue }
+            let id = t.items[i].to_u64()
+            if t.boxes[id].overlaps(q, eps) && visit(id) { return true }
+        }
+    }
+    false
+}
+pub fn Tree.each_near_box(t: sc.bvh.Tree, q: sc.Aabb, eps: f64, visit: (u64) -> ()) {
+    let _ = t.any_near_box(q, eps) { i =>
+        visit(i)
+        false
+    }
+}
+/// Items whose box comes within `eps` of `q`, lowest first.
+pub fn Tree.near_box(t: sc.bvh.Tree, q: sc.Aabb, eps: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    t.each_near_box(q, eps) { i => out.push(i) }
+    out.sort_unstable()
+    out
+}
+
+/// Call `visit(a, b)` for every pair of items, one from each tree, whose boxes come within `eps`, until it
+/// answers true. Answers whether it stopped early.
+pub fn Tree.any_pair(a: sc.bvh.Tree, b: sc.bvh.Tree, eps: f64, visit: (u64, u64) -> bool) -> bool {
+    if a.nodes.is_empty() || b.nodes.is_empty() { return false }
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while stack.try_pop() is .Some(pair) {
+        let x = a.nodes[pair.0.to_u64()]
+        let y = b.nodes[pair.1.to_u64()]
+        if !x.bounds.overlaps(y.bounds, eps) { continue }
+        if x.count > 0 && y.count > 0 {
+            for i in x.first.to_u64()..(x.first + x.count).to_u64() {
+                let ia = a.items[i].to_u64()
+                if !a.boxes[ia].overlaps(y.bounds, eps) { continue }
+                for j in y.first.to_u64()..(y.first + y.count).to_u64() {
+                    let ib = b.items[j].to_u64()
+                    if a.boxes[ia].overlaps(b.boxes[ib], eps) && visit(ia, ib) { return true }
+                }
+            }
+        } else if y.count > 0 || (x.count == 0 && half_area(x.bounds) >= half_area(y.bounds)) {
+            stack.push((x.first + 1, pair.1))
+            stack.push((x.first, pair.1))
+        } else {
+            stack.push((pair.0, y.first + 1))
+            stack.push((pair.0, y.first))
+        }
+    }
+    false
+}
+pub fn Tree.each_pair(a: sc.bvh.Tree, b: sc.bvh.Tree, eps: f64, visit: (u64, u64) -> ()) {
+    let _ = a.any_pair(b, eps) { i, j =>
+        visit(i, j)
+        false
+    }
+}
+/// Call `visit(i, j)` once, with `i < j`, for every two items of this tree whose boxes come within `eps`,
+/// until it answers true. Answers whether it stopped early.
+pub fn Tree.any_self_pair(t: sc.bvh.Tree, eps: f64, visit: (u64, u64) -> bool) -> bool { t.any_pair_under((0, 0), eps, visit) }
+/// Parts of the search [`Tree.any_self_pair`] makes, in its order, for sharing the work: at least `many`, unless the
+/// tree has fewer.
+pub fn Tree.self_pair_parts(t: sc.bvh.Tree, eps: f64, many: u64) -> Vec<(u32, u32)> {
+    if t.nodes.is_empty() { return [] }
+    let room = room_for(eps, t.blur)
+    let parts: Vec<(u32, u32)> = [(0, 0)]
+    let grew = true
+    while grew && parts.len() < many {
+        grew = false
+        let next: Vec<(u32, u32)> = Vec.with_capacity(2 * parts.len())
+        let below: Vec<(u32, u32)> = []
+        for p in parts {
+            if t.is_leaf(p.0) && t.is_leaf(p.1) { next.push(p); continue }
+            grew = true
+            t.open_pair(p, room, mut below)
+            while below.try_pop() is .Some(q) { next.push(q) }
+        }
+        parts = move next
+    }
+    parts
+}
+@inline(always) priv fn Tree.is_leaf(t: sc.bvh.Tree, at: u32) -> bool { t.nodes[at.to_u64()].count > 0 }
+/// Put the pairs of nodes to look at below a pair on the stack, the first one last.
+@inline(always) priv fn Tree.open_pair(t: sc.bvh.Tree, pair: (u32, u32), room: simd<f32, 4>, mut stack: Vec<(u32, u32)>) {
+    let a = pair.0.to_u64()
+    let b = pair.1.to_u64()
+    let first = t.nodes[a].first
+    let other = t.nodes[b].first
+    if a == b {
+        stack.push((first, first))
+        if may_meet(t.coarse[first.to_u64()], t.coarse[first.to_u64() + 1], room) { stack.push((first, first + 1)) }
+        stack.push((first + 1, first + 1))
+    } else if t.nodes[b].count > 0 || (t.nodes[a].count == 0 && half_area(t.nodes[a].bounds) >= half_area(t.nodes[b].bounds)) {
+        if may_meet(t.coarse[first.to_u64() + 1], t.coarse[b], room) { stack.push((first + 1, pair.1)) }
+        if may_meet(t.coarse[first.to_u64()], t.coarse[b], room) { stack.push((first, pair.1)) }
+    } else {
+        if may_meet(t.coarse[a], t.coarse[other.to_u64() + 1], room) { stack.push((pair.0, other + 1)) }
+        if may_meet(t.coarse[a], t.coarse[other.to_u64()], room) { stack.push((pair.0, other)) }
+    }
+}
+/// [`Tree.any_self_pair`] for one of the [`Tree.self_pair_parts`].
+pub fn Tree.any_pair_under(t: sc.bvh.Tree, part: (u32, u32), eps: f64, visit: (u64, u64) -> bool) -> bool {
+    if t.nodes.is_empty() { return false }
+    let room = room_for(eps, t.blur)
+    let stack: Vec<(u32, u32)> = [part]
+    while stack.try_pop() is .Some(pair) {
+        if !t.is_leaf(pair.0) || !t.is_leaf(pair.1) { t.open_pair(pair, room, mut stack); continue }
+        let x = t.nodes[pair.0.to_u64()]
+        let y = t.nodes[pair.1.to_u64()]
+        for i in x.first.to_u64()..(x.first + x.count).to_u64() {
+            let start = if pair.0 == pair.1 { i + 1 } else { y.first.to_u64() }
+            for j in start..(y.first + y.count).to_u64() {
+                if !may_meet(t.row[i], t.row[j], room) { continue }
+                let ia = t.items[i].to_u64()
+                let ib = t.items[j].to_u64()
+                if t.boxes[ia].overlaps(t.boxes[ib], eps) && visit(std.num.min(ia, ib), std.num.max(ia, ib)) { return true }
+            }
+        }
+    }
+    false
+}
+pub fn Tree.each_self_pair(t: sc.bvh.Tree, eps: f64, visit: (u64, u64) -> ()) {
+    let _ = t.any_self_pair(eps) { i, j =>
+        visit(i, j)
+        false
+    }
+}
+
+/// Where along a ray an item was met.
+@derive(Copy, Eq, Show) pub struct Hit { pub item: u64, pub t: f64 }
+
+/// Where a ray is between two parallel planes. A ray that runs along one of them gives 0 * infinity, which
+/// is no number: it is between them all the way.
+@inline priv fn slab(lo: f64, hi: f64, o: f64, inv: f64) -> (f64, f64) {
+    let a = (lo - o) * inv
+    let b = (hi - o) * inv
+    if a != a || b != b { (-std.f64.INFINITY, std.f64.INFINITY) } else { (std.f64.min(a, b), std.f64.max(a, b)) }
+}
+/// Distance along the ray at which it enters `b`, or infinity when it misses or enters past `limit`.
+@inline priv fn enter(b: sc.Aabb, o: sc.V3, inv: sc.V3, limit: f64) -> f64 {
+    let x = slab(b.min.x, b.max.x, o.x, inv.x)
+    let y = slab(b.min.y, b.max.y, o.y, inv.y)
+    let z = slab(b.min.z, b.max.z, o.z, inv.z)
+    let near = std.f64.max(std.f64.max(x.0, y.0), std.f64.max(z.0, 0.0))
+    let far = std.f64.min(std.f64.min(x.1, y.1), std.f64.min(z.1, limit))
+    if near <= far * (1.0 + 1e-12) + 1e-300 { near } else { std.f64.INFINITY }
+}
+/// Meet the items in a ray's way. `meet(item, limit)` answers how far along the ray the item itself is
+/// met, or `.None`. The nearest answer below `limit` wins; equal answers go to the lowest item.
+pub fn Tree.first_hit(t: sc.bvh.Tree, o: sc.V3, dir: sc.V3, limit: f64, meet: (u64, f64) -> Option<f64>) -> Option<sc.bvh.Hit> {
+    if t.nodes.is_empty() { return .None }
+    let inv = sc.v3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z)
+    let best: Option<sc.bvh.Hit> = .None
+    let far = limit
+    let stack: Vec<(u32, f64)> = [(0, enter(t.nodes[0].bounds, o, inv, far))]
+    while stack.try_pop() is .Some(top) {
+        if top.1 > far || top.1 == std.f64.INFINITY { continue }
+        let node = t.nodes[top.0.to_u64()]
+        if node.count == 0 {
+            let a = enter(t.nodes[node.first.to_u64()].bounds, o, inv, far)
+            let b = enter(t.nodes[node.first.to_u64() + 1].bounds, o, inv, far)
+            if a <= b {
+                stack.push((node.first + 1, b))
+                stack.push((node.first, a))
+            } else {
+                stack.push((node.first, a))
+                stack.push((node.first + 1, b))
+            }
+            continue
+        }
+        for i in node.first.to_u64()..(node.first + node.count).to_u64() {
+            let id = t.items[i].to_u64()
+            if meet(id, far) is .Some(d) {
+                let better = match best {
+                    .None => d <= far
+                    .Some(h) => d < h.t || (d == h.t && id < h.item)
+                }
+                if better {
+                    best = .Some(sc.bvh.Hit { item: id, t: d })
+                    far = d
+                }
+            }
+        }
+    }
+    best
+}
+/// Call `visit` for every item whose box the ray passes through before `limit`, until it answers true.
+pub fn Tree.any_on_ray(t: sc.bvh.Tree, o: sc.V3, dir: sc.V3, limit: f64, visit: (u64) -> bool) -> bool {
+    if t.nodes.is_empty() { return false }
+    let inv = sc.v3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z)
+    let stack: Vec<u32> = [0]
+    while stack.try_pop() is .Some(at) {
+        let node = t.nodes[at.to_u64()]
+        if enter(node.bounds, o, inv, limit) == std.f64.INFINITY { continue }
+        if node.count == 0 {
+            stack.push(node.first + 1)
+            stack.push(node.first)
+            continue
+        }
+        for i in node.first.to_u64()..(node.first + node.count).to_u64() {
+            if enter(t.boxes[t.items[i].to_u64()], o, inv, limit) != std.f64.INFINITY && visit(t.items[i].to_u64()) { return true }
+        }
+    }
+    false
+}
+
+/// Squared distance from a point to a box, zero inside it.
+@inline pub fn gap_sq(b: sc.Aabb, p: sc.V3) -> f64 {
+    let d = b.min.sub(p).max(p.sub(b.max)).max(sc.ZERO)
+    d.dot(d)
+}
+/// The item nearest to `p` within `limit`. `dist_sq(item)` answers the squared distance to the item
+/// itself. Equal distances go to the lowest item.
+pub fn Tree.nearest(t: sc.bvh.Tree, p: sc.V3, limit: f64, dist_sq: (u64) -> f64) -> Option<sc.bvh.Hit> {
+    if t.nodes.is_empty() { return .None }
+    let best: Option<sc.bvh.Hit> = .None
+    let far = limit * limit
+    let stack: Vec<(u32, f64)> = [(0, sc.bvh.gap_sq(t.nodes[0].bounds, p))]
+    while stack.try_pop() is .Some(top) {
+        if top.1 > far { continue }
+        let node = t.nodes[top.0.to_u64()]
+        if node.count == 0 {
+            let a = sc.bvh.gap_sq(t.nodes[node.first.to_u64()].bounds, p)
+            let b = sc.bvh.gap_sq(t.nodes[node.first.to_u64() + 1].bounds, p)
+            if a <= b {
+                stack.push((node.first + 1, b))
+                stack.push((node.first, a))
+            } else {
+                stack.push((node.first, a))
+                stack.push((node.first + 1, b))
+            }
+            continue
+        }
+        for i in node.first.to_u64()..(node.first + node.count).to_u64() {
+            if sc.bvh.gap_sq(t.boxes[t.items[i].to_u64()], p) > far { continue }
+            let id = t.items[i].to_u64()
+            let d = dist_sq(id)
+            let better = match best {
+                .None => d <= far
+                .Some(h) => d < far || (d == far && id < h.item)
+            }
+            if better {
+                best = .Some(sc.bvh.Hit { item: id, t: d })
+                far = d
+            }
+        }
+    }
+    if best is .Some(h) { .Some(sc.bvh.Hit { item: h.item, t: std.f64.sqrt(h.t) }) } else { .None }
+}
+
+/// Squared distance between two boxes, zero when they touch.
+@inline priv fn box_gap_sq(a: sc.Aabb, b: sc.Aabb) -> f64 {
+    let d = a.min.sub(b.max).max(b.min.sub(a.max)).max(sc.ZERO)
+    d.dot(d)
+}
+/// Distance between two boxes, zero when they touch.
+pub fn box_gap(a: sc.Aabb, b: sc.Aabb) -> f64 { std.f64.sqrt(box_gap_sq(a, b)) }
+/// Two items, one from each tree, and the distance between them.
+@derive(Copy, Eq, Show) pub struct Near { pub a: u64, pub b: u64, pub dist: f64 }
+/// The two items, one from each tree, that are nearest to each other and no further than `limit` apart.
+/// `dist_sq(i, j, far)` answers the squared distance between the items themselves, or anything above
+/// `far` when it is above that. Looks no further once two items touch. Which pair wins among equals depends only on the two trees.
+pub fn Tree.closest_pair(a: sc.bvh.Tree, b: sc.bvh.Tree, limit: f64, dist_sq: (u64, u64, f64) -> f64) -> Option<sc.bvh.Near> {
+    if a.nodes.is_empty() || b.nodes.is_empty() { return .None }
+    let best: Option<sc.bvh.Near> = .None
+    let far = limit * limit
+    let stack: Vec<(u32, u32, f64)> = [(0, 0, box_gap_sq(a.nodes[0].bounds, b.nodes[0].bounds))]
+    while stack.try_pop() is .Some(top) {
+        if top.2 > far || (best.is_some() && top.2 >= far) { continue }
+        let x = a.nodes[top.0.to_u64()]
+        let y = b.nodes[top.1.to_u64()]
+        if x.count > 0 && y.count > 0 {
+            for i in x.first.to_u64()..(x.first + x.count).to_u64() {
+                let ia = a.items[i].to_u64()
+                for j in y.first.to_u64()..(y.first + y.count).to_u64() {
+                    if box_gap_sq(a.boxes[ia], b.boxes[b.items[j].to_u64()]) > far { continue }
+                    let ib = b.items[j].to_u64()
+                    let d = dist_sq(ia, ib, far)
+                    if d < far || (best.is_none() && d <= far) {
+                        best = .Some(sc.bvh.Near { a: ia, b: ib, dist: d })
+                        far = d
+                        if d <= 0.0 { return best }
+                    }
+                }
+            }
+            continue
+        }
+        let split_a = y.count > 0 || (x.count == 0 && half_area(x.bounds) >= half_area(y.bounds))
+        let one: (u32, u32) = if split_a { (x.first, top.1) } else { (top.0, y.first) }
+        let two: (u32, u32) = if split_a { (x.first + 1, top.1) } else { (top.0, y.first + 1) }
+        let d1 = box_gap_sq(a.nodes[one.0.to_u64()].bounds, b.nodes[one.1.to_u64()].bounds)
+        let d2 = box_gap_sq(a.nodes[two.0.to_u64()].bounds, b.nodes[two.1.to_u64()].bounds)
+        if d1 <= d2 {
+            stack.push((two.0, two.1, d2))
+            stack.push((one.0, one.1, d1))
+        } else {
+            stack.push((one.0, one.1, d1))
+            stack.push((two.0, two.1, d2))
+        }
+    }
+    if best is .Some(n) { .Some(sc.bvh.Near { dist: std.f64.sqrt(n.dist), ..n }) } else { .None }
+}
+
+/// The box of each face of a mesh.
+pub fn face_boxes(m: sc.Mesh) -> Vec<sc.Aabb> {
+    let out: Vec<sc.Aabb> = Vec.with_capacity(m.faces.len())
+    for f in m.faces {
+        let bb = sc.Aabb.empty()
+        for v in f.ring.view() { bb.include(m.verts[v]) }
+        out.push(bb)
+    }
+    out
+}
+pub fn of_faces(m: sc.Mesh) -> sc.bvh.Tree { sc.bvh.build(sc.bvh.face_boxes(m)) }

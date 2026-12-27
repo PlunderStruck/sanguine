@@ -1,0 +1,243 @@
+namespace sc.solid
+
+/// Undo crossings that are left between the smallest cubes, without opening the surface. Most come from a crease that
+/// zigzags through the corners of cubes: a long side skips one of its points, and takes it in when the side shared by
+/// two triangles is turned. Where the shape is thinner than a cube, its two skins can still be tangled; there the
+/// corners concerned move towards the middle of their neighbours, by at most `reach`. They stay on the skin if that is
+/// enough, and only go off it where two skins are in each other's way. Fails where nothing helps: a skin that passes
+/// through itself is no shape that anything can be made from.
+fn Solid.untangle(s: sc.solid.Solid, mut knots: Vec<Knot>, mut tris: Vec<sc.solid.Tri>, reach: f64) -> () needs { std.tasks.Tasks } fails { sc.Error } {
+    let from = [k.p for k in knots]
+    let round: u64 = 0
+    loop {
+        let pairs = sc.check.weave([k.p for k in knots], [t.v for t in tris]).crossings()
+        if pairs.is_empty() { return }
+        if round >= 48 { fail tangled_at(from[tris[pairs[0].0].v[0]]) }
+        // Only a few places are tangled, and what happens there changes nothing elsewhere.
+        let ids = patch_around(knots.len(), tris, pairs)
+        let patch = [tris[i] for i in ids]
+        // Turning or moving in one place may hide or make a crossing next to it, so it takes a few rounds.
+        for _ in 0..12u64 {
+            let w = sc.check.weave([k.p for k in knots], [t.v for t in patch])
+            let left = w.crossings()
+            if left.is_empty() || round >= 48 { break }
+            if !s.turn_sides(knots, mut patch, w, left) { s.relax(from, mut knots, patch, left, reach, round < 28) }
+            round += 1
+        }
+        for k in 0..ids.len() { tris[ids[k]] = patch[k] }
+        round += 1
+    }
+}
+/// These triangles and those up to four further on.
+priv fn patch_around(corners: u64, tris: [sc.solid.Tri], pairs: [(u32, u32)]) -> Vec<u64> {
+    let near: Vec<bool> = Vec.filled(corners, false)
+    for (a, b) in pairs { for i in [a, b] { for v in tris[i].v { near[v] = true } } }
+    for _ in 0..3u64 {
+        let next = near.clone()
+        for t in tris { if t.v.any({ v => near[v] }) { for v in t.v { next[v] = true } } }
+        near = next
+    }
+    [i for i in 0..tris.len() if tris[i].v.any({ v => near[v] })]
+}
+fn tangled_at(p: sc.V3) -> sc.Error {
+    sc.err("the skin passes through itself near (${sc.num(p.x)}, ${sc.num(p.y)}, ${sc.num(p.z)}): a rounded joint there is too large to fit, or two walls are closer than this detail can show; try a smaller radius or a finer `tol`")
+}
+/// Whether any side was turned.
+priv fn Solid.turn_sides(s: sc.solid.Solid, knots: [Knot], mut tris: Vec<sc.solid.Tri>, w: sc.check.Weave, pairs: [(u32, u32)]) -> bool {
+    let across = sides(tris)
+    let busy: Vec<bool> = Vec.filled(tris.len(), false)
+    let any = false
+    for (a, b) in pairs {
+        let best: Option<Turn> = .None
+        for t in [a, b] { for i in 0..3u64 {
+            if s.turn(knots, tris, across, w, busy, t, i) is .Some(x) { if best is .Some(y) && y.gain >= x.gain { continue } else { best = .Some(x) } }
+        } }
+        if best is .Some(x) {
+            let (m, n) = (x.new[0].v, x.new[1].v)
+            for j in w.around([knots[m[0]].p, knots[m[1]].p, knots[m[2]].p, knots[n[1]].p]) { busy[j] = true }
+            tris[x.at[0]] = x.new[0]
+            tris[x.at[1]] = x.new[1]
+            any = true
+        }
+    }
+    any
+}
+/// Move the corners of crossing triangles towards the middle of their neighbours.
+priv fn Solid.relax(s: sc.solid.Solid, from: [sc.V3], mut knots: Vec<Knot>, tris: [sc.solid.Tri], pairs: [(u32, u32)], reach: f64, on_skin: bool) {
+    // For each corner to move: the sum of its neighbours, each counted once per side, and how many there were.
+    let sums: Map<u32, (sc.V3, u64)> = Map.new()
+    for (a, b) in pairs { for t in [a, b] { for v in tris[t].v { sums.insert(v, (sc.ZERO, 0)) } } }
+    for t in tris { for i in 0..3u64 {
+        let v = t.v[i]
+        if sums.lookup(v) is .Some(old) { sums.insert(v, (old.0.add(knots[t.v[(i + 1) % 3]].p).add(knots[t.v[(i + 2) % 3]].p), old.1 + 2)) }
+    } }
+    let st = slate()
+    for (v, sum) in sums.entries() {
+        let to = knots[v].p.lerp(sum.0.scale(1.0 / sum.1.to_f64()), 0.5)
+        let off = to.sub(from[v])
+        let far = off.len()
+        knots[v].p = if far > reach { from[v].add(off.scale(reach / far)) } else { to }
+        if on_skin {
+            let h = s.drop_to_skin(s.steps, knots[v].p, mut st, 5)
+            if h.p.sub(from[v]).len() <= 1.5 * reach { knots[v].p = h.p }
+        }
+    }
+}
+
+/// The sides that four triangles or more share, each way round, with the triangles that go that way. They come about
+/// where a shape is thinner than a cube: two patches between the same cubes can pick the same cut.
+fn shared_sides(tris: [sc.solid.Tri]) -> Map<u64, Vec<u32>> {
+    let keys: Vec<u64> = Vec.with_capacity(tris.len() * 3)
+    for t in tris { for i in 0..3u64 { keys.push(side(t.v[i], t.v[(i + 1) % 3])) } }
+    keys.sort_u64()
+    let out: Map<u64, Vec<u32>> = Map.new()
+    for i in 1..keys.len() { if keys[i] == keys[i - 1] {
+        out.insert(keys[i], [])
+        out.insert(turned(keys[i]), [])
+    } }
+    if out.is_empty() { return out }
+    for t in 0..tris.len() { for i in 0..3u64 { push_known(mut out, side(tris[t].v[i], tris[t].v[(i + 1) % 3]), t.to_u32()) } }
+    out
+}
+/// Turn the cut of one of the patches on each shared side, so that every side has two triangles again.
+fn Solid.part_sides(s: sc.solid.Solid, knots: [Knot], mut tris: Vec<sc.solid.Tri>) {
+    let shared = shared_sides(tris)
+    if shared.is_empty() { return }
+    let taken: Set<u64> = Set.new()
+    for t in tris { for i in 0..3u64 { taken.insert(side(t.v[i], t.v[(i + 1) % 3])) } }
+    for way in shared.keys() {
+        if way > turned(way) { continue }
+        let (p, q) = ((way >> 32).to_u32(), (way & 0xFFFFFFFF).to_u32())
+        // Turning changes the other sides of a triangle too, so what is on this side now has to be looked up again.
+        let ahead = [t for t in shared.lookup(way).unwrap_or([]) if tris[t].third(p, q) != NONE]
+        let back = [t for t in shared.lookup(turned(way)).unwrap_or([]) if tris[t].third(q, p) != NONE]
+        for _ in 1..std.num.max(ahead.len(), 1) {
+            let best: Option<(u64, u32, u32)> = .None
+            for t in ahead { for u in back {
+                let (r, o) = (tris[t].third(p, q), tris[u].third(q, p))
+                if r == NONE || o == NONE || r == o { continue }
+                let new = side(o, r)
+                if taken.contains(new) || taken.contains(turned(new)) { continue }
+                // Two triangles made by one patch come right after each other.
+                let cost = 2 * (folds(knots[p], knots[o], knots[r]) + folds(knots[o], knots[q], knots[r])) + (if std.num.max(t, u) - std.num.min(t, u) == 1 { 0 } else { 1 })
+                if best is .Some(b) && b.0 <= cost { continue }
+                best = .Some((cost, t, u))
+            } }
+            let .Some((_, t, u)) = best else { break }
+            let (r, o) = (tris[t].third(p, q), tris[u].third(q, p))
+            taken.insert(side(o, r))
+            taken.insert(side(r, o))
+            // The triangles on the sides of what is turned change places.
+            let (new_t, new_u) = (s.triangle(knots, p, o, r), s.triangle(knots, o, q, r))
+            push_known(mut shared, side(p, o), t)
+            push_known(mut shared, side(q, r), u)
+            tris[t] = new_t
+            tris[u] = new_u
+        }
+    }
+}
+/// The corners where separate patches of skin meet in one point only, each with its patches but the first, given as the
+/// places in `tris` (three to a triangle) that belong to it.
+fn pinches(count: u64, tris: [sc.solid.Tri]) -> Vec<(u32, Vec<u32>)> {
+    // The places of each corner, one corner after the other.
+    let start: Vec<u32> = Vec.filled(count + 1, 0)
+    for t in tris { for v in t.v { start[v.to_u64() + 1] += 1 } }
+    for v in 0..count { start[v + 1] += start[v] }
+    let next = start.clone()
+    let places: Vec<u32> = Vec.filled(tris.len() * 3, 0)
+    for t in 0..tris.len() { for i in 0..3u64 {
+        let v = tris[t].v[i]
+        places[next[v]] = (t * 3 + i).to_u32()
+        next[v] += 1
+    } }
+    let out: Vec<(u32, Vec<u32>)> = []
+    for v in 0..count {
+        let here = places[start[v].to_u64()..start[v + 1].to_u64()]
+        // A patch around a corner has three triangles or more.
+        if here.len() < 6 { continue }
+        let left = here.to_vec()
+        let first = true
+        while !left.is_empty() {
+            let patch = around_from(tris, mut left)
+            if !first { out.push((v.to_u32(), patch)) }
+            first = false
+        }
+    }
+    out
+}
+/// Take the patch that the last place is on out of `left`, going from triangle to triangle around the corner.
+priv fn around_from(tris: [sc.solid.Tri], mut left: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = left.len() - 1
+    loop {
+        let c = left.swap_remove(at) catch { std.NotFound => return out }
+        out.push(c)
+        let to = beside(tris, c, 2)
+        at = 0
+        while at < left.len() && beside(tris, left[at], 1) != to { at += 1 }
+        if at == left.len() { return out }
+    }
+}
+/// The corner `by` places after place `c`, in its triangle.
+@inline(always) priv fn beside(tris: [sc.solid.Tri], c: u32, by: u32) -> u32 { tris[c / 3].v[((c + by) % 3).to_u64()] }
+/// Give each patch of skin its own corner where several meet in one point, a little apart.
+fn part_corners(mut knots: Vec<Knot>, mut tris: Vec<sc.solid.Tri>, reach: f64) {
+    for (v, patch) in pinches(knots.len(), tris) {
+        let new = knots.len().to_u32()
+        let k = knots[v]
+        let sum = sc.ZERO
+        for c in patch { sum = sum.add(knots[beside(tris, c, 1)].p) }
+        let off = sum.scale(1.0 / patch.len().to_f64()).sub(k.p).scale(0.1)
+        k.p = k.p.add(off.scale(sc.lesser(1.0, reach / sc.greater(off.len(), 1e-300))))
+        knots.push(k)
+        for c in patch {
+            let t = tris[c / 3]
+            t.v[(c % 3).to_u64()] = new
+            tris[c / 3] = t
+        }
+    }
+}
+/// Note a triangle on a side, if that side is one of those looked at.
+priv fn push_known(mut m: Map<u64, Vec<u32>>, k: u64, t: u32) {
+    if m.index_of_opt(k) is .Some(i) { m.push_at(i, t) }
+}
+priv fn turned(way: u64) -> u64 { (way << 32) | (way >> 32) }
+/// The corner after `p` and `q`, or `NONE` when the triangle does not go from `p` to `q`.
+fn sc.solid.Tri.third(t: sc.solid.Tri, p: u32, q: u32) -> u32 {
+    for i in 0..3u64 { if t.v[i] == p && t.v[(i + 1) % 3] == q { return t.v[(i + 2) % 3] } }
+    NONE
+}
+
+/// Two triangles to be replaced, by what, and how much better that is.
+@derive(Copy) priv struct Turn { at: [u32; 2], new: [sc.solid.Tri; 2], gain: f64 }
+
+priv fn side(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+/// The triangle that has each directed side, or `NONE` when several do.
+priv fn sides(tris: [sc.solid.Tri]) -> Map<u64, u32> {
+    let out: Map<u64, u32> = Map.new()
+    for t in 0..tris.len() { for i in 0..3u64 {
+        let k = side(tris[t].v[i], tris[t].v[(i + 1) % 3])
+        out.insert(k, if out.contains(k) { NONE } else { t.to_u32() })
+    } }
+    out
+}
+/// What turning side `i` of triangle `t` would do, if it can be turned and makes fewer triangles cross.
+priv fn Solid.turn(s: sc.solid.Solid, knots: [Knot], tris: [sc.solid.Tri], across: Map<u64, u32>, w: sc.check.Weave, busy: [bool], t: u32, i: u64) -> Option<Turn> {
+    let v = tris[t].v
+    let (p, q, r) = (v[i], v[(i + 1) % 3], v[(i + 2) % 3])
+    let .Some(u) = across.lookup(side(q, p)) else { return .None }
+    if u == NONE || u == t || across.lookup(side(p, q)) != .Some(t) { return .None }
+    let x = tris[u].v
+    let o = if x[0] != p && x[0] != q { x[0] } else if x[1] != p && x[1] != q { x[1] } else { x[2] }
+    if o == r || across.contains(side(o, r)) || across.contains(side(r, o)) { return .None }
+    let at = [knots[p].p, knots[q].p, knots[r].p, knots[o].p]
+    let near = w.around(at)
+    if near.any({ j => busy[j] }) { return .None }
+    let others = [j for j in near if j != t.to_u64() && j != u.to_u64()]
+    let old = w.met([at[0], at[1], at[2]], [p, q, r], others) + w.met([at[1], at[0], at[3]], [q, p, o], others)
+    let new = w.met([at[0], at[3], at[2]], [p, o, r], others) + w.met([at[3], at[1], at[2]], [o, q, r], others)
+    if new >= old { return .None }
+    let (fold_old, fold_new) = (folds(knots[p], knots[q], knots[r]) + folds(knots[q], knots[p], knots[o]), folds(knots[p], knots[o], knots[r]) + folds(knots[o], knots[q], knots[r]))
+    if fold_new > fold_old { return .None }
+    .Some(Turn { at: [t, u], new: [s.triangle(knots, p, o, r), s.triangle(knots, o, q, r)], gain: (old - new).to_f64() })
+}

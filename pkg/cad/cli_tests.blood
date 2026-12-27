@@ -1,0 +1,269 @@
+namespace sc.cad.cli
+
+/// What the program answers for some arguments: exit code, output and complaints.
+priv fn ran(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = sc.cad.cli.run(args)
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+/// What the MCP server answers to calls of tools: for each its text, and whether it failed.
+priv fn told(move flags: Vec<str>, calls: Vec<(str, str)>) -> Vec<(str, bool)> needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let input = ""
+    for (tool, args) in calls { input.push("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}\n") }
+    std.sys.Stdio.CaptureControl.feed_text(input)
+    let all: Vec<str> = ["--mcp"]
+    for f in move flags { all.push(f) }
+    let (code, out, err) = ran(all)?
+    assert code == 0 && err == ""
+    let said: Vec<(str, bool)> = []
+    for line in out.trim_end().split("\n") {
+        let got = std.json.Value.parse(line)?
+        let text = at(got, "result.content.0.text")
+        said.push((text.as_str() ?? line.clone(), at(got, "result.isError") != .Bool(false)))
+    }
+    said
+}
+/// The value at a path such as `parts.0.name`, or `.Null`.
+priv fn at(json: std.json.Value, path: str) -> std.json.Value {
+    let v = json.clone()
+    for key in path.split(".") {
+        let place: Option<u64> = try std.num.parse_u64(key)
+        let next = if place is .Some(i) { v.at_view(i) } else { v.get_view(key) }
+        v = if next is .Some(x) { x.to_owned() } else { .Null }
+    }
+    v
+}
+
+test "fits and screws as JSON" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        let (code, out, err) = ran(["fit", "20", "H7", "g6", "--json"])?
+        assert code == 0 && err == "" && at(std.json.Value.parse(out)?, "fit_class") == .Str("clearance")
+        let (code, out, err) = ran(["hardware", "M4", "--json"])?
+        let screw = std.json.Value.parse(out)?
+        assert code == 0 && err == "" && at(screw, "size") == .Str("M4") && at(screw, "tap_drill_mm").as_f64() == .Some(3.3)
+    }
+}
+
+priv const FLANGE: str = "units(\"mm\")\nflange = box(40, 30, 8) | cut(cyl(5, 20))"
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+/// A STEP file, changed so that one face is of a kind that cannot be drawn.
+priv fn spoiled(good: str) -> str fails { std.NotFound } {
+    let start = good.find("=PLANE(")?
+    let end = start + good[start..].find(";")?
+    "${good[..start]}=SURFACE_OF_LINEAR_EXTRUSION('',#999998,#999999)${good[end..]}"
+}
+
+test "a STEP file becomes other formats, one or several at once" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        for e in sc.lang.ENDINGS {
+            put("/flange.$e", FLANGE)?
+            assert ran(["convert", "/flange.$e", "/flange.step"])?.0 == 0
+        }
+        let true_volume = 40.0 * 30.0 * 8.0 - std.f64.PI * 25.0 * 8.0
+        let o = sc.convert.Options {}
+        let usda = sc.cad.convert_cad_file("/flange.step", "/flange.usda", o, sc.export.Blender {})?
+        assert usda.watertight
+        let volume = sc.check.compute(sc.io.read_mesh_file("/flange.usda", sc.import.Options {})?).volume
+        assert std.f64.abs(volume / true_volume - 1.0) < 0.02 || std.f64.abs(volume * 1e9 / true_volume - 1.0) < 0.02
+        let mf = sc.cad.convert_cad_file("/flange.step", "/flange.3mf", o, sc.export.Blender {})?
+        assert mf.watertight && mf.target_unit == "mm"
+        let cut = sc.cad.convert_cad_file("/flange.step", "/cut.dxf", sc.convert.Options { write: sc.io.WriteOptions { section_z: .Some(0.0) } }, sc.export.Blender {})?
+        assert cut.watertight && std.sys.Fs.read_text("/cut.dxf")?.contains("LWPOLYLINE")
+
+        let (code, out, err) = ran(["convert", "/flange.step", "-o", "/a.glb,/b.usdz", "--json"])?
+        let said = std.json.Value.parse(out)?
+        assert code == 0 && err == "" && at(said, "ok") == .Bool(true) && at(said, "outputs").len() == 2
+        assert std.sys.Fs.exists("/a.glb")? && std.sys.Fs.exists("/b.usdz")?
+    }
+}
+
+test "the server lists its tools and runs them" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        let listed = std.json.Value.parse(ran(["--mcp"])?.1)?
+        let tools = at(listed, "result.tools")
+        assert tools.len() == 8
+        // Every tool that is listed exists: called without arguments it asks for them.
+        for i in 0..8u64 {
+            let said = told([], [(at(tools, "$i.name").as_str() ?? "", "{}")])?
+            assert said[0].1 && !said[0].0.contains("unknown tool")
+        }
+        let fit = told([], [("cad_iso_fit", "{\"nominal_mm\":12.0,\"hole\":\"H7\",\"shaft\":\"g6\"}")])?
+        assert !fit[0].1 && fit[0].0.contains("H7/g6") && fit[0].0.contains("clearance")
+    }
+}
+
+test "a server with roots reads and writes nothing outside them" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.make_dir_all("/outside")?
+        let tet = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        put("/root/tet.obj", tet)?
+        put("/outside/tet.obj", tet)?
+        put("/outside/part.sang", "p = box(10, 10, 10)\n")?
+        put("/outside/part.step", "ISO-10303-21;\nEND-ISO-10303-21;\n")?
+        let refused: Vec<(str, str)> = [
+            ("cad_params", "{\"input\":\"p = box(10, 10, 10)\",\"out\":\"/outside/a.glb\"}")
+            ("cad_params", "{\"input\":\"p = box(10, 10, 10)\",\"out\":\"/root/../outside/b.glb\"}")
+            ("cad_params", "{\"input\":\"/outside/part.sang\",\"out\":\"/root/c.glb\"}")
+            ("cad_import_step", "{\"input\":\"/outside/part.step\",\"out\":\"/root/d.glb\"}")
+            ("cad_import_step", "{\"input\":\"ISO-10303-21;\\nEND-ISO-10303-21;\",\"out\":\"/outside/e.glb\"}")
+            ("cad_inspect_step", "{\"input\":\"/outside/part.step\"}")
+            ("cad_cnc_check", "{\"input\":\"/outside/tet.obj\"}")
+            ("cad_probe", "{\"input\":\"p = load(\\\"/outside/tet.obj\\\")\",\"point\":[1,1,0]}")
+            ("cad_resolve_workplane", "{\"input\":\"/outside/tet.obj\",\"references\":[]}")
+            ("cad_params", "{\"input\":\"p = load(\\\"/outside/tet.obj\\\")\",\"out\":\"/root/f.glb\"}")
+        ]
+        for (text, bad) in told(["--root", "/root"], refused)? { assert bad && text.contains("outside the allowed --root") }
+        assert std.sys.Fs.list("/root")?.len() == 1 && std.sys.Fs.list("/outside")?.len() == 3
+
+        // Inside everything works, `load` included, and without a root there is no limit.
+        for (text, bad) in told(["--root=/root"], [("cad_params", "{\"input\":\"p = load(\\\"/root/tet.obj\\\")\",\"out\":\"/root/g.glb\"}"), ("cad_cnc_check", "{\"input\":\"/root/tet.obj\"}")])? { assert !bad || text == "" }
+        assert std.sys.Fs.exists("/root/g.glb")?
+        let free = told([], [("cad_params", "{\"input\":\"p = box(10, 10, 10)\",\"out\":\"/outside/h.glb\"}")])?
+        assert !free[0].1 && !free[0].0.contains("\n") && std.sys.Fs.exists("/outside/h.glb")?
+    }
+}
+
+test "an incomplete STEP file is only written when asked to" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        put("/good.sang", "units(\"mm\")\nb = box(20, 30, 40)")?
+        assert ran(["convert", "/good.sang", "/good.step"])?.0 == 0
+        let bad = spoiled(std.sys.Fs.read_text("/good.step")?)?
+        put("/bad.step", bad)?
+        let (code, out, err) = ran(["import-step", "/good.step", "--out", "/good.glb", "--json"])?
+        assert code == 0 && err == "" && std.sys.Fs.exists("/good.glb")? && at(std.json.Value.parse(out)?, "watertight") == .Bool(true)
+
+        let (code, out, err) = ran(["import-step", "/bad.step", "--out", "/strict.glb", "--json"])?
+        let said = std.json.Value.parse(out)?
+        assert code == 3 && err.contains("SURFACE_OF_LINEAR_EXTRUSION=1") && !std.sys.Fs.exists("/strict.glb")?
+        assert at(said, "watertight") == .Bool(false) && at(said, "skipped_faces.SURFACE_OF_LINEAR_EXTRUSION").as_u64() == .Some(1) && at(said, "exported").is_null()
+        let (code, _, err) = ran(["import-step", "/bad.step", "--out", "/loose.glb", "--no-strict", "--json"])?
+        assert code == 0 && err.contains("warning: incomplete STEP import") && std.sys.Fs.exists("/loose.glb")?
+
+        // The server says the same of the text itself.
+        let told_of = told([], [("cad_import_step", "{\"input\":${std.json.encode(bad)}}")])?
+        let body = std.json.Value.parse(told_of[0].0)?
+        assert !told_of[0].1 && at(body, "watertight") == .Bool(false) && at(body, "skipped_faces.SURFACE_OF_LINEAR_EXTRUSION").as_u64() == .Some(1) && at(body, "open_parts").len() == 1
+    }
+}
+
+test "a script that loads a STEP file is told how to turn it into a mesh" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        put("/part.step", "ISO-10303-21;")?
+        put("/part.igs", "")?
+        for (file, hint) in [("/part.step", true), ("/part.igs", false)] {
+            put("/m.sang", "p = load(\"$file\")")?
+            let (code, _, err) = ran(["convert", "/m.sang", "/m.glb"])?
+            assert code == 1 && err.contains("sanguine-cad import-step") == hint && !std.sys.Fs.exists("/m.glb")?
+        }
+    }
+}
+
+test "what is wrong, and with which exit code" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        let (_, help, _) = ran(["--help"])?
+        assert help.contains("[--scale <number>]") && !help.contains("f64")
+        put("/p.sang", "w = 40.0   # [10..80, step=1] mm: Width\np = box(w, 30, 10)")?
+        std.sys.Fs.write("/bytes.sang", [0xff, 0xfe])?
+        std.sys.Fs.make_dir_all("/folder.step")?
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["nonsense"], 2, "error: ")
+            (["fit", "20", "H7"], 2, "error: ")
+            (["fit", "501", "H7", "g6"], 2, "error: ")
+            (["hardware", "M99"], 2, "error: ")
+            (["inspect-step", "/none.step"], 1, "error: I/O error: No such file or directory (os error 2)")
+            (["inspect-step", "/folder.step"], 1, "error: I/O error: Is a directory (os error 21)")
+            (["params", "/none.sang"], 1, "error: read '/none.sang': No such file or directory (os error 2)")
+            (["params", "/bytes.sang"], 1, "error: read '/bytes.sang': stream did not contain valid UTF-8")
+            (["params", "/p.sang", "--set", "w=500"], 2, "error: ")
+            (["params", "/p.sang", "--set", "w=wide"], 2, "error: ")
+            (["probe", "/p.sang", "--point", "1,2"], 2, "error: ")
+            (["probe", "/p.sang", "--point", "0,0,0", "--part", "q"], 1, "error: ")
+            (["cnc-check", "/p.sang", "--scale", "0"], 2, "error: invalid CNC profile or option: scale to millimetres must be a positive number, not 0")
+            (["cnc-check", "/p.sang", "--min-endmill-r", "-1"], 2, "error: invalid CNC profile or option: smallest cutter radius must be zero or more, not -1")
+            (["convert", "/p.sang", "/p.nope"], 1, "error: ")
+            (["convert", "/p.sang"], 2, "error: ")
+            (["--mcp", "--root"], 2, "error: ")
+            (["--mcp", "--log"], 2, "error: ")
+        ]
+        for (args, code, start) in cases {
+            let (got, out, err) = ran(args.clone())?
+            assert (args.clone(), got, out, if err.starts_with(start) { start.clone() } else { err }) == (args.clone(), code, "", start.clone())
+        }
+    }
+}
+
+test "a slider moves the model, and a file in metres is measured in its real size" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        put("/p.sang", "units(\"mm\")\nw = 40.0   # [10..80, step=1] mm: Width\np = box(w, 30, 10) | cut(cyl(3, 30))")?
+        let (code, out, err) = ran(["params", "/p.sang", "--set", "w=60", "--out", "/p.glb", "--json"])?
+        let said = std.json.Value.parse(out)?
+        assert code == 0 && err == "" && at(said, "exported.out") == .Str("/p.glb") && at(said, "deltas").len() == 1
+        // A plate of 60 mm is fine to mill. One of 0.06 mm would not be.
+        let (code, out, _) = ran(["cnc-check", "/p.glb", "--json"])?
+        let wide = at(std.json.Value.parse(out)?, "parts.0.size_mm.0").as_f64() ?? 0.0
+        assert code == 0 && std.f64.abs(wide - 60.0) < 1e-4
+        let (code, out, _) = ran(["probe", "/p.sang", "--point", "0,0,9", "--json"])?
+        assert code == 0 && at(std.json.Value.parse(out)?, "part") == .Str("p")
+    }
+}
+
+priv const WORDS: [str; 41] = ["fit", "hardware", "params", "probe", "cnc-check", "convert", "inspect-step", "import-step", "/p.sang", "/p.step", "/half.step", "/p.obj", "/x.glb", "/x.svg", "--json", "--out", "-o", "--point", "0,0,0", "1e999,nan,-1", "--set", "w=5", "w=", "--scale", "--size", "8", "-1", "", "M3", "H7", "g6", "20", "--part", "p", "--machine", "lathe", "--to", "stl", "--section", "0", "é"]
+priv fn ends_well(mut t: std.Tape, step: str) -> bool needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let args: Vec<str> = [WORDS[t.pick(8)].clone()]
+    for _ in 0..t.pick(7) { args.push(WORDS[t.pick(WORDS.len())].clone()) }
+    let ended: Option<(u8, str, str)> = try {
+        put("/half.step", step[..step.floor_char_boundary(t.pick(step.len()))])?
+        ran(args)?
+    }
+    let ok = ended is .Some((code, _, err)) && code <= 3 && (code != 0 || !err.starts_with("error"))
+    if !ok { let _ = dbg(args) }
+    ok
+}
+test "whatever the words, the program ends with a known exit code" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        put("/p.sang", "w = 4.0   # [1..8] mm: Width\np = box(w, 3, 1)")?
+        put("/p.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 1 2 -9\n")?
+        assert ran(["convert", "/p.sang", "/p.step"])?.0 == 0
+        let step = std.sys.Fs.read_text("/p.step")?
+        verify.property(seed: 901, trials: 400) { mut t => ends_well(mut t, step) }
+    }
+}
+
+priv const TOOL_NAMES: [str; 8] = ["cad_inspect_step", "cad_import_step", "cad_cnc_check", "cad_iso_fit", "cad_params", "cad_probe", "cad_solve_sketch", "cad_resolve_workplane"]
+priv const ARGUMENTS: [str; 16] = ["out", "point", "anchors", "references", "overrides", "entities", "constraints", "size", "view", "fastener", "nominal_mm", "hole", "shaft", "scale_to_mm", "part", "pos_tol"]
+priv const VALUES: [str; 20] = ["null", "1", "-1", "1e300", "\"\"", "\"p = box(1, 2, 3)\"", "\"/x.glb\"", "\"ISO-10303-21;\"", "[]", "[1,2,3]", "[1,2]", "{}", "{\"w\":2}", "[{\"name\":\"a\",\"point\":[0,0,1]}]", "[{\"id\":\"a\",\"part\":\"p\"}]", "[{\"kind\":\"point\",\"id\":\"a\",\"x\":0,\"y\":1}]", "true", "\"M3\"", "\"H7\"", "\"é\""]
+priv fn is_answered(mut t: std.Tape) -> bool needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let given: Vec<str> = []
+    match t.pick(4) { 0 => {}, 1 => given.push("\"input\":${VALUES[t.pick(VALUES.len())]}"), _ => given.push("\"input\":\"p = box(1, 2, 3)\"") }
+    for name in ARGUMENTS { if t.pick(4) == 0 { given.push("\"$name\":${VALUES[t.pick(VALUES.len())]}") } }
+    let said: Option<Vec<(str, bool)>> = try { told([], [(TOOL_NAMES[t.pick(8)].clone(), "{${std.text.join(given, ",")}}")])? }
+    if said is .Some(s) { s.len() == 1 && (try std.json.Value.parse(s[0].0)) is .Ok(_) } else { false }
+}
+test "whatever the arguments, every call gets an answer" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        verify.property(seed: 902, trials: 400) { mut t => is_answered(mut t) }
+    }
+}
+
+test "copies of a part are found, and checked once for machining" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        put("/m.sang", "units(\"mm\")\nbar = box(60, 10, 10)\n_nut = box(10, 10, 4)\ninst(_nut, at=[(0,20,0),(20,20,0)], name=\"nut\")")?
+        let (code, out, _) = ran(["probe", "/m.sang", "--point", "20,20,5", "--json"])?
+        let hit = std.json.Value.parse(out)?
+        assert code == 0 && at(hit, "part") == .Str("nut_1") && at(hit, "closest_point.2").as_f64() == .Some(2.0)
+        let (_, out, _) = ran(["cnc-check", "/m.sang", "--json"])?
+        assert at(std.json.Value.parse(out)?, "parts").len() == 2
+        // Copies of a part that is there itself are the same work again, but not when they are stretched.
+        for (scale, count) in [("", 1u64), (", scale=2", 2)] {
+            put("/again.sang", "units(\"mm\")\nbar = box(60, 10, 10)\ninst(bar, at=[(0,20,0),(0,40,0)]$scale)")?
+            let (_, out, _) = ran(["cnc-check", "/again.sang", "--json"])?
+            std.test.assert_eq("bar$scale", at(std.json.Value.parse(out)?, "parts").len(), count)
+        }
+        let (text, bad) = told([], [("cad_probe", "{\"input\":\"/m.sang\",\"anchors\":[{\"name\":\"lid\",\"part\":\"nut_0\",\"point\":[0,20,2]}]}")])?[0]
+        let anchors = std.json.Value.parse(text)?
+        assert !bad && at(anchors, "anchors.0.status") == .Str("on_surface")
+    }
+}

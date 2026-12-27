@@ -1,0 +1,308 @@
+namespace sc
+
+/// Shading normals, one per face corner. Face `fi` owns `normals[starts[fi]..starts[fi + 1]]`.
+pub struct CornerNormals { pub normals: Vec<sc.V3>, pub starts: Vec<u64> }
+pub fn CornerNormals.of(c: sc.CornerNormals, fi: u64) -> [sc.V3] { c.normals[c.starts[fi]..c.starts[fi + 1]] }
+
+/// The corners meeting at each vertex, in face order. Vertex `v` owns `at[starts[v]..starts[v + 1]]`.
+pub struct Fans { pub starts: Vec<u64>, pub at: Vec<sc.Corner> }
+@derive(Copy, Eq, Show) pub struct Corner { pub face: u32, pub pos: u32 }
+@inline pub fn Fans.of(f: sc.Fans, v: u64) -> [sc.Corner] { f.at[f.starts[v]..f.starts[v + 1]] }
+
+/// Corners that name a vertex the mesh does not have are left out.
+pub fn Mesh.fans(m: sc.Mesh) -> sc.Fans {
+    let nv = m.verts.len()
+    let starts: Vec<u64> = Vec.filled(nv + 1, 0)
+    for f in m.faces { for v in f.ring.view() { if v < nv { starts[v + 1] += 1 } } }
+    for v in 0..nv { starts[v + 1] += starts[v] }
+    let at = Vec.filled(starts[nv], sc.Corner { face: 0, pos: 0 })
+    let next = starts.clone()
+    for fi in 0..m.faces.len() {
+        let ids = m.faces[fi].ring.view()
+        for i in 0..ids.len() {
+            if ids[i] >= nv { continue }
+            at[next[ids[i]]] = sc.Corner { face: fi.to_u32(), pos: i.to_u32() }
+            next[ids[i]] += 1
+        }
+    }
+    sc.Fans { starts: move starts, at: move at }
+}
+
+/// What shading needs to know about one face.
+@derive(Copy) priv struct Shade {
+    normal: sc.V3
+    area: f64
+    /// Bevel faces take their shading from the flat faces beside them.
+    bevel: bool
+    /// False for a face too thin to have a direction.
+    valid: bool
+    weighted: bool
+    /// Cosine of the smoothing angle; above 1 when the face is flat shaded.
+    limit: f64
+    span: u64
+    /// The first face of the flat region this face belongs to.
+    group: u64
+}
+priv const FLAT: f64 = 2.0
+
+/// Face or vertex runs of at least this many are worth a thread.
+priv const RUN: u64 = 2048
+
+/// The directions stored with the mesh, if it was not changed since.
+priv fn stored_normals(m: sc.Mesh) -> Option<sc.CornerNormals> {
+    if m.exact is .Some(e) { if e.of == m.fingerprint() { return .Some(sc.CornerNormals { normals: e.normals.clone(), starts: corner_starts(m) }) } }
+    .None
+}
+pub fn Mesh.corner_normals(m: sc.Mesh) -> sc.CornerNormals {
+    if stored_normals(m) is .Some(n) { return n.clone() }
+    let shades = shades_of(m, (0, m.faces.len()))
+    let starts = corner_starts(m)
+    if !needs_fans(shades) { return flat_normals(m, shades, move starts) }
+    let fans = m.fans()
+    join_flat_regions(m, fans, mut shades)
+    by_face(m, fans, shades, [fan_normals(m, fans, shades, (0, m.verts.len()))], move starts)
+}
+/// The same normals, worked out on every free thread.
+pub fn Mesh.corner_normals_parallel(m: sc.Mesh) -> sc.CornerNormals needs { std.tasks.Tasks } {
+    if m.faces.len() < RUN || m.exact.is_some() { return m.corner_normals() }
+    let shades: Vec<Shade> = Vec.with_capacity(m.faces.len())
+    let parts = std.tasks.par_map_dynamic(sc.shares(m.faces.len(), RUN), 1) { r => shades_of(m, r) }
+    for p in parts { shades.append_copy(p) }
+    let starts = corner_starts(m)
+    if !needs_fans(shades) { return flat_normals(m, shades, move starts) }
+    let fans = m.fans()
+    join_flat_regions(m, fans, mut shades)
+    let normals = std.tasks.par_map_dynamic(sc.shares(m.verts.len(), RUN), 1) { r => fan_normals(m, fans, shades, r) }
+    by_face(m, fans, shades, normals, move starts)
+}
+
+priv fn corner_starts(m: sc.Mesh) -> Vec<u64> {
+    let starts: Vec<u64> = Vec.with_capacity(m.faces.len() + 1)
+    let n: u64 = 0
+    starts.push(0)
+    for f in m.faces {
+        n += f.ring.len()
+        starts.push(n)
+    }
+    starts
+}
+priv fn shades_of(m: sc.Mesh, faces: (u64, u64)) -> Vec<Shade> {
+    let out: Vec<Shade> = Vec.with_capacity(faces.1 - faces.0)
+    let span: u64 = 0
+    for fi in faces.0..faces.1 {
+        while span < m.smooth_spans.len() && fi >= m.smooth_spans[span].face_end { span += 1 }
+        let rule = if span < m.smooth_spans.len() { m.smooth_spans[span].smooth } else { m.smooth }
+        let limit = FLAT
+        if rule.angle_deg is .Some(d) { if d > 0.0 { limit = std.f64.cos(sc.radians(std.f64.min(d, 180.0))) } }
+        let f = m.faces[fi]
+        let normal = m.face_normal(fi)
+        out.push(Shade {
+            normal, valid: normal.len_sq() > 0.5, limit, span, group: fi, weighted: rule.weighted
+            area: std.f64.max(m.face_area(fi), 1e-300)
+            bevel: f.tags.has("bevel") || f.tags.has("bevel_corner")
+        })
+    }
+    out
+}
+/// False when every corner simply takes its own face's normal.
+priv fn needs_fans(shades: [Shade]) -> bool { shades.any { s => s.limit != FLAT || !s.valid } }
+priv fn flat_normals(m: sc.Mesh, shades: [Shade], move starts: Vec<u64>) -> sc.CornerNormals {
+    let out: Vec<sc.V3> = Vec.with_capacity(starts[m.faces.len()])
+    for fi in 0..m.faces.len() { for _ in 0..m.faces[fi].ring.len() { out.push(shades[fi].normal) } }
+    sc.CornerNormals { normals: move out, starts: move starts }
+}
+
+/// Normals of the corners round each vertex of a run, in the order of [`Fans`].
+priv fn fan_normals(m: sc.Mesh, fans: sc.Fans, shades: [Shade], verts: (u64, u64)) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = Vec.with_capacity(fans.starts[verts.1] - fans.starts[verts.0])
+    let cache: Vec<(u64, sc.V3)> = []
+    // One angle per corner of the fan, filled when first needed.
+    let angles: Vec<f64> = []
+    for v in verts.0..verts.1 {
+        let fan = fans.of(v)
+        cache.clear()
+        angles.clear()
+        for _ in fan { angles.push(0.0) }
+        if bend_together(fan, shades) {
+            let n = corner_normal(m, fans, shades, v, fan[0].face.to_u64(), mut angles)
+            for _ in fan { out.push(n) }
+            continue
+        }
+        for c in fan {
+            let fi = c.face.to_u64()
+            let s = shades[fi]
+            let seen: Option<sc.V3> = .None
+            for e in cache { if e.0 == s.group { seen = .Some(e.1) } }
+            let n = seen ?? { corner_normal(m, fans, shades, v, fi, mut angles) }
+            if seen.is_none() && s.valid && cache.len() < 16 { cache.push((s.group, n)) }
+            out.push(n)
+        }
+    }
+    out
+}
+/// True when all faces of a fan surely shade into each other, so that all its corners share one normal:
+/// none leans from the middle direction by more than half the smoothing angle.
+priv fn bend_together(fan: [sc.Corner], shades: [Shade]) -> bool {
+    if fan.is_empty() { return false }
+    let first = shades[fan[0].face.to_u64()]
+    if first.limit == FLAT { return false }
+    let middle = sc.ZERO
+    for c in fan {
+        let t = shades[c.face.to_u64()]
+        if !t.valid || t.span != first.span { return false }
+        middle = middle.add(t.normal)
+    }
+    // Squared cosine of half the angle.
+    let least = middle.len_sq() * (1.0 + first.limit) * 0.5
+    fan.all { c =>
+        let x = middle.dot(shades[c.face.to_u64()].normal)
+        x > 0.0 && x * x >= least
+    }
+}
+/// Put normals listed round vertices into face order.
+priv fn by_face(m: sc.Mesh, fans: sc.Fans, shades: [Shade], parts: [Vec<sc.V3>], move starts: Vec<u64>) -> sc.CornerNormals {
+    let out = Vec.filled(starts[m.faces.len()], sc.AXIS_Z)
+    let i: u64 = 0
+    for part in parts {
+        for n in part {
+            let c = fans.at[i]
+            out[starts[c.face.to_u64()] + c.pos.to_u64()] = n
+            i += 1
+        }
+    }
+    // A loop too short to be a face may name vertices that are not there.
+    for fi in 0..m.faces.len() {
+        if shades[fi].valid { continue }
+        let ids = m.faces[fi].ring.view()
+        for i in 0..ids.len() { if ids[i] >= m.verts.len() { out[starts[fi] + i] = thin_face_normal(m, fans, shades, ids[i], fi) } }
+    }
+    sc.CornerNormals { normals: move out, starts: move starts }
+}
+
+/// Give every face of one flat region the region's normal and total area, so the way a flat side
+/// was cut into triangles never shows in its shading.
+priv fn join_flat_regions(m: sc.Mesh, fans: sc.Fans, mut shades: Vec<Shade>) {
+    let seen = Vec.filled(shades.len(), false)
+    let queue: Vec<u64> = []
+    for seed in 0..shades.len() {
+        let s = shades[seed]
+        if seen[seed] || !s.valid || !s.weighted || s.limit == FLAT { continue }
+        seen[seed] = true
+        queue.clear()
+        queue.push(seed)
+        let head: u64 = 0
+        let area = 0.0
+        let sum = sc.ZERO
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            area += shades[cur].area
+            sum = sum.add(shades[cur].normal.scale(shades[cur].area))
+            let ids = m.faces[cur].ring.view()
+            for i in 0..ids.len() {
+                let a = ids[i]
+                let b = ids[if i + 1 < ids.len() { i + 1 } else { 0 }]
+                if a == b { continue }
+                let from_a = fans.of(a).len() <= fans.of(b).len()
+                let other = if from_a { b } else { a }
+                for c in fans.of(if from_a { a } else { b }) {
+                    let nb = c.face.to_u64()
+                    let t = shades[nb]
+                    if seen[nb] || !t.valid || t.bevel != s.bevel || t.span != s.span || s.normal.dot(t.normal) < 1.0 - 1e-6 { continue }
+                    let ring = m.faces[nb].ring.view()
+                    let pos = c.pos.to_u64()
+                    let next = ring[if pos + 1 < ring.len() { pos + 1 } else { 0 }]
+                    let prev = ring[if pos > 0 { pos - 1 } else { ring.len() - 1 }]
+                    if next == other || prev == other {
+                        seen[nb] = true
+                        queue.push(nb)
+                    }
+                }
+            }
+        }
+        if queue.len() == 1 { continue }
+        let n = summed_direction(sum, area) ?? s.normal
+        for fi in queue {
+            shades[fi].normal = n
+            shades[fi].area = area
+            shades[fi].group = seed
+        }
+    }
+}
+
+priv fn is_axis(n: sc.V3) -> bool {
+    std.f64.abs(n.x) + std.f64.abs(n.y) + std.f64.abs(n.z) == 1.0
+        && (std.f64.abs(n.x) == 1.0 || std.f64.abs(n.y) == 1.0 || std.f64.abs(n.z) == 1.0)
+}
+/// Angle of face `c.face`, which looks along `n`, at its corner `c.pos`. More than half a turn where the corner points inwards.
+priv fn corner_angle(m: sc.Mesh, c: sc.Corner, n: sc.V3) -> f64 {
+    let ids = m.faces[c.face.to_u64()].ring.view()
+    let i = c.pos.to_u64()
+    let p = m.verts[ids[i]]
+    let a = m.verts[ids[if i > 0 { i - 1 } else { ids.len() - 1 }]].sub(p)
+    let b = m.verts[ids[if i + 1 < ids.len() { i + 1 } else { 0 }]].sub(p)
+    let both = std.f64.sqrt(a.len_sq() * b.len_sq())
+    let angle = std.f64.acos(if both > 0.0 { std.f64.clamp(a.dot(b) / both, -1.0, 1.0) } else { 0.0 })
+    std.f64.max(if b.cross(a).dot(n) < 0.0 { std.f64.TAU - angle } else { angle }, 1e-4)
+}
+
+priv fn corner_normal(m: sc.Mesh, fans: sc.Fans, shades: [Shade], v: u64, fi: u64, mut angles: [f64]) -> sc.V3 {
+    let s = shades[fi]
+    if !s.valid { return thin_face_normal(m, fans, shades, v, fi) }
+    if s.limit == FLAT { return s.normal }
+    let near = s.limit - 1e-6
+    let fan = fans.of(v)
+    let top_flat = 0.0
+    let top_any = 0.0
+    let same = true
+    for c in fan {
+        let t = shades[c.face.to_u64()]
+        if !t.valid || t.span != s.span || s.normal.dot(t.normal) < near { continue }
+        top_any = std.f64.max(top_any, t.area)
+        if !t.bevel { top_flat = std.f64.max(top_flat, t.area) }
+        same = same && t.normal == s.normal
+    }
+    if same && is_axis(s.normal) { return s.normal }
+    let top = if top_flat > 0.0 { top_flat } else { top_any }
+    let sum = sc.ZERO
+    for i in 0..fan.len() {
+        let t = shades[fan[i].face.to_u64()]
+        if !t.valid || t.span != s.span || s.normal.dot(t.normal) < near { continue }
+        // Flat sides outrank bevels, and slivers do not tilt the big faces beside them.
+        if s.weighted && ((top_flat > 0.0 && t.bevel) || t.area * 16.0 < top) { continue }
+        if angles[i] == 0.0 { angles[i] = corner_angle(m, fan[i], t.normal) }
+        sum = sum.add(t.normal.scale(if s.weighted { t.area * angles[i] } else { angles[i] }))
+    }
+    summed_direction(sum, if s.weighted { top } else { 1.0 }) ?? s.normal.normalized()
+}
+/// A face with no direction of its own borrows one from its neighbours.
+priv fn thin_face_normal(m: sc.Mesh, fans: sc.Fans, shades: [Shade], v: u64, fi: u64) -> sc.V3 {
+    let here = neighbour_sum(fans, shades, v)
+    if summed_direction(here.0, here.1) is .Some(n) { return n }
+    let sum = sc.ZERO
+    let area = 0.0
+    for o in m.faces[fi].ring.view() {
+        let there = neighbour_sum(fans, shades, o)
+        sum = sum.add(there.0)
+        area += there.1
+    }
+    summed_direction(sum, area) ?? sc.AXIS_Z
+}
+/// The area vectors of the faces round a vertex added up, and their areas added up.
+priv fn neighbour_sum(fans: sc.Fans, shades: [Shade], v: u64) -> (sc.V3, f64) {
+    let sum = sc.ZERO
+    let area = 0.0
+    if v >= fans.starts.len() - 1 { return (sc.ZERO, 0.0) }
+    for c in fans.of(v) {
+        let t = shades[c.face.to_u64()]
+        if !t.valid { continue }
+        sum = sum.add(t.normal.scale(t.area))
+        area += t.area
+    }
+    (sum, area)
+}
+/// The direction of a sum of vectors about `size` long, or `.None` when they cancel out.
+priv fn summed_direction(sum: sc.V3, size: f64) -> Option<sc.V3> {
+    let l = sum.len()
+    if l > 1e-9 * size { .Some(sum.div(l)) } else { .None }
+}

@@ -1,0 +1,129 @@
+namespace sc.feat
+
+/// Neighbouring faces that lie in one plane, such as the top of a plate.
+@derive(Eq, Show, std.Json) pub struct PlanarRegion {
+    /// The axis it faces, `+z` and so on, or `oblique`.
+    pub orientation: str
+    pub normal: sc.check.Triple
+    pub offset: f64
+    pub area: f64
+    pub centroid: sc.check.Triple
+    pub bbox_min: sc.check.Triple
+    pub bbox_max: sc.check.Triple
+    pub span: sc.check.Triple
+    pub face_count: u64
+}
+/// The wall of a hole, or the outside of a shaft.
+@std.Json(rename_all: "lowercase") @derive(Copy, Eq, Show, std.Json) pub enum CylinderKind { Bore, Boss }
+pub fn CylinderKind.as_str(k: sc.feat.CylinderKind) -> str { match k { .Bore => "bore", .Boss => "boss" } }
+@derive(Eq, Show, std.Json) pub struct CylindricalFeature {
+    pub kind: sc.feat.CylinderKind
+    pub axis_label: str
+    pub axis: sc.check.Triple
+    pub center: sc.check.Triple
+    pub radius: f64
+    pub diameter: f64
+    pub height: f64
+    pub arc_deg: f64
+    pub face_count: u64
+}
+/// How far it is to the opposite wall, over a sample of faces.
+@derive(Copy, Eq, Show, std.Json) pub struct WallThicknessReport {
+    pub min: f64
+    /// One sample in a hundred is thinner than this.
+    pub p01: f64 = 0.0
+    pub median: f64
+    pub samples: u64
+}
+/// What a designer would say about a shape: its size, flat sides, holes, shafts, symmetry and wall thickness.
+@derive(Eq, Show, std.Json) pub struct MeshFeatures {
+    pub bbox_min: sc.check.Triple
+    pub bbox_max: sc.check.Triple
+    pub size: sc.check.Triple
+    pub center: sc.check.Triple
+    pub surface_area: f64
+    /// Mirror symmetry along x, y and z about the middle.
+    pub symmetry: Vec<bool>
+    pub wall_thickness: Option<sc.feat.WallThicknessReport>
+    /// Largest first, at most 16.
+    pub planes: Vec<sc.feat.PlanarRegion>
+    /// Bores, then bosses, widest first, at most 32.
+    pub cylinders: Vec<sc.feat.CylindricalFeature>
+}
+
+/// A face or patch counts as facing an axis within about five degrees of it.
+priv const FACING: f64 = 0.996
+priv fn orient_label(n: sc.V3) -> str {
+    if n.z >= FACING { "+z" } else if n.z <= -FACING { "-z" } else if n.x >= FACING { "+x" } else if n.x <= -FACING { "-x" }
+    else if n.y >= FACING { "+y" } else if n.y <= -FACING { "-y" } else { "oblique" }
+}
+/// The direction of `a` with its largest part pointing up its axis.
+priv fn canonical_axis(a: sc.V3) -> sc.V3 {
+    let u = a.normalized()
+    let x = std.f64.abs(u.x)
+    let y = std.f64.abs(u.y)
+    let z = std.f64.abs(u.z)
+    let main = if z >= y && z >= x { u.z } else if y >= x { u.y } else { u.x }
+    if main < 0.0 { u.neg() } else { u }
+}
+
+/// Find the features of a mesh. Broken faces are left out, so any mesh is fine.
+pub fn extract(m: sc.Mesh) -> sc.feat.MeshFeatures needs { std.tasks.Tasks } {
+    let f = facts(m)
+    if !(f.size > 0.0) || !std.f64.is_finite(f.size) {
+        let zero = sc.check.triple(sc.ZERO)
+        return sc.feat.MeshFeatures {
+            bbox_min: zero, bbox_max: zero, size: zero, center: zero, surface_area: 0.0, symmetry: [false, false, false]
+            wall_thickness: .None, planes: [], cylinders: []
+        }
+    }
+    let links = sc.check.face_links(m)
+    let p = patches(m, f, links)
+    let claimed = Vec.filled(p.list.len(), false)
+    let cylinders = cylinders_of(m, f, p, links, mut claimed)
+    let shape = sc.spatial.shape(m)
+    // The middle of a bent outline may lie outside the face, so measure from a point on it.
+    let on_face = points_on_faces(m, f, shape)
+    sc.feat.MeshFeatures {
+        bbox_min: sc.check.triple(f.bounds.min), bbox_max: sc.check.triple(f.bounds.max), size: sc.check.triple(f.bounds.size())
+        center: sc.check.triple(f.bounds.center()), surface_area: f.total, symmetry: symmetry(m, f, shape, on_face)
+        wall_thickness: wall_thickness(f, shape, on_face), planes: planes_of(m, f, p, claimed), cylinders: move cylinders
+    }
+}
+
+/// Numbers this small print as plain zero, never as `-0.000`.
+priv fn short(v: f64) -> str { sc.fixed(if std.f64.abs(v) < 5e-4 { 0.0 } else { v }, 3) }
+priv fn short3(p: sc.check.Triple) -> str { "[${short(p.x)},${short(p.y)},${short(p.z)}]" }
+priv fn direction(p: sc.check.Triple) -> str {
+    let two: fn(f64) -> str = { v => sc.fixed(if std.f64.abs(v) < 5e-4 { 0.0 } else { v }, 2) }
+    "[${two(p.x)},${two(p.y)},${two(p.z)}]"
+}
+/// A fact sheet of a few lines, short enough to read at a glance.
+pub fn MeshFeatures.summary(f: sc.feat.MeshFeatures, name: str, unit: sc.units.Unit) -> str {
+    let sym = ""
+    let axes: Vec<str> = ["X", "Y", "Z"]
+    for i in 0..3u64 { if f.symmetry[i] { sym.push(axes[i]) } }
+    if sym.is_empty() { sym = "none" }
+    let wall = if f.wall_thickness is .Some(w) { " wall_min=${short(w.min)} wall_p01=${short(w.p01)} wall_med=${short(w.median)}" } else { "" }
+    let in_unit = if unit == .Meter { "" } else { " unit=${unit.symbol()}" }
+    let lines: Vec<str> = ["features($name): size=${short3(f.size)} center=${short3(f.center)} sym=$sym$wall$in_unit"]
+    let heading: fn(str, u64, u64) -> str = { what, n, shown => if n > shown { "  $what($n) (top $shown of $n):" } else { "  $what($n):" } }
+    if f.planes.len() > 0 {
+        lines.push(heading("planes", f.planes.len(), 6))
+        for i in 0..std.num.min(f.planes.len(), 6) {
+            let p = f.planes[i]
+            let at = if p.orientation == "oblique" { "n=${direction(p.normal)} d=${short(p.offset)}" }
+                else { "${p.orientation[1..]}=${short(if p.orientation.starts_with("-") { -p.offset } else { p.offset })}" }
+            lines.push("    ${p.orientation} @ $at area=${short(p.area)} center=${short3(p.centroid)} span=${short3(p.span)}")
+        }
+    }
+    if f.cylinders.len() > 0 {
+        lines.push(heading("cylinders", f.cylinders.len(), 12))
+        for i in 0..std.num.min(f.cylinders.len(), 12) {
+            let c = f.cylinders[i]
+            let axis = if c.axis_label == "oblique" { direction(c.axis) } else { c.axis_label.clone() }
+            lines.push("    ${c.kind.as_str()} axis=$axis r=${short(c.radius)} d=${short(c.diameter)} h=${short(c.height)} center=${short3(c.center)} arc=${sc.fixed(c.arc_deg, 0)}deg")
+        }
+    }
+    std.text.join(lines, "\n")
+}

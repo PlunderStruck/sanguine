@@ -1,0 +1,330 @@
+namespace sc.lang
+
+priv const COUNTS: str = "count arguments (segs, levels, n, degree)"
+
+/// A count: a whole number from 0 to a billion.
+priv fn read_count(n: f64, near: bool, says: str, ctx: str) -> u64 fails { sc.lang.Error } {
+    if std.f64.is_finite(n) && n >= 0.0 && n <= 1.0e9 {
+        if std.f64.fract(n) == 0.0 { return n.to_u64() }
+        let whole = std.f64.round(n)
+        if near && std.f64.abs(n - whole) <= 1e-9 { return whole.to_u64() }
+    }
+    fail bad("$ctx: ${if says.len() == 0 { COUNTS } else { says }} must be whole numbers >= 0 (got ${number_text(n)})")
+}
+
+/// Whole numbers above 2^32 can come out differently on other machines once they have been through a
+/// sine or a power, so a seed may not use them.
+priv fn read_seed(n: f64, name: str, ctx: str) -> f64 fails { sc.lang.Error } {
+    if std.f64.fract(n) == 0.0 && std.f64.abs(n) <= 4294967296.0 { return n }
+    fail bad("$ctx: $name must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed")
+}
+
+/// A mesh, or the meshes of a list that stands for their union.
+priv fn read_meshes(v: sc.lang.Val, ctx: str) -> Vec<u64> fails { sc.lang.Error } {
+    let .List(items) = v else { return [v.mesh(ctx)?] }
+    let n = items.len()
+    if n == 0 { fail bad("$ctx: expected mesh, got an empty list") }
+    if n == 3 && items[0] is .Num(_) && items[1] is .Num(_) && items[2] is .Num(_) { fail bad("$ctx: expected mesh") }
+    if n > MAX_BATCH {
+        fail bad("$ctx: list of $n meshes exceeds limit ($MAX_BATCH). Split into batches of $MAX_BATCH or fewer, or use inst(shape, at=[...]) for repeated copies")
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if items[i] is .Mesh(id) { out.push(id) } else { fail bad("$ctx: expected mesh or list of meshes (item $i is not a mesh${mesh_advice(items[i])})") }
+    }
+    out
+}
+
+/// A form, or the forms of a list that stands for their union.
+priv fn read_forms(v: sc.lang.Val, ctx: str) -> Vec<u64> fails { sc.lang.Error } {
+    match v {
+        .Form(id) => [id]
+        .Mesh(_) => fail bad("$ctx: expected a form, got a mesh (join and cut forms first, and `mesh()` the result)")
+        .List(items) => {
+            if items.len() == 0 { fail bad("$ctx: expected a form, got an empty list") }
+            let out: Vec<u64> = []
+            for i in 0..items.len() {
+                if items[i] is .Form(id) { out.push(id) } else { fail bad("$ctx: expected a form or a list of forms (item $i is not a form)") }
+            }
+            out
+        }
+        _ => fail bad("$ctx: expected a form, such as form_box(1, 2, 3)")
+    }
+}
+
+/// Loops of points with the bulge of the side that starts at each as third number.
+priv fn read_outline(v: sc.lang.Val, ctx: str) -> Vec<Vec<sc.V3>> fails { sc.lang.Error } {
+    let .List(items) = v else { fail bad("$ctx: expected an outline [(x, y) or (x, y, bulge), ...] or a list of outlines") }
+    if items.len() == 0 { fail bad("$ctx: the outline is empty") }
+    if is_flat_point(items[0]) { return [read_corners(v, 0.0, ctx)?] }
+    let out: Vec<Vec<sc.V3>> = []
+    for it in items { out.push(read_corners(it, 0.0, ctx)?) }
+    out
+}
+
+priv fn read_tree(v: sc.lang.Val, ctx: str, mut out: Vec<u64>) -> () fails { sc.lang.Error } {
+    match v {
+        .Mesh(id) => out.push(id)
+        .List(items) => for it in items { read_tree(it, ctx, mut out)? }
+        _ => fail bad("$ctx: merge() expects meshes or lists of meshes")
+    }
+}
+
+priv fn read_cloud(v: sc.lang.Val, ctx: str, mut out: Vec<sc.lang.CloudPart>) -> () fails { sc.lang.Error } {
+    match v {
+        .Mesh(id) => out.push(.Mesh(id))
+        .List(p) => {
+            if p.len() == 3 && p[0] is .Num(x) && p[1] is .Num(y) && p[2] is .Num(z) { out.push(.Point(sc.v3(x, y, z))) } else {
+                for it in p { read_cloud(it, ctx, mut out)? }
+            }
+        }
+        _ => fail bad("$ctx: hull() expects meshes, 3D points (x, y, z), or lists of them")
+    }
+}
+
+priv fn read_sections(v: sc.lang.Val, ctx: str) -> Vec<sc.lang.Section> fails { sc.lang.Error } {
+    let .List(items) = v else { fail bad("$ctx: sections must be a list") }
+    let out: Vec<sc.lang.Section> = []
+    for it in items {
+        if it is .List(p) && p.len() == 2 { out.push(.{ z: p[0].num(ctx)?, points: p[1].pairs(ctx)? }) } else {
+            fail bad("$ctx: each loft section must be (z, [(x,y), ...])")
+        }
+    }
+    out
+}
+
+priv fn read_faces(v: sc.lang.Val, ctx: str) -> Vec<Vec<u64>> fails { sc.lang.Error } {
+    let .List(rows) = v else { fail bad("$ctx: faces must be a list of vertex-index tuples/lists") }
+    let out: Vec<Vec<u64>> = []
+    for f in 0..rows.len() {
+        let .List(ids) = rows[f] else { fail bad("$ctx: face $f must be a tuple/list of vertex indices") }
+        let face: Vec<u64> = []
+        for it in ids {
+            let n = it.num(ctx)?
+            if !std.f64.is_finite(n) || n < 0.0 || std.f64.fract(n) != 0.0 {
+                fail bad("$ctx: face $f vertex index must be a non-negative integer (got ${number_text(n)})")
+            }
+            // Far beyond any mesh, and still a number that fits.
+            face.push(std.f64.min(n, 1e15).to_u64())
+        }
+        out.push(move face)
+    }
+    out
+}
+
+priv fn read_ramp(v: sc.lang.Val, ctx: str) -> Vec<sc.lang.Stop> fails { sc.lang.Error } {
+    let want = "$ctx: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]"
+    let .List(items) = v else { fail bad(want) }
+    let out: Vec<sc.lang.Stop> = []
+    for it in items {
+        if it is .List(p) && p.len() == 2 { out.push(.{ at: p[0].num(ctx)?, color: p[1].color(ctx)? }) } else { fail bad(want) }
+    }
+    out
+}
+
+/// Lists of texts. `single` also takes one text on its own.
+priv fn read_texts(v: sc.lang.Val, ctx: str) -> Vec<str> fails { sc.lang.Error } {
+    if v is .List(items) {
+        let out: Vec<str> = []
+        for it in items { out.push(it.text(ctx)?) }
+        return out
+    }
+    [v.text(ctx)?]
+}
+
+/// Corners as `(x, y, radius)`; `radius` is for those that have none.
+priv fn read_corners(v: sc.lang.Val, radius: f64, ctx: str) -> Vec<sc.V3> fails { sc.lang.Error } {
+    let .List(items) = v else { fail bad("$ctx: expected list of (x, y) or (x, y, r) points") }
+    let out: Vec<sc.V3> = []
+    for it in items {
+        if it is .List(p) && p.len() is 2 | 3 {
+            out.push(sc.v3(p[0].num(ctx)?, p[1].num(ctx)?, if p.len() == 3 { p[2].num(ctx)? } else { radius }))
+        } else { fail bad("$ctx: expected (x, y) or (x, y, r) points") }
+    }
+    out
+}
+
+/// Whether some corner has its own radius.
+priv fn has_corner_radius(v: sc.lang.Val) -> bool {
+    let .List(items) = v else { return false }
+    for it in items {
+        if it is .List(p) && p.len() == 3 && p[0] is .Num(_) && p[1] is .Num(_) && p[2] is .Num(_) { return true }
+    }
+    false
+}
+
+priv fn is_flat_point(v: sc.lang.Val) -> bool {
+    let .List(p) = v else { return false }
+    if p.len() != 2 && p.len() != 3 { return false }
+    for n in p { if !(n is .Num(_)) { return false } }
+    true
+}
+
+priv fn read_imprints(v: sc.lang.Val, closed: Option<bool>, ctx: str) -> Vec<sc.lang.Imprint> fails { sc.lang.Error } {
+    match v {
+        .Mesh(id) => [.Outline(id)]
+        .List(items) => {
+            if items.len() == 0 { fail bad("$ctx: empty curve list") }
+            if is_flat_point(items[0]) { return [read_line(items, closed, ctx)?] }
+            let out: Vec<sc.lang.Imprint> = []
+            for it in items {
+                match it {
+                    .Mesh(id) => out.push(.Outline(id))
+                    .List(line) => out.push(read_line(line, closed, ctx)?)
+                    _ => fail bad("$ctx: expected polyline [(x,y[,z]), ...], list of polylines, or mesh")
+                }
+            }
+            out
+        }
+        _ => fail bad("$ctx: expected polyline [(x,y[,z]), ...], list of polylines, or text(...) mesh")
+    }
+}
+
+/// One polyline. A last point on top of the first closes it and is dropped.
+priv fn read_line(items: [sc.lang.Val], closed: Option<bool>, ctx: str) -> sc.lang.Imprint fails { sc.lang.Error } {
+    if items.len() < 2 { fail bad("$ctx: imprint polyline requires at least 2 points") }
+    let .List(first) = items[0] else { fail bad("$ctx: expected (x, y) or (x, y, z) point in polyline") }
+    let size = first.len()
+    if size == 3 {
+        let pts: Vec<sc.V3> = []
+        for it in items { pts.push(it.point(ctx)?) }
+        let meets = pts.len() >= 3 && pts[0].sub(pts[pts.len() - 1]).len() < 1e-6
+        let shut = closed ?? meets
+        if shut && meets { pts.truncate(pts.len() - 1) }
+        return .Line3 { points: move pts, closed: shut }
+    }
+    if size != 2 { fail bad("$ctx: expected (x, y) or (x, y, z) points, got tuple of length $size") }
+    let pts: Vec<sc.V2> = []
+    for it in items {
+        let .List(p) = it else { fail bad("$ctx: expected (x, y) point in 2D polyline") }
+        if p.len() != 2 { fail bad("$ctx: expected 2 coordinates in 2D polyline point") }
+        pts.push(sc.v2(p[0].num(ctx)?, p[1].num(ctx)?))
+    }
+    let last = pts[pts.len() - 1]
+    let meets = pts.len() >= 3 && std.f64.hypot(pts[0].x - last.x, pts[0].y - last.y) < 1e-6
+    let shut = closed ?? (pts.len() >= 3)
+    if shut && meets { pts.truncate(pts.len() - 1) }
+    .Line2 { points: move pts, closed: shut }
+}
+
+priv fn read_heights(v: sc.lang.Val, ctx: str) -> sc.lang.Bound fails { sc.lang.Error } {
+    let .List(items) = v else { return .Heights { at: [v.num(ctx)?], many: false } }
+    let n = items.len()
+    if n > MAX_COMP_ITEMS { fail bad("$ctx: height list length ($n) exceeds limit ($MAX_COMP_ITEMS)") }
+    .Heights { at: v.numbers(ctx, "")?, many: true }
+}
+
+priv fn read_rows(v: sc.lang.Val, says: str, ctx: str) -> Vec<Vec<f64>> fails { sc.lang.Error } {
+    let .List(rows) = v else { fail bad("$ctx: $says") }
+    let out: Vec<Vec<f64>> = []
+    for r in rows { out.push(r.numbers(ctx, says)?) }
+    out
+}
+
+/// The value of parameter `p` as its type asks. `known` holds the parameters read before it.
+priv fn read_value(p: sc.lang.Param, v: sc.lang.Val, known: sc.lang.Args,
+) -> sc.lang.Bound needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = known.ctx
+    match p.want {
+        .Num => .Num(v.num(ctx)?)
+        .Count => .Count(read_count(v.num(ctx)?, p.near, p.says, ctx)?)
+        .Seed => .Num(read_seed(v.num(ctx)?, p.names[0], ctx)?)
+        .Flag => .Flag(v.flag(ctx)?)
+        .Text => .Text(v.text(ctx)?)
+        .Point => .Point(v.point(ctx)?)
+        .Points => .Points(v.points(ctx)?)
+        .Pair => .Pair(v.pair(ctx)?)
+        .Loop => .Loop(v.pairs(ctx)?)
+        .Region => .Loops(v.region(ctx)?)
+        .Loops => {
+            let .List(items) = v else { fail bad("$ctx: ${p.says}") }
+            let out: Vec<Vec<sc.V2>> = []
+            for it in items { out.push(it.pairs(ctx)?) }
+            .Loops(move out)
+        }
+        .Corners => .Points(read_corners(v, known.num("r")?, ctx)?)
+        .Color => .Color(v.color(ctx)?)
+        .Mesh => {
+            if p.says.len() > 0 && !(v is .Mesh(_)) { fail bad("$ctx: ${p.says}") }
+            .Mesh(v.mesh(ctx)?)
+        }
+        .Meshes => .Meshes(read_meshes(v, ctx)?)
+        .Forms => .Forms(read_forms(v, ctx)?)
+        .Outline => .Grid(read_outline(v, ctx)?)
+        .MeshTree => {
+            let out: Vec<u64> = []
+            read_tree(v, ctx, mut out)?
+            .Meshes(move out)
+        }
+        .Cloud => {
+            let out: Vec<sc.lang.CloudPart> = []
+            read_cloud(v, ctx, mut out)?
+            .Cloud(move out)
+        }
+        .Curve => {
+            let (points, flat) = v.curve(ctx)?
+            .Curve { points: move points, flat }
+        }
+        .Profile => .Loop(v.profile(ctx)?)
+        .Pivot => .Pivot(v.pivot(ctx)?)
+        .Numbers => .Numbers(v.numbers(ctx, p.says)?)
+        .Rows => .Rows(read_rows(v, p.says, ctx)?)
+        .Grid => {
+            let .List(rows) = v else { fail bad("$ctx: ${p.says}") }
+            let out: Vec<Vec<sc.V3>> = []
+            for r in rows { out.push(r.points(ctx)?) }
+            .Grid(move out)
+        }
+        .Sections => .Sections(read_sections(v, ctx)?)
+        .Faces => .Faces(read_faces(v, ctx)?)
+        .Texts => {
+            if !(v is .List(_)) { fail bad("$ctx: ${p.says}") }
+            .Texts(read_texts(v, ctx)?)
+        }
+        .Labels => {
+            if p.says.len() > 0 && !(v is .List(_) | .Str(_) | .Axis(_)) { fail bad("$ctx: ${p.says}") }
+            .Texts(read_texts(v, ctx)?)
+        }
+        .Ramp => .Ramp(read_ramp(v, ctx)?)
+        .Imprints => .Imprints(read_imprints(v, if known.given("closed") { .Some(known.flag("closed")?) } else { .None }, ctx)?)
+        .Heights => read_heights(v, ctx)?
+        .Dir => .Point(read_dir(v, ctx)?)
+        .Axis(rule) => .Text(read_axis(v, rule, ctx)?)
+        .Word(choice) => {
+            let word = v.text(ctx)?
+            .Text(choice.parse(word) catch { e => fail placed(ctx, e) })
+        }
+        .EdgeSel => known_text(.EdgeSelector, v, ctx)?
+        .FaceSel => known_text(.FaceSelector, v, ctx)?
+        .Unit => known_text(.Unit, v, ctx)?
+        .Crease => match v {
+            .Bool(b) => .Flag(b)
+            .Num(deg) => if deg > 0.0 && std.f64.is_finite(deg) { .Num(deg) } else { .Flag(false) }
+            _ => fail bad("$ctx: invalid crease value (expected bool or finite angle in degrees)")
+        }
+        .Size => {
+            if v is .List(s) && s.len() == 2 {
+                let w = s[0].num(ctx)?
+                let h = s[1].num(ctx)?
+                return .Point(sc.v3(w, h, std.f64.max(0.25 * std.f64.min(w, h), 1e-3)))
+            }
+            .Point(v.point(ctx)?)
+        }
+        .Rect => {
+            if !(v is .List(r) && r.len() == 4) { fail bad("$ctx: rect must be a 4-tuple (u0, v0, u1, v1)") }
+            .Numbers(v.numbers(ctx, "")?)
+        }
+        .Heightmap => match v {
+            .Str(path) => .Text(path.clone())
+            .List(_) => .Rows(read_rows(v, "grid must be a 2D list of elevation numbers", ctx)?)
+            _ => fail bad("$ctx: expected file path string or 2D list of elevation numbers")
+        }
+        .Callable | .Any => .Raw(v.clone())
+    }
+}
+
+priv fn known_text(what: sc.lang.Known, v: sc.lang.Val, ctx: str) -> sc.lang.Bound needs { sc.lang.Host } fails { sc.lang.Error } {
+    let s = v.text(ctx)?
+    sc.lang.Host.check(what, s) catch { e => fail placed(ctx, e) }
+    .Text(s)
+}

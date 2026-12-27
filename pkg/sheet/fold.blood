@@ -1,0 +1,144 @@
+namespace sc.sheet
+
+priv const ARC_STEPS: u64 = 16
+priv const HOLE_SIDES: u64 = 24
+priv const SIDE_TAGS: [str; 4] = ["front", "right", "back", "left"]
+
+/// The bent part as a closed solid that knows its exact cylinders and planes. The plate lies on Z = 0.
+pub struct Folded {
+    pub mesh: sc.Mesh
+    pub analytic_cylinders: u64
+    pub analytic_planes: u64
+    pub watertight: bool
+    pub volume_mm3: f64
+}
+/// The part as a STEP file in millimetres.
+pub fn Folded.to_step(f: sc.sheet.Folded) -> str needs { std.tasks.Tasks } fails { sc.Error } { sc.step.write(f.mesh, sc.step.Options { meters_per_unit: 0.001 })? }
+
+/// Bend a part into its final form.
+pub fn fold(p: sc.sheet.Part) -> sc.sheet.Folded needs { std.tasks.Tasks } fails { sc.Error } {
+    let l = p.layout()?
+    let b = Bender { mesh: sc.Mesh.new(), thickness: p.thickness }
+    let joints = b.plate(l, p.holes)
+    for i in 0..l.order.len() {
+        let side = l.order[i]
+        if l.sides[side] is .Some(s) { b.flange(s, side, joints[side], (2 + 2 * i).to_u32()) }
+    }
+    let mesh = move b.mesh
+    if (l.order.len() > 1 || p.holes.len() > 0) && sc.check.has_self_intersections(mesh) { fail sc.err("geometry error: the flanges run into each other or the plate once they are bent") }
+    let cylinders: u64 = 0
+    for s in mesh.surfaces { if s.shape is .Cylinder { .. } { cylinders += 1 } }
+    let solid = sc.check.compute(mesh)
+    sc.sheet.Folded { analytic_cylinders: cylinders, analytic_planes: mesh.surfaces.len() - cylinders, watertight: solid.watertight, volume_mm3: solid.signed_volume, mesh: move mesh }
+}
+
+priv struct Bender { mesh: sc.Mesh, thickness: f64 }
+priv fn at_height(p: sc.V2, z: f64) -> sc.V3 { sc.v3(p.x, p.y, z) }
+
+/// Put a face on its plane, the same one for every face that lies in it.
+priv fn Bender.lay_flat(mut b: Bender, fi: u64) {
+    let plane = sc.Surface.plane(b.mesh.verts[b.mesh.faces[fi].ring.at(0)], b.mesh.face_normal(fi))
+    for i in 0..b.mesh.surfaces.len() {
+        if b.mesh.surfaces[i].same_oriented_plane(true, plane, true, 1e-7) {
+            b.mesh.faces[fi].surface = .Some(sc.SurfaceRef { id: i.to_u32(), same_sense: true })
+            return
+        }
+    }
+    b.mesh.faces[fi].surface = .Some(sc.SurfaceRef { id: b.mesh.add_surface(plane), same_sense: true })
+}
+priv fn Bender.face(mut b: Bender, ids: [u64], op_id: u32, tag: str, round: Option<sc.SurfaceRef>) {
+    let fi = b.mesh.add_face(ids, op_id, tag)
+    if round.is_some() { b.mesh.faces[fi].surface = round } else { b.lay_flat(fi) }
+}
+
+/// The part of the plate that stays flat. Every point of its outline gets a vertex on the bottom and the next one
+/// on top. Answers between which two points of the outline each flange starts.
+priv fn Bender.plate(mut b: Bender, l: Layout, holes: [sc.sheet.Hole]) -> [(u64, u64); 4] {
+    let outline: Vec<sc.V2> = []
+    let walls: Vec<Option<str>> = []
+    let joints = [(0u64, 0u64); 4]
+    for i in 0..4 {
+        let name: Option<str> = .Some(SIDE_TAGS[i].clone())
+        outline.push(l.corners[i])
+        let .Some(s) = l.sides[i] else { walls.push(name); continue }
+        if s.from > 0.0 { walls.push(name.clone()); outline.push(step(l.corners[i], ALONG[i], s.from)) }
+        joints[i] = (walls.len(), walls.len() + 1)
+        walls.push(.None)
+        if l.sides[(i + 1) % 4].is_some() { walls.push(name); outline.push(step(l.corners[i], ALONG[i], s.to)) }
+    }
+    for q in outline { b.pillar(q) }
+    let n = outline.len()
+    for i in 0..4 { joints[i].1 = joints[i].1 % n }
+    for i in 0..n { if walls[i] is .Some(name) { b.wall(i, (i + 1) % n, name) } }
+    if holes.is_empty() {
+        b.face([2 * i + 1 for i in 0..n], 1, "top", .None)
+        b.face([2 * (n - 1 - i) for i in 0..n], 1, "bottom", .None)
+        return joints
+    }
+    let gaps: Vec<sc.sketch.Outline> = []
+    for h in holes {
+        let first = b.mesh.verts.len() / 2
+        // Clockwise, as the inside of the sheet lies on the left of every edge.
+        let ring = [sc.v2(h.x + 0.5 * h.diameter * std.f64.cos(a), h.y - 0.5 * h.diameter * std.f64.sin(a)) for a in [std.f64.TAU * i.to_f64() / HOLE_SIDES.to_f64() for i in 0..HOLE_SIDES]]
+        for q in ring { b.pillar(q) }
+        let bore = sc.SurfaceRef { id: b.mesh.add_surface(sc.Surface.cylinder(sc.v3(h.x, h.y, 0.0), sc.AXIS_Z, 0.5 * h.diameter)), same_sense: false }
+        for i in 0..HOLE_SIDES {
+            let at = 2 * (first + i)
+            let next = 2 * (first + (i + 1) % HOLE_SIDES)
+            b.face([at, next, next + 1, at + 1], 1, "hole", .Some(bore))
+        }
+        gaps.push(sc.sketch.Outline { points: move ring, ids: [first + i for i in 0..HOLE_SIDES] })
+    }
+    let cut = sc.sketch.triangulate_with_holes(sc.sketch.Outline { points: move outline, ids: [i for i in 0..n] }, gaps)
+    for t in cut {
+        b.face([2 * t[0] + 1, 2 * t[1] + 1, 2 * t[2] + 1], 1, "top", .None)
+        b.face([2 * t[0], 2 * t[2], 2 * t[1]], 1, "bottom", .None)
+    }
+    joints
+}
+priv fn Bender.pillar(mut b: Bender, q: sc.V2) {
+    b.mesh.verts.push(at_height(q, 0.0))
+    b.mesh.verts.push(at_height(q, b.thickness))
+}
+priv fn Bender.wall(mut b: Bender, i: u64, j: u64, tag: str) { b.face([2 * i, 2 * j, 2 * j + 1, 2 * i + 1], 1, tag, .None) }
+
+/// The vertices across a flange at one place along the bend: inside and outside of the bend, at its two ends.
+@derive(Copy) priv struct Rib { in0: u64, in1: u64, out0: u64, out1: u64 }
+
+/// A flange, starting on the four vertices the plate already has there.
+priv fn Bender.flange(mut b: Bender, s: Strip, side: u64, joint: (u64, u64), op_id: u32) {
+    let (in_z, out_z, up) = if s.up { (1u64, 0u64, 1.0f64) } else { (0u64, 1u64, -1.0f64) }
+    let rib = Rib { in0: 2 * joint.0 + in_z, in1: 2 * joint.1 + in_z, out0: 2 * joint.0 + out_z, out1: 2 * joint.1 + out_z }
+    let r = s.bend.inside_radius
+    let lift = sc.v3(0.0, 0.0, up)
+    let out = sc.v3(OUT[side].x, OUT[side].y, 0.0)
+    let along = sc.v3(ALONG[side].x, ALONG[side].y, 0.0)
+    let axis0 = b.mesh.verts[rib.in0].add(lift.scale(r))
+    let axis1 = b.mesh.verts[rib.in1].add(lift.scale(r))
+    let inner = sc.SurfaceRef { id: b.mesh.add_surface(sc.Surface.cylinder(axis0, along, r)), same_sense: false }
+    let outer = sc.SurfaceRef { id: b.mesh.add_surface(sc.Surface.cylinder(axis0, along, r + b.thickness)), same_sense: true }
+    let turn = s.bend.angle_deg * (std.f64.PI / 180.0)
+    for k in 1..=ARC_STEPS + 1 {
+        let a = turn * std.num.min(k, ARC_STEPS).to_f64() / ARC_STEPS.to_f64()
+        let ahead = out.scale(std.f64.cos(a)).add(lift.scale(std.f64.sin(a)))
+        let away = out.scale(std.f64.sin(a)).sub(lift.scale(std.f64.cos(a)))
+        let bent = k <= ARC_STEPS
+        let past = ahead.scale(if bent { 0.0 } else { s.leg })
+        let base = b.mesh.verts.len()
+        for radius in [r, r + b.thickness] {
+            b.mesh.verts.push(axis0.add(away.scale(radius)).add(past))
+            b.mesh.verts.push(axis1.add(away.scale(radius)).add(past))
+        }
+        let next = Rib { in0: base, in1: base + 1, out0: base + 2, out1: base + 3 }
+        b.turned(s.up, [rib.in0, next.in0, next.in1, rib.in1], op_id, "bend", if bent { .Some(inner) } else { .None })
+        b.turned(s.up, [rib.out0, rib.out1, next.out1, next.out0], op_id, "bend", if bent { .Some(outer) } else { .None })
+        b.turned(s.up, [rib.in0, rib.out0, next.out0, next.in0], op_id, "side", .None)
+        b.turned(s.up, [rib.in1, next.in1, next.out1, rib.out1], op_id, "side", .None)
+        rib = next
+    }
+    b.turned(s.up, [rib.in0, rib.out0, rib.out1, rib.in1], op_id, "bend", .None)
+}
+/// A face given for a flange that bends up. One that bends down is its mirror image.
+priv fn Bender.turned(mut b: Bender, up: bool, ids: [u64; 4], op_id: u32, tag: str, round: Option<sc.SurfaceRef>) {
+    b.face(if up { ids } else { [ids[3], ids[2], ids[1], ids[0]] }, op_id, tag, round)
+}

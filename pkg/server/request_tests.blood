@@ -1,0 +1,101 @@
+namespace sc.server
+
+/// What a client gets that sends `bytes` in pieces and then stops: the request, or the refusal, and whether it was told to go on.
+@derive(Eq, Show) priv struct Outcome { request: Option<Request> = .None, refusal: Option<Refusal> = .None, went_on: bool = false, left_over: u64 = 0 }
+priv fn outcome(move r: Reading, pieces: Vec<Vec<u8>>, ended: bool) -> Outcome {
+    let went_on = false
+    for i in 0..pieces.len() + 1 {
+        if i < pieces.len() { r.held.push_bytes(pieces[i]) } else if !ended { break }
+        loop {
+            match move try r.look(i == pieces.len()) {
+                .Ok(.More) => break
+                .Ok(.Continue) => { went_on = true }
+                .Ok(.Nobody) => return Outcome { went_on }
+                .Ok(.Whole { request }) => return Outcome { request: .Some(move request), went_on }
+                .Err(refusal) => return Outcome { refusal: .Some(refusal), went_on }
+            }
+        }
+    }
+    Outcome { went_on, left_over: r.wants() }
+}
+priv fn small_reading() -> Reading { Reading { held: std.bytes.Bytes.new(), most_line: 60 } }
+priv fn whole(text: str) -> Outcome { outcome(Reading.new(), [std.bytes.of_str(text)], true) }
+priv fn refused(text: str) -> Option<Refusal> { whole(text).refusal }
+
+test "a line may come in pieces, but it must be short and text" {
+    let bytes = std.bytes.of_str("GET /€uro HTTP/1.1\r\nX-Test: €uro\r\n\r\n")
+    let pieces: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        pieces.push(bytes[at..std.num.min(at + 2, bytes.len())].to_vec())
+        at += 2
+    }
+    assert outcome(Reading.new(), pieces, false).request == .Some(Request { method: "GET", target: "/€uro" })
+    let short: fn(str) -> Option<Refusal> = { text => outcome(Reading { held: std.bytes.Bytes.new(), most_line: 8 }, [std.bytes.of_str(text)], false).refusal }
+    assert short("GET /abc\n") == .Some(.LongLine { header: false }) && short("GET /abcd") == .Some(.LongLine { header: false }) && short("GET /ab\n") is .None
+    assert short("GET /ab\nabcdefgh") is .None && short("GET /ab\nabcdefgh\n") == .Some(.LongLine { header: true })
+    assert outcome(Reading.new(), [[255, 254, 10]], false).refusal == .Some(.NotText)
+}
+
+test "a request says how much it brings, or is refused" {
+    let post: fn(str) -> str = { headers => "POST /v1/eval HTTP/1.1\r\n$headers\r\nabcdef" }
+    assert whole(post("Content-Length: 3\r\n")).request == .Some(Request { method: "POST", target: "/v1/eval", body: std.bytes.of_str("abc") })
+    assert whole(post("content-length:6\r\nCONTENT-LENGTH: 6 \r\nTransfer-Encoding: identity\r\n")).request == .Some(Request { method: "POST", target: "/v1/eval", body: std.bytes.of_str("abcdef") })
+    for (headers, says) in [
+        ("Content-Length: 7\r\n", Refusal.Short), ("Content-Length: 16777217\r\n", .TooBig), ("Content-Length: 16777216\r\n", .Short), ("Content-Length: 3\r\nContent-Length: 4\r\n", .BadLength),
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\nContent-Length: 3\r\n", .Chunked), ("Transfer-Encoding: gzip\r\nContent-Length: 3\r\n", .Chunked),
+        ("Content-Length: +3\r\n", .BadLength), ("Content-Length: 3a\r\n", .BadLength), ("Content-Length:\r\n", .BadLength), ("Content-Length: 99999999999999999999999\r\n", .BadLength),
+    ] { std.test.assert_eq(headers, refused(post(headers)) == .Some(says), true) }
+    let headers: fn(u64, bool) -> str = { n, same => std.text.join([if same { "X: $i\r\n" } else { "X$i: 1\r\n" } for i in 0..n], "") }
+    assert refused(post(headers(64, false))) is .None && refused(post(headers(65, false))) == .Some(.TooManyHeaders)
+    assert refused(post(headers(128, true))) is .None && refused(post(headers(129, true))) == .Some(.TooManyHeaders)
+    assert refused("GET\r\n\r\n") == .Some(.Malformed) && refused("\r\nGET / HTTP/1.1\r\n\r\n") == .Some(.Malformed)
+}
+
+test "a client that stops early has said what it said" {
+    assert whole("") == Outcome {} && whole("GET /health").request == .Some(Request { method: "GET", target: "/health" })
+    assert whole("GET /health HTTP/1.1\r\nHost: x").request.is_some() && refused("POST /v1/eval HTTP/1.1\r\nContent-Length: 1") == .Some(.Short)
+    assert whole("POST /v1/eval HTTP/1.1\r\nExpect: 100-Continue\r\nContent-Length: 1\r\n\r\nx").went_on && !whole("GET /health HTTP/1.1\r\nExpect: 100-continue\r\n\r\n").went_on
+    let r = Reading.new()
+    assert r.late() == .Late { body: false }
+    r.held.push_str("POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab")
+    assert (try r.look(false)) == .Ok(.More) && r.late() == .Late { body: true } && r.wants() == 7
+}
+
+/// Requests with holes, scraps and other bytes in them.
+priv fn scraps(mut t: std.Tape) -> Vec<u8> {
+    let pieces: Vec<str> = [
+        "GET ", "POST ", "/health", "/spec?topic=uv", "/v1/eval", " HTTP/1.1", "\r\n", "\n", "\r\n\r\n", ": ", "Content-Length: ", "Transfer-Encoding: chunked", "Expect: 100-continue", "Host: x\r\n", "5", "16777216", "16777217", "-", "é", " ", "{\"code\":\"\"}",
+        "POST /v1/eval HTTP/1.1\r\nContent-Length: 11\r\n\r\n", "POST /v1/process HTTP/1.1\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n", "X: 1\r\nX: 1\r\nX: 1\r\nX: 1\r\nX: 1\r\nX: 1\r\nX: 1\r\nX: 1\r\n",
+    ]
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(40) {
+        let piece = std.bytes.of_str(pieces[t.pick(pieces.len())])
+        match t.pick(8) {
+            0 => out.push(t.pick(256).to_u8())
+            1 => out.append_copy(piece[..t.pick(piece.len() + 1)].to_vec())
+            _ => out.append_copy(piece)
+        }
+    }
+    out
+}
+priv fn torn(mut t: std.Tape, bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(bytes.len(), at + 1 + t.pick(if t.pick(4) == 0 { 200 } else { 9 }))
+        out.push(bytes[at..end].to_vec())
+        at = end
+    }
+    out
+}
+// `blood test sc.server -k 'however it is torn' --fuzz 30s` searches for bytes that break it.
+test "a request comes out the same however it is torn" (seed: u64, mut t: std.Tape) {
+    let bytes = scraps(mut t)
+    let ended = t.pick(2) == 0
+    let at_once = outcome(small_reading(), [bytes.clone()], ended)
+    assert outcome(small_reading(), torn(mut t, bytes), ended) == at_once
+    if ended { assert at_once.left_over == 0 }
+    if at_once.request is .Some(q) { assert !q.method.is_empty() && !q.target.is_empty() && q.body.len() <= bytes.len() }
+    if at_once.refusal is .Some(r) { assert r.answer().status >= 400 }
+}

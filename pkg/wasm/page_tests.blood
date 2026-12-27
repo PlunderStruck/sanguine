@@ -1,0 +1,83 @@
+namespace sc.wasm
+
+priv fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+priv fn why<T>(move r: std.Result<T, sc.Error>) -> str { match move r { .Ok(_) => "", .Err(e) => e.msg.clone() } }
+
+/// Read bytes as if a page had passed them. A value lives only until its last use, so whoever takes an address must hold on to it.
+priv fn passed<T>(mut all: Vec<u8>, read: |Option<std.ffi.Ptr<u8>>| -> T) -> T needs { Memory } {
+    let out = read(.Some(address(mut all)))
+    all.push(0)
+    out
+}
+
+test "nothing at all is an empty text, a length without an address is refused" {
+    provide { Memory } {
+        for n in [1u64, 4, std.u32.MAX.to_u64()] { assert why(try text(.None, size(n))) == "null pointer with non-zero length" }
+        assert text(.None, size(0))? == "" && bytes(.None, size(0))?.is_empty() && bytes(.None, size(4))?.is_empty()
+        assert word(.None, size(0))?.is_none() && maybe(.None, size(0))?.is_none()
+        let blank = std.bytes.of_str(" \t\n")
+        assert passed(mut blank, { at => try word(at, size(3)) })?.is_none() && passed(mut blank, { at => try maybe(at, size(3)) })? == .Some(" \t\n")
+        let name = std.bytes.of_str(" lid ")
+        assert passed(mut name, { at => try word(at, size(5)) })? == .Some("lid") && passed(mut name, { at => try text(at, size(3)) })? == " li"
+        assert why(passed(mut name, { at => try bytes(at, size(0x80000000)) })).contains("exceeds isize::MAX")
+    }
+}
+
+/// Every way a letter can break off, as the bytes with their number in front.
+priv fn beginnings() -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for i in 0u32..0x110000 / 64 {
+        if i * 64 >= 0xD800 && i * 64 < 0xE000 { continue }
+        let c = std.text.with_capacity(4)
+        c.push_char(std.text.Char(i * 64))
+        let letter = std.bytes.of_str(c)
+        let at = 0u32
+        for k in 0..letter.len() - 1 {
+            at = at << 8 | letter[k].to_u32()
+            out.insert(at)
+        }
+    }
+    out
+}
+test "broken text is refused with the place and the length of what is wrong" {
+    for (broken, told) in [
+        ([0x61u8, 0xFF].to_vec(), "invalid utf-8 sequence of 1 bytes from index 1")
+        ([0xC3u8].to_vec(), "incomplete utf-8 byte sequence from index 0")
+        ([0x61u8, 0xE2, 0x82].to_vec(), "incomplete utf-8 byte sequence from index 1")
+        ([0xE2u8, 0x82, 0x61].to_vec(), "invalid utf-8 sequence of 2 bytes from index 0")
+        ([0xEDu8, 0xA0, 0x80].to_vec(), "invalid utf-8 sequence of 1 bytes from index 0")
+        ([0xF0u8, 0x9F, 0x98, 0x61].to_vec(), "invalid utf-8 sequence of 3 bytes from index 0")
+    ] {
+        let all = broken.clone()
+        let n = size(all.len())
+        provide { Memory } { assert why(passed(mut all, { at => try text(at, n) })) == "invalid utf-8: $told" }
+    }
+    let known = beginnings()
+    verify.property(seed: 12, trials: 20000) { mut t =>
+        // Mostly first bytes of long letters and bytes that follow them.
+        let all = [match t.pick(5) { 0 => t.pick(256).to_u8(), 1 => 0x61, 2 => (0xE0 + t.pick(22)).to_u8(), _ => (0x80 + t.pick(0x40)).to_u8() } for _ in 0..1 + t.pick(7)]
+        let n = size(all.len())
+        let said = provide { Memory } { why(passed(mut all, { at => try text(at, n) })) }
+        let count = all.len() - 1
+        let good = count
+        while (try std.text.from_utf8_slice(all[..good])) is .Err(_) { good -= 1 }
+        if good == count { return said == "" }
+        let (bad, at) = (0u64, 0u32)
+        while good + bad < count && bad < 3 {
+            at = at << 8 | all[good + bad].to_u32()
+            if !known.contains(at) { break }
+            bad += 1
+        }
+        said == "invalid utf-8: ${if good + bad == count { "incomplete utf-8 byte sequence from index $good" } else { "invalid utf-8 sequence of ${std.num.max(bad, 1u64)} bytes from index $good" }}"
+    }
+}
+
+test "a session is found by its number until it is closed" {
+    let p = Page.new()
+    assert p.open() == 1 && p.open() == 2 && p.find(2)? == 1
+    p.close(1)
+    p.close(7)
+    assert p.find(2)? == 0 && why(try p.find(1)) == "invalid session id 1" && why(try p.find(0)) == "invalid session id 0"
+    p.next = std.u32.MAX
+    assert p.open() == std.u32.MAX && p.open() == 1 && p.open() == 3 && p.sessions.len() == 4
+}

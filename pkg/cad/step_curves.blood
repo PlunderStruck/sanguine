@@ -1,0 +1,217 @@
+namespace sc.cad.step
+
+/// A curve in space.
+enum Path {
+    Straight
+    /// A circle or ellipse with its widths along X and Y of the frame.
+    Round { frame: sc.cad.Frame, rx: f64, ry: f64 }
+    Parabola { frame: sc.cad.Frame, focal: f64 }
+    Hyperbola { frame: sc.cad.Frame, a: f64, b: f64 }
+    Spline(sc.cad.nurbs.Curve)
+    /// Nothing this reader knows how to follow.
+    Unknown
+}
+
+priv fn File.positive(f: sc.cad.step.File, id: u64, k: u64) -> Option<f64> {
+    let x = f.number_at(id, k) ?? 0.0
+    if x > 0.0 && x < 1e100 { .Some(x) } else { .None }
+}
+
+/// Read a curve. Wrappers around it are looked through.
+fn File.path(f: sc.cad.step.File, id: u64) -> sc.cad.step.Path {
+    let .Some(at) = f.plain_curve(id) else { return .Unknown }
+    let kind = f.kind(at)
+    if kind == "LINE" { return .Straight }
+    let spline = f.spline_curve(at)
+    if spline is .Some(c) { return .Spline(c.clone()) }
+    let .Some(frame) = f.frame(f.link_at(at, 1) ?? NEW) else { return .Unknown }
+    let .Some(a) = f.positive(at, 2) else { return .Unknown }
+    match kind {
+        "CIRCLE" => .Round { frame, rx: a, ry: a }
+        "PARABOLA" => .Parabola { frame, focal: a }
+        "ELLIPSE" => if f.positive(at, 3) is .Some(b) { .Round { frame, rx: a, ry: b } } else { .Unknown }
+        "HYPERBOLA" => if f.positive(at, 3) is .Some(b) { .Hyperbola { frame, a, b } } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+/// All points a list names, or nothing when one of them is missing.
+fn File.points(f: sc.cad.step.File, list: sc.cad.step.Span) -> Option<Vec<sc.V3>> {
+    let out: Vec<sc.V3> = []
+    for id in f.links_repeating(list) {
+        let .Some(p) = f.point(id) else { return .None }
+        out.push(p)
+    }
+    .Some(move out)
+}
+
+/// The knots of the spline kinds that do not write theirs down.
+fn implied_knots(kind: str, degree: u64, n: u64) -> Option<Vec<f64>> {
+    if degree == 0 || degree > sc.cad.nurbs.MAX_DEGREE || n <= degree { return .None }
+    match kind {
+        "QUASI_UNIFORM" => .Some(sc.cad.nurbs.clamped_knots(n, degree))
+        "UNIFORM" => .Some([i.to_f64() - degree.to_f64() for i in 0..n + degree + 1])
+        "BEZIER" => {
+            // Bezier pieces end to end: every inner knot stops the curve from bending smoothly across it.
+            if (n - 1) % degree != 0 { return .None }
+            let out: Vec<f64> = [0.0]
+            for piece in 0..(n - 1) / degree + 1 { for _ in 0..degree { out.push(piece.to_f64()) } }
+            out.push(((n - 1) / degree).to_f64())
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+/// The kind of implied knots an entity uses, by record name.
+fn File.knot_kind(f: sc.cad.step.File, id: u64, what: str) -> str {
+    for kind in ["QUASI_UNIFORM", "UNIFORM", "BEZIER"] { if f.record(id, "${kind}_$what").is_some() { return kind.clone() } }
+    ""
+}
+
+priv fn File.spline_curve(f: sc.cad.step.File, id: u64) -> Option<sc.cad.nurbs.Curve> {
+    let kind = f.kind(id)
+    if kind == "POLYLINE" {
+        let .Some(points) = f.points(f.arg(id, 1)) else { return .None }
+        let n = points.len()
+        if n < 2 { return .None }
+        let .Ok(made) = try sc.cad.nurbs.Curve.new(1, sc.cad.nurbs.clamped_knots(n, 1), move points, .None) else { return .None }
+        return .Some(made.clone())
+    }
+    let whole = kind == "COMPLEX"
+    // Alone, the fields start with a name: (name, degree, points, form, closed, self_intersect, mults, knots, spec).
+    let shift: u64 = if whole { 0 } else { 1 }
+    let implied = f.knot_kind(id, "CURVE")
+    if !whole && kind != "B_SPLINE_CURVE_WITH_KNOTS" && implied.len() == 0 { return .None }
+    let base = f.record(id, if whole { "B_SPLINE_CURVE" } else { kind }) ?? []
+    if base.len() < 2 + shift { return .None }
+    let degree = f.count_at(base[shift]) ?? 0
+    let .Some(points) = f.points(base[1 + shift]) else { return .None }
+    let weights: Option<Vec<f64>> = .None
+    if f.record(id, "RATIONAL_B_SPLINE_CURVE") is .Some(own) { if own.len() > 0 { weights = .Some(f.numbers(own[0])) } }
+    if implied.len() > 0 {
+        let .Some(knots) = implied_knots(implied, degree, points.len()) else { return .None }
+        let .Ok(made) = try sc.cad.nurbs.Curve.new(degree, knots.clone(), move points, weights) else { return .None }
+        return .Some(made.clone())
+    }
+    let own = f.record(id, "B_SPLINE_CURVE_WITH_KNOTS") ?? []
+    let at: u64 = if whole { 0 } else { 6 }
+    if own.len() < at + 2 { return .None }
+    let .Ok(made) = try sc.cad.nurbs.Curve.from_step_knots(degree, f.counts(own[at]), f.numbers(own[at + 1]), move points, weights) else { return .None }
+    .Some(made.clone())
+}
+
+/// Control points and weights of a full circle of radius one, as four rational quarters.
+const RING: [(f64, f64, f64); 9] = [
+    (1.0, 0.0, 1.0), (1.0, 1.0, HALF_ROOT), (0.0, 1.0, 1.0), (-1.0, 1.0, HALF_ROOT), (-1.0, 0.0, 1.0)
+    (-1.0, -1.0, HALF_ROOT), (0.0, -1.0, 1.0), (1.0, -1.0, HALF_ROOT), (1.0, 0.0, 1.0)
+]
+priv const HALF_ROOT: f64 = 0.7071067811865476
+const RING_KNOTS: [f64; 12] = [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+
+/// A full ellipse as a rational curve.
+fn round_spline(frame: sc.cad.Frame, rx: f64, ry: f64) -> sc.cad.nurbs.Curve {
+    sc.cad.nurbs.Curve { degree: 2, knots: RING_KNOTS.to_vec(), points: [frame.point_out(sc.v3(x * rx, y * ry, 0.0)) for (x, y, _) in RING], weights: [w for (_, _, w) in RING] }
+}
+
+/// The piece of a parabola or hyperbola between two of its points, as one rational piece.
+priv fn open_conic(path: sc.cad.step.Path, from: sc.V3, to: sc.V3) -> Option<sc.cad.nurbs.Curve> {
+    let (mid, weight) = match path {
+        .Parabola { frame, focal } => {
+            let s = frame.point_in(from).y / (2.0 * focal)
+            let t = frame.point_in(to).y / (2.0 * focal)
+            (frame.point_out(sc.v3(focal * s * t, focal * (s + t), 0.0)), 1.0f64)
+        }
+        .Hyperbola { frame, a, b } => {
+            let s = asinh(frame.point_in(from).y / b)
+            let t = asinh(frame.point_in(to).y / b)
+            let (m, h) = (0.5 * (s + t), 0.5 * (t - s))
+            let w = std.f64.cosh(h)
+            (frame.point_out(sc.v3(a * std.f64.cosh(m) / w, b * std.f64.sinh(m) / w, 0.0)), w)
+        }
+        _ => return .None
+    }
+    if !mid.is_finite() || !(weight < 1e100) { return .None }
+    .Some(sc.cad.nurbs.Curve { degree: 2, knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: [from, mid, to], weights: [1.0, weight, 1.0] })
+}
+priv fn asinh(x: f64) -> f64 {
+    let y = std.f64.ln(std.f64.abs(x) + std.f64.hypot(x, 1.0))
+    if x < 0.0 { -y } else { y }
+}
+
+/// How far the direction may turn from one point of an edge to the next, in degrees.
+const TURN: f64 = 15.0
+
+/// Points between the two ends of an edge on a circle or ellipse, without the ends. `along` is false when the edge
+/// runs against the curve. Quarter turns from the start come out exactly.
+priv fn round_points(frame: sc.cad.Frame, rx: f64, ry: f64, from: sc.V3, to: sc.V3, along: bool, turn: f64) -> Vec<sc.V3> {
+    let (p, q) = (frame.point_in(from), frame.point_in(to))
+    let start = std.f64.atan2(p.y / ry, p.x / rx)
+    let end = std.f64.atan2(q.y / ry, q.x / rx)
+    let size = std.f64.max(rx, ry)
+    let sweep = 360.0
+    if from.sub(to).len() > 1e-7 * size {
+        sweep = std.f64.rem_euclid(sc.degrees(if along { end - start } else { start - end }), 360.0)
+    }
+    let steps = std.num.clamp(std.f64.ceil(sweep / turn - 1e-9).to_u64(), sc.cad.nurbs.LEAST_STEPS, 1024)
+    // Measured from the start itself, so that rounding in its angle does not turn the whole circle.
+    let r = std.f64.hypot(p.x / rx, p.y / ry)
+    let (s0, c0) = if r > 0.0 { (p.y / ry / r, p.x / rx / r) } else { (0.0f64, 1.0f64) }
+    let out: Vec<sc.V3> = []
+    for i in 1..steps {
+        let (s, c) = sc.cad.sin_cos_deg(sweep * (i.to_f64() / steps.to_f64()))
+        let side = if along { s } else { -s }
+        out.push(frame.point_out(sc.v3(rx * (c0 * c - s0 * side), ry * (s0 * c + c0 * side), 0.0)))
+    }
+    out
+}
+
+/// Parameters of a spline from one end of an edge to the other, both included.
+priv fn spline_params(c: sc.cad.nurbs.Curve, from: sc.V3, to: sc.V3, along: bool, turn: f64) -> Vec<f64> {
+    let (lo, hi) = c.domain()
+    let (first, last) = (c.eval(lo), c.eval(hi))
+    let near = 1e-7 * sc.Aabb.of(c.points).size().len()
+    let closed = first.sub(last).len() <= near
+    let (head, tail) = if along { (lo, hi) } else { (hi, lo) }
+    let (p_head, p_tail) = if along { (first, last) } else { (last, first) }
+    let a = if from.sub(p_head).len() <= near { head } else if from.sub(p_tail).len() <= near { tail } else { c.nearest(from).0 }
+    let b = if to.sub(p_tail).len() <= near { tail } else if to.sub(p_head).len() <= near { head } else { c.nearest(to).0 }
+    let whole = from.sub(to).len() <= near
+    if whole && a == head && b == tail { return c.turns_between(a, b, turn) }
+    let onward = if along { a < b } else { a > b }
+    if closed && (whole || !onward) {
+        // Over the place where the closed curve starts and ends.
+        let out = c.turns_between(a, tail, turn)
+        out.append_copy(c.turns_between(head, b, turn))
+        return out
+    }
+    c.turns_between(a, b, turn)
+}
+
+/// The points an edge runs through between its ends. `.None` when its curve is not known, so that a straight line has to do.
+fn edge_points(path: sc.cad.step.Path, from: sc.V3, to: sc.V3, along: bool, turn: f64, mut work: sc.cad.step.Work) -> Option<Vec<sc.V3>> fails { sc.Error } {
+    let curve = match path {
+        .Straight => return .Some([])
+        .Unknown => return .None
+        .Round { frame, rx, ry } => return .Some(round_points(frame, rx, ry, from, to, along, turn))
+        .Spline(c) => c.clone()
+        .Parabola { .. } | .Hyperbola { .. } => {
+            let .Some(c) = open_conic(path, from, to) else { return .None }
+            c.clone()
+        }
+    }
+    let ahead = along || !(path is .Spline(_))
+    work.spend(curve.points.len() * (curve.degree + 1))?
+    // Only the points tell the shape of a free curve, so it gets finer steps than an arc does.
+    let ts = spline_params(curve, from, to, ahead, 0.5 * turn)
+    work.spend(ts.len() * (curve.degree + 1) * (curve.degree + 1))?
+    let near = 1e-8 * sc.Aabb.of(curve.points).size().len()
+    let out: Vec<sc.V3> = []
+    let prev = from
+    for i in 1..std.num.max(ts.len(), 1) - 1 {
+        let p = curve.eval(ts[i])
+        if !p.is_finite() || p.sub(prev).len() <= near || p.sub(to).len() <= near { continue }
+        out.push(p)
+        prev = p
+    }
+    .Some(move out)
+}

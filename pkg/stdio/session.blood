@@ -1,0 +1,166 @@
+namespace sc.stdio
+
+/// How the answers of a server read. Clients match on these texts, and the two families of programs never agreed on them.
+@derive(Copy, Eq, Show) pub enum Manner {
+    /// A tool that fails answers `{"error": "why"}`.
+    Json
+    /// A tool that fails answers `ERR: why`, and a call without a name or arguments is refused before any tool sees it.
+    Plain
+}
+/// What a server says of itself.
+pub struct About {
+    pub name: str
+    pub version: str
+    /// The JSON list of what it can do.
+    pub tools: str
+    pub manner: sc.stdio.Manner
+    /// What it is called in the journal.
+    pub journal_name: str
+}
+/// An MCP server on standard input and output, like [[Server]], that can also send pictures and keep a journal of all
+/// calls. It answers everything itself except a call of a tool.
+pub struct Session {
+    about: sc.stdio.About
+    log: Option<str>
+    lines: std.io.StdinLineReader
+    calls: u64 = 0
+    failed: bool = false
+    warned: bool = false
+}
+/// Someone wants tool `name` run with `args`, which are `.Null` when there are none.
+pub struct Request { id: str, pub name: str, pub args: std.json.Value, started: u64 }
+/// What a tool has to say: a text, and a PNG picture when it made one.
+pub struct Reply { pub text: str, pub png: Vec<u8> = [] }
+
+/// `log` is the file that gets one line of JSON for every call.
+pub fn Session.new(move about: sc.stdio.About, log: Option<str>) -> sc.stdio.Session {
+    sc.stdio.Session { about: move about, log: log.clone(), lines: std.io.StdinLineReader.new(std.io.Options.bounded(sc.stdio.MAX_LINE)) }
+}
+
+/// The next call of a tool, or `.None` when the input ends.
+pub fn Session.next(mut s: sc.stdio.Session) -> Option<sc.stdio.Request> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    while s.lines.next_line_bytes()? is .Some(line) {
+        if line.all({ b => b == ' ' || b == '\t' || b == '\r' }) { continue }
+        let started = std.perf.now_ns()
+        let request = std.json.Value.parse_bytes(line) catch { e => {
+            refuse("null", -32700, "${s.case("Parse")} error: ${sc.stdio.json_text(e, std.text.from_utf8_lossy(line))}")?
+            continue
+        } }
+        if !request.is_object() {
+            refuse("null", -32600, "invalid request: expected JSON object")?
+            continue
+        }
+        // Nobody waits for the answer to a request without an id.
+        let .Some(given) = request.get_view("id") else { continue }
+        let id = given.encode()
+        let method = text_in(request, "method")
+        match method {
+            "initialize" => {
+                let who = "{\"name\":${std.json.encode(s.about.name)},\"version\":${std.json.encode(s.about.version)}}"
+                say(id, "result", "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$who}")?
+            }
+            "ping" => say(id, "result", "{}")?
+            "tools/list" => say(id, "result", "{\"tools\":${s.about.tools}}")?
+            "tools/call" => if s.call_in(request, id, started)? is .Some(call) { return .Some(move call) }
+            _ => refuse(id, -32601, "${s.case("Method")} not found: $method")?
+        }
+    }
+    .None
+}
+priv fn Session.case(s: sc.stdio.Session, word: str) -> str { if s.about.manner == .Json { word.clone() } else { word.lower() } }
+
+/// The call a request asks for. One that makes no sense is answered here.
+priv fn Session.call_in(mut s: sc.stdio.Session, request: std.json.Value, id: str, started: u64) -> Option<sc.stdio.Request> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let call = sc.stdio.Request { id: id.clone(), name: "", args: .Null, started }
+    let given = request.get_view("params")
+    if given is .Some(params) {
+        call.name = text_in(params, "name")
+        if params.get_view("arguments") is .Some(args) { call.args = args.to_owned() }
+    }
+    if s.about.manner == .Json { return .Some(move call) }
+    let why = if !(given is .Some(p) && p.is_object()) { "expected object" } else if call.name.trim().is_empty() { "missing non-empty tool 'name'" } else { return .Some(move call) }
+    s.note(call, "", [], true)
+    refuse(id, -32602, "invalid params: $why")?
+    .None
+}
+
+/// Answer a call with what the tool said, or with what went wrong.
+pub fn Session.answer(mut s: sc.stdio.Session, call: sc.stdio.Request, result: std.Result<sc.stdio.Reply, sc.Error>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let (text, png, bad): (str, [u8], bool) = match result {
+        .Ok(r) => (r.text.clone(), r.png, false)
+        .Err(e) => (if s.about.manner == .Json { "{\"error\":${std.json.encode(e.msg)}}" } else { "ERR: ${e.msg}" }, [], true)
+    }
+    s.note(call, text, png, bad)
+    let picture = if png.is_empty() { "" } else { ",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${sc.codec.base64_encode(png)}\"}" }
+    say(call.id, "result", "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}$picture],\"isError\":$bad}")?
+}
+priv fn refuse(id: str, code: i64, why: str) needs { std.sys.Stdio } fails { std.sys.IoError } { say(id, "error", "{\"code\":$code,\"message\":${std.json.encode(why)}}")? }
+
+@derive(std.Json) priv struct Entry {
+    args: std.json.Value
+    images: u64
+    ms: f64
+    ok: bool
+    rec: str
+    rev: u64 = 0
+    server: str
+    stale_export: bool = false
+    stale_render: bool = false
+    summary: str
+    telemetry: Sizes
+    text: str
+    tool: str
+}
+@derive(std.Json) priv struct Sizes { args_bytes: u64, code_bytes: u64, image_bytes: u64, image_dims: Vec<Vec<u64>>, is_retry: bool, resp_text_bytes: u64 }
+
+/// Write a call down in the journal. When that fails the server says so once and goes on.
+priv fn Session.note(mut s: sc.stdio.Session, call: sc.stdio.Request, text: str, png: [u8], bad: bool) needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(path) = s.log.clone() else { return }
+    s.calls += 1
+    let code = text_in(call.args, "input")
+    // A PNG file has its width and height at fixed places.
+    let dims: Vec<Vec<u64>> = []
+    if png.len >= 24 { dims.push([std.bytes.load_u32_be(png, 16).to_u64(), std.bytes.load_u32_be(png, 20).to_u64()]) }
+    let lines = text.lines()
+    let entry = Entry {
+        args: call.args.clone(), images: if png.is_empty() { 0 } else { 1 }
+        ms: std.f64.round((std.perf.now_ns() - call.started).to_f64() / 1e4) / 100.0
+        ok: !bad, rec: "r${s.calls}", server: s.about.journal_name.clone(), summary: if lines.is_empty() { "" } else { lines[0].clone() }
+        telemetry: Sizes { args_bytes: call.args.encode().len(), code_bytes: code.len(), image_bytes: png.len, image_dims: dims, is_retry: s.failed && !bad, resp_text_bytes: text.len() }
+        text: text.clone(), tool: call.name.clone()
+    }
+    s.failed = bad
+    append_line(path, std.json.encode(entry)) catch { std.sys.IoError { kind, .. } => {
+        if !s.warned { std.sys.Stdio.eprintln("WARN: could not write MCP journal '$path': ${sc.stdio.io_text(kind)}") }
+        s.warned = true
+    } }
+}
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    let file = std.sys.Fs.open(path, .Append)?
+    let done = try { std.sys.Fs.write_all(file, "$line\n")? }
+    std.sys.Fs.close(move file)?
+    done?
+}
+
+/// Take `--log FILE` or `--log=FILE` out of the arguments after `--mcp`. Without either, `env_log` names the journal.
+pub fn take_log(args: [str], env_log: Option<str>) -> (Option<str>, Vec<str>) fails { sc.Error } {
+    let log: Option<str> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--log" {
+            i += 1
+            if i == args.len || args[i].trim().is_empty() { fail sc.err("--log requires a file path") }
+            log = .Some(args[i].trim().clone())
+        } else if args[i].starts_with("--log=") {
+            let path = args[i][6..].trim()
+            if path.is_empty() { fail sc.err("--log= requires a non-empty file path") }
+            log = .Some(path.clone())
+        } else { rest.push(args[i].clone()) }
+        i += 1
+    }
+    if log is .None { if env_log is .Some(path) { if !path.trim().is_empty() { log = .Some(path.trim().clone()) } } }
+    (move log, move rest)
+}

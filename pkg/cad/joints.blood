@@ -1,0 +1,140 @@
+namespace sc.cad
+
+/// A named place on a part where a joint grips: the middle of a hinge bore, the line of a rail, a mounting face.
+@derive(Eq, Show, std.Json) pub struct JointFrame {
+    pub name: str
+    pub part: str
+    pub origin: sc.cad.Xyz
+    /// The line a hinge turns about or a slider runs along.
+    pub axis: sc.cad.Xyz
+    pub ref_dir: sc.cad.Xyz = sc.cad.xyz(1.0, 0.0, 0.0)
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(tag: "kind", rename_all: "snake_case")
+pub enum JointKind {
+    Rigid
+    Revolute { min_deg: f64, max_deg: f64 }
+    Slider { min_dist: f64, max_dist: f64 }
+}
+
+/// Ties `child` to `host`, leaving the one motion its kind allows.
+@derive(Eq, Show, std.Json) pub struct Joint { pub name: str, pub host: sc.cad.JointFrame, pub child: sc.cad.JointFrame, pub kind: sc.cad.JointKind }
+
+/// How near two parts are.
+@derive(Copy, Eq, Show) pub struct Gap { pub intersecting: bool, pub flush_contact: bool, pub min_distance: f64 }
+
+@derive(Eq, Show, std.Json) pub struct JointMotion {
+    pub joint: str
+    pub clear: bool
+    pub limit_exceeded: bool
+    @std.Json(omit_empty) pub limit_violation: Option<str>
+    pub steps_evaluated: u64
+    pub min_clearance: f64
+    /// The pose, in degrees or drawing units, where the parts came closest.
+    pub worst_value: f64
+    @std.Json(omit_empty) pub first_failing_value: Option<f64>
+    @std.Json(omit_empty) pub colliding_obstacle: Option<str>
+    pub bearing_contacts_ignored: Vec<str>
+    pub summary: str
+}
+
+/// A sweep of a joint. Parts named in `bearing_parts` are meant to touch and are not checked.
+@derive(Eq) pub struct Sweep { pub from: f64, pub to: f64, pub steps: u64 = 24, pub clearance_tol: f64 = 0.0, pub bearing_parts: Vec<str> = [] }
+
+/// How the errors for wrong options and wrong fits begin.
+const OPTION: str = "invalid CNC profile or option: "
+const FIT: str = "ISO 286 fit error: "
+fn bad_option(msg: str) -> sc.Error { sc.err("${OPTION}$msg") }
+
+priv fn JointFrame.frame(j: sc.cad.JointFrame) -> sc.cad.Frame fails { sc.Error } {
+    if j.axis.at.len_sq() < 1e-18 { fail bad_option("joint frame '${j.name}' has zero axis") }
+    sc.cad.Frame.along(j.origin.at, j.axis.at, .Some(j.ref_dir.at))
+}
+
+/// Place `moving` so that its frame `child` meets `host`, then turn (degrees) or slide it by `value`.
+/// A rigid joint takes no value.
+pub fn place_by_joint(moving: sc.Mesh, host: sc.cad.JointFrame, child: sc.cad.JointFrame, kind: sc.cad.JointKind, value: f64) -> sc.Mesh fails { sc.Error } {
+    if !std.f64.is_finite(value) { fail bad_option("joint DOF value must be finite") }
+    let to = host.frame()?
+    let from = child.frame()?
+    match kind {
+        .Rigid => {}
+        .Revolute { .. } => {
+            let (s, c) = sin_cos_deg(value)
+            let x = to.x.scale(c).add_scaled(to.y, s)
+            to.y = to.y.scale(c).add_scaled(to.x, -s)
+            to.x = x
+        }
+        .Slider { .. } => to.origin = to.origin.add_scaled(to.z, value)
+    }
+    carry_mesh(moving, from, to)
+}
+
+/// Why the joint may not travel from `lo` to `hi`, if it may not.
+priv fn limit_broken(j: sc.cad.Joint, lo: f64, hi: f64) -> Option<str> {
+    match j.kind {
+        .Rigid => if std.f64.abs(lo) > 1e-9 || std.f64.abs(hi) > 1e-9 {
+            .Some("rigid joint '${j.name}' cannot travel across [${sc.fixed(lo, 2)}, ${sc.fixed(hi, 2)}]")
+        } else { .None }
+        .Revolute { min_deg, max_deg } => if lo < min_deg - 1e-9 || hi > max_deg + 1e-9 {
+            .Some("revolute joint '${j.name}' sweep [${sc.fixed(lo, 1)}°, ${sc.fixed(hi, 1)}°] exceeds limits [${sc.fixed(min_deg, 1)}°, ${sc.fixed(max_deg, 1)}°]")
+        } else { .None }
+        .Slider { min_dist, max_dist } => if lo < min_dist - 1e-9 || hi > max_dist + 1e-9 {
+            .Some("slider joint '${j.name}' sweep [${sc.fixed(lo, 3)}, ${sc.fixed(hi, 3)}] exceeds limits [${sc.fixed(min_dist, 3)}, ${sc.fixed(max_dist, 3)}]")
+        } else { .None }
+    }
+}
+
+/// Move a joint through a sweep and check the moving part against the obstacles at every step, up to 360.
+/// `gap_of` measures how near two meshes are.
+pub fn evaluate_joint_motion(
+    moving: sc.Mesh, joint: sc.cad.Joint, obstacles: [sc.cad.PartView], sweep: sc.cad.Sweep, gap_of: (sc.Mesh, sc.Mesh) -> sc.cad.Gap,
+) -> sc.cad.JointMotion fails { sc.Error } {
+    let (start, end, tol) = (sweep.from, sweep.to, sweep.clearance_tol)
+    if !std.f64.is_finite(start) || !std.f64.is_finite(end) || !std.f64.is_finite(tol) {
+        fail bad_option("joint sweep start, end, and clearance_tol must be finite")
+    }
+    let steps = std.num.clamp(sweep.steps, 1, 360)
+    let limit = limit_broken(joint, std.f64.min(start, end), std.f64.max(start, end))
+    let ignored: Vec<str> = []
+    let active: Vec<u64> = []
+    for i in 0..obstacles.len() {
+        if sweep.bearing_parts.contains(obstacles[i].name) { ignored.push(obstacles[i].name.clone()) } else { active.push(i) }
+    }
+    let least = std.f64.INFINITY
+    let worst = start
+    let first: Option<(f64, u64)> = .None
+    for i in 0..steps + 1 {
+        let value = if i == steps { end } else { start + (end - start) * (i.to_f64() / steps.to_f64()) }
+        let posed = place_by_joint(moving, joint.host, joint.child, joint.kind, value)?
+        for k in active {
+            let g = gap_of(posed, obstacles[k].mesh)
+            // Parts that cut into each other rank below parts that only touch.
+            let gap = if g.intersecting { -1e-3 } else if g.flush_contact { 0.0 } else { g.min_distance }
+            if gap < least {
+                least = gap
+                worst = value
+            }
+            if gap < tol && first.is_none() { first = .Some((value, k)) }
+        }
+    }
+    if !std.f64.is_finite(least) { least = 0.0 }
+    let summary = if limit is .Some(l) { l.clone() } else if first is .Some((value, k)) {
+        "joint '${joint.name}' interferes with '${obstacles[k].name}' at pose ${sc.fixed(value, 2)} (min clearance ${sc.fixed(least, 4)} < tol ${sc.fixed(tol, 4)})"
+    } else {
+        "joint '${joint.name}' clear across [${sc.fixed(start, 2)}, ${sc.fixed(end, 2)}] (min clearance ${sc.fixed(least, 4)}, ${ignored.len()} bearing contacts ignored)"
+    }
+    sc.cad.JointMotion {
+        joint: joint.name.clone()
+        clear: limit.is_none() && first.is_none()
+        limit_exceeded: limit.is_some()
+        limit_violation: limit
+        steps_evaluated: steps + 1
+        min_clearance: least
+        worst_value: worst
+        first_failing_value: if first is .Some((value, _)) { .Some(value) } else { .None }
+        colliding_obstacle: if first is .Some((_, k)) { .Some(obstacles[k].name.clone()) } else { .None }
+        bearing_contacts_ignored: move ignored
+        summary: move summary
+    }
+}

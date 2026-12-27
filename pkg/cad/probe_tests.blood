@@ -1,0 +1,84 @@
+namespace sc.cad
+
+priv fn spot(name: str, x: f64, y: f64, z: f64, normal: Option<sc.cad.Xyz>) -> sc.cad.NamedAnchor {
+    sc.cad.NamedAnchor { name: name.clone(), part: .Some("plate"), point: xyz(x, y, z), expected_normal: normal }
+}
+
+test "a probe finds the bore and anchors notice when a rebuild moves their surface" {
+    let v1 = bored_plate(40.0, 40.0, 10.0, 8.0, 32)
+    let view1 = [sc.cad.PartView { name: "plate", mesh: v1 }]
+    let hit = probe_parts(view1, sc.v3(7.9, 0.0, 0.0), .None)?
+    let .Cylinder { diameter, concave_bore, .. } = hit.surface else { assert false; return }
+    assert diameter == 16.0 && concave_bore && hit.part == "plate" && hit.face_tag == .Some("cut")
+    let anchors: Vec<sc.cad.NamedAnchor> = [spot("top_datum", 15.0, 0.0, 5.0, .Some(xyz(0.0, 0.0, 1.0))), spot("bore_wall", 8.0, 0.0, 0.0, .None)]
+    let was = verify_anchors(view1, anchors, 0.25, 4.0, 10.0)
+    assert [c.status for c in was] == [.OnSurface, .OnSurface]
+    assert was[0].message == "anchor 'top_datum' remains attached to 'plate'" && was[0].normal_angle_deg == .Some(0.0)
+
+    let v2 = bored_plate(20.0, 40.0, 10.0, 9.0, 32)
+    let now = verify_anchors([sc.cad.PartView { name: "plate", mesh: v2 }], anchors, 0.25, 4.5, 10.0)
+    assert [c.status for c in now] == [.Detached, .Drifted]
+    assert now[0].displacement == 5.0
+    assert now[0].message == "anchor 'top_datum' is 5.00 units away from nearest surface on 'plate'"
+    assert now[1].message.starts_with("anchor 'bore_wall' drifted 1.00 units on")
+    let gone = verify_anchors([], anchors, 0.25, 4.5, 10.0)
+    assert gone[0].status == .Detached && std.f64.is_infinite(gone[0].displacement) && gone[0].closest_point.is_none()
+    assert gone[0].message == "anchor 'top_datum' detached: invalid or empty geometry: part 'plate' not found or has no faces"
+}
+
+test "an anchor on a tilted face drifts by angle alone" {
+    let m = block(10.0, 10.0, 10.0)
+    let view = [sc.cad.PartView { name: "plate", mesh: m }]
+    let tilt = xyz(0.0, std.f64.sin(sc.radians(12.0)), std.f64.cos(sc.radians(12.0)))
+    let c = verify_anchors(view, [spot("lid", 0.0, 0.0, 5.0, .Some(tilt))], 0.25, 4.0, 10.0)
+    assert c[0].status == .Drifted && c[0].message == "anchor 'lid' drifted 0.00 units (normal tilt 12.0°) on 'plate'"
+}
+
+test "a point over a notch is not on the face around it" {
+    // A fan of triangles would close the notch, and this point would count as lying on the top.
+    let m = prism([sc.v2(0.0, 0.0), sc.v2(10.0, 0.0), sc.v2(10.0, 10.0), sc.v2(5.0, 2.0), sc.v2(0.0, 10.0)], 0.0, 4.0)
+    let hit = probe_mesh_surface("v", m, sc.v3(5.0, 6.0, 4.0))?
+    assert std.f64.abs(hit.distance - 20.0 / std.f64.sqrt(89.0)) < 1e-12
+    assert probe_mesh_surface("v", m, sc.v3(5.0, 1.0, 4.0))?.face_index == 1
+}
+
+test "every surface kind reports its measures" {
+    let m = block(2.0, 2.0, 2.0)
+    let kinds: Vec<sc.Surface> = [
+        sc.Surface.plane(sc.ZERO, sc.AXIS_Z)
+        sc.Surface.sphere(sc.v3(1.0, 2.0, 3.0), 4.0)
+        sc.Surface.torus(sc.ZERO, sc.AXIS_Z, 5.0, 1.0)
+        sc.Surface.cone(sc.v3(0.0, 0.0, 1.0), sc.AXIS_Z, 3.0, std.f64.PI / 4.0)
+    ]
+    let seen: Vec<sc.cad.ProbedSurface> = []
+    for s in kinds {
+        let id = m.add_surface(s)
+        m.faces[1].surface = .Some(sc.SurfaceRef { id, same_sense: false })
+        seen.push(probe_mesh_surface("b", m, sc.v3(0.0, 0.0, 1.5))?.surface)
+    }
+    assert seen[0] == .Plane { normal: xyz(0.0, 0.0, -1.0) }
+    assert seen[1] == .Sphere { center: xyz(1.0, 2.0, 3.0), diameter: 8.0, radius: 4.0, concave: true }
+    assert seen[2] == .Torus { center: xyz(0.0, 0.0, 0.0), axis: xyz(0.0, 0.0, 1.0), major_diameter: 10.0, minor_diameter: 2.0, concave: true }
+    let .Cone { apex, half_angle_deg, .. } = seen[3] else { assert false; return }
+    assert half_angle_deg == 45.0 && std.f64.abs(apex.at.z + 2.0) < 1e-15
+    m.faces[1].surface = .None
+    assert probe_mesh_surface("b", m, sc.v3(0.0, 0.0, 1.5))?.surface == .Freeform { normal: xyz(0.0, 0.0, 1.0) }
+}
+
+test "a probe answers in JSON that reads back the same" {
+    let m = bored_plate(40.0, 40.0, 10.0, 8.0, 32)
+    let hit = probe_mesh_surface("plate", m, sc.v3(7.9, 0.0, 0.0))?
+    let text = std.json.encode(hit)
+    assert text.contains("\"kind\":\"cylinder\"") && text.contains("\"concave_bore\":true") && text.contains("\"query_point\":[7.9,0")
+    assert std.json.decode<sc.cad.Probe>(text)? == hit
+}
+
+test "the nearest spot is never farther than any corner and lies on its face" {
+    let m = bored_plate(20.0, 16.0, 6.0, 5.0, 16)
+    verify.property(seed: 431, trials: 400) { mut t =>
+        let q = sc.v3(t.pick(3001).to_f64() / 100.0 - 15.0, t.pick(3001).to_f64() / 100.0 - 15.0, t.pick(3001).to_f64() / 100.0 - 15.0)
+        let .Ok(hit) = try probe_mesh_surface("p", m, q) else { return false }
+        let off = std.f64.abs(hit.closest_point.at.sub(m.verts[m.faces[hit.face_index].ring.at(0)]).dot(hit.normal.at))
+        off < 1e-12 && m.verts.all { v => v.sub(q).len() >= hit.distance - 1e-12 }
+    }
+}

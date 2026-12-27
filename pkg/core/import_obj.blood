@@ -1,0 +1,206 @@
+namespace sc.import
+
+/// The up axis an OBJ file's opening comments name, as in `# up: Y`. True when it is Y.
+pub fn obj_up_axis(text: str) -> Option<bool> {
+    let at: u64 = 0
+    for _ in 0..32u64 {
+        if at >= text.len() { return .None }
+        let (end, next) = line_at(text, at)
+        let line = std.text.trim(text[at..end])
+        at = next
+        if line.len() == 0 { continue }
+        if !line.starts_with("#") { return .None }
+        let words = std.text.ascii_lower_str(std.text.trim(line[1..]))
+        if !words.starts_with("up:") { continue }
+        let axis = std.text.trim(words[3..])
+        if axis == "y" || axis == "+y" || axis == "y-up" || axis == "yup" { return .Some(true) }
+        if axis == "z" || axis == "+z" || axis == "z-up" || axis == "zup" { return .Some(false) }
+    }
+    .None
+}
+
+/// The point a corner such as `7/2/3` or `-1` names, counted from 0.
+priv fn point_of(word: str, points: u64) -> u64 fails { sc.Error } {
+    let b: [u8] = word
+    let end = std.bytes.find_byte(b, 0, b.len(), '/')
+    let back = b[0] == '-'
+    let n: u64 = 0
+    let first: u64 = if back || b[0] == '+' { 1 } else { 0 }
+    if first == end { fail sc.err("OBJ face index '$word': invalid digit found in string") }
+    for i in first..end {
+        if b[i] < '0' || b[i] > '9' { fail sc.err("OBJ face index '$word': invalid digit found in string") }
+        let digit = (b[i] - '0').to_u64()
+        if n > (std.i64.MAX.to_u64() - digit) / 10 { fail sc.err("OBJ face index '$word': number too ${if back { "small" } else { "large" }} to fit in target type") }
+        n = n * 10 + digit
+    }
+    if n == 0 { fail sc.err("OBJ vertex index 0 is invalid") }
+    if n > points { fail sc.err(if back { "OBJ negative vertex index -$n out of range" } else { "OBJ vertex index $n out of range" }) }
+    if back { points - n } else { n - 1 }
+}
+
+/// A stretch of a file as text, each record on one line. `cut` when the last one asks for a line that is not there.
+priv struct Lines { text: str, cut: bool = false }
+priv fn Lines.of(bytes: [u8]) -> Lines fails { std.Malformed } {
+    let text = text_of(bytes)?
+    if !text.contains("\\") { return Lines { text: move text } }
+    // A record may run over several lines, each but the last ending in a backslash.
+    let out = Lines { text: std.text.with_capacity(text.len()) }
+    let at: u64 = 0
+    while at < text.len() {
+        let (from, to) = bare_line(text, mut at)
+        while to > from && text.byte(to - 1) == '\\' {
+            out.text.push(text[from..to - 1])
+            out.text.push(" ")
+            if at >= text.len() {
+                out.cut = true
+                return out
+            }
+            let next = bare_line(text, mut at)
+            from = next.0
+            to = next.1
+        }
+        out.text.push(text[from..to])
+        out.text.push("\n")
+    }
+    out
+}
+
+/// About how many bytes of a file one thread reads at once.
+priv const STRETCH: u64 = 262144
+/// Cut a file into stretches of whole records. The line before each cut holds no backslash, so no record runs over it.
+priv fn stretches(b: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let at = STRETCH
+    while at < b.len {
+        let line = std.bytes.find_byte(b, at, b.len, '\n') + 1
+        if line >= b.len { break }
+        let end = std.bytes.find_byte(b, line, b.len, '\n') + 1
+        if end >= b.len { break }
+        at = end
+        if std.bytes.find_byte(b, line, end, '\\') < end { continue }
+        out.push((from, end))
+        from = end
+        at = end + STRETCH
+    }
+    out.push((from, b.len))
+    out
+}
+
+/// What a stretch of a file holds: its points, and the faces as places in the list of all points.
+priv struct Part { points: Vec<sc.V3>, loops: Loops, asked: u64 }
+
+/// Read the points and faces of a Wavefront OBJ file as one mesh. Equal points become one vertex.
+///
+/// Z is up unless the file says `# up: Y` in its opening comments, or `yup` is given.
+pub fn obj(bytes: [u8], options: Options) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if bytes.len() > options.max_bytes { fail sc.err("OBJ exceeds max size (${options.max_bytes} bytes)") }
+    let texts = std.tasks.par_map_dynamic(stretches(bytes), 1) { r => (try { Lines.of(bytes[r.0..r.1])? }).ok() }
+    let known = std.tasks.par_map_dynamic(texts, 1) { t => if t is .Some(l) { points_in(l.text) } else { 0 } }
+    let before: Vec<u64> = [0]
+    for i in 0..known.len() { before.push(before[i] + known[i]) }
+    let parts = std.tasks.par_map_dynamic([i for i in 0..texts.len()], 1) { i => if texts[i] is .Some(l) { (try { read_lines(l, before[i], options.max_faces)? }).ok() } else { Option.None } }
+    // Reading in one go from the start finds what is wrong first, and whether there are too many faces.
+    let asked: u64 = 0
+    for p in parts { if p is .Some(q) { asked += q.asked } }
+    if asked > options.max_faces || (parts.any { p => p.is_none() }) {
+        let all = Lines.of(bytes) catch { e => fail sc.err("OBJ invalid UTF-8: invalid byte at ${e.at}") }
+        parts = [.Some(read_lines(all, 0, options.max_faces)?)]
+    }
+    let m = joined(parts, options.yup ?? obj_up_axis(std.text.from_utf8_lossy(opening(bytes))) ?? false, bytes)
+    if m.faces.is_empty() { fail sc.err("OBJ contained no valid faces") }
+    turn_outward(mut m)
+    m
+}
+/// The first lines of a file, where a comment may name its up axis.
+fn opening(bytes: [u8]) -> [u8] {
+    let end: u64 = 0
+    for _ in 0..64u64 { if end < bytes.len { end = std.num.min(bytes.len, std.bytes.find_byte2(bytes, end, bytes.len, '\n', '\r') + 1) } }
+    bytes[0..end]
+}
+
+/// One line without its comment and trailing blanks.
+priv fn bare_line(text: str, mut at: u64) -> (u64, u64) {
+    let b: [u8] = text
+    let from = at
+    let (end, next) = line_at(text, at)
+    at = next
+    let to = std.bytes.find_byte(b, from, end, '#')
+    while to > from && std.text.is_ascii_space(b[to - 1]) { to -= 1 }
+    (from, to)
+}
+priv fn points_in(text: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (from, to) = bare_line(text, mut at)
+        let (a, b) = std.text.next_word(text[from..to], 0)
+        if b == a + 1 && text.byte(from + a) == 'v' { n += 1 }
+    }
+    n
+}
+/// Take in the `v` and `f` records; the others say nothing a mesh keeps. `before` points come ahead of these lines.
+priv fn read_lines(l: Lines, before: u64, max_faces: u64) -> Part fails { sc.Error } {
+    let p = Part { points: [], loops: Loops { ids: [], ends: [] }, asked: 0 }
+    let corners: Vec<u32> = []
+    let next: u64 = 0
+    while next < l.text.len() {
+        let (first, last) = bare_line(l.text, mut next)
+        let line = l.text[first..last]
+        let (from, at) = std.text.next_word(line, 0)
+        let key = line[from..at]
+        if key == "v" {
+            let x = number_at(line, mut at, "OBJ v missing x", "OBJ v x")?
+            let y = number_at(line, mut at, "OBJ v missing y", "OBJ v y")?
+            let z = number_at(line, mut at, "OBJ v missing z", "OBJ v z")?
+            let q = sc.v3(x, y, z)
+            if !q.is_finite() { fail sc.err("OBJ contains non-finite vertex coordinate") }
+            p.points.push(q)
+            continue
+        }
+        if key != "f" { continue }
+        p.asked += 1
+        if p.loops.ends.len() >= max_faces { fail sc.err("OBJ exceeds max face budget ($max_faces)") }
+        corners.clear()
+        loop {
+            let (a, b) = std.text.next_word(line, at)
+            if a == b { break }
+            at = b
+            if line.byte(a) == '/' { continue }
+            corners.push(point_of(line[a..b], before + p.points.len())?.to_u32())
+        }
+        if corners.len() >= 3 { p.loops.add(corners) }
+    }
+    if l.cut { fail sc.err("OBJ unfinished line continuation") }
+    p
+}
+
+/// The mesh of all parts. Vertices are numbered in the order the faces use them.
+priv fn joined(parts: [Option<Part>], yup: bool, file: [u8]) -> sc.Mesh needs { std.tasks.Tasks } {
+    let points: Vec<sc.V3> = []
+    for p in parts { if p is .Some(q) { points.append_copy(q.points) } }
+    if yup { for p in mut points { p = z_up(p) } }
+    let first = firsts(Spot.all_of(points), Hash.new(file))
+    let m = sc.Mesh.new()
+    let ids: Vec<u32> = Vec.filled(points.len(), std.u32.MAX)
+    let kept = Loops { ids: [], ends: [] }
+    let ring: Vec<u32> = []
+    for p in parts {
+        let .Some(q) = p else { continue }
+        let at: u64 = 0
+        for end in q.loops.ends {
+            ring.clear()
+            for c in q.loops.ids.view_of()[at..end.to_u64()] {
+                let f = first[c.to_u64()].to_u64()
+                if ids[f] == std.u32.MAX { ids[f] = m.add_vert(points[c.to_u64()]).to_u32() }
+                // Points standing in one place side by side in a face are one corner.
+                if ring.len() == 0 || ring[ring.len() - 1] != ids[f] { ring.push(ids[f]) }
+            }
+            at = end.to_u64()
+            if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+            if ring.len() >= 3 { kept.add(ring) }
+        }
+    }
+    kept.add_to(mut m)
+    m
+}

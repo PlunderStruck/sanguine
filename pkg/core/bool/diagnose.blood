@@ -1,0 +1,149 @@
+namespace sc.bool
+
+/// A plane square to an axis at which the boxes of two solids both end.
+priv struct SharedPlane { axis: u64, at: f64, how: str }
+
+@inline priv fn along(p: sc.V3, axis: u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+priv fn largest(bb: sc.Aabb) -> f64 {
+    let s = bb.size()
+    std.f64.max(1e-9, std.f64.max(s.x, std.f64.max(s.y, s.z)))
+}
+/// A step that is clear of a contact in a model of this size, but still small.
+priv fn clear_step(bb: sc.Aabb) -> f64 { std.f64.clamp(0.02 * largest(bb), 1e-3, 1.0) }
+
+priv fn place(p: sc.V3) -> str { "(${sc.fixed(p.x, 3)}, ${sc.fixed(p.y, 3)}, ${sc.fixed(p.z, 3)})" }
+
+priv fn shared_planes(a: sc.Aabb, b: sc.Aabb) -> Vec<SharedPlane> {
+    let out: Vec<SharedPlane> = []
+    if !a.is_valid() || !b.is_valid() { return out }
+    let tol = 1e-4 * largest(a.join(b))
+    for axis in 0..3u64 {
+        let lo = along(a.min, axis)
+        let hi = along(a.max, axis)
+        if std.f64.abs(lo - along(b.min, axis)) <= tol { out.push(SharedPlane { axis, at: lo, how: "min" }) }
+        if std.f64.abs(hi - along(b.max, axis)) <= tol { out.push(SharedPlane { axis, at: hi, how: "max" }) }
+        if std.f64.abs(hi - along(b.min, axis)) <= tol { out.push(SharedPlane { axis, at: hi, how: "tangent" }) }
+        if std.f64.abs(lo - along(b.max, axis)) <= tol { out.push(SharedPlane { axis, at: lo, how: "tangent" }) }
+    }
+    out
+}
+/// Name the planes where two operands end together, and say what to change. `.None` when there are none.
+pub fn diagnose_pair(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op) -> Option<str> {
+    let planes = shared_planes(a.aabb(), b.aabb())
+    if planes.is_empty() { return .None }
+    let names = ["${axis_name(p.axis)}=${sc.fixed(p.at, 3)} (${p.how})" for p in planes]
+    let action = match kind {
+        .Difference => "extend cutter past coplanar face"
+        .Union => "increase overlap past tangent/coplanar face"
+        .Intersect => "widen overlap past coplanar face"
+    }
+    .Some("coplanar/grazing face at ${std.text.join(names, ", ")}; $action by +${sc.fixed(clear_step(a.aabb().join(b.aabb())), 3)}")
+}
+
+/// Say where a mesh is open, joins too many faces, or has faces wound against each other, and what may help.
+/// `.None` when every edge has two sides that run opposite ways.
+pub fn diagnose_bad_edges(m: sc.Mesh) -> Option<str> {
+    let sides: Vec<Side> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring
+        for i in 0..ring.len() {
+            let (u, v) = (ring.at(i), ring.after(i))
+            if u != v && u < m.verts.len() && v < m.verts.len() { sides.push(Side { from: u, to: v, owner: fi }) }
+        }
+    }
+    let g = group_edges(m.verts.len(), sides)
+    let sum = sc.ZERO
+    let bb = sc.Aabb.empty()
+    let bad: u64 = 0
+    let most: u64 = 0
+    // Only suggest mending the file when all faces at the bad edges came from one.
+    let imported = true
+    for r in 0..g.runs.len() - 1 {
+        let run = g.order[g.runs[r]..g.runs[r + 1]]
+        let s = sides[run[0]]
+        if run.len() == 2 && sides[run[1]].from == s.to { continue }
+        for i in run { if !m.faces[sides[i].owner].tags.has("imported") { imported = false } }
+        most = std.num.max(most, run.len())
+        let (p, q) = (m.verts[s.from], m.verts[s.to])
+        if !p.is_finite() || !q.is_finite() { continue }
+        sum = sum.add(p.add(q).scale(0.5))
+        bb.include(p)
+        bb.include(q)
+        bad += 1
+    }
+    if bad == 0 { return .None }
+    let c = sum.div(bad.to_f64())
+    let span = bb.size()
+    let tol = 1e-4 * largest(m.aabb())
+    let flat: Option<str> = .None
+    for axis in [1u64, 0, 2] {
+        // The bad edges lie in one plane when they reach out in the other two directions only.
+        let wide = along(span, (axis + 1) % 3) > tol || along(span, (axis + 2) % 3) > tol
+        if along(span, axis) <= tol && wide { flat = .Some("${axis_name(axis)}=${sc.fixed(along(c, axis), 3)}") }
+    }
+    let at = "at ${place(c)} [$bad bad edges"
+    let spread = "span=[${sc.fixed(span.x, 3)},${sc.fixed(span.y, 3)},${sc.fixed(span.z, 3)}]"
+    if imported {
+        let hint = if most == 1 {
+            "The imported surface is open. Use | repair() to cap holes or | solidify(t) to give it thickness"
+        } else if most == 2 {
+            "Check face winding in the imported mesh or run | repair() to unify orientation"
+        } else { "Run | repair() to prune non-manifold edges shared by more than two faces" }
+        return .Some("$at, ${if flat is .Some(p) { "coplanar at $p" } else { spread }}]. $hint")
+    }
+    let delta = sc.fixed(clear_step(m.aabb()), 3)
+    if flat is .Some(p) { return .Some("$at, coplanar at $p; extend cutter/overlap past $p by +$delta]") }
+    .Some("$at, $spread]; extend cutter/overlap by +$delta or nudge seam slightly")
+}
+
+/// The word scripts use for an operation.
+priv fn word_of(kind: sc.bool.Op) -> str { match kind { .Union => "add", .Difference => "cut", .Intersect => "intersect" } }
+
+/// When merging close points swallowed whole faces, a tool can vanish and leave the base as it was. Look for a point
+/// that proves the result wrong, and say so.
+priv fn lost_part(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op, m: sc.Mesh) -> Option<str> {
+    let gone = m.faces.is_empty()
+    if !gone && (kind is .Intersect || m.faces.len() != a.faces.len()) { return .None }
+    let ratio: Option<f64> = match kind {
+        .Union => if gone { .None } else { decisive_ratio(a, b, false) }
+        .Difference => if gone { decisive_ratio(b, a, false) } else { decisive_ratio(a, b, true) }
+        .Intersect => decisive_ratio(a, b, true)
+    }
+    let .Some(x) = ratio else { return .None }
+    let beyond = "size ratio ${short_exponent(x)} is beyond what the boolean tolerance resolves; rescale or split the operation"
+    .Some(if gone && kind is .Difference {
+        "cut: removed the whole part although it extends outside the cutter (boolean failed; rescale or split the operation)"
+    } else if gone {
+        "intersect: returned nothing although the operands overlap ($beyond)"
+    } else if kind is .Difference {
+        "cut: removed no material although the cutter penetrates the part (part/tool $beyond)"
+    } else { "add: added nothing although the tool extends outside the part (part/tool $beyond)" })
+}
+/// Like `1.5e12`.
+priv fn short_exponent(x: f64) -> str {
+    let e = std.f64.floor(std.f64.log10(x))
+    "${sc.fixed(x / std.f64.pow(10.0, e), 1)}e${e.to_i64()}"
+}
+/// If some point on the skin of `probe` lies clearly inside (or outside) `solid`, how much larger `solid` is than
+/// the thinnest side of `probe`.
+priv fn decisive_ratio(solid: sc.Mesh, probe: sc.Mesh, inside: bool) -> Option<f64> {
+    let s = probe.aabb().size()
+    let most = std.f64.max(s.x, std.f64.max(s.y, s.z))
+    let least = most
+    for d in [s.x, s.y, s.z] { if d > 1e-12 * most { least = std.f64.min(least, d) } }
+    if !(least > 0.0) || !std.f64.is_finite(most) || probe.signed_volume() == 0.0 || solid.signed_volume() == 0.0 { return .None }
+    let clear = 1e-3 * least
+    let step = std.num.max(1, probe.faces.len() / 48)
+    for k in 0..(probe.faces.len() + step - 1) / step {
+        let p = probe.face_centroid(k * step)
+        if !p.is_finite() || (depth_in(solid, p) > 0) != inside { continue }
+        let far = true
+        for fi in 0..solid.faces.len() {
+            for t in solid.triangulate_face(fi) {
+                if sc.closest_on_triangle(p, solid.verts[t[0]], solid.verts[t[1]], solid.verts[t[2]]).sub(p).len() <= clear { far = false }
+            }
+        }
+        if far { return .Some(largest(solid.aabb()) / least) }
+    }
+    .None
+}

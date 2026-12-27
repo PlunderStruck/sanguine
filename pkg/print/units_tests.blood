@@ -1,0 +1,85 @@
+namespace sc.print
+
+priv fn span(x: f64, y: f64, z: f64) -> sc.Aabb { sc.Aabb { min: sc.ZERO, max: sc.v3(x, y, z) } }
+priv fn script_unit() -> Option<sc.print.SourceUnit> { .Some(sc.print.SourceUnit { symbol: "m", meters: 1.0, assumed: true }) }
+
+test "unit names" {
+    assert sc.print.UnitMode.parse("auto")? == .Auto
+    assert sc.print.UnitMode.parse("M")? == .Meters
+    assert sc.print.UnitMode.parse("meters")? == .Meters
+    assert sc.print.UnitMode.parse("mm")? == .Millimeters
+    assert sc.print.UnitMode.parse("millimeter")? == .Millimeters
+    assert refusal(try sc.print.UnitMode.parse("Inch")) == "invalid unit or scale: unknown unit 'inch' (use m, mm, or auto)"
+    assert sc.print.UnitMode.Auto.label() == "auto"
+    assert sc.print.UnitMode.Meters.label() == "m"
+    assert sc.print.UnitMode.Millimeters.label() == "mm"
+}
+
+test "the unit comes from the flag, then the file, then the size" {
+    let script = sc.print.resolve_units(.Auto, .None, script_unit(), sc.Aabb { min: sc.v3(-0.02, -0.02, 0.0), max: sc.v3(0.02, 0.02, 0.04) })?
+    assert script == sc.print.UnitScale { source_unit: "m", scale_to_mm: 1000.0, inferred: true, warnings: [] }
+
+    let huge_script = sc.print.resolve_units(.Auto, .None, script_unit(), span(20.0, 20.0, 20.0))?
+    assert huge_script.scale_to_mm == 1000.0
+    assert huge_script.warnings == ["input max dimension 20.000 m exceeds 5.0 m; verify units"]
+
+    let plate = span(40.0, 30.0, 10.0)
+    assert sc.print.resolve_units(.Auto, .None, .None, plate)? == sc.print.UnitScale { source_unit: "mm", scale_to_mm: 1.0, inferred: true, warnings: [] }
+
+    let small = sc.print.resolve_units(.Auto, .None, .None, span(0.1, 0.05, 0.02))?
+    assert small.scale_to_mm == 1000.0 && small.source_unit == "m" && small.inferred
+    assert small.warnings == ["mesh max dimension 0.1000 < 2.0; auto-inferred meters (scaling 1000x to mm); pass --unit mm for sub-2mm parts"]
+
+    let forced = sc.print.resolve_units(.Meters, .Some(25.4), .None, plate)?
+    assert forced == sc.print.UnitScale { source_unit: "custom", scale_to_mm: 25.4, inferred: false, warnings: ["explicit --scale=25.4 overrides --unit m"] }
+
+    for bad in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] { assert refusal(try sc.print.resolve_units(.Auto, .Some(bad), .None, plate)) != "accepted" }
+
+    let empty = sc.print.resolve_units(.Auto, .None, .None, sc.Aabb.empty())?
+    assert empty.scale_to_mm == 1.0
+    assert empty.warnings == ["mesh has empty or invalid AABB; defaulting unit to mm (scale=1.0)"]
+
+    let inches = sc.print.resolve_units(.Auto, .None, .Some(sc.print.SourceUnit { symbol: "in", meters: 0.0254 }), plate)?
+    assert inches.source_unit == "in" && !inches.inferred && std.f64.abs(inches.scale_to_mm - 25.4) < 1e-12
+}
+
+test "bounds that are not numbers, or stop being numbers in mm, are refused" {
+    let broken = [
+        sc.Aabb { min: sc.ZERO, max: sc.v3(std.f64.NAN, 10.0, 10.0) }
+        sc.Aabb { min: sc.v3(std.f64.NAN, 0.0, 0.0), max: sc.v3(10.0, 10.0, 10.0) }
+        sc.Aabb { min: sc.v3(std.f64.INFINITY, 0.0, 0.0), max: sc.v3(10.0, 10.0, 10.0) }
+    ]
+    for bb in broken {
+        assert refusal(try sc.print.resolve_units(.Auto, .None, .None, bb)) == "invalid or empty mesh: mesh AABB contains non-finite coordinates"
+    }
+    let huge = span(1e308, 1e308, 0.0)
+    assert refusal(try sc.print.resolve_units(.Meters, .None, .None, huge)).starts_with("invalid or empty mesh: ")
+    assert refusal(try sc.print.resolve_units(.Auto, .Some(1000.0), .None, huge)).starts_with("invalid or empty mesh: ")
+}
+
+test "a factor is applied on top of the unit" {
+    let plate = span(0.04, 0.03, 0.02)
+    let twice = sc.print.resolve_units_times(.Meters, .Some(2.0), .None, plate)?
+    assert twice == sc.print.UnitScale { source_unit: "m", scale_to_mm: 2000.0, inferred: false, warnings: ["applied --scale=2 multiplier (effective scale_to_mm=2000)"] }
+    assert sc.print.resolve_units_times(.Meters, .None, .None, plate)? == sc.print.resolve_units(.Meters, .None, .None, plate)?
+    assert refusal(try sc.print.resolve_units_times(.Meters, .Some(-1.0), .None, plate)) == "invalid unit or scale: scale must be finite and > 0, got -1"
+    assert refusal(try sc.print.resolve_units_times(.Millimeters, .Some(1e10), .None, span(1e300, 1.0, 1.0))).starts_with("invalid or empty mesh: ")
+}
+
+test "a plate in mm keeps its parts in order, open ones too" {
+    let open = box(0.02, 0.02, 0.02)
+    let _ = open.faces.try_pop()
+    let mid = sc.Mesh.new()
+    mid.verts = [sc.ZERO, sc.v3(0.01, 0.0, 0.0), sc.v3(0.0, 0.01, 0.0)]
+    let _ = mid.add_face([0, 1, 2], 3, "")
+    let mm = sc.print.parts_in_mm([part("zeta", open), part("mid", mid), part("alpha", box(0.04, 0.04, 0.02))], 1000.0)?
+    assert [p.name.clone() for p in mm] == ["zeta", "mid", "alpha"] && mm[0].mesh.faces.len() == 5
+    assert is_near(mm[2].mesh.aabb().size().x, 40.0) && is_near(mm[0].mesh.aabb().size().z, 20.0) && is_near(sc.print.bounds_of(mm).size().x, 40.0)
+}
+
+test "a plate too large for mm is refused" {
+    let huge = sheet(1e308, 0.0, 1e308)
+    assert refusal(try sc.print.parts_in_mm([part("huge", huge)], 1000.0)) == "invalid or empty mesh: mesh coordinates are too large to hold when scaled to mm"
+    assert refusal(try sc.print.parts_in_mm([part("huge", huge)], 0.0)) == "invalid unit or scale: scale must be finite and > 0, got 0"
+    assert refusal(try sc.print.resolve_units_times(.Meters, .None, .None, huge.aabb())).starts_with("invalid or empty mesh: ")
+}

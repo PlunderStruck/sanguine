@@ -1,0 +1,144 @@
+namespace sc.server
+
+// How a request is read. It arrives in pieces of any size, from anybody, so nothing here waits, and what is kept has a limit.
+
+/// The most bytes that may follow the headers.
+pub const MOST_BODY: u64 = 16_777_216
+priv const MOST_LINES: u64 = 128
+priv const MOST_NAMES: u64 = 64
+
+/// A request that has arrived.
+@derive(Eq, Show) pub struct Request { pub method: str, pub target: str, pub body: Vec<u8> = [] }
+
+/// Why a request is not answered as asked.
+@derive(Eq, Show, Copy) pub enum Refusal {
+    LongLine { header: bool }
+    NotText
+    Malformed
+    TooManyHeaders
+    Chunked
+    BadLength
+    TooBig
+    /// The client ended before the body did.
+    Short
+    /// The client took too long, before or within the body.
+    Late { body: bool }
+}
+pub fn Refusal.answer(r: Refusal) -> Answer {
+    let (status, why): (u64, str) = match r {
+        .LongLine(header) => (if header { 431 } else { 400 }, "header line exceeds limit")
+        .NotText => (400, "invalid utf-8 in header")
+        .Malformed => (400, "malformed HTTP request")
+        .TooManyHeaders => (431, "too many headers")
+        .Chunked => (501, "chunked transfer-encoding not supported; send Content-Length")
+        .BadLength => (400, "invalid Content-Length header")
+        .TooBig => (413, "payload exceeds $MOST_BODY bytes")
+        .Short => (400, "incomplete request body")
+        .Late(body) => (408, if body { "request body read timeout" } else { "request read timeout" })
+    }
+    Answer.json(status, "{\"error\":${std.json.encode(why)}}")
+}
+
+/// What the bytes so far come to.
+@derive(Eq, Show) pub enum Found {
+    More
+    /// The client waits to hear `100 Continue` before it sends the body. Look again after telling it.
+    Continue
+    Whole { request: Request }
+    /// The client left without a word.
+    Nobody
+}
+
+@derive(Eq, Copy) priv enum Part { First, Headers, Body }
+
+/// A request on its way. Put what arrives at the end of `held`, then `look`.
+pub struct Reading {
+    pub held: std.bytes.Bytes
+    /// The longest line before the body, with its line break.
+    pub most_line: u64 = 16_384
+    /// What lies before `at` is used up, and no line ends between `at` and `seen`.
+    priv at: u64 = 0
+    priv seen: u64 = 0
+    priv part: Part = .First
+    priv method: str = ""
+    priv target: str = ""
+    priv lines: u64 = 0
+    /// Stand for the names of the headers so far.
+    priv names: Vec<u64> = []
+    priv lengths: Vec<str> = []
+    priv length: u64 = 0
+    priv coded: bool = false
+    priv patient: bool = false
+}
+pub fn Reading.new() -> Reading { Reading { held: std.bytes.Bytes.new() } }
+
+/// How many bytes are worth reading next.
+pub fn Reading.wants(r: Reading) -> u64 {
+    if r.part != .Body { return r.most_line }
+    std.num.min(r.length - std.num.min(r.held.len() - r.at, r.length), 262_144)
+}
+/// The answer for a client that took too long.
+pub fn Reading.late(r: Reading) -> Refusal { .Late { body: r.part == .Body } }
+
+/// Go on with what has arrived. `ended` says that nothing more will.
+pub fn Reading.look(mut r: Reading, ended: bool) -> Found fails { Refusal } {
+    while r.part != .Body {
+        let .Some(line) = r.line(ended)? else { return .More }
+        if r.part == .First {
+            if line.is_empty() { return .Nobody }
+            let words = std.text.split_whitespace(line)
+            if words.len() < 2 { fail .Malformed }
+            r.method = words[0].clone()
+            r.target = words[1].clone()
+            r.part = .Headers
+        } else if line.trim().is_empty() {
+            r.end_of_headers()?
+            r.part = .Body
+            if r.length > 0 && r.patient { return .Continue }
+        } else { r.header(line)? }
+    }
+    if r.held.len() - r.at >= r.length {
+        let body = r.held.view_range(r.at, r.at + r.length).to_vec()
+        return .Whole { request: Request { method: r.method.clone(), target: r.target.clone(), body } }
+    }
+    if ended { fail .Short }
+    .More
+}
+/// The next line with its line break, or `.None` while its end is missing. When the client has ended, what is left is the
+/// last line, and after that every line is empty.
+priv fn Reading.line(mut r: Reading, ended: bool) -> Option<str> fails { Refusal } {
+    let found = std.bytes.find_byte(r.held.view_of(), r.seen, r.held.len(), '\n')
+    let end = std.num.min(found + 1, r.held.len())
+    if end - r.at > r.most_line { fail .LongLine { header: r.part == .Headers } }
+    r.seen = end
+    if found == r.held.len() && !ended { return .None }
+    let text = std.text.from_utf8_slice(r.held.view_range(r.at, end)) catch { _ => fail .NotText }
+    r.at = end
+    .Some(text)
+}
+priv fn Reading.header(mut r: Reading, line: str) fails { Refusal } {
+    r.lines += 1
+    if r.lines > MOST_LINES { fail .TooManyHeaders }
+    let .Ok(pair) = (try std.text.split_once(line, ":")) else { return }
+    let name = std.text.ascii_lower_str(pair.before.trim())
+    let key = std.bytes.load_u64_le(std.hash.blake3(std.bytes.of_str(name)), 0)
+    if !r.names.contains(key) { r.names.push(key) }
+    if r.names.len() > MOST_NAMES { fail .TooManyHeaders }
+    let value = pair.after.trim()
+    match name {
+        "content-length" => if !r.lengths.contains(value) { r.lengths.push(value.clone()) }
+        "transfer-encoding" => if std.text.ascii_lower_str(value) != "identity" { r.coded = true }
+        "expect" => { r.patient = std.text.ascii_lower_str(value) == "100-continue" }
+        _ => {}
+    }
+}
+priv fn Reading.end_of_headers(mut r: Reading) fails { Refusal } {
+    if r.coded { fail .Chunked }
+    if r.lengths.is_empty() { return }
+    // Two lengths that differ leave open where the body ends.
+    let raw = r.lengths[0]
+    if r.lengths.len() > 1 || raw.is_empty() || !std.bytes.of_str(raw).all({ b => b >= '0' && b <= '9' }) { fail .BadLength }
+    let n = std.num.parse_u64(raw) catch { _ => fail .BadLength }
+    if n > MOST_BODY { fail .TooBig }
+    r.length = n
+}

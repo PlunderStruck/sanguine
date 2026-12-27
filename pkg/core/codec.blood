@@ -1,0 +1,189 @@
+namespace sc.codec
+
+/// Standard base64 with `=` padding.
+pub fn base64_encode(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// 0 to 63 for a digit of either alphabet, 64 for `=`, 65 for white space, 66 for anything else.
+priv fn base64_kind(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b - 'A' } else if b >= 'a' && b <= 'z' { b - 'a' + 26 } else if b >= '0' && b <= '9' { b - '0' + 52 } else if b == '+' || b == '-' { 62 } else if b == '/' || b == '_' { 63 } else if b == '=' { 64 } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 { 65 } else { 66 }
+}
+
+/// Decode base64 of either alphabet, skipping white space. The final `=` signs may be left off.
+pub fn base64_decode(text: str, max_output: u64) -> Vec<u8> fails { sc.Error } {
+    let src: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity_u8(std.num.min(src.len / 4 * 3 + 3, max_output))
+    let bits: u32 = 0
+    let digits: u64 = 0
+    let pads: u64 = 0
+    for b in src {
+        let kind = base64_kind(b)
+        if kind == 65 { continue }
+        if kind == 66 { fail sc.err("invalid base64 byte 0x${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+        if kind == 64 {
+            pads += 1
+            if digits % 4 < 2 || digits % 4 + pads > 4 { fail sc.err("invalid base64: unexpected padding") }
+            continue
+        }
+        if pads > 0 { fail sc.err("invalid base64: data after padding") }
+        bits = (bits << 6) | kind.to_u32()
+        digits += 1
+        if digits % 4 == 0 {
+            if out.len() + 3 > max_output { fail sc.err("base64 payload exceeds max size ($max_output bytes)") }
+            out.push((bits >> 16 & 255).to_u8())
+            out.push((bits >> 8 & 255).to_u8())
+            out.push((bits & 255).to_u8())
+        }
+    }
+    let left = digits % 4
+    if left == 1 || (pads > 0 && left + pads != 4) { fail sc.err("invalid base64: truncated final quantum") }
+    if left > 0 {
+        if out.len() + left - 1 > max_output { fail sc.err("base64 payload exceeds max size ($max_output bytes)") }
+        let tail = bits << (6 * (4 - left).to_u32())
+        out.push((tail >> 16 & 255).to_u8())
+        if left == 3 { out.push((tail >> 8 & 255).to_u8()) }
+    }
+    out
+}
+
+/// Unpack a bare deflate stream, as in ZIP method 8. Bytes after its last block are ignored.
+pub fn inflate_raw(data: [u8], max_output: u64) -> Vec<u8> fails { sc.Error } {
+    let options = std.compress.deflate.Options { max_out: max_output, size_hint: data.len * 2 }
+    try { std.compress.deflate.inflate_consumed(data, options, std.compress.deflate.WINDOW)?.bytes } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail sc.err("DEFLATE output exceeds max size ($max_output bytes)"),
+        std.compress.deflate.Error.Truncated => fail sc.err("unexpected end of DEFLATE stream"),
+        std.compress.deflate.Error.BlockLimit => fail sc.err("DEFLATE stream has too many blocks"),
+        _ => fail sc.err("invalid DEFLATE stream"),
+    }
+}
+
+/// Unpack a zlib stream and check its checksum.
+pub fn inflate_zlib(data: [u8], max_output: u64) -> Vec<u8> fails { sc.Error } {
+    if data.len < 6 { fail sc.err("zlib stream too short") }
+    if data[0] & 15 != 8 { fail sc.err("unsupported zlib compression method ${data[0] & 15}") }
+    if (data[0].to_u64() * 256 + data[1].to_u64()) % 31 != 0 { fail sc.err("invalid zlib header checksum") }
+    let start: u64 = if data[1] & 32 != 0 { 6 } else { 2 }
+    if data.len < start + 4 { fail sc.err("truncated zlib stream") }
+    let out = inflate_raw(data[start..data.len - 4], max_output)?
+    let expected = std.bytes.load_u32_be(data, data.len - 4)
+    let actual = std.compress.deflate.adler32(out)
+    if actual != expected { fail sc.err("zlib Adler-32 mismatch (expected ${hex32(expected)}, got ${hex32(actual)})") }
+    out
+}
+priv fn hex32(x: u32) -> str { "0x${std.text.fmt_hex_u64_upper(x.to_u64(), 8)}" }
+
+/// One file in a ZIP archive.
+pub struct Entry { pub name: str, pub data: Vec<u8> }
+
+priv const LOCAL: u32 = 0x0403_4B50
+priv const CENTRAL: u32 = 0x0201_4B50
+priv const DIRECTORY_END: u32 = 0x0605_4B50
+/// The extra field that pads USDZ entries to their boundary.
+priv const PADDING_FIELD: u16 = 0x1986
+
+priv fn half(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+priv fn word(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+/// The record at the end of the archive that says where the directory is. A comment may follow it.
+priv fn directory_end(bytes: [u8]) -> u64 fails { sc.Error } {
+    if bytes.len < 22 { fail sc.err("ZIP archive too short") }
+    let last = bytes.len - 22
+    for back in 0..std.num.min(last, 65_535) + 1 {
+        let at = last - back
+        if std.bytes.load_u32_le(bytes, at) == DIRECTORY_END && half(bytes, at + 20) == back { return at }
+    }
+    fail sc.err("ZIP missing End of Central Directory record")
+}
+
+/// Unpack every file of an archive, stored or deflated. All of them together may take `max_total_bytes`.
+pub fn read_zip(bytes: [u8], max_total_bytes: u64) -> Vec<Entry> fails { sc.Error } {
+    let end = directory_end(bytes)?
+    let count = half(bytes, end + 10)
+    let cur = word(bytes, end + 16)
+    let directory_stop = cur + word(bytes, end + 12)
+    if directory_stop > bytes.len { fail sc.err("ZIP central directory out of bounds") }
+    let entries: Vec<Entry> = []
+    let budget = max_total_bytes
+    // Entries that share their packed bytes would be unpacked again and again from a small file.
+    let packed_budget = bytes.len
+    for _ in 0..count {
+        if cur + 46 > directory_stop || std.bytes.load_u32_le(bytes, cur) != CENTRAL { fail sc.err("ZIP corrupt central directory entry") }
+        let method = half(bytes, cur + 10)
+        let expected_crc = std.bytes.load_u32_le(bytes, cur + 16)
+        let packed = word(bytes, cur + 20)
+        let size = word(bytes, cur + 24)
+        let local = word(bytes, cur + 42)
+        let name_end = cur + 46 + half(bytes, cur + 28)
+        if name_end > directory_stop { fail sc.err("ZIP entry filename out of bounds") }
+        let name = try { std.bytes.to_str(bytes[cur + 46..name_end])? } catch { std.Malformed { at } => fail sc.err("ZIP filename invalid UTF-8 at byte $at") }
+        cur = name_end + half(bytes, cur + 30) + half(bytes, cur + 32)
+        if name.ends_with("/") { continue }
+        if size > budget { fail sc.err("ZIP entry '$name' exceeds decompressed size budget ($max_total_bytes bytes)") }
+        if local + 30 > bytes.len || std.bytes.load_u32_le(bytes, local) != LOCAL { fail sc.err("ZIP corrupt local header for '$name'") }
+        let start = local + 30 + half(bytes, local + 26) + half(bytes, local + 28)
+        if start + packed > bytes.len { fail sc.err("ZIP data slice out of bounds for '$name'") }
+        if packed > packed_budget { fail sc.err("ZIP entry '$name' overlaps other entries") }
+        packed_budget -= packed
+        let source = bytes[start..start + packed]
+        let data = match method {
+            0 => source.to_vec(),
+            8 => inflate_raw(source, budget)?,
+            _ => fail sc.err("ZIP entry '$name' uses unsupported compression method $method (supported: Store=0, Deflate=8)"),
+        }
+        if data.len() != size { fail sc.err("ZIP entry '$name' size mismatch: expected $size, got ${data.len()}") }
+        let crc = std.hash.crc32(data)
+        if crc != expected_crc { fail sc.err("ZIP entry '$name' CRC-32 mismatch (expected ${hex32(expected_crc)}, got ${hex32(crc)})") }
+        budget -= size
+        entries.push(Entry { name, data })
+    }
+    entries
+}
+
+/// Pack files without compression, each file's bytes starting at a multiple of `align` (USDZ needs 64).
+pub fn write_zip_stored(entries: Vec<Entry>, align: u64) -> Vec<u8> fails { sc.Error } {
+    if entries.len() > 65_535 { fail sc.err("a ZIP archive holds at most 65535 files") }
+    let out = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    for e in entries {
+        let at = out.len()
+        if e.name.len() > 65_535 || at + e.data.len() > 4_000_000_000 { fail sc.err("'${e.name}' is too large for a ZIP archive") }
+        // The padding field has a 4 byte header, so a shorter gap takes one more step.
+        let gap = (align - (at + 30 + e.name.len()) % align) % align
+        let extra = if gap > 0 && gap < 4 { gap + align } else { gap }
+        let crc = std.hash.crc32(e.data)
+        let size = e.data.len().to_u32()
+        out.push_u32_le(LOCAL)
+        entry_header(mut out, crc, size, e.name.len(), extra)
+        out.push_str(e.name)
+        if extra > 0 {
+            out.push_u16_le(PADDING_FIELD)
+            out.push_u16_le((extra - 4).to_u16())
+            out.resize(out.len() + extra - 4, 0)
+        }
+        out.push_bytes(e.data)
+        directory.push_u32_le(CENTRAL)
+        directory.push_u16_le(20)
+        entry_header(mut directory, crc, size, e.name.len(), 0)
+        directory.resize(directory.len() + 10, 0)
+        directory.push_u32_le(at.to_u32())
+        directory.push_str(e.name)
+    }
+    let start = out.len()
+    out.push_bytes(directory.view_of())
+    out.push_u32_le(DIRECTORY_END)
+    out.push_u32_le(0)
+    for _ in 0..2u64 { out.push_u16_le(entries.len().to_u16()) }
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0)
+    out.into_vec()
+}
+/// The fields the local header and the directory share: version 2.0, no flags, stored, no date.
+priv fn entry_header(mut out: std.bytes.Bytes, crc: u32, size: u32, name_len: u64, extra: u64) {
+    out.push_u16_le(20)
+    out.push_u64_le(0)
+    out.push_u32_le(crc)
+    out.push_u32_le(size)
+    out.push_u32_le(size)
+    out.push_u16_le(name_len.to_u16())
+    out.push_u16_le(extra.to_u16())
+}

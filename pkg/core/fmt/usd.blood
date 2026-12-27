@@ -1,0 +1,161 @@
+namespace sc.fmt.usd
+
+/// USD keeps colours in linear light, meshes in display sRGB.
+priv fn to_linear(c: f32) -> f32 {
+    let x = std.f32.clamp(c, 0.0, 1.0)
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+priv fn from_linear(c: f32) -> f32 {
+    let x = std.f32.clamp(c, 0.0, 1.0)
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+priv fn push_quoted(mut out: str, name: view str) {
+    for c in name.chars() {
+        match c {
+            '\\' => out.push("\\\\"),
+            '"' => out.push("\\\""),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            _ => out.push_char(c),
+        }
+    }
+}
+priv fn five(x: f32) -> str { sc.fixed(x.to_f64(), 5) }
+priv fn linear(c: [f32; 3]) -> str { "(${five(to_linear(c[0]))}, ${five(to_linear(c[1]))}, ${five(to_linear(c[2]))})" }
+priv fn share(x: f32) -> str { five(std.f32.clamp(x, 0.0, 1.0)) }
+priv fn listed(xs: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..xs.len() { out.push(if i > 0 { ", ${xs[i]}" } else { "${xs[i]}" }) }
+    out
+}
+
+/// With `painted` the colour and opacity come from the mesh, where they are the product of material and corner.
+priv fn push_material(mut out: str, m: sc.Material, id: str, named: bool, painted: bool) {
+    let c = m.color
+    let at = "</SanguineScene/Materials/$id"
+    out.push("        def Material \"$id\"")
+    if named {
+        out.push(" (\n            displayName = \"")
+        push_quoted(mut out, m.name)
+        out.push("\"\n        )")
+    }
+    out.push("\n        {\n            token outputs:surface.connect = </SanguineScene/Materials/$id/Shader.outputs:surface>\n            def Shader \"Shader\"\n            {\n                uniform token info:id = \"UsdPreviewSurface\"\n")
+    out.push(if painted { "                color3f inputs:diffuseColor.connect = $at/Color.outputs:result>\n                float inputs:opacity.connect = $at/Opacity.outputs:result>\n" } else { "                color3f inputs:diffuseColor = ${linear([c[0], c[1], c[2]])}\n                float inputs:opacity = ${share(c[3])}\n" })
+    out.push("                color3f inputs:emissiveColor = ${linear(m.emissive)}\n                float inputs:metallic = ${share(m.metallic)}\n                float inputs:roughness = ${share(m.roughness)}\n                float inputs:ior = ${five(m.ior)}\n                token outputs:surface\n            }\n")
+    if painted {
+        out.push(reader("Color", "float3", "displayColor", linear([c[0], c[1], c[2]])))
+        out.push(reader("Opacity", "float", "displayOpacity", share(c[3])))
+    }
+    out.push("        }\n")
+}
+/// The part of a material that looks up a value on the mesh, and what it is where the mesh has none.
+priv fn reader(id: str, kind: str, primvar: str, missing: str) -> str {
+    "            def Shader \"$id\"\n            {\n                uniform token info:id = \"UsdPrimvarReader_$kind\"\n                $kind inputs:fallback = $missing\n                string inputs:varname = \"$primvar\"\n                $kind outputs:result\n            }\n"
+}
+priv fn push_mesh(mut out: str, part: sc.fmt.PartView, id: str, first: u64, y_up: bool) {
+    let mesh = part.mesh
+    let c = sc.fmt.representative_color(mesh)
+    let groups = sc.fmt.faces_by_material(mesh)
+    // One that has faces, because some programs draw everything with it.
+    let main = first + std.num.min(mesh.faces[0].mat_id.to_u64(), groups.len() - 1)
+    out.push("    def Mesh \"$id\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n")
+    if part.name != id {
+        out.push("        displayName = \"")
+        push_quoted(mut out, part.name)
+        out.push("\"\n")
+    }
+    out.push("    )\n    {\n        uniform token subdivisionScheme = \"none\"\n        rel material:binding = </SanguineScene/Materials/Mat_$main>\n")
+    if sc.fmt.has_back(mesh) { out.push("        uniform bool doubleSided = 1\n") }
+    let several = groups.any({ g => !g.is_empty() && g.len() < mesh.faces.len() })
+    if sc.fmt.has_corner_colors(mesh) { push_shades(mut out, mesh) } else if !several {
+        // One colour cannot stand for several materials: three.js draws a white one with it.
+        out.push("        color3f[] primvars:displayColor = [${linear([c[0], c[1], c[2]])}]\n")
+        if c[3] < 1.0 { out.push("        float[] primvars:displayOpacity = [${share(c[3])}]\n") }
+    }
+    let sizes: Vec<u64> = []
+    let corners: Vec<u64> = []
+    // The faces of the file that each face of the mesh became.
+    let first_loop: Vec<u64> = []
+    for fi in 0..mesh.faces.len() {
+        first_loop.push(sizes.len())
+        for l in loops_of_face(mesh, fi) {
+            sizes.push(l.len())
+            for c in l.view() { corners.push(mesh.faces[fi].ring.at(c)) }
+        }
+    }
+    first_loop.push(sizes.len())
+    out.push("        int[] faceVertexCounts = [${listed(sizes)}]\n        int[] faceVertexIndices = [${listed(corners)}")
+    out.push("]\n        point3f[] points = [")
+    for i in 0..mesh.verts.len() {
+        let p = sc.fmt.to_y_up(mesh.verts[i], y_up)
+        out.push(if i > 0 { ", (" } else { "(" })
+        sc.fmt.push_coord(mut out, p.x)
+        out.push(", ")
+        sc.fmt.push_coord(mut out, p.y)
+        out.push(", ")
+        sc.fmt.push_coord(mut out, p.z)
+        out.push(")")
+    }
+    out.push("]\n")
+    if several {
+        out.push("        uniform token subsetFamily:materialBind:familyType = \"partition\"\n")
+        for g in 0..groups.len() {
+            if groups[g].is_empty() { continue }
+            let loops: Vec<u64> = []
+            for fi in groups[g] { for l in first_loop[fi]..first_loop[fi + 1] { loops.push(l) } }
+            out.push("        def GeomSubset \"Look_$g\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {\n            uniform token elementType = \"face\"\n            uniform token familyName = \"materialBind\"\n            int[] indices = [${listed(loops)}]\n            rel material:binding = </SanguineScene/Materials/Mat_${first + g}>\n        }\n")
+        }
+    }
+    out.push("    }\n")
+}
+
+/// The loops for one face. Three.js clips the ears of one with more than four corners, which passes over corners on a straight line.
+/// It counts on a triangle for each of them, and those that are missing become points without numbers.
+priv fn loops_of_face(mesh: sc.Mesh, fi: u64) -> Vec<sc.Ring> {
+    if mesh.faces[fi].ring.len() > 4 && (sc.fmt.turns(mesh, fi).any { t => t <= 1e-6 }) { return sc.fmt.triangles_of(mesh, fi) }
+    sc.fmt.loops_of(mesh, fi, std.u64.MAX)
+}
+/// The look of every corner, in the order of the file's faces.
+priv fn push_shades(mut out: str, mesh: sc.Mesh) {
+    let shades = sc.fmt.Palette.new()
+    let slots: Vec<u64> = []
+    for fi in 0..mesh.faces.len() { for l in loops_of_face(mesh, fi) { for c in l.view() { slots.push(shades.slot(sc.fmt.corner_color(mesh, mesh.faces[fi], c))) } } }
+    let colors = ""
+    let opacities = ""
+    for k in 0..shades.colors.len() {
+        let c = shades.colors[k]
+        let lead = if k > 0 { ", " } else { "" }
+        colors.push("$lead${linear([c[0], c[1], c[2]])}")
+        opacities.push("$lead${share(c[3])}")
+    }
+    let at = listed(slots)
+    out.push("        color3f[] primvars:displayColor = [$colors] (\n            interpolation = \"faceVarying\"\n        )\n        int[] primvars:displayColor:indices = [$at]\n")
+    out.push("        float[] primvars:displayOpacity = [$opacities] (\n            interpolation = \"faceVarying\"\n        )\n        int[] primvars:displayOpacity:indices = [$at]\n")
+}
+
+/// Write a USD file as text. `y_up` turns the parts to Y up and says so in the file.
+pub fn write_usda(parts: Vec<sc.fmt.PartView>, unit: sc.units.Unit, y_up: bool) -> Vec<u8> fails { sc.Error } {
+    let keep = sc.fmt.drawable(parts, "USDA")?
+    let out = "#usda 1.0\n(\n    defaultPrim = \"SanguineScene\"\n    doc = \"Exported by ${sc.fmt.PRODUCER}\"\n    metersPerUnit = ${sc.num(unit.meters_per_unit())}\n    upAxis = \"${if y_up { "Y" } else { "Z" }}\"\n)\n\ndef Xform \"SanguineScene\"\n{\n    def Scope \"Materials\"\n    {\n"
+    let first: Vec<u64> = []
+    let n: u64 = 0
+    for k in keep {
+        let mesh = parts[k].mesh
+        first.push(n)
+        let painted = sc.fmt.has_corner_colors(mesh)
+        if mesh.materials.is_empty() { push_material(mut out, sc.fmt.painted("", sc.fmt.representative_color(mesh)), "Mat_$n", false, painted) }
+        for i in 0..mesh.materials.len() { push_material(mut out, mesh.materials[i], "Mat_${n + i}", true, painted) }
+        n += std.num.max(1, mesh.materials.len())
+    }
+    out.push("    }\n")
+    let names = sc.fmt.Names.new()
+    // Two prims side by side may not share a name.
+    let _ = names.unique("Materials")
+    for i in 0..keep.len() { push_mesh(mut out, parts[keep[i]], names.unique(if parts[keep[i]].name.is_empty() { "Mesh" } else { sc.fmt.ident(parts[keep[i]].name) }), first[i], y_up) }
+    out.push("}\n")
+    std.bytes.of_str(out)
+}
+/// Write a USDZ archive with one text layer, placed so that Apple's viewers can map it into memory.
+pub fn write_usdz(parts: Vec<sc.fmt.PartView>, unit: sc.units.Unit, y_up: bool) -> Vec<u8> fails { sc.Error } {
+    sc.codec.write_zip_stored([sc.codec.Entry { name: "scene.usda", data: write_usda(parts, unit, y_up)? }], 64)?
+}

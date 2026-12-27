@@ -1,0 +1,148 @@
+namespace sc.cli
+
+/// What `convert` is asked to do.
+struct Conversion {
+    input: str = ""
+    outs: Vec<str> = []
+    /// The format of the input when its name does not tell; `sang` is a script.
+    from: Option<str> = .None
+    to: Option<sc.io.Format> = .None
+    dialect: sc.lang.Dialect = .Pipe
+    json: bool = false
+    o: sc.convert.Options = sc.convert.Options {}
+}
+
+fn Conversion.parse(move w: Words, rules: sc.stdio.Rules) -> Conversion fails { sc.stdio.Stop } {
+    let c = Conversion {}
+    c.o.read.max_bytes = rules.max_bytes
+    c.o.read.max_faces = rules.max_faces
+    let files: Vec<str> = []
+    loop {
+        let word = w.next() ?? { break }
+        if word == "--" {
+            loop { files.push(w.next() ?? { break }) }
+            break
+        }
+        if c.reading_option(word, mut w)? || c.writing_option(word, mut w)? { continue }
+        if word.starts_with("-") { fail misused("unknown flag '$word' for `sanguine convert`. Run `sanguine help convert`.") }
+        files.push(word)
+    }
+    if files.len() > 2 { fail misused("unexpected extra positional argument '${files[2]}' (use --out/-o for multiple outputs)") }
+    if files.any({ f => f.trim_view().is_empty() }) { fail misused("empty input path or output path") }
+    if files.is_empty() { fail misused("`sanguine convert` requires an input file and at least one output path") }
+    if files.len() == 2 { c.outs.push(files[1].clone()) }
+    if c.outs.is_empty() { fail misused("`sanguine convert` requires an output path (positional or --out/-o)") }
+    c.input = files[0].clone()
+    c
+}
+/// How the input is read. False when `word` is no such option.
+fn Conversion.reading_option(mut c: Conversion, word: str, mut w: Words) -> bool fails { sc.stdio.Stop } {
+    match word {
+        "--from" => {
+            let name = w.value("--from requires a format (${std.text.join(sc.import.FORMATS.to_vec(), "|")}|blend|sang)")?
+            c.from = .Some(sc.export.extension_key(name.trim()))
+        }
+        "--dialect" | "-d" => c.dialect = dialect_of(w.value("--dialect requires value (pipe|compact)")?)?
+        "--from-unit" => c.o.from_unit = .Some(unit_after(mut w, word)?)
+        "--from-up" => c.o.read.yup = converted(try sc.convert.up_axis(w.value("--from-up requires value (auto|y|z)")?))?
+        "--extrude" => {
+            let wrong = "--extrude requires a non-zero finite thickness (e.g. 5.0)"
+            let depth = finite(w.value(wrong)?) ?? 0.0
+            if std.f64.abs(depth) <= 1e-9 { fail misused(wrong) }
+            c.o.read.depth = depth
+        }
+        "--merge" => c.o.merge = true
+        "--repair" => c.o.repair = true
+        _ => return false
+    }
+    true
+}
+/// How the outputs are written. False when `word` is no such option.
+fn Conversion.writing_option(mut c: Conversion, word: str, mut w: Words) -> bool fails { sc.stdio.Stop } {
+    match word {
+        "--to" => c.to = .Some(converted(try sc.convert.format_of(w.value("--to requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|vox|dxf|step|svg|png|jpg|jpeg|pdf|blend|fbx)")?))?)
+        "--to-unit" | "--unit" | "-u" => c.o.to_unit = .Some(unit_after(mut w, word)?)
+        "--to-up" => c.o.write.yup = converted(try sc.convert.up_axis(w.value("--to-up requires value (auto|y|z)")?))?
+        "--ascii" => c.o.write.ascii = true
+        "--binary" => c.o.write.ascii = false
+        "--section" => {
+            let wrong = "--section requires a finite Z elevation (e.g. 0.0)"
+            c.o.write.section_z = .Some(finite(w.value(wrong)?) ?? { fail misused(wrong) })
+        }
+        "--voxel-res" => {
+            let text = w.value("--voxel-res requires an integer in 4..=128")?
+            let n = whole(text) ?? 0
+            if n < 4 || n > 128 { fail misused("invalid --voxel-res '$text': expected integer in 4..=128") }
+            c.o.write.voxel_res = n
+        }
+        "--pivot" => c.o.write.settings.pivot = pivot_after(mut w)?
+        "--smooth" => c.o.write.settings.smooth_deg = .Some(smooth_after(mut w)?)
+        "--size" => c.o.write.size = size_after(mut w)?
+        "--view" => c.o.write.view = view_after(mut w)?
+        "--out" | "-o" => c.outs.append_move(paths_in(w.value("--out requires path")?)?)
+        "--json" => c.json = true
+        _ => return false
+    }
+    true
+}
+priv fn converted<T>(move r: Result<T, sc.convert.Error>) -> T fails { sc.stdio.Stop } {
+    match move r { .Ok(v) => move v, .Err(e) => fail misused(e.text()) }
+}
+
+/// `sanguine convert`: a model file, or what a script makes, as files of other formats.
+fn convert(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let rules = sc.stdio.Rules.from_env()
+    let c = Conversion.parse(move w, rules)?
+    let is_script = sc.lang.is_script(c.from ?? kind_of(c.input))
+    let from: Option<sc.io.Format> = if !is_script && c.from is .Some(name) { .Some(converted(try sc.convert.format_of(name))?) } else { .None }
+    let started = std.perf.now_ns()
+    let blender = rules.blender_of()
+    let done = try {
+        // Know every output's format before the first file is replaced.
+        let formats: Vec<sc.io.Format> = [c.to ?? { sc.convert.format_of_path(path)? } for path in c.outs]
+        let model = if is_script { c.run_script(rules)? } else { sc.convert.load_file(c.input, from, c.o, blender)? }
+        let reports: Vec<sc.convert.Report> = []
+        for i in 0..c.outs.len() { reports.push(model.write_file(c.outs[i], .Some(formats[i]), c.o, blender)?) }
+        (move reports, model.warnings.clone())
+    }
+    match move done {
+        .Ok((reports, warnings)) => c.report(reports, warnings, (std.perf.now_ns() - started).to_f64() / 1e6)?
+        .Err(e) => return refused(c.json, e.text())?
+    }
+    0
+}
+/// What a script makes. Its warnings go on with it.
+priv fn Conversion.run_script(c: Conversion, rules: sc.stdio.Rules) -> sc.convert.Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { sc.convert.Error } {
+    let text = text_from(c.input, "") catch { e => fail .Io { path: c.input.clone(), why: e.msg[2..].clone() } }
+    let scene = rules.scene()
+    scene.strict_manifold = false
+    scene.files.script_dir = folder_of(.Some(c.input.clone()))
+    let st = sc.script.Stage.on(move scene)
+    let seen = st.eval(sc.lang.TABLE, c.dialect, text, c.o.from_unit) catch { e => fail .Import { why: e.text() } }
+    let model = sc.convert.of_scene(std.mem.replace(mut st.scene, sc.scene.Scene.new()), "sang", c.o)?
+    let all = seen.warnings.clone()
+    all.append_move(std.mem.take(mut model.warnings))
+    model.warnings = move all
+    model
+}
+
+@derive(std.Json) priv struct OneOutput { elapsed_ms: f64, input: str, ok: bool = true, output: str }
+@derive(std.Json) priv struct AllOutputs { elapsed_ms: f64, input: str, ok: bool = true }
+@derive(std.Json) priv struct OutputName { output: str }
+priv fn Conversion.report(c: Conversion, reports: [sc.convert.Report], warnings: [str], elapsed_ms: f64) needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    if c.json {
+        if reports.len() == 1 {
+            let _ = say_json(both(std.json.encode(reports[0]), std.json.encode(OneOutput { elapsed_ms, input: c.input.clone(), output: c.outs[0].clone() })))?
+            return
+        }
+        let each = [both(std.json.encode(reports[i]), std.json.encode(OutputName { output: c.outs[i].clone() })) for i in 0..reports.len()]
+        let _ = say_json(both(std.json.encode(AllOutputs { elapsed_ms, input: c.input.clone() }), "{\"outputs\":[${std.text.join(each, ",")}]}"))?
+        return
+    }
+    for i in 0..reports.len() {
+        let r = reports[i]
+        let size = "[${sc.fixed(r.size.x, 2)},${sc.fixed(r.size.y, 2)},${sc.fixed(r.size.z, 2)}]"
+        let _ = say("${if i == 0 { "OK [${sc.fixed(elapsed_ms, 2)}ms]" } else { "  " }} ${r.input_format} -> ${r.output_format} (${r.source_unit} -> ${r.target_unit}, up ${r.source_up} -> ${r.target_up}) parts=${r.parts} V=${r.verts} F=${r.faces} WT=${if r.watertight { "ok" } else { "OPEN" }} NM=${r.non_manifold_edges} B=${r.boundary_edges} size=$size -> ${c.outs[i]} (${r.bytes_written} B)")?
+    }
+    for line in warnings { std.sys.Stdio.eprintln("WARN: $line") }
+}

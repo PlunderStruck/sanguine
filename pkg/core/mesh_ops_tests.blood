@@ -1,0 +1,240 @@
+namespace sc.ops
+
+priv fn about(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(1_000_001).to_f64() / 1e6 }
+
+test "a ring cut goes all the way round a box" {
+    let m = sc.test_block(2.0, 4.0, 8.0)
+    sc.test_square_uvs(mut m)
+    let cut = sc.ops.cut_quad_ring(m, (0, 4), [0.25, 0.5], 2)?
+    assert cut.mesh.verts.len() == 16 && cut.mesh.faces.len() == 14 && cut.edges.len() == 8 && cut.source_faces.len() == 14
+    assert cut.mesh.verts[8].z == -2.0 && cut.mesh.verts[9].z == 0.0
+    assert cut.mesh.is_closed_solid() && about(cut.mesh.signed_volume(), 64.0, 1e-9)
+    for f in cut.mesh.faces { assert f.uvs.len() == 4 }
+    assert sc.test_refusal(try sc.ops.cut_quad_ring(m, (0, 6), [0.5], 2)) == "cut_quad_ring: [0, 6] is not a mesh edge"
+    let order = "cut_quad_ring: fractions must be finite, strictly in (0, 1), and strictly increasing (bad value"
+    assert sc.test_refusal(try sc.ops.cut_quad_ring(m, (0, 4), [0.5, 0.25], 2)) == "$order 0.25)"
+    assert sc.test_refusal(try sc.ops.cut_quad_ring(m, (0, 4), [0.0, 0.5], 2)) == "$order 0)"
+    assert sc.test_refusal(try sc.ops.cut_quad_ring(m, (0, 4), [], 2)) == "cut_quad_ring: fractions must not be empty"
+}
+
+test "a ring cut keeps the shape, the picture, the names and the shading" {
+    verify.property(seed: 461, trials: 200) { mut t =>
+        let n = t.pick(8) + 3
+        let k = [1e-6f64, 1.0, 1e5][t.pick(3)]
+        let m = sc.test_cylinder(1.0, 2.0, n)
+        m.scale(sc.V3.splat(k))
+        // The picture follows the height, so it stays straight along every cut side.
+        for f in mut m.faces {
+            f.uvs = [[(m.verts[v].z / k).to_f32(), 0.5] for v in f.ring.view()]
+            f.op_id = 7
+        }
+        m.smooth_spans = [sc.SmoothSpan { face_end: n, smooth: sc.Smooth { angle_deg: .Some(50.0) } }, sc.SmoothSpan { face_end: n + 2, smooth: sc.Smooth { angle_deg: .None } }]
+        m.tangent_mode = .Some(.Mikk)
+        let i = t.pick(n)
+        let up = t.pick(2) == 0
+        let a = real(mut t, 0.05, 0.5)
+        let b = real(mut t, 0.55, 0.95)
+        let cut = sc.ops.cut_quad_ring(m, if up { (i, n + i) } else { (n + i, i) }, [a, b], 9) ?? { return false }
+        let out = cut.mesh
+        let ok = out.is_closed_solid() && out.faces.len() == 3 * n + 2 && cut.edges.len() == 2 * n
+        ok = ok && about(out.signed_volume(), m.signed_volume(), 1e-9 * m.signed_volume()) && out.tangent_mode == m.tangent_mode && out.next_lineage == m.next_lineage
+        for e in cut.edges {
+            let share = out.verts[e.0].z / (2.0 * k)
+            ok = ok && about(share, out.verts[e.1].z / (2.0 * k), 1e-12) && out.build_adjacency().find(e.0, e.1).is_some()
+            ok = ok && (about(if up { share } else { 1.0 - share }, a, 1e-9) || about(if up { share } else { 1.0 - share }, b, 1e-9))
+        }
+        for fi in 0..out.faces.len() {
+            let from = cut.source_faces[fi]
+            let f = out.faces[fi]
+            ok = ok && f.lineage == m.faces[from].lineage && f.tags == m.faces[from].tags && out.face_smooth(fi) == m.face_smooth(from)
+            ok = ok && f.op_id == (if from < n { 9 } else { 7 }) && out.face_normal(fi).dot(m.face_normal(from)) > 1.0 - 1e-9
+            for c in 0..f.ring.len() { ok = ok && about(f.uvs[c][0].to_f64(), out.verts[f.ring.at(c)].z / k, 1e-6) }
+        }
+        ok
+    }
+}
+
+test "a ring through a three cornered or warped face is refused" {
+    let m = sc.test_block(2.0, 2.0, 2.0)
+    let cut = m.triangulated()
+    assert sc.test_refusal(try sc.ops.cut_quad_ring(cut, (0, 4), [0.5], 2)).contains("is not a convex planar quad")
+    for k in [1e-5f64, 1.0, 1e5] {
+        let bent = m.clone()
+        bent.verts[4].x -= 0.1
+        bent.scale(sc.V3.splat(k))
+        assert sc.test_refusal(try sc.ops.cut_quad_ring(bent, (0, 4), [0.5], 2)).contains("is not a convex planar quad")
+        let round = sc.test_cylinder(1.0, 2.0, 4)
+        let ball = round.add_surface(sc.Surface.sphere(sc.v3(0.0, 0.0, 1.0), std.f64.sqrt(2.0)))
+        for f in mut round.faces { f.surface = .Some(sc.SurfaceRef { id: ball, same_sense: true }) }
+        round.scale(sc.V3.splat(k))
+        assert sc.test_refusal(try sc.ops.cut_quad_ring(round, (0, 4), [0.5], 2)).contains("departs from analytic surface")
+    }
+    let _ = m.faces.try_remove(1)
+    assert sc.test_refusal(try sc.ops.cut_quad_ring(m, (0, 4), [0.5], 2)) == "cut_quad_ring: input mesh must be a closed oriented solid"
+}
+
+test "a face is cut free and merged back" {
+    let m = sc.test_block(2.0, 3.0, 5.0)
+    let first = m.faces[0].ring
+    let round: Vec<(u64, u64)> = [(first.at(i), first.after(i)) for i in 0..4u64]
+    let free = sc.ops.split_edge_fans(m, round)?
+    let r = free.mesh.build_adjacency().surface_report()
+    assert free.mesh.verts.len() == 12 && r.boundary_edges == 8 && r.disconnected_fans.is_empty()
+    let bodies = sc.Groups.new(12)
+    for f in free.mesh.faces { for i in 0..4u64 { bodies.join(f.ring.at(i), f.ring.after(i)) } }
+    assert [v for v in 0..12u64 if bodies.find(v) == v].len() == 2
+    assert sc.test_refusal(try sc.ops.split_edge_fans(m, [(first.at(0), first.at(1))])) == "split_edge_fans: edge (4, 5) cannot be split solely by duplicating vertices"
+    assert sc.test_refusal(try sc.ops.split_edge_fans(m, [(0, 6)])) == "split_edge_fans: edge (0, 6) does not exist on mesh"
+    assert sc.test_refusal(try sc.ops.split_edge_fans(m, [(0, 99)])) == "split_edge_fans: edge (0, 99) is out of range or degenerate"
+    assert sc.test_refusal(try sc.ops.split_edge_fans(free.mesh, round)) == "split_edge_fans: input must be a closed oriented manifold (B=8, NM=0, NMV=0, CW=true)"
+
+    let ring = m.faces[5].ring
+    let cut = sc.ops.split_edge_fans(m, [(ring.at(i), ring.after(i)) for i in 0..4u64])?
+    let seam = cut.mesh.clone()
+    for v in 8..12u64 { seam.verts[v].z += 0.0004 }
+    let ids = [i for i in 8..12u64]
+    for v in ring.view() { ids.push(v) }
+    assert seam.weld_selected(ids, 0.0001)?.mesh.verts.len() == 12
+    let fixed = seam.weld_selected(ids, 0.0005)?
+    assert fixed.mesh.verts == m.verts && fixed.to == cut.source_vertices && fixed.mesh.is_closed_solid()
+}
+
+test "cutting any edges makes one copy of a vertex per group of faces left together" {
+    verify.property(seed: 462, trials: 250) { mut t =>
+        let m = sc.test_solid(mut t)
+        let adj = m.build_adjacency()
+        // Cut whole faces free, so that every chosen edge can open.
+        let loose = Vec.filled(m.faces.len(), false)
+        let edges: Vec<(u64, u64)> = []
+        for fi in 0..m.faces.len() {
+            if t.pick(4) != 0 { continue }
+            loose[fi] = true
+            for i in 0..m.faces[fi].ring.len() { edges.push((m.faces[fi].ring.at(i), m.faces[fi].ring.after(i))) }
+        }
+        let out = sc.ops.split_edge_fans(m, edges) ?? { return false }
+        let ok = out.source_vertices.len() == out.mesh.verts.len()
+        for v in 0..out.mesh.verts.len() { ok = ok && out.mesh.verts[v] == m.verts[out.source_vertices[v]] && (v >= m.verts.len() || out.source_vertices[v] == v) }
+        for fi in 0..m.faces.len() {
+            for i in 0..m.faces[fi].ring.len() { ok = ok && out.source_vertices[out.mesh.faces[fi].ring.at(i)] == m.faces[fi].ring.at(i) }
+        }
+        // Two faces still share an edge exactly when it was not cut.
+        for e in 0..adj.len() {
+            let s = adj.sides(e)
+            let f = s[0].face.to_u64()
+            let g = s[1].face.to_u64()
+            let a = out.mesh.faces[f].ring
+            let b = out.mesh.faces[g].ring
+            let joined = a.at(s[0].pos.to_u64()) == b.after(s[1].pos.to_u64()) && a.after(s[0].pos.to_u64()) == b.at(s[1].pos.to_u64())
+            ok = ok && joined == (!loose[f] && !loose[g])
+        }
+        ok && out.mesh.build_adjacency().surface_report().disconnected_fans.is_empty()
+    }
+}
+
+test "two boxes are joined through their facing sides" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_block(2.0, 2.0, 2.0)
+        sc.test_square_uvs(mut m)
+        let upper = m.clone()
+        upper.translate(sc.v3(0.0, 0.0, 4.0))
+        m.append(upper)
+        let low: Vec<u64> = [4, 5, 6, 7]
+        let high: Vec<u64> = [8, 11, 10, 9]
+        let b = sc.ops.bridge_loops(m, low, high, 0, 2)?
+        assert b.rails == [(4, 8), (5, 9), (6, 10), (7, 11)] && b.mesh.faces.len() == 14 && b.mesh.verts.len() == 16
+        assert b.mesh.is_closed_solid() && about(b.mesh.signed_volume(), 24.0, 1e-9)
+        let open = m.clone()
+        open.faces.retain { f => f.ring.view().to_vec() != low && f.ring.view().to_vec() != high }
+        assert open.faces.len() == 10 && sc.ops.bridge_loops(open, low, high, 0, 2)?.mesh.faces[10].uvs == b.mesh.faces[10].uvs
+        let one = m.clone()
+        one.faces.retain { f => f.ring.view().to_vec() != low }
+        assert sc.test_refusal(try sc.ops.bridge_loops(one, low, high, 0, 2)) == "bridge_loops: only one facing cap is present (both caps must be present or both open)"
+        assert sc.test_refusal(try sc.ops.bridge_loops(m, low, [8, 11, 10], 0, 2)) == "bridge_loops: loops must have equal length >= 3 (got 4 and 3)"
+        assert sc.test_refusal(try sc.ops.bridge_loops(m, low, [8, 11, 10, 4], 0, 2)) == "bridge_loops: loops must be simple and disjoint (repeated vertex 4)"
+        assert sc.test_refusal(try sc.ops.bridge_loops(m, low, [8, 11, 10, 99], 0, 2)) == "bridge_loops: vertex index 99 out of range (verts=16)"
+        assert sc.test_refusal(try sc.ops.bridge_loops(m, low, [15, 14, 13, 12], 0, 2)) != ""
+    }
+}
+
+test "bridging two posts end to end fills exactly the gap" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 463, trials: 200) { mut t =>
+            let n = t.pick(9) + 3
+            let k = [1e-5f64, 1.0, 1e4][t.pick(3)]
+            let gap = real(mut t, 0.1, 3.0)
+            let m = sc.test_cylinder(1.0, 1.0, n)
+            let top = m.clone()
+            m.smooth = sc.Smooth { angle_deg: .Some(20.0) }
+            top.smooth = sc.Smooth { angle_deg: .None }
+            top.translate(sc.v3(0.0, 0.0, 1.0 + gap))
+            let area = m.face_area(n)
+            m.append(top)
+            m.scale(sc.V3.splat(k))
+            // Start both loops anywhere and turn the twist to match.
+            let r = t.pick(n)
+            let s = t.pick(n)
+            let low = [n + (i + r) % n for i in 0..n]
+            let high = [2 * n + (s + n - i) % n for i in 0..n]
+            let b = sc.ops.bridge_loops(m, low, high, (s + n - r) % n + n * t.pick(3), 5) ?? { return false }
+            let ok = b.mesh.is_closed_solid() && b.mesh.faces.len() == 3 * n + 2
+            for x in b.rails { ok = ok && m.verts[x.0].sub(m.verts[x.1]).len() < (gap + 1e-9) * k }
+            // Every face has a number of its own, and the wall is shaded like the first loop's post.
+            let names: Set<u64> = Set.new()
+            for f in b.mesh.faces { ok = ok && names.insert(f.lineage) }
+            ok = ok && b.mesh.face_smooth(0).same(sc.Smooth { angle_deg: .Some(20.0) }) && b.mesh.face_smooth(n + 1).same(sc.Smooth { angle_deg: .None })
+            ok = ok && b.mesh.face_smooth(b.mesh.faces.len() - 1).same(sc.Smooth { angle_deg: .Some(20.0) })
+            ok && about(b.mesh.signed_volume(), area * (2.0 + gap) * k * k * k, 1e-9 * k * k * k * area)
+        }
+    }
+}
+
+test "influence fades along edges or through space" {
+    let m = sc.Mesh.new()
+    m.verts = [sc.ZERO, sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0), sc.v3(0.0, 1.0, 0.0), sc.v3(0.0, 0.0, 1.0)]
+    let _ = m.add_face([0, 1, 2, 3], 0, "")
+    assert m.soft_weights([0], 2.0, .Edges)? == [1.0, 0.5, 0.0, 0.5, 0.0]
+    let near = m.soft_weights([0], 2.0, .Volume)?
+    assert near[4] == 0.5 && near[2] > 0.0
+    assert m.soft_weights([0, 4], 2.0, .Edges)?[4] == 1.0 && m.soft_weights([], 2.0, .Volume)? == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert sc.test_refusal(try m.soft_weights([9], 2.0, .Edges)) == "soft_weights: seed index 9 out of range (verts=5)"
+    assert sc.test_refusal(try m.soft_weights([0], 0.0, .Edges)) == "soft_weights: radius must be finite and positive (got 0)"
+    assert sc.test_refusal(try m.soft_weights([0], std.f64.NAN, .Volume)) == "soft_weights: radius must be finite and positive (got NaN)"
+}
+
+test "influence matches a plain search for the shortest way" {
+    verify.property(seed: 464, trials: 150) { mut t =>
+        let m = sc.test_solid(mut t)
+        let size = m.aabb().size().len()
+        let nv = m.verts.len()
+        let seeds = [t.pick(nv) for _ in 0..t.pick(4) + 1]
+        let radius = real(mut t, 0.05, 1.5) * size
+        // Pass distances along every edge until nothing changes.
+        let far = Vec.filled(nv, std.f64.INFINITY)
+        for s in seeds { far[s] = 0.0 }
+        let adj = m.build_adjacency()
+        let moved = true
+        while moved {
+            moved = false
+            for e in 0..adj.len() {
+                let (u, v) = adj.key(e)
+                let d = m.verts[u].sub(m.verts[v]).len()
+                for w in [(u, v), (v, u)] {
+                    if far[w.0] + d < far[w.1] {
+                        far[w.1] = far[w.0] + d
+                        moved = true
+                    }
+                }
+            }
+        }
+        let along = m.soft_weights(seeds, radius, .Edges) ?? { return false }
+        let through = m.soft_weights(seeds, radius, .Volume) ?? { return false }
+        let ok = true
+        for v in 0..nv {
+            let straight = std.f64.INFINITY
+            for s in seeds { straight = std.f64.min(straight, m.verts[v].sub(m.verts[s]).len()) }
+            ok = ok && about(along[v], falloff(far[v], radius), 1e-9) && about(through[v], falloff(straight, radius), 1e-12)
+        }
+        ok
+    }
+}

@@ -1,0 +1,232 @@
+namespace sc.check
+
+/// A point that is written in JSON as `[x, y, z]`.
+@derive(Copy, Eq, Show) pub struct Triple { pub x: f64, pub y: f64, pub z: f64 }
+@inline pub fn triple(p: sc.V3) -> sc.check.Triple { sc.check.Triple { x: p.x, y: p.y, z: p.z } }
+@inline pub fn Triple.v3(t: sc.check.Triple) -> sc.V3 { sc.v3(t.x, t.y, t.z) }
+impl std.Json for sc.check.Triple {
+    fn to_json(t: sc.check.Triple, mut out: [u8], mut at: u64) {
+        let list: Vec<f64> = [t.x, t.y, t.z]
+        list.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> sc.check.Triple fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> sc.check.Triple fails { std.json.Bad } {
+        let start = at
+        let list: Vec<f64> = std.Json.from_json_at(bytes, mut at, depth)?
+        if list.len() != 3 { fail std.json.Bad { at: start, expected: "three numbers", found: .OpenList } }
+        sc.check.Triple { x: list[0], y: list[1], z: list[2] }
+    }
+    fn absent() -> sc.check.Triple fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "three numbers", found: .Missing } }
+}
+
+/// Everything about a mesh that a check, a test or a report asks for.
+@derive(Eq, Show, std.Json) pub struct Invariants {
+    pub verts: u64
+    pub edges: u64
+    pub faces: u64
+    pub tris: u64
+    pub euler: i64
+    /// Number of through holes. Zero unless the skin is closed.
+    pub genus: i64
+    pub watertight: bool
+    pub consistent_winding: bool
+    pub non_manifold_edges: u64
+    pub non_manifold_verts: u64 = 0
+    pub boundary_edges: u64
+    pub degenerate_faces: u64
+    pub nan_verts: u64
+    pub components: u64
+    pub signed_volume: f64
+    pub volume: f64
+    pub surface_area: f64 = 0.0
+    pub bbox_min: sc.check.Triple
+    pub bbox_max: sc.check.Triple
+    pub size: sc.check.Triple
+    /// Faces per tag, in name order.
+    pub tags: Map<str, u64>
+}
+
+/// Faces smaller than this count as slivers.
+priv const SLIVER_AREA: f64 = 1e-12
+
+/// What the points and faces of a mesh add up to, without a look at how they hang together.
+priv struct Sums { bounds: sc.Aabb, nan_verts: u64, tris: u64, slivers: u64, six: f64, area: f64, tags: Map<str, u64> }
+priv fn sums_of(m: sc.Mesh) -> Sums {
+    let bb = m.aabb()
+    let center = bb.center()
+    let origin = if center.is_finite() { center } else { sc.ZERO }
+    let nan_verts: u64 = 0
+    for v in m.verts { if !v.is_finite() { nan_verts += 1 } }
+    let tris: u64 = 0
+    let slivers: u64 = 0
+    let six = 0.0
+    let area = 0.0
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let n = m.faces[fi].ring.len()
+        if n < 3 || !in_range(m, m.faces[fi]) {
+            slivers += 1
+            continue
+        }
+        tris += n - 2
+        let (own, below) = face_measures(m, fi, origin, mut cuts)
+        area += own
+        if own < SLIVER_AREA { slivers += 1 }
+        six += below
+    }
+    let tags: Map<str, u64> = Map.new()
+    m.tag_histogram().for_each { k, n => tags.insert(k.clone(), n) }
+    Sums { bounds: bb, nan_verts, tris, slivers, six, area, tags: move tags }
+}
+/// Measure a mesh. Any input is fine: broken faces and vertices are counted, never followed.
+pub fn compute(m: sc.Mesh) -> sc.check.Invariants { invariants_of(m, sc.check.topology(m), sums_of(m)) }
+/// Faces that make a second thread worth it.
+priv const LARGE: u64 = 1500
+/// The same, with two threads for a large mesh.
+pub fn compute_shared(m: sc.Mesh) -> sc.check.Invariants needs { std.tasks.Tasks } {
+    if m.faces.len() < LARGE { return sc.check.compute(m) }
+    scope {
+        let edges = fork { sc.check.topology(m) }
+        let sums = sums_of(m)
+        let t = std.tasks.Task.join_ok(move edges)
+        invariants_of(m, t, move sums)
+    }
+}
+priv fn invariants_of(m: sc.Mesh, t: sc.check.Topology, move s: Sums) -> sc.check.Invariants {
+    let watertight = t.is_closed() && s.nan_verts == 0
+    let euler = m.verts.len().to_i64() - t.edges.to_i64() + m.faces.len().to_i64()
+    let zero = sc.check.triple(sc.ZERO)
+    let ok = s.bounds.is_valid()
+    sc.check.Invariants {
+        verts: m.verts.len(), edges: t.edges, faces: m.faces.len(), tris: s.tris, euler
+        genus: if watertight { holes(t, m.faces.len()) } else { 0 }
+        watertight, consistent_winding: t.consistent_winding
+        non_manifold_edges: t.non_manifold, non_manifold_verts: t.pinched, boundary_edges: t.boundary
+        degenerate_faces: s.slivers, nan_verts: s.nan_verts, components: t.components
+        signed_volume: s.six / 6.0, volume: std.f64.abs(s.six / 6.0), surface_area: s.area
+        bbox_min: if ok { sc.check.triple(s.bounds.min) } else { zero }
+        bbox_max: if ok { sc.check.triple(s.bounds.max) } else { zero }
+        size: sc.check.triple(s.bounds.size()), tags: move s.tags
+    }
+}
+/// Through holes of a closed skin. Loose vertices are left out, or each would hide half a hole.
+priv fn holes(t: sc.check.Topology, faces: u64) -> i64 {
+    let euler = t.used_verts.to_i64() - t.edges.to_i64() + faces.to_i64()
+    std.num.max((2 * t.components.to_i64() - euler) / 2, 0)
+}
+/// The area of a face, and six times the volume between it and `o`. A bent face counts with the triangles that it is
+/// drawn and written with. Measured from the middle of the mesh, so models far from the origin keep their digits.
+/// `cuts` is a list to work in.
+priv fn face_measures(m: sc.Mesh, fi: u64, o: sc.V3, mut cuts: Vec<[u64; 3]>) -> (f64, f64) {
+    let ids = m.faces[fi].ring.view()
+    let a = m.verts[ids[0]]
+    if ids.len() != 4 {
+        // A flat face spans the same volume however it is cut, which saves cutting round caps.
+        let sum = sc.ZERO
+        for i in 1..ids.len() - 1 { sum = sum.add(m.verts[ids[i]].sub(a).cross(m.verts[ids[i + 1]].sub(a))) }
+        let flat = ids.len() == 3 || (sum.len_sq() > 1e-24 && ids.all { v =>
+            let e = m.verts[v].sub(a)
+            let d = e.dot(sum)
+            d * d <= 1e-24 * sum.len_sq() * e.len_sq()
+        })
+        if flat { return (0.5 * sum.len(), a.sub(o).dot(sum)) }
+    }
+    let twice = 0.0
+    let six = 0.0
+    cuts.clear()
+    m.triangulate_face_into(fi, mut cuts)
+    for t in cuts {
+        let p = m.verts[ids[t[0]]]
+        let n = m.verts[ids[t[1]]].sub(p).cross(m.verts[ids[t[2]]].sub(p))
+        twice += n.len()
+        six += p.sub(o).dot(n)
+    }
+    (0.5 * twice, six)
+}
+
+/// Below this `volume / area^1.5` a part is a sheet with no inside.
+pub const MIN_COMPACTNESS: f64 = 1e-9
+
+/// `volume / area^1.5`, which has no unit: 0.068 for a cube, 0.094 for a sphere, about
+/// `thickness / (2.8 * width)` for a sheet.
+pub fn Invariants.compactness(i: sc.check.Invariants) -> f64 { i.signed_volume / (i.surface_area * std.f64.sqrt(i.surface_area)) }
+/// Empty, inside out, or a sheet with next to no thickness for its size.
+pub fn Invariants.has_negligible_volume(i: sc.check.Invariants) -> bool {
+    let c = i.compactness()
+    !(std.f64.is_finite(i.signed_volume) && std.f64.is_finite(i.surface_area) && i.surface_area > 0.0 && std.f64.is_finite(c) && c > MIN_COMPACTNESS)
+}
+pub fn Invariants.is_valid_solid(i: sc.check.Invariants) -> bool {
+    i.watertight && i.consistent_winding && i.non_manifold_edges == 0 && i.non_manifold_verts == 0 && i.nan_verts == 0 && !i.has_negligible_volume()
+}
+
+/// A volume with three decimals, five below 0.01, and an exponent below 0.001. `plus` writes a leading `+` when it is not negative.
+pub fn volume_text(v: f64, plus: bool = false) -> str {
+    let size = std.f64.abs(v)
+    let text = if v != 0.0 && size < 0.001 { sc.sci(v, 2) } else { sc.fixed(v, if v != 0.0 && size < 0.01 { 5 } else { 3 }) }
+    if plus && v.to_bits() >> 63 == 0 { "+$text" } else { text }
+}
+
+priv fn corner_text(p: sc.check.Triple) -> str { "[${sc.fixed(p.x, 2)},${sc.fixed(p.y, 2)},${sc.fixed(p.z, 2)}]" }
+/// The one-line report of a part, with its first eight tags below.
+pub fn Invariants.summary_line(i: sc.check.Invariants, name: str) -> str {
+    let ok = i.watertight && i.consistent_winding
+    let s = "- $name: V=${i.verts} F=${i.faces} WT=${if ok { "ok" } else { "BAD" }} NM=${i.non_manifold_edges} B=${i.boundary_edges}"
+    if !ok {
+        if i.non_manifold_verts > 0 { s.push(" NMV=${i.non_manifold_verts}") }
+        if !i.consistent_winding { s.push(" CW=BAD") }
+        if i.nan_verts > 0 { s.push(" NaN=${i.nan_verts}") }
+    }
+    s.push(" g=${i.genus} vol=${sc.check.volume_text(i.volume)} bbox=${corner_text(i.bbox_min)}..${corner_text(i.bbox_max)} size=${corner_text(i.size)}")
+    if i.tags.len() > 0 {
+        s.push("\n  tags:")
+        let shown: u64 = 0
+        i.tags.for_each { k, n =>
+            if shown < 8 { s.push(" $k($n)") }
+            shown += 1
+        }
+    }
+    s
+}
+
+/// What a drawing needs to know about a mesh.
+pub struct Blueprint {
+    pub size: sc.V3
+    pub volume: f64
+    pub genus: i64
+    pub watertight: bool
+    pub face_normals: Vec<sc.V3>
+    /// Edges to draw: creases sharper than the limit, open edges and tangled ones. In vertex order.
+    pub feature_edges: Vec<(u32, u32)>
+    /// The other edges with the two faces beside them. In vertex order.
+    pub smooth_edges: Vec<(u32, u32, u32, u32)>
+}
+/// Split the edges of a mesh into creases and smooth ones. `cos_crease` is the cosine of the angle where a crease starts.
+pub fn blueprint(m: sc.Mesh, cos_crease: f64) -> sc.check.Blueprint {
+    let t = sc.check.topology(m)
+    let bb = m.aabb()
+    let center = bb.center()
+    let origin = if center.is_finite() { center } else { sc.ZERO }
+    let watertight = t.is_closed() && m.verts.all { v => v.is_finite() }
+    let six = 0.0
+    let normals: Vec<sc.V3> = Vec.with_capacity(m.faces.len())
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let real = in_range(m, m.faces[fi])
+        normals.push(if real { m.face_normal(fi) } else { sc.ZERO })
+        if real && m.faces[fi].ring.len() >= 3 { six += face_measures(m, fi, origin, mut cuts).1 }
+    }
+    let out = sc.check.Blueprint {
+        size: bb.size(), volume: std.f64.abs(six / 6.0), genus: if watertight { holes(t, m.faces.len()) } else { 0 }, watertight
+        face_normals: move normals, feature_edges: [], smooth_edges: []
+    }
+    let sides = sorted_sides(m)
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = run_end(sides, i)
+        let a = sides[i]
+        let smooth = end - i == 2 && !(out.face_normals[a.face.to_u64()].dot(out.face_normals[sides[i + 1].face.to_u64()]) < cos_crease)
+        if smooth { out.smooth_edges.push((a.lo, a.hi, a.face, sides[i + 1].face)) } else { out.feature_edges.push((a.lo, a.hi)) }
+        i = end
+    }
+    out
+}

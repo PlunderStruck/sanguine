@@ -1,0 +1,517 @@
+namespace sc.solid
+
+/// A shape held as an exact recipe instead of triangles: simple exact shapes, and how they join. Every point in
+/// space has a distance to its skin, so rounds, fillets, shells and soft organic blends are true curves at any
+/// size, and `sc.solid.mesh` can then draw the skin as finely as wanted.
+///
+/// Steps are stored children first. The recipe holds joins and overlaps only: cutting is overlapping with the outside.
+pub struct Solid { priv steps: Vec<Step>, priv leaves: Vec<Leaf>, priv flats: Vec<sc.solid.Profile>, priv depth: u32, priv camps: Camps = Camps { all: [], seats: [] } }
+
+/// How two shapes meet along the line where their skins cross.
+@derive(Copy, Eq, Show) pub enum Blend {
+    /// A crisp edge.
+    Sharp
+    /// A true fillet (or, on an outer edge, a rounded edge) with this radius.
+    Round { r: f64 }
+    /// A flat bevel whose two edges lie this far from the original edge.
+    Bevel { by: f64 }
+    /// A soft organic merge, spread over about this distance.
+    Soft { by: f64 }
+}
+
+/// A blend as stored in the recipe. `square` promises that the two skins always cross at a right angle, which keeps
+/// the fillet even where one of them turns a sharp corner. `flat` says that they cross at one angle everywhere, as planes do. `deep` is how
+/// much farther than usual from a fillet's skin the steps above look at it, for the inside of a hollowed shape. `loose`
+/// says that one of the two has bumps or soft blends, or for a bevel that it has to do without looking for its edge.
+@derive(Copy, Eq, Show) struct Edge { kind: sc.solid.Blend, square: bool, flat: bool = false, deep: f64 = 0.0, loose: bool = false }
+/// Whether the ball of a fillet has to be followed as it rolls. Between planes, and between skins that always cross at a
+/// right angle, its middle is known from the two distances alone. What bumps and soft blends give is no true distance: a
+/// ball would not touch their skin but cross it at a crease. The two distances and the angle between them always give a
+/// fillet that runs smoothly into both.
+fn Edge.rolls(e: Edge) -> bool { !e.square && !e.flat && !e.loose && e.kind is .Round { .. } }
+/// Whether a bevel has to look for the edge that it is on. Where the two skins always cross at one angle, that is not
+/// needed: the two distances say it all.
+fn Edge.leans(e: Edge) -> bool { !e.square && !e.flat && !e.loose && e.kind is .Bevel { .. } }
+/// Whether its distance never jumps, as long as those of the two shapes do not.
+fn Edge.is_even(e: Edge) -> bool { e.square || e.flat || e.kind is .Sharp | .Soft { .. } }
+fn Edge.crisp(e: Edge) -> Edge { Edge { kind: .Sharp, square: false, flat: e.flat, loose: e.loose } }
+/// How far from the middle of its ball a fillet of radius `r` is worked out; further off, a close guess has to do.
+fn Edge.follows(e: Edge, r: f64) -> f64 { 2.0 * r + e.deep }
+/// How far a ball's middle may be from where it would be between flat skins, in radii.
+const DRIFT: f64 = 1.0
+
+@derive(Copy, Eq, Show) enum Op { Leaf { at: u32, inside_out: bool }, Join { with: Edge }, Meet { with: Edge }, Grow { by: f64 }, Wall { thick: f64, inside_out: bool }, Rough { amp: f64, size: f64, seed: u32 } }
+/// `span` is how many steps this one and everything below it take. `even` promises that the distance they give never
+/// changes faster than one moves, and never jumps. `id` is its number in the recipe of the whole shape, or that of the first
+/// one there that makes the same.
+@derive(Copy, Show) struct Step { op: Op, span: u32, even: bool = true, id: u32 = NONE }
+
+@derive(Copy, Show) enum Shape {
+    /// Half sizes of the sharp core, grown by `r`.
+    Box { core: sc.V3, r: f64 }
+    Ball { r: f64 }
+    Egg { radii: sc.V3 }
+    /// Two balls on the z axis at 0 and `len`, and the smooth cone around them. `tilt` is the sine of its side.
+    Limb { r0: f64, r1: f64, len: f64, tilt: f64 }
+    /// Everything below z = 0. One face of a bigger shape also says which ball (in its own frame) that shape is inside.
+    Below { mid: sc.V3, reach: f64 }
+    /// An outline pulled endlessly along z. Other shapes cut it off below `from` and above `to`, which matters only for its bounds.
+    Prism { flat: u32, from: f64, to: f64 }
+    /// An outline in (distance from z axis, z), spun around the z axis.
+    Lathe { flat: u32 }
+}
+/// A shape in its own frame: world = at + x*x_axis + y*y_axis + z*z_axis.
+@derive(Copy, Show) struct Leaf { at: sc.V3, x: sc.V3, y: sc.V3, z: sc.V3, shape: Shape, mat: u16 }
+
+priv fn one(shape: Shape) -> sc.solid.Solid {
+    let leaf = Leaf { at: sc.ZERO, x: sc.AXIS_X, y: sc.AXIS_Y, z: sc.AXIS_Z, shape, mat: 0 }
+    Solid { steps: [Step { op: .Leaf { at: 0, inside_out: false }, span: 1 }], leaves: [leaf], flats: [], depth: 1 }
+}
+fn above_zero(xs: [f64], what: str) -> () fails { sc.Error } {
+    for x in xs { if !(x > 0.0) || !std.f64.is_finite(x) { fail sc.err("$what must be above 0") } }
+}
+
+/// A box around the origin, every edge and corner rounded by `r` (0 for sharp).
+pub fn box(size: sc.V3, r: f64) -> sc.solid.Solid fails { sc.Error } {
+    above_zero(size.to_array(), "box size")?
+    let half = size.scale(0.5)
+    let most = sc.lesser(half.x, sc.lesser(half.y, half.z))
+    if !(r >= 0.0 && r <= most * (1.0 + 1e-12)) { fail sc.err("box rounding must be between 0 and half the shortest side") }
+    one(.Box { core: half.sub(sc.V3.splat(sc.lesser(r, most))), r: sc.lesser(r, most) })
+}
+pub fn ball(r: f64) -> sc.solid.Solid fails { sc.Error } {
+    above_zero([r], "ball radius")?
+    one(.Ball { r })
+}
+/// An ellipsoid with these three radii.
+pub fn egg(radii: sc.V3) -> sc.solid.Solid fails { sc.Error } {
+    above_zero(radii.to_array(), "egg radii")?
+    one(.Egg { radii })
+}
+/// A limb from `a` to `b`: a ball at each end and the smooth tapering skin between them.
+pub fn limb(a: sc.V3, ra: f64, b: sc.V3, rb: f64) -> sc.solid.Solid fails { sc.Error } {
+    above_zero([ra, rb], "limb radius")?
+    let along = b.sub(a)
+    let len = along.len()
+    // One end swallows the other: only the larger ball shows.
+    if len <= std.f64.abs(ra - rb) + 1e-12 { return sc.solid.ball(sc.greater(ra, rb))?.moved(if ra >= rb { a } else { b }) }
+    one(.Limb { r0: ra, r1: rb, len, tilt: (ra - rb) / len }).framed(a, along)
+}
+/// Everything on the far side of a plane: the side `normal` points away from is solid.
+pub fn below(point: sc.V3, normal: sc.V3) -> sc.solid.Solid fails { sc.Error } {
+    if !(normal.len() > 0.0) { fail sc.err("a plane needs a direction") }
+    one(.Below { mid: sc.ZERO, reach: std.f64.INFINITY }).framed(point, normal)
+}
+/// How the ends of a prism are finished. Radii and bevels sit on the rim, inside the drawn outline.
+@derive(Copy) pub struct Ends { pub top: sc.solid.Blend = .Sharp, pub bottom: sc.solid.Blend = .Sharp }
+/// An outline pulled up from z = 0 to z = `height`.
+pub fn prism(move flat: sc.solid.Profile, height: f64, ends: sc.solid.Ends) -> sc.solid.Solid fails { sc.Error } { sc.solid.prisms([move flat], height, ends)? }
+/// Several outlines pulled up as one shape. They may overlap, such as the strokes of a letter.
+pub fn prisms(flats: Vec<sc.solid.Profile>, height: f64, ends: sc.solid.Ends) -> sc.solid.Solid fails { sc.Error } {
+    above_zero([height], "prism height")?
+    let sides: Vec<sc.solid.Solid> = []
+    for f in flats {
+        let side = one(.Prism { flat: 0, from: 0.0, to: height })
+        side.flats.push(f.clone())
+        sides.push(side)
+    }
+    let side = sc.solid.all(sides, .Sharp)?
+    // Each end knows the ball that holds the whole shape. Once the side is worked into other shapes, that is all that is
+    // left to say how far it goes.
+    let bb = side.bounds()
+    let (mid, reach) = (bb.center(), 0.5 * bb.size().len())
+    // Both ends are square to the side.
+    let capped = pair(side, facing(sc.v3(0.0, 0.0, height), sc.AXIS_Z, mid, reach), .Meet { with: Edge { kind: checked(ends.top)?, square: true } })
+    pair(capped, facing(sc.ZERO, sc.AXIS_Z.neg(), mid, reach), .Meet { with: Edge { kind: checked(ends.bottom)?, square: true } })
+}
+priv fn facing(at: sc.V3, out: sc.V3, mid: sc.V3, reach: f64) -> sc.solid.Solid {
+    let s = one(.Below { mid, reach })
+    s.leaves[0] = wall(at, out, 0, mid, reach)
+    s
+}
+/// An outline drawn in (radius, height), spun around the z axis.
+pub fn lathe(move flat: sc.solid.Profile) -> sc.solid.Solid fails { sc.Error } {
+    if flat.low().x < -1e-12 { fail sc.err("a spun outline must stay on the right of the axis") }
+    let s = one(.Lathe { flat: 0 })
+    s.flats.push(flat.off_axis()?)
+    s
+}
+/// An upright cylinder from z = 0 to z = `height`.
+pub fn rod(r: f64, height: f64, ends: sc.solid.Ends) -> sc.solid.Solid fails { sc.Error } { sc.solid.prism(sc.solid.circle(r)?, height, ends)? }
+/// A ring around the z axis.
+pub fn ring(major: f64, minor: f64) -> sc.solid.Solid fails { sc.Error } {
+    above_zero([major, minor], "ring radius")?
+    if minor >= major { fail sc.err("a ring's tube must be thinner than its ring") }
+    sc.solid.lathe(sc.solid.circle(minor)?.placed(by: sc.v2(major, 0.0))?)?
+}
+
+// Moving. Only the frames of the simple shapes change, so nothing is lost however often it is moved.
+
+fn Solid.each_leaf(move s: sc.solid.Solid, f: Leaf -> Leaf) -> sc.solid.Solid {
+    for leaf in mut s.leaves { leaf = f(leaf) }
+    s
+}
+pub fn Solid.moved(move s: sc.solid.Solid, by: sc.V3) -> sc.solid.Solid { s.each_leaf { l => Leaf { at: l.at.add(by), ..l } } }
+/// Turn by degrees around x, then y, then z, about the origin.
+pub fn Solid.turned(move s: sc.solid.Solid, deg: sc.V3) -> sc.solid.Solid {
+    let m = sc.M3.euler_xyz_deg(deg.x, deg.y, deg.z)
+    s.each_leaf { l => Leaf { at: l.at.mul_mat3(m), x: l.x.mul_mat3(m), y: l.y.mul_mat3(m), z: l.z.mul_mat3(m), ..l } }
+}
+/// Stand the shape's z axis along `up` at `at`, turned so that its y axis points towards `front` as far as that allows.
+pub fn Solid.faced(move s: sc.solid.Solid, at: sc.V3, up: sc.V3, front: sc.V3) -> sc.solid.Solid fails { sc.Error } {
+    let z = up.normalized()
+    let x = front.cross(z)
+    if !(x.len() > 1e-9 * front.len()) { fail sc.err("the two directions must not be parallel") }
+    s.in_frame(at, x.normalized(), z)
+}
+/// Stand the shape's z axis along `up` at `at`.
+pub fn Solid.framed(move s: sc.solid.Solid, at: sc.V3, up: sc.V3) -> sc.solid.Solid {
+    let z = up.normalized()
+    // Upright stays exactly upright, and upside down turns around x.
+    let x = if std.f64.abs(z.x) < 1e-12 && std.f64.abs(z.y) < 1e-12 { sc.AXIS_X } else { sc.AXIS_Z.cross(z).normalized() }
+    s.in_frame(at, x, z)
+}
+priv fn Solid.in_frame(move s: sc.solid.Solid, at: sc.V3, x: sc.V3, z: sc.V3) -> sc.solid.Solid {
+    let y = z.cross(x)
+    s.each_leaf { l =>
+        let to: [sc.V3; 3] = [l.x, l.y, l.z]
+        let r = [x.scale(v.x).add(y.scale(v.y)).add(z.scale(v.z)) for v in to]
+        Leaf { at: at.add(x.scale(l.at.x)).add(y.scale(l.at.y)).add(z.scale(l.at.z)), x: r[0], y: r[1], z: r[2], ..l }
+    }
+}
+/// The mirror image across the plane through `point` with this normal.
+pub fn Solid.mirrored(move s: sc.solid.Solid, point: sc.V3, normal: sc.V3) -> sc.solid.Solid {
+    let n = normal.normalized()
+    s.each_leaf { l =>
+        // A mirrored frame is left handed. Every shape here except an outline looks the same either way, and an
+        // outline is measured by its own coordinates, so left handed frames need no special care.
+        Leaf {
+            at: l.at.sub(n.scale(2.0 * l.at.sub(point).dot(n)))
+            x: l.x.sub(n.scale(2.0 * l.x.dot(n)))
+            y: l.y.sub(n.scale(2.0 * l.y.dot(n)))
+            z: l.z.sub(n.scale(2.0 * l.z.dot(n)))
+            ..l
+        }
+    }
+}
+/// Larger or smaller about the origin, blends and walls included.
+pub fn Solid.scaled(move s: sc.solid.Solid, by: f64) -> sc.solid.Solid fails { sc.Error } {
+    if !(by > 0.0) || !std.f64.is_finite(by) { fail sc.err("a size must be above 0") }
+    for f in mut s.flats { f = f.clone().scaled(by) }
+    for l in mut s.leaves {
+        let shape: Shape = match l.shape {
+            .Box { core, r } => .Box { core: core.scale(by), r: r * by }
+            .Ball { r } => .Ball { r: r * by }
+            .Egg { radii } => .Egg { radii: radii.scale(by) }
+            .Limb { r0, r1, len, tilt } => .Limb { r0: r0 * by, r1: r1 * by, len: len * by, tilt }
+            .Below { mid, reach } => .Below { mid: mid.scale(by), reach: reach * by }
+            .Prism { flat, from, to } => .Prism { flat, from: from * by, to: to * by }
+            .Lathe { flat } => .Lathe { flat }
+        }
+        l = Leaf { at: l.at.scale(by), shape, ..l }
+    }
+    for step in mut s.steps {
+        let op: Op = match step.op {
+            .Leaf { .. } => step.op
+            .Join { with } => .Join { with: with.scaled(by) }
+            .Meet { with } => .Meet { with: with.scaled(by) }
+            .Grow { by: far } => .Grow { by: far * by }
+            .Wall { thick, inside_out } => .Wall { thick: thick * by, inside_out }
+            .Rough { amp, size, seed } => .Rough { amp: amp * by, size: size * by, seed }
+        }
+        step = Step { op, ..step }
+    }
+    s
+}
+priv fn Edge.scaled(e: Edge, k: f64) -> Edge {
+    let kind: sc.solid.Blend = match e.kind { .Sharp => .Sharp, .Round { r } => .Round { r: r * k }, .Bevel { by } => .Bevel { by: by * k }, .Soft { by } => .Soft { by: by * k } }
+    Edge { kind, deep: e.deep * k, ..e }
+}
+/// The same shape made of material number `mat`.
+pub fn Solid.made_of(move s: sc.solid.Solid, mat: u16) -> sc.solid.Solid { s.each_leaf { l => Leaf { mat, ..l } } }
+/// Every piece that was never given a material, or was given number 0, gets this one.
+pub fn Solid.lined(move s: sc.solid.Solid, mat: u16) -> sc.solid.Solid {
+    for l in mut s.leaves { if l.mat == 0 { l.mat = mat } }
+    s
+}
+/// The material of the first piece.
+pub fn Solid.first_material(s: sc.solid.Solid) -> u16 { if s.leaves.is_empty() { 0 } else { s.leaves[0].mat } }
+
+// Combining.
+
+/// Everything in either shape.
+pub fn Solid.join(move a: sc.solid.Solid, move b: sc.solid.Solid, with: sc.solid.Blend) -> sc.solid.Solid fails { sc.Error } { pair(a, b, .Join { with: Edge { kind: checked(with)?, square: false } }) }
+/// Only what is in both.
+pub fn Solid.meet(move a: sc.solid.Solid, move b: sc.solid.Solid, with: sc.solid.Blend) -> sc.solid.Solid fails { sc.Error } { pair(a, b, .Meet { with: Edge { kind: checked(with)?, square: false } }) }
+/// `a` with `b` taken away. The new edge is rounded or bevelled on the solid that is left.
+pub fn Solid.cut(move a: sc.solid.Solid, move b: sc.solid.Solid, with: sc.solid.Blend) -> sc.solid.Solid fails { sc.Error } { pair(a, b.outside(), .Meet { with: Edge { kind: checked(with)?, square: false } }) }
+
+priv fn checked(b: sc.solid.Blend) -> sc.solid.Blend fails { sc.Error } {
+    let k = match b { .Sharp => 0.0, .Round { r } => r, .Bevel { by } => by, .Soft { by } => by }
+    if !(k >= 0.0) || !std.f64.is_finite(k) { fail sc.err("a blend size must be 0 or more") }
+    if k == 0.0 { .Sharp } else { b }
+}
+priv fn pair(move a: sc.solid.Solid, move b: sc.solid.Solid, op: Op) -> sc.solid.Solid {
+    // Where the skins of both can be.
+    let (ra, rb) = (a.skin_box(), b.skin_box())
+    let room = sc.Aabb { min: ra.min.max(rb.min), max: ra.max.min(rb.max) }
+    // Shapes that stand on each other may be a rounding error apart.
+    let far = sc.greater(room.min.largest(), room.max.largest())
+    if std.f64.is_finite(far) { room = room.grown(1e-12 * far) }
+    let shift = a.leaves.len().to_u32()
+    let flat_shift = a.flats.len().to_u32()
+    // The ends of many rods often lie in one plane. As one face they need to be looked at only once.
+    let place: Vec<u32> = []
+    for l in b.leaves {
+        let known: Option<u32> = .None
+        if l.shape is .Below { .. } { for i in 0..shift { if a.leaves[i.to_u64()].one_plane(l) is .Some(both) {
+            a.leaves[i.to_u64()] = both
+            known = .Some(i)
+            break
+        } } }
+        place.push(known ?? a.leaves.len().to_u32())
+        if known.is_some() { continue }
+        let shape: Shape = match l.shape { .Prism { flat, from, to } => .Prism { flat: flat + flat_shift, from, to }, .Lathe { flat } => .Lathe { flat: flat + flat_shift }, _ => l.shape }
+        a.leaves.push(Leaf { shape, ..l })
+    }
+    for step in mut b.steps {
+        if step.op is .Leaf { at, inside_out } { step = Step { op: .Leaf { at: place[at.to_u64()], inside_out }, ..step } }
+    }
+    for f in b.flats { a.flats.push(f.clone()) }
+    let (steps_a, steps_b) = (a.steps.clone(), b.steps.clone())
+    let steps = if op.splits_at_corners() { without_idle(with_corners(steps_a, steps_b, op, room, mut a.leaves, mut a.flats)) } else { together(steps_a, steps_b, op, a.leaves) }
+    number_steps(mut steps)
+    let depth = depth_of(steps)
+    Solid { steps, leaves: a.leaves.clone(), flats: a.flats.clone(), depth }
+}
+/// Give every step its `id`.
+priv fn number_steps(mut steps: Vec<Step>) {
+    let known: Map<(u64, u32, u32), u32> = Map.new()
+    for i in 0..steps.len() {
+        let (a, b) = match steps[i].op {
+            .Leaf { .. } => (NONE, NONE)
+            .Join { .. } | .Meet { .. } => (steps[sides_of(steps, i).1 - 1].id, steps[i - 1].id)
+            _ => (steps[i - 1].id, NONE)
+        }
+        let key = (steps[i].op.mixed(), a, b)
+        let id = i.to_u32()
+        // Two different ones hardly ever have the same key.
+        if known.lookup(key) is .Some(k) { if steps[k.to_u64()].op == steps[i].op { id = k } } else { known.insert(key, id) }
+        steps[i].id = id
+    }
+}
+@overflow(wrap) priv fn Op.mixed(op: Op) -> u64 {
+    let (kind, a, b, c) = match op {
+        .Leaf { at, inside_out } => (if inside_out { 1u64 } else { 0 }, at.to_f64(), 0.0f64, 0.0f64)
+        .Join { with } => (2u64, with.size(), with.deep, 0.0f64)
+        .Meet { with } => (3u64, with.size(), with.deep, 0.0f64)
+        .Grow { by } => (4u64, by, 0.0f64, 0.0f64)
+        .Wall { thick, inside_out } => (if inside_out { 6u64 } else { 5 }, thick, 0.0f64, 0.0f64)
+        .Rough { amp, size, seed } => (7u64, amp, size, seed.to_f64())
+    }
+    for x in [a, b, c] { kind = (kind ^ std.f64.to_bits(x)) * 0x9E3779B97F4A7C15 ^ kind >> 31 }
+    kind
+}
+fn Edge.size(e: Edge) -> f64 { match e.kind { .Sharp => 0.0, .Round { r } => r, .Bevel { by } => -by, .Soft { by } => by } }
+/// Two finished recipes and the step that combines them. The deeper side goes first, so the number of waiting results
+/// stays near the logarithm of the size.
+priv fn together(move a: Vec<Step>, move b: Vec<Step>, op: Op, leaves: [Leaf]) -> Vec<Step> {
+    let swap = depth_of(b) > depth_of(a)
+    let steps = if swap { b.clone() } else { a.clone() }
+    for s in if swap { a } else { b } { steps.push(s) }
+    let last = op
+    let even = a.len() == 0 || b.len() == 0 || a[a.len() - 1].even && b[b.len() - 1].even
+    if op is .Join { with } | .Meet { with } {
+        let flat = steps.all { x => if x.op is .Leaf { at, .. } { leaves[at.to_u64()].shape is .Below { .. } } else { true } }
+        let loose = steps.any { x => x.op is .Rough { .. } | .Join { with: Edge { kind: .Soft { .. }, .. } } | .Meet { with: Edge { kind: .Soft { .. }, .. } } }
+        // The edge that a bevel is on is only looked for where that is sure to work out: not on two skins of one thin wall,
+        // or on fillets that may stop anywhere.
+        if with.kind is .Bevel { .. } && (!even || steps.any({ x => x.op is .Wall { .. } })) { loose = true }
+        let e = Edge { flat: flat || with.flat, loose, ..with }
+        // The ball of a fillet needs true distances to roll on, so bevels below it only go by those.
+        if e.rolls() { set_loose(mut steps) }
+        last = if op is .Join { .. } { .Join { with: e } } else { .Meet { with: e } }
+        // Fillets may jump where their ball stops fitting, and bevels lean on an angle that changes from place to place.
+        even = even && e.is_even()
+    }
+    steps.push(Step { op: last, span: steps.len().to_u32() + 1, even })
+    steps
+}
+/// Bevels that look for their edge do without that from now on.
+priv fn set_loose(mut steps: Vec<Step>) {
+    for x in mut steps { if x.op is .Join { with } | .Meet { with } && with.leans() {
+        let known = Edge { loose: true, ..with }
+        x.op = if x.op is .Join { .. } { .Join { with: known } } else { .Meet { with: known } }
+    } }
+}
+/// The same shape with bevels that go by the two distances alone. Where the skins cross at an angle that changes, those are
+/// a little less wide or flat than asked for, but they have no steps where an edge ends or two of them meet. None when
+/// that changes nothing.
+fn Solid.eased(s: sc.solid.Solid) -> Option<sc.solid.Solid> {
+    if !s.steps.any({ x => if x.op is .Join { with } | .Meet { with } { with.leans() } else { false } }) { return .None }
+    let steps = s.steps.clone()
+    set_loose(mut steps)
+    .Some(sc.solid.Solid { steps: move steps, leaves: s.leaves.clone(), flats: s.flats.clone(), depth: s.depth })
+}
+/// How many results wait at once while working through the steps.
+priv fn depth_of(steps: [Step]) -> u32 {
+    let (now, most) = (0u32, 0u32)
+    for s in steps {
+        if s.op is .Leaf { .. } { now += 1 } else if s.op is .Join { .. } | .Meet { .. } { now -= 1 }
+        most = std.num.max(most, now)
+    }
+    most
+}
+/// Join any number of shapes. Much faster to use later than joining one after the other.
+pub fn all(move parts: Vec<sc.solid.Solid>, with: sc.solid.Blend) -> sc.solid.Solid fails { sc.Error } {
+    if parts.is_empty() { fail sc.err("nothing to join") }
+    if parts.len() == 1 { return parts.pop() ?? sc.solid.ball(1.0)? }
+    // Split by place, so whole branches drop out when looking far away from them.
+    let boxes = [p.bounds() for p in parts]
+    let whole = sc.Aabb.empty()
+    for b in boxes { if b.is_valid() { whole.include(b.center()) } }
+    let size = whole.size()
+    let key: Vec<f64> = [if size.x >= size.y && size.x >= size.z { b.center().x } else if size.y >= size.z { b.center().y } else { b.center().z } for b in boxes]
+    let order = [i for i in 0..parts.len()]
+    order.sort_by { a, b => key[a].cmp(key[b]).then(a.cmp(b)) }
+    let half = parts.len() / 2
+    let left = [parts[i].clone() for i in order[0..half]]
+    let right = [parts[i].clone() for i in order[half..order.len()]]
+    sc.solid.all(left, with)?.join(sc.solid.all(right, with)?, with)?
+}
+
+/// Everything that is not the shape. Joins and overlaps trade places, so no step ever has to turn a result around.
+fn Solid.outside(move s: sc.solid.Solid) -> sc.solid.Solid {
+    for step in mut s.steps {
+        let op: Op = match step.op {
+            .Leaf { at, inside_out } => .Leaf { at, inside_out: !inside_out }
+            .Join { with } => .Meet { with }
+            .Meet { with } => .Join { with }
+            .Grow { by } => .Grow { by: -by }
+            .Wall { thick, inside_out } => .Wall { thick, inside_out: !inside_out }
+            .Rough { amp, size, seed } => .Rough { amp: -amp, size, seed }
+        }
+        step = Step { op, ..step }
+    }
+    s
+}
+priv fn Solid.then(move s: sc.solid.Solid, op: Op) -> sc.solid.Solid {
+    let even = s.steps[s.steps.len() - 1].even && !(op is .Rough { .. })
+    s.steps.push(Step { op, span: s.steps.len().to_u32() + 1, even, id: s.steps.len().to_u32() })
+    s
+}
+/// Push the whole skin out by `by`, or in when negative.
+pub fn Solid.grown(move s: sc.solid.Solid, by: f64) -> sc.solid.Solid {
+    if by == 0.0 { return s }
+    deepen(mut s.steps, sc.greater(-by, 0.0), sc.greater(by, 0.0))
+    s.then(.Grow { by })
+}
+/// The next step will look this much farther in and out from the skin, so fillets must be right that far away.
+priv fn deepen(mut steps: Vec<Step>, inside: f64, outside: f64) {
+    for i in 0..steps.len() {
+        let (with, by) = match steps[i].op { .Join { with } => (with, inside), .Meet { with } => (with, outside), _ => { continue } }
+        if !with.rolls() || by == 0.0 { continue }
+        let edge = Edge { deep: with.deep + by, ..with }
+        steps[i].op = if steps[i].op is .Join { .. } { .Join { with: edge } } else { .Meet { with: edge } }
+    }
+}
+/// Hollow it out, leaving a wall this thick inside the skin.
+pub fn Solid.hollowed(move s: sc.solid.Solid, thick: f64) -> sc.solid.Solid fails { sc.Error } {
+    above_zero([thick], "wall thickness")?
+    // A wall of exactly half the shape leaves no room. Without the hair of extra thickness, rounding would decide.
+    let bb = s.bounds()
+    let far = sc.greater(bb.max.largest(), bb.min.largest())
+    let hair = if std.f64.is_finite(far) { 1e-12 * (far + thick) } else { 0.0 }
+    deepen(mut s.steps, thick, 0.0)
+    s.then(.Wall { thick: thick + hair, inside_out: false })
+}
+/// Bumps on the skin, up to `amp` high and about `size` across.
+pub fn Solid.roughened(move s: sc.solid.Solid, amp: f64, size: f64, seed: u32) -> sc.solid.Solid fails { sc.Error } {
+    above_zero([amp, size], "bump size")?
+    s.then(.Rough { amp, size, seed })
+}
+
+/// A box that holds the shape, but for the bulge of a fillet or bevel too large for the walls it stands on. Empty when the shape is; endless when nothing closes it off.
+pub fn Solid.bounds(s: sc.solid.Solid) -> sc.Aabb {
+    let st: Vec<sc.Aabb> = []
+    for step in s.steps {
+        match step.op {
+            .Leaf { at, inside_out } => { st.push(if inside_out { s.leaves[at.to_u64()].outer_bounds() } else { s.leaves[at.to_u64()].bounds(s.flats) }) }
+            .Join { with } => {
+                let b = st.try_pop() ?? sc.Aabb.empty()
+                let a = st.try_pop() ?? sc.Aabb.empty()
+                // A fillet stays inside the box of both; a soft merge swells a little.
+                st.push(if with.kind is .Soft { by } { a.join(b).grown(by / 6.0) } else { a.join(b) })
+            }
+            .Meet { .. } => {
+                let b = st.try_pop() ?? sc.Aabb.empty()
+                let a = st.try_pop() ?? sc.Aabb.empty()
+                st.push(sc.Aabb { min: a.min.max(b.min), max: a.max.min(b.max) })
+            }
+            .Grow { by } => { st.push((st.try_pop() ?? sc.Aabb.empty()).grown(sc.greater(by, 0.0))) }
+            .Wall { inside_out, .. } => { if inside_out { st[st.len() - 1] = endless() } }
+            .Rough { amp, .. } => { st.push((st.try_pop() ?? sc.Aabb.empty()).grown(std.f64.abs(amp))) }
+        }
+    }
+    st.try_pop() ?? sc.Aabb.empty()
+}
+/// A box that holds the skin, also that of everything outside a shape. Endless when nothing closes it off.
+priv fn Solid.skin_box(s: sc.solid.Solid) -> sc.Aabb {
+    let bb = s.bounds()
+    if bb.is_valid() && bb.min.is_finite() && bb.max.is_finite() { bb } else { s.clone().outside().bounds() }
+}
+priv fn endless() -> sc.Aabb { sc.Aabb { min: sc.V3.splat(-std.f64.INFINITY), max: sc.V3.splat(std.f64.INFINITY) } }
+/// Bounds of everything outside the shape: endless, except that the far side of a level plane is half of space.
+priv fn Leaf.outer_bounds(l: Leaf) -> sc.Aabb { if l.shape is .Below { .. } { half_space(l.at, l.z.neg()) } else { endless() } }
+priv fn half_space(at: sc.V3, up: sc.V3) -> sc.Aabb {
+    let bb = endless()
+    if up.x == 1.0 { bb.max.x = at.x } else if up.x == -1.0 { bb.min.x = at.x }
+    if up.y == 1.0 { bb.max.y = at.y } else if up.y == -1.0 { bb.min.y = at.y }
+    if up.z == 1.0 { bb.max.z = at.z } else if up.z == -1.0 { bb.min.z = at.z }
+    bb
+}
+priv fn Leaf.bounds(l: Leaf, flats: [sc.solid.Profile]) -> sc.Aabb {
+    let local: sc.Aabb = match l.shape {
+        .Below { mid, reach } => {
+            let bb = half_space(l.at, l.z)
+            if reach == std.f64.INFINITY { return bb }
+            let o = l.at.add(l.x.scale(mid.x)).add(l.y.scale(mid.y)).add(l.z.scale(mid.z))
+            let e = sc.V3.splat(reach)
+            return sc.Aabb { min: bb.min.max(o.sub(e)), max: bb.max.min(o.add(e)) }
+        }
+        .Ball { r } => sc.Aabb { min: sc.V3.splat(-r), max: sc.V3.splat(r) }
+        .Limb { r0, r1, len, .. } => {
+            let tip = l.at.add(l.z.scale(len))
+            let (a, b) = (sc.V3.splat(r0), sc.V3.splat(r1))
+            return sc.Aabb { min: l.at.sub(a).min(tip.sub(b)), max: l.at.add(a).max(tip.add(b)) }
+        }
+        .Egg { radii } => {
+            // The exact box of a turned ellipsoid.
+            let e = sc.v3(
+                sc.v3(l.x.x * radii.x, l.y.x * radii.y, l.z.x * radii.z).len()
+                sc.v3(l.x.y * radii.x, l.y.y * radii.y, l.z.y * radii.z).len()
+                sc.v3(l.x.z * radii.x, l.y.z * radii.y, l.z.z * radii.z).len()
+            )
+            return sc.Aabb { min: l.at.sub(e), max: l.at.add(e) }
+        }
+        .Box { core, r } => { let e = core.add(sc.V3.splat(r)); sc.Aabb { min: e.neg(), max: e } }
+        .Prism { flat, from, to } => {
+            let f = flats[flat.to_u64()]
+            sc.Aabb { min: f.low().at_z(from), max: f.high().at_z(to) }
+        }
+        .Lathe { flat } => {
+            let f = flats[flat.to_u64()]
+            let r = f.high().x
+            sc.Aabb { min: sc.v3(-r, -r, f.low().y), max: sc.v3(r, r, f.high().y) }
+        }
+    }
+    let mid = local.center()
+    let e = local.size().scale(0.5)
+    let at = l.at.add(l.x.scale(mid.x)).add(l.y.scale(mid.y)).add(l.z.scale(mid.z))
+    let reach = sc.v3(
+        std.f64.abs(l.x.x) * e.x + std.f64.abs(l.y.x) * e.y + std.f64.abs(l.z.x) * e.z
+        std.f64.abs(l.x.y) * e.x + std.f64.abs(l.y.y) * e.y + std.f64.abs(l.z.y) * e.z
+        std.f64.abs(l.x.z) * e.x + std.f64.abs(l.y.z) * e.y + std.f64.abs(l.z.z) * e.z
+    )
+    sc.Aabb { min: at.sub(reach), max: at.add(reach) }
+}

@@ -1,0 +1,369 @@
+namespace sc
+
+/// Below this many sides a round primitive is a prism: its sides stay flat planes instead of one curved surface.
+pub const MIN_CURVED_SEGS: u64 = 16
+
+/// Which exact surface a face lies on. `same_sense` is false when the face points against the
+/// surface's own outward normal, as the wall of a drilled hole does.
+@derive(Copy, Eq, Show, Hash) pub struct SurfaceRef { pub id: u32, pub same_sense: bool }
+pub fn SurfaceRef.flipped(r: sc.SurfaceRef) -> sc.SurfaceRef { sc.SurfaceRef { id: r.id, same_sense: !r.same_sense } }
+
+/// What the exact surface is, in the frame of [`Surface`].
+@derive(Copy, Eq, Show) pub enum Shape {
+    /// Flat; the frame's axis is the outward normal.
+    Plane
+    Cylinder { radius: f64 }
+    /// Radius grows along the axis: `base_radius + z * tan(semi_angle)`.
+    Cone { base_radius: f64, semi_angle: f64 }
+    Sphere { radius: f64 }
+    /// A tube wider than its ring cuts through itself: only the outer skin counts then. With `major` below 0 the middle
+    /// of the tube is on the far side of the axis, and what counts is the inner skin, which has the shape of a lemon.
+    Torus { major: f64, minor: f64 }
+    /// What a ball leaves that rolls with its middle on both `a` and `b`: the fillet between two surfaces `radius` away
+    /// from those. The frame's origin is one place of its middle, and the axis the way it rolls there.
+    Rolled { radius: f64, a: sc.Guide, b: sc.Guide }
+}
+
+/// An exact surface: a shape placed by an origin, a unit axis and a unit direction across it.
+/// These map one to one onto the surfaces a STEP file stores.
+@derive(Copy, Eq, Show) pub struct Surface { pub origin: sc.V3, pub axis: sc.V3, pub ref_dir: sc.V3, pub shape: sc.Shape }
+
+/// A unit vector across `axis`, as close to `preferred` as possible.
+pub fn ortho_ref_dir(axis: sc.V3, preferred: Option<sc.V3>) -> sc.V3 {
+    if preferred is .Some(p) {
+        let proj = p.sub(axis.scale(p.dot(axis)))
+        if proj.len_sq() > 1e-18 { return proj.normalized() }
+    }
+    let side = if std.f64.abs(axis.x) < 0.9 { sc.AXIS_X } else { sc.AXIS_Y }
+    side.cross(axis).normalized()
+}
+
+pub fn Surface.plane(origin: sc.V3, normal: sc.V3) -> sc.Surface {
+    let n = normal.normalized()
+    sc.Surface { origin, axis: n, ref_dir: sc.ortho_ref_dir(n, .None), shape: .Plane }
+}
+priv fn round(origin: sc.V3, axis: sc.V3, shape: sc.Shape) -> sc.Surface {
+    let a = axis.normalized()
+    sc.Surface { origin, axis: a, ref_dir: sc.ortho_ref_dir(a, .Some(sc.AXIS_X)), shape }
+}
+pub fn Surface.cylinder(origin: sc.V3, axis: sc.V3, radius: f64) -> sc.Surface { round(origin, axis, .Cylinder(radius)) }
+/// `axis` points towards the wide end.
+pub fn Surface.cone(origin: sc.V3, axis: sc.V3, base_radius: f64, semi_angle: f64) -> sc.Surface {
+    round(origin, axis, .Cone {
+        base_radius: std.f64.max(base_radius, 0.0)
+        semi_angle: std.f64.clamp(semi_angle, 1e-7, std.f64.PI / 2.0 - 1e-7)
+    })
+}
+pub fn Surface.sphere(center: sc.V3, radius: f64) -> sc.Surface {
+    sc.Surface { origin: center, axis: sc.AXIS_Z, ref_dir: sc.AXIS_X, shape: .Sphere(radius) }
+}
+pub fn Surface.torus(center: sc.V3, axis: sc.V3, major: f64, minor: f64) -> sc.Surface {
+    round(center, axis, .Torus { major, minor })
+}
+
+priv fn positive(r: f64) -> bool { std.f64.is_finite(r) && r > 1e-9 }
+
+pub fn Surface.is_valid(s: sc.Surface) -> bool {
+    if !s.origin.is_finite() || !s.axis.is_finite() || !s.ref_dir.is_finite() || s.axis.len_sq() <= 0.5 { return false }
+    match s.shape {
+        .Plane => s.ref_dir.len_sq() > 0.5
+        .Cylinder(r) => positive(r)
+        .Cone { base_radius, semi_angle } =>
+            std.f64.is_finite(base_radius) && base_radius >= 0.0
+                && semi_angle > 1e-7 && semi_angle < std.f64.PI / 2.0 - 1e-7
+        .Sphere(r) => positive(r)
+        .Torus { major, minor } => std.f64.is_finite(major) && positive(minor) && major + minor > 1e-9
+        .Rolled { radius, .. } => positive(radius) && s.middle_near(s.origin).is_some()
+    }
+}
+
+/// Exact distance to the surface: zero on it, positive on the outside.
+pub fn Surface.signed_distance(s: sc.Surface, p: sc.V3) -> f64 {
+    let d = p.sub(s.origin)
+    let z = d.dot(s.axis)
+    match s.shape {
+        .Plane => z
+        .Cylinder(radius) => d.sub(s.axis.scale(z)).len() - radius
+        .Cone { base_radius, semi_angle } => {
+            let radial = d.sub(s.axis.scale(z)).len()
+            (radial - base_radius) * std.f64.cos(semi_angle) - z * std.f64.sin(semi_angle)
+        }
+        .Sphere(radius) => d.len() - radius
+        .Torus { major, minor } => std.f64.hypot(d.sub(s.axis.scale(z)).len() - major, z) - minor
+        .Rolled { radius, a, b } => (if middle(a, b, p) is .Some(m) { p.sub(m.at).len() } else { 2.0 * d.len() + 2.0 * radius }) - radius
+    }
+}
+
+/// Outward unit normal at the point of the surface nearest `p`.
+pub fn Surface.unit_normal(s: sc.Surface, p: sc.V3) -> sc.V3 {
+    let d = p.sub(s.origin)
+    let radial = d.sub(s.axis.scale(d.dot(s.axis)))
+    let out = if radial.len_sq() > 1e-24 { radial.normalized() } else { s.ref_dir }
+    match s.shape {
+        .Plane => s.axis
+        .Cylinder(_) => out
+        .Cone { base_radius: _, semi_angle } =>
+            out.scale(std.f64.cos(semi_angle)).sub(s.axis.scale(std.f64.sin(semi_angle))).normalized()
+        .Sphere(_) => if d.len_sq() > 1e-24 { d.normalized() } else { s.axis }
+        .Torus { major, minor: _ } => {
+            let from_tube = d.sub(out.scale(major))
+            if from_tube.len_sq() > 1e-24 { from_tube.normalized() } else { out }
+        }
+        .Rolled { a, b, .. } => {
+            let from_mid = if middle(a, b, p) is .Some(m) { p.sub(m.at) } else { d }
+            if from_mid.len_sq() > 1e-24 { from_mid.normalized() } else { s.ref_dir }
+        }
+    }
+}
+pub fn Surface.oriented_normal(s: sc.Surface, p: sc.V3, same_sense: bool) -> sc.V3 {
+    let n = s.unit_normal(p)
+    if same_sense { n } else { n.neg() }
+}
+/// The point of the surface nearest `p`.
+pub fn Surface.project_point(s: sc.Surface, p: sc.V3) -> sc.V3 {
+    p.sub(s.unit_normal(p).scale(s.signed_distance(p)))
+}
+
+pub fn Surface.translated(s: sc.Surface, delta: sc.V3) -> sc.Surface {
+    let shape = if s.shape is .Rolled { radius, a, b } { sc.Shape.Rolled { radius, a: a.moved(delta), b: b.moved(delta) } } else { s.shape }
+    sc.Surface { origin: s.origin.add(delta), shape, ..s }
+}
+pub fn Surface.rotated_mat3(s: sc.Surface, r: sc.M3) -> sc.Surface {
+    let a = s.axis.mul_mat3(r).normalized()
+    sc.Surface {
+        origin: s.origin.mul_mat3(r)
+        axis: a
+        ref_dir: sc.ortho_ref_dir(a, .Some(s.ref_dir.mul_mat3(r)))
+        shape: if s.shape is .Rolled { radius, a, b } { .Rolled { radius, a: a.turned(r), b: b.turned(r) } } else { s.shape }
+    }
+}
+
+/// Stretch by `k` per axis, mirroring where a factor is negative. `.None` when a round surface would
+/// become an oval one, which this set of surfaces cannot hold.
+pub fn Surface.scaled(s: sc.Surface, k: sc.V3) -> Option<sc.Surface> {
+    let ax = std.f64.abs(k.x)
+    let ay = std.f64.abs(k.y)
+    let az = std.f64.abs(k.z)
+    let top = std.f64.max(std.f64.max(ax, ay), az)
+    if !std.f64.is_finite(top) || ax < 1e-12 || ay < 1e-12 || az < 1e-12 { return .None }
+    let slack = 1e-9 * top
+    let xy = std.f64.abs(ax - ay) <= slack
+    let yz = std.f64.abs(ay - az) <= slack
+    let xz = std.f64.abs(ax - az) <= slack
+    let origin = s.origin.mul(k)
+    if s.shape is .Plane {
+        let n = sc.v3(s.axis.x / k.x, s.axis.y / k.y, s.axis.z / k.z)
+        if n.len_sq() < 1e-24 { return .None }
+        let axis = n.normalized()
+        return .Some(sc.Surface { origin, axis, ref_dir: sc.ortho_ref_dir(axis, .Some(s.ref_dir.mul(k).scale(1.0 / top))), shape: .Plane })
+    }
+    // (along the axis, across it); a turned axis needs all three factors equal.
+    let along = 1.0 - 1e-9
+    let pair: Option<(f64, f64)> = if xy && yz { .Some((ax, ax)) }
+        else if std.f64.abs(s.axis.x) > along && yz { .Some((ax, ay)) }
+        else if std.f64.abs(s.axis.y) > along && xz { .Some((ay, ax)) }
+        else if std.f64.abs(s.axis.z) > along && xy { .Some((az, ax)) }
+        else { .None }
+    let .Some(factors) = pair else { return .None }
+    let uniform = xy && yz
+    let shape: sc.Shape = match s.shape {
+        .Plane => .Plane
+        .Cylinder(radius) => .Cylinder(radius * factors.1)
+        .Cone { base_radius, semi_angle } => {
+            let angle = if uniform { semi_angle } else {
+                std.f64.atan(std.f64.tan(semi_angle) * (factors.1 / factors.0))
+            }
+            if angle < 1e-7 || angle >= std.f64.PI / 2.0 - 1e-7 { return .None }
+            .Cone { base_radius: base_radius * factors.1, semi_angle: angle }
+        }
+        .Sphere(radius) => {
+            if !uniform { return .None }
+            .Sphere(radius * ax)
+        }
+        .Torus { major, minor } => {
+            if !uniform { return .None }
+            .Torus { major: major * ax, minor: minor * ax }
+        }
+        .Rolled { radius, a, b } => {
+            if !uniform { return .None }
+            .Rolled { radius: radius * ax, a: a.scaled(k), b: b.scaled(k) }
+        }
+    }
+    let axis = s.axis.mul(k).normalized()
+    .Some(sc.Surface { origin, axis, ref_dir: sc.ortho_ref_dir(axis, .Some(s.ref_dir.mul(k).scale(1.0 / top))), shape })
+}
+
+/// Move the surface outwards by `d`. `.None` when a round surface would shrink to nothing.
+pub fn Surface.offset(s: sc.Surface, d: f64) -> Option<sc.Surface> {
+    if !std.f64.is_finite(d) { return .None }
+    match s.shape {
+        .Plane => .Some(s.translated(s.axis.scale(d)))
+        .Cylinder(radius) => if radius + d > 1e-9 { .Some(sc.Surface { shape: .Cylinder(radius + d), ..s }) } else { .None }
+        .Sphere(radius) => if radius + d > 1e-9 { .Some(sc.Surface { shape: .Sphere(radius + d), ..s }) } else { .None }
+        .Torus { major, minor } => {
+            let r = minor + d
+            if r > 1e-9 && major + r > 1e-9 { .Some(sc.Surface { shape: .Torus { major, minor: r }, ..s }) } else { .None }
+        }
+        .Cone { base_radius, semi_angle } => {
+            let r0 = base_radius + d / std.f64.cos(semi_angle)
+            if r0 >= 0.0 {
+                .Some(sc.Surface { shape: .Cone { base_radius: r0, semi_angle }, ..s })
+            } else {
+                // The offset passes the tip, so the cone starts at its new tip.
+                let shift = -r0 / std.f64.tan(semi_angle)
+                .Some(sc.Surface { origin: s.origin.add(s.axis.scale(shift)), shape: .Cone { base_radius: 0.0, semi_angle }, ..s })
+            }
+        }
+        .Rolled { radius, a, b } => if radius + d > 1e-9 { .Some(sc.Surface { shape: .Rolled { radius: radius + d, a, b }, ..s }) } else { .None }
+    }
+}
+
+/// `p' = pivot + R * ((p - pivot) * k) + shift`.
+pub fn Surface.similarity_transformed(s: sc.Surface, pivot: sc.V3, k: f64, rot: Option<sc.M3>, shift: sc.V3) -> Option<sc.Surface> {
+    let .Some(near) = s.translated(pivot.neg()).scaled(sc.V3.splat(k)) else { return .None }
+    let turned = if rot is .Some(r) { near.rotated_mat3(r) } else { near }
+    .Some(turned.translated(pivot.add(shift)))
+}
+
+/// Do two faces lie in the same plane and look the same way?
+pub fn Surface.same_oriented_plane(a: sc.Surface, sense_a: bool, b: sc.Surface, sense_b: bool, tol: f64) -> bool {
+    if !(a.shape is .Plane) || !(b.shape is .Plane) { return false }
+    let na = if sense_a { a.axis } else { a.axis.neg() }
+    let nb = if sense_b { b.axis } else { b.axis.neg() }
+    na.dot(nb) > 1.0 - 1e-8 && std.f64.abs(b.origin.sub(a.origin).dot(na)) <= tol
+}
+
+/// Do two faces lie on the same round surface and look the same way?
+pub fn Surface.same_oriented_quadric(a: sc.Surface, sense_a: bool, b: sc.Surface, sense_b: bool, tol: f64) -> bool {
+    if sense_a != sense_b { return false }
+    let same_axis = std.f64.abs(a.axis.dot(b.axis)) > 1.0 - 1e-8
+    let d = b.origin.sub(a.origin)
+    match (a.shape, b.shape) {
+        (.Cylinder(ra), .Cylinder(rb)) =>
+            same_axis && std.f64.abs(ra - rb) <= tol && d.sub(a.axis.scale(d.dot(a.axis))).len() <= tol
+        (.Sphere(ra), .Sphere(rb)) => d.len() <= tol && std.f64.abs(ra - rb) <= tol
+        (.Torus { major: ma, minor: na }, .Torus { major: mb, minor: nb }) =>
+            same_axis && d.len() <= tol && std.f64.abs(ma - mb) <= tol && std.f64.abs(na - nb) <= tol
+        (.Cone { base_radius: ra, semi_angle: ta }, .Cone { base_radius: rb, semi_angle: tb }) => {
+            // Two frames describe one cone when their tips and directions agree.
+            let tip_a = a.origin.sub(a.axis.scale(ra / std.f64.tan(ta)))
+            let tip_b = b.origin.sub(b.axis.scale(rb / std.f64.tan(tb)))
+            a.axis.dot(b.axis) > 1.0 - 1e-8 && std.f64.abs(ta - tb) <= 1e-8 && tip_a.sub(tip_b).len() <= tol
+        }
+        (.Rolled { radius: ra, a: a1, b: b1 }, .Rolled { radius: rb, a: a2, b: b2 }) => {
+            let size = d.len() + ra
+            std.f64.abs(ra - rb) <= tol && (a1.is_like(a2, size, tol) && b1.is_like(b2, size, tol) || a1.is_like(b2, size, tol) && b1.is_like(a2, size, tol))
+        }
+        _ => false
+    }
+}
+
+/// Solve `a x = b`, or `.None` when the rows are not independent.
+pub fn solve_3x3(rows: [[f64; 3]; 3], rhs: [f64; 3]) -> Option<[f64; 3]> {
+    let a = rows
+    let b = rhs
+    for col in 0..3u64 {
+        let pivot = col
+        for r in col + 1..3 { if std.f64.abs(a[r][col]) > std.f64.abs(a[pivot][col]) { pivot = r } }
+        let size = std.f64.abs(a[pivot][col])
+        if !std.f64.is_finite(size) || size < 1e-12 { return .None }
+        if pivot != col {
+            let row = a[col]
+            a[col] = a[pivot]
+            a[pivot] = row
+            let v = b[col]
+            b[col] = b[pivot]
+            b[pivot] = v
+        }
+        for r in col + 1..3 {
+            let f = a[r][col] / a[col][col]
+            for k in col..3 { a[r][k] = a[r][k] - f * a[col][k] }
+            b[r] = b[r] - f * b[col]
+        }
+    }
+    let x: [f64; 3] = [0.0, 0.0, 0.0]
+    for back in 0..3u64 {
+        let r = 2 - back
+        let sum = b[r]
+        for k in r + 1..3 { sum -= a[r][k] * x[k] }
+        x[r] = sum / a[r][r]
+        if !std.f64.is_finite(x[r]) { return .None }
+    }
+    .Some(x)
+}
+
+/// Move a corner onto the exact meeting point of three surfaces, or `.None` when that point is
+/// further than `max_disp` away or the surfaces do not cross cleanly there.
+pub fn snap_3_surfaces(s0: sc.Surface, s1: sc.Surface, s2: sc.Surface, seed: sc.V3, max_disp: f64) -> Option<sc.V3> {
+    let p = seed
+    for _ in 0..10 {
+        let f0 = s0.signed_distance(p)
+        let f1 = s1.signed_distance(p)
+        let f2 = s2.signed_distance(p)
+        let off = std.f64.max(std.f64.max(std.f64.abs(f0), std.f64.abs(f1)), std.f64.abs(f2))
+        if off < 1e-12 { return if p.sub(seed).len() <= max_disp { .Some(p) } else { .None } }
+        let g0 = s0.unit_normal(p)
+        let g1 = s1.unit_normal(p)
+        let g2 = s2.unit_normal(p)
+        if std.f64.abs(g0.dot(g1.cross(g2))) < 1e-6 { return .None }
+        let .Some(step) = sc.solve_3x3([g0.to_array(), g1.to_array(), g2.to_array()], [-f0, -f1, -f2]) else { return .None }
+        let dp = sc.V3.from_array(step)
+        let len = dp.len()
+        if !std.f64.is_finite(len) || len > max_disp * 4.0 { return .None }
+        p = p.add(dp)
+        if p.sub(seed).len() > max_disp * 2.0 { return .None }
+        if len < 1e-13 { break }
+    }
+    let off = std.f64.max(std.f64.max(std.f64.abs(s0.signed_distance(p)), std.f64.abs(s1.signed_distance(p))), std.f64.abs(s2.signed_distance(p)))
+    if off < 1e-10 && p.sub(seed).len() <= max_disp { .Some(p) } else { .None }
+}
+
+/// Move `seed` onto the curve where two surfaces cross, stopping early where they only touch.
+pub fn project_2_surfaces(sa: sc.Surface, sb: sc.Surface, seed: sc.V3, max_disp: f64) -> sc.V3 {
+    let p = seed
+    for _ in 0..12 {
+        let fa = sa.signed_distance(p)
+        let fb = sb.signed_distance(p)
+        let off = std.f64.max(std.f64.abs(fa), std.f64.abs(fb))
+        if off < 1e-12 { break }
+        let ga = sa.unit_normal(p)
+        let gb = sb.unit_normal(p)
+        // Damping keeps the step finite where the two normals are almost parallel.
+        let damp = if ga.cross(gb).len_sq() < 1e-6 { 1e-5 } else { 0.0 }
+        let m00 = ga.dot(ga) + damp
+        let m01 = ga.dot(gb)
+        let m11 = gb.dot(gb) + damp
+        let det = m00 * m11 - m01 * m01
+        if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-18 { break }
+        let y0 = (m01 * fb - m11 * fa) / det
+        let y1 = (m01 * fa - m00 * fb) / det
+        let dp = ga.scale(y0).add(gb.scale(y1))
+        let len = dp.len()
+        if !std.f64.is_finite(len) { break }
+        if len > max_disp { dp = dp.scale(max_disp / len) }
+        let next = p.add(dp)
+        if next.sub(seed).len() > max_disp * 1.5 { break }
+        if pair_gap(sa, sb, next) <= off + 1e-13 {
+            p = next
+            if len < 1e-13 { break }
+        } else {
+            let half = p.add(dp.scale(0.5))
+            if pair_gap(sa, sb, half) >= off { break }
+            p = half
+        }
+    }
+    p
+}
+priv fn pair_gap(sa: sc.Surface, sb: sc.Surface, p: sc.V3) -> f64 {
+    std.f64.max(std.f64.abs(sa.signed_distance(p)), std.f64.abs(sb.signed_distance(p)))
+}
+
+/// Unit direction of the curve where two surfaces cross at `p`, pointing the same way as `chord`.
+pub fn intersection_tangent(sa: sc.Surface, sb: sc.Surface, p: sc.V3, chord: sc.V3) -> sc.V3 {
+    let hint = if chord.len_sq() > 1e-24 { chord.normalized() } else { sc.AXIS_X }
+    let t = sa.unit_normal(p).cross(sb.unit_normal(p))
+    let l = t.len()
+    if l <= 1e-4 { return hint }
+    let dir = t.div(l)
+    if dir.dot(hint) >= 0.0 { dir } else { dir.neg() }
+}

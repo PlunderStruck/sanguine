@@ -1,0 +1,362 @@
+namespace sc.cad.nurbs
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+priv fn spot(mut t: std.Tape, r: f64) -> sc.V3 { sc.v3(real(mut t, -r, r), real(mut t, -r, r), real(mut t, -r, r)) }
+priv fn why<T>(r: Result<T, sc.Error>) -> str { match r { .Ok(_) => "no failure", .Err(e) => e.msg.clone() } }
+
+/// Knots with repeated and uneven steps, sometimes far from zero, usually clamped at the ends.
+priv fn any_knots(mut t: std.Tape, degree: u64, n: u64) -> Vec<f64> {
+    let at = [0.0f64, -5.0, 1e6][t.pick(3)]
+    let clamped = t.pick(4) != 0
+    let out: Vec<f64> = []
+    let repeat: u64 = 0
+    for i in 0..n + degree + 1 {
+        let inside = i > degree && i <= n
+        let step = if t.pick(3) == 0 { 0.0 } else { real(mut t, 0.01, 2.0) }
+        // The ends of the range must differ, and a knot inside may repeat `degree` times at most.
+        if repeat >= degree && inside { step = 1.0 }
+        if i == n { step = 0.5 }
+        if clamped && !inside { step = 0.0 }
+        if i > 0 && step > 0.0 { repeat = 1 } else { repeat += 1 }
+        if i > 0 { at += step }
+        out.push(at)
+    }
+    out
+}
+priv fn any_param(mut t: std.Tape, knots: Vec<f64>, lo: f64, hi: f64) -> f64 {
+    let k = knots[t.pick(knots.len())]
+    if t.pick(3) == 0 && k >= lo && k <= hi { k } else { real(mut t, lo, hi) }
+}
+priv fn any_weights(mut t: std.Tape, n: u64) -> Option<Vec<f64>> {
+    if t.pick(3) == 0 { .None } else { .Some([real(mut t, 0.1, 5.0) for _ in 0..n]) }
+}
+
+/// The textbook definition of basis function `i`, straight from the formula. The range's own end belongs to the last interval.
+priv fn by_formula(knots: [f64], i: u64, p: u64, t: f64, end: f64) -> f64 {
+    if p == 0 {
+        let holds = (knots[i] <= t && t < knots[i + 1]) || (t == end && knots[i] < end && knots[i + 1] == end)
+        return if holds { 1.0 } else { 0.0 }
+    }
+    let a = knots[i + p] - knots[i]
+    let b = knots[i + p + 1] - knots[i + 1]
+    let left = if a > 0.0 { (t - knots[i]) / a * by_formula(knots, i, p - 1, t, end) } else { 0.0 }
+    let right = if b > 0.0 { (knots[i + p + 1] - t) / b * by_formula(knots, i + 1, p - 1, t, end) } else { 0.0 }
+    left + right
+}
+
+test "curves match the basis formula, knots and ends included" {
+    verify.property(seed: 401, trials: 600) { mut t =>
+        let degree = t.pick(5) + 1
+        let n = degree + 1 + t.pick(5)
+        let knots = any_knots(mut t, degree, n)
+        let points = [spot(mut t, 10.0) for _ in 0..n]
+        let w = any_weights(mut t, n)
+        let .Ok(c) = try sc.cad.nurbs.Curve.new(degree, knots.clone(), points.clone(), w) else { return false }
+        let (lo, hi) = c.domain()
+        let x = any_param(mut t, knots, lo, hi)
+        let sum = sc.ZERO
+        let total = 0.0
+        for i in 0..n {
+            let b = by_formula(knots, i, degree, x, hi) * c.weights[i]
+            sum = sum.add_scaled(points[i], b)
+            total += b
+        }
+        c.eval(x).sub(sum.div(total)).len() < 1e-9
+    }
+}
+
+test "slopes agree with small differences on both sides of a smooth point" {
+    verify.property(seed: 402, trials: 500) { mut t =>
+        let degree = t.pick(4) + 1
+        let n = degree + 1 + t.pick(4)
+        let w = any_weights(mut t, n)
+        let .Ok(c) = try sc.cad.nurbs.Curve.new(degree, clamped_knots(n, degree), [spot(mut t, 5.0) for _ in 0..n], w) else { return false }
+        // The middle of a knot interval, so both sides belong to one polynomial.
+        let spans = (n - degree).to_f64()
+        let x = (t.pick(n - degree).to_f64() + 0.5) / spans
+        let h = 1e-5
+        let want = c.eval(x + h).sub(c.eval(x - h)).div(2.0 * h)
+        c.eval_with_slope(x).1.sub(want).len() < 1e-4 * (1.0 + want.len())
+    }
+}
+
+/// A full circle of radius `r` as nine control points, the usual exact form.
+priv fn circle(r: f64) -> sc.cad.nurbs.Curve fails { sc.Error } {
+    let h = std.f64.sqrt(0.5)
+    let ring: Vec<(f64, f64)> = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.0, 0.0)]
+    sc.cad.nurbs.Curve.from_step_knots(2, [3, 2, 2, 2, 3], [0.0, 0.25, 0.5, 0.75, 1.0],
+        [sc.v3(r * x, r * y, 0.0) for (x, y) in ring], .Some([1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0]))?
+}
+
+test "a rational circle is a circle to the last digits" {
+    for r in [1e-3f64, 1.0, 12.5, 1e6] {
+        let c = circle(r)?
+        for i in 0..1001u64 {
+            let x = i.to_f64() / 1000.0
+            let (p, slope) = c.eval_with_slope(x)
+            assert std.f64.abs(p.len() - r) <= 4e-16 * r
+            assert std.f64.abs(slope.dot(p)) <= 1e-14 * r * r * 8.0
+            assert slope.cross(p).z < 0.0
+        }
+        // Quarter points are knots; they and the seam are exact.
+        let quarters: Vec<(f64, sc.V3)> = [(0.0, sc.v3(r, 0.0, 0.0)), (0.25, sc.v3(0.0, r, 0.0)), (0.5, sc.v3(-r, 0.0, 0.0)), (0.75, sc.v3(0.0, -r, 0.0)), (1.0, sc.v3(r, 0.0, 0.0))]
+        for (x, want) in quarters { assert c.eval(x) == want }
+        let steps = c.params_between(0.0, 1.0, 15.0)
+        for i in 1..steps.len() {
+            let a = c.eval(steps[i - 1])
+            let b = c.eval(steps[i])
+            assert a.dot(b) / (r * r) > std.f64.cos(sc.radians(15.5))
+        }
+        assert steps.contains(0.25) && steps.contains(0.5) && steps.contains(0.75)
+        assert steps.len() < 40
+    }
+}
+
+test "the nearest point of a curve is found from anywhere" {
+    verify.property(seed: 403, trials: 300) { mut t =>
+        let degree = t.pick(3) + 1
+        let n = degree + 1 + t.pick(5)
+        let w = any_weights(mut t, n)
+        let .Ok(c) = try sc.cad.nurbs.Curve.new(degree, clamped_knots(n, degree), [spot(mut t, 5.0) for _ in 0..n], w) else { return false }
+        let on = c.eval(real(mut t, 0.0, 1.0))
+        let off = spot(mut t, 8.0)
+        let (x, d) = c.nearest(off)
+        // No sample of a fine walk may be nearer than the answer.
+        let least = std.f64.INFINITY
+        for p in c.sample(400) { least = std.f64.min(least, p.sub(off).len()) }
+        c.nearest(on).1 < 1e-9 && d <= least + 1e-9 && std.f64.abs(c.eval(x).sub(off).len() - d) < 1e-12
+    }
+}
+
+test "steps between two parameters keep corners and run either way" {
+    // A square corner in the middle of a degree 2 curve.
+    let c = sc.cad.nurbs.Curve.new(2, [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        [sc.v3(0.0, 0.0, 0.0), sc.v3(1.0, 0.0, 0.0), sc.v3(2.0, 0.0, 0.0), sc.v3(2.0, 1.0, 0.0), sc.v3(2.0, 2.0, 0.0)], .None)?
+    let there = c.params_between(0.1, 0.9, 15.0)
+    assert there[0] == 0.1 && there[there.len() - 1] == 0.9 && there.contains(0.5)
+    let back = c.params_between(0.9, 0.1, 15.0)
+    back.reverse()
+    assert back == there
+    assert c.params_between(0.3, 0.3, 15.0) == [0.3]
+}
+
+test "a smooth curve gets points by how far it turns, not by its knots" {
+    // A quarter circle with nearly three hundred knots, as programs write curves they fitted.
+    let n: u64 = 300
+    let points = [sc.v3(sc.cad.sin_cos_deg(90.0 * i.to_f64() / (n - 1).to_f64()).1, sc.cad.sin_cos_deg(90.0 * i.to_f64() / (n - 1).to_f64()).0, 0.0) for i in 0..n]
+    let c = sc.cad.nurbs.Curve.new(3, clamped_knots(n, 3), points.clone(), .None)?
+    let ts = c.turns_between(0.0, 1.0, 15.0)
+    assert ts.len() == 7 && ts[0] == 0.0 && ts[6] == 1.0
+    for i in 0..6u64 { assert std.f64.abs(c.eval(ts[i]).dot(c.eval(ts[i + 1])) - std.f64.cos(sc.radians(15.0))) < 1e-3 }
+    // A corner in the middle of it stays where it is, although only its control points show it.
+    let bent = points.clone()
+    for i in 150..n { bent[i] = sc.v3(bent[149].x, bent[149].y, 0.01 * (i - 149).to_f64()) }
+    bent[150] = bent[149]
+    bent[151] = bent[149]
+    let corner = bent[149]
+    let k = sc.cad.nurbs.Curve.new(3, clamped_knots(n, 3), bent, .None)?
+    assert k.turns_between(0.0, 1.0, 15.0).any { t => k.eval(t).sub(corner).len() < 1e-4 }
+}
+
+test "points along a curve turn little from one to the next, and run either way" {
+    verify.property(seed: 405, trials: 200) { mut t =>
+        let degree = t.pick(3) + 1
+        let n = degree + 1 + t.pick(30)
+        let .Ok(c) = try sc.cad.nurbs.Curve.new(degree, clamped_knots(n, degree), [spot(mut t, 5.0) for _ in 0..n], any_weights(mut t, n)) else { return false }
+        let (a, b) = (real(mut t, 0.0, 0.5), real(mut t, 0.5, 1.0))
+        let there = c.turns_between(a, b, 15.0)
+        let all = c.params_between(a, b, 15.0)
+        let back = c.turns_between(b, a, 15.0)
+        back.reverse()
+        // Every point of the curve lies near the line through the points taken.
+        let off = 0.0
+        for i in 1..there.len() {
+            let (p, q) = (c.eval(there[i - 1]), c.eval(there[i]))
+            for k in 1..8u64 {
+                let x = c.eval(there[i - 1] + (there[i] - there[i - 1]) * (k.to_f64() / 8.0))
+                let d = q.sub(p)
+                let along = if d.len_sq() > 0.0 { std.f64.clamp(x.sub(p).dot(d) / d.len_sq(), 0.0, 1.0) } else { 0.0 }
+                off = std.f64.max(off, x.sub(p.add_scaled(d, along)).len())
+            }
+        }
+        let even = there.len() == back.len() && [i for i in 0..there.len() if std.f64.abs(there[i] - back[i]) >= 1e-9].is_empty()
+        there[0] == a && there[there.len() - 1] == b && there.len() <= all.len() && even && off < 0.4
+    }
+}
+
+priv fn any_surface(mut t: std.Tape) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    let du = t.pick(3) + 1
+    let dv = t.pick(3) + 1
+    let nu = du + 1 + t.pick(4)
+    let nv = dv + 1 + t.pick(4)
+    let rows: Vec<Vec<sc.V3>> = []
+    let weights: Vec<Vec<f64>> = []
+    for i in 0..nu {
+        rows.push([sc.v3(3.0 * i.to_f64(), 3.0 * j.to_f64(), 0.0).add(spot(mut t, 1.0)) for j in 0..nv])
+        weights.push([real(mut t, 0.3, 3.0) for _ in 0..nv])
+    }
+    let w: Option<Vec<Vec<f64>>> = if t.pick(3) == 0 { .None } else { .Some(move weights) }
+    sc.cad.nurbs.Surface.new(du, dv, any_knots(mut t, du, nu), any_knots(mut t, dv, nv), rows, w)?
+}
+
+test "surfaces match the basis formula" {
+    verify.property(seed: 404, trials: 300) { mut t =>
+        let .Ok(s) = try any_surface(mut t) else { return false }
+        let ((u0, u1), (v0, v1)) = s.domain()
+        let u = any_param(mut t, s.knots_u, u0, u1)
+        let v = any_param(mut t, s.knots_v, v0, v1)
+        let sum = sc.ZERO
+        let total = 0.0
+        for i in 0..s.nu {
+            let bu = by_formula(s.knots_u, i, s.degree_u, u, u1)
+            if bu == 0.0 { continue }
+            for j in 0..s.nv {
+                let b = bu * by_formula(s.knots_v, j, s.degree_v, v, v1) * s.weights[i * s.nv + j]
+                sum = sum.add_scaled(s.points[i * s.nv + j], b)
+                total += b
+            }
+        }
+        s.eval(u, v).sub(sum.div(total)).len() < 1e-9
+    }
+}
+
+test "a point on a surface leads back to its parameters" {
+    verify.property(seed: 405, trials: 300) { mut t =>
+        let .Ok(s) = try any_surface(mut t) else { return false }
+        let ((u0, u1), (v0, v1)) = s.domain()
+        let f = sc.cad.nurbs.Finder.new(s.clone())
+        let last: Option<sc.V2> = .None
+        for _ in 0..4u64 {
+            let p = s.eval(any_param(mut t, s.knots_u, u0, u1), any_param(mut t, s.knots_v, v0, v1))
+            let (uv, d) = f.find(p, last)
+            if d > 1e-6 || s.eval(uv.x, uv.y).sub(p).len() > 1e-6 { return false }
+            last = .Some(uv)
+        }
+        true
+    }
+}
+
+/// A quarter turn of the exact circle, swept about Z into a sphere of radius `r`.
+priv fn sphere(r: f64) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    let c = circle(1.0)?
+    let h = std.f64.sqrt(0.5)
+    let half: Vec<(f64, f64, f64)> = [(0.0, -1.0, 1.0), (1.0, -1.0, h), (1.0, 0.0, 1.0), (1.0, 1.0, h), (0.0, 1.0, 1.0)]
+    let rows: Vec<Vec<sc.V3>> = []
+    let weights: Vec<Vec<f64>> = []
+    for i in 0..9u64 {
+        rows.push([sc.v3(r * x * c.points[i].x, r * x * c.points[i].y, r * z) for (x, z, _) in half])
+        weights.push([w * c.weights[i] for (_, _, w) in half])
+    }
+    sc.cad.nurbs.Surface.new(2, 2, c.knots.clone(), [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], rows, .Some(move weights))?
+}
+
+test "a rational sphere is round, closed one way, and searchable at its poles and seam" {
+    let r = 7.5
+    let s = sphere(r)?
+    let f = sc.cad.nurbs.Finder.new(s.clone())
+    assert f.closed_u && !f.closed_v
+    for i in 0..41u64 {
+        for j in 0..41u64 {
+            let (p, n) = s.eval_with_normal(i.to_f64() / 40.0, j.to_f64() / 40.0)
+            assert std.f64.abs(p.len() - r) < 1e-14 * r
+            if j > 0 && j < 40 { assert n.dot(p.div(r)) > 1.0 - 1e-12 }
+        }
+    }
+    for p in [sc.v3(0.0, 0.0, r), sc.v3(0.0, 0.0, -r), sc.v3(r, 0.0, 0.0), sc.v3(0.0, -r, 0.0), sc.v3(r * 0.6, -1e-9, r * 0.8)] {
+        let (uv, d) = f.find(p, .None)
+        assert d < 1e-9
+        assert s.eval(uv.x, uv.y).sub(p).len() < 1e-9
+    }
+    // A walk across the seam with the previous answer as the guess never jumps to another point.
+    let last: Option<sc.V2> = .None
+    for i in 0..61u64 {
+        let a = sc.radians(-30.0 + i.to_f64())
+        let (uv, d) = f.find(sc.v3(r * std.f64.cos(a), r * std.f64.sin(a), 0.0), last)
+        assert d < 1e-9
+        last = .Some(uv)
+    }
+}
+
+test "a point on a thin ring is found from right across the tube too" {
+    let c = circle(1.0)?
+    let (major, minor) = (4000.0f64, 120.0f64)
+    let rows: Vec<Vec<sc.V3>> = []
+    let weights: Vec<Vec<f64>> = []
+    for i in 0..c.points.len() {
+        rows.push([sc.v3(c.points[i].x * (major + minor * q.x), c.points[i].y * (major + minor * q.x), minor * q.y) for q in c.points])
+        weights.push([c.weights[i] * w for w in c.weights])
+    }
+    let f = sc.cad.nurbs.Finder.new(sc.cad.nurbs.Surface.new(2, 2, c.knots.clone(), c.knots.clone(), rows, .Some(move weights))?)
+    assert f.closed_u && f.closed_v
+    for i in 0..48u64 {
+        for j in 0..24u64 {
+            let (su, cu) = sc.cad.sin_cos_deg(7.5 * i.to_f64() + 0.4)
+            let (sv, cv) = sc.cad.sin_cos_deg(15.0 * j.to_f64())
+            let r = major + minor * cv
+            assert f.find(sc.v3(r * cu, r * su, minor * sv), .None).1 < 1e-7
+        }
+    }
+}
+
+test "a coons patch fills its four borders" {
+    let u0 = [sc.v3(0.0, 0.0, 0.0), sc.v3(5.0, 0.0, 2.0), sc.v3(10.0, 0.0, 0.0)]
+    let u1 = [sc.v3(0.0, 10.0, 0.0), sc.v3(5.0, 10.0, 2.0), sc.v3(10.0, 10.0, 0.0)]
+    let v0 = [sc.v3(0.0, 0.0, 0.0), sc.v3(0.0, 5.0, 1.0), sc.v3(0.0, 10.0, 0.0)]
+    let v1 = [sc.v3(10.0, 0.0, 0.0), sc.v3(10.0, 5.0, 1.0), sc.v3(10.0, 10.0, 0.0)]
+    let s = sc.cad.nurbs.Surface.coons_patch(u0, u1, v0, v1)?
+    let (mid, n) = s.eval_with_normal(0.5, 0.5)
+    assert std.f64.abs(mid.x - 5.0) < 1e-12 && std.f64.abs(mid.y - 5.0) < 1e-12
+    assert mid.z == 1.5
+    assert std.f64.abs(n.z) > 0.9
+    let m = s.tessellate(u_segs: 8, v_segs: 8)?
+    assert m.verts.len() == 81
+    assert m.faces.len() == 64
+    assert m.faces[0].tags.has("nurbs")
+    let edge = sc.cad.nurbs.Curve.new(2, clamped_knots(3, 2), u0.to_vec(), .None)?
+    for x in [0.0f64, 0.3, 1.0] { assert s.eval(0.0, x).sub(edge.eval(x)).len() < 1e-14 }
+    assert why(try sc.cad.nurbs.Surface.coons_patch(u0, u1[..2], v0, v1)).contains("matching lengths >= 2")
+}
+
+test "a crease in a patch gets a row of points of its own" {
+    // Flat to y = 1/3 of the range, then straight up; an even grid of 8 would cut the corner.
+    let rows: Vec<Vec<sc.V3>> = [
+        [sc.v3(0.0, 0.0, 0.0), sc.v3(0.0, 1.0, 0.0), sc.v3(0.0, 1.0, 2.0)],
+        [sc.v3(4.0, 0.0, 0.0), sc.v3(4.0, 1.0, 0.0), sc.v3(4.0, 1.0, 2.0)],
+    ]
+    let s = sc.cad.nurbs.Surface.new(1, 1, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0 / 3.0, 1.0, 1.0], rows, .None)?
+    let m = s.tessellate(u_segs: 2, v_segs: 8)?
+    assert m.verts.contains(sc.v3(0.0, 1.0, 0.0))
+    let area = 0.0
+    for fi in 0..m.faces.len() { area += m.face_area(fi) }
+    assert std.f64.abs(area - 12.0) < 1e-12
+}
+
+test "knot counts from a file are checked before anything is allocated" {
+    let net: Vec<Vec<sc.V3>> = [[sc.v3(0.0, 0.0, 0.0), sc.v3(0.0, 1.0, 0.0)], [sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0)]]
+    let huge = why(try sc.cad.nurbs.Surface.from_step_knots(1, 1, [1_000_000_000, 2], [0.0, 1.0], [2, 2], [0.0, 1.0], net, .None))
+    assert huge == "NURBS error: STEP knot multiplicity sum 1000000002 != expected knot count 4"
+    let over = why(try sc.cad.nurbs.Surface.from_step_knots(1, 1, [std.u64.MAX, 1], [0.0, 1.0], [2, 2], [0.0, 1.0], net, .None))
+    assert over.contains("overflow")
+    let n = MAX_DEGREE + 2
+    let tall: Vec<Vec<sc.V3>> = [[sc.v3(i.to_f64(), 0.0, 0.0), sc.v3(i.to_f64(), 1.0, 0.0)] for i in 0..n]
+    let steep = why(try sc.cad.nurbs.Surface.from_step_knots(MAX_DEGREE + 1, 1, [n, n], [0.0, 1.0], [2, 2], [0.0, 1.0], tall, .None))
+    assert steep.contains("max degree")
+}
+
+test "surfaces and curves that make no sense are refused" {
+    let net: Vec<Vec<sc.V3>> = [[sc.v3(0.0, 0.0, 0.0), sc.v3(0.0, 1.0, 0.0)], [sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0)]]
+    let k: Vec<f64> = [0.0, 0.0, 1.0, 1.0]
+    let make: fn(Vec<f64>, Option<Vec<Vec<f64>>>, Vec<Vec<sc.V3>>) -> str = { knots, w, rows =>
+        why(try sc.cad.nurbs.Surface.new(1, 1, knots.clone(), [0.0, 0.0, 1.0, 1.0], rows, w))
+    }
+    assert make([0.0, 0.0, 1.0], .None, net) == "NURBS error: knots_u length 3 != nu (2) + degree_u (1) + 1"
+    assert make([0.0, 1.0, 0.5, 1.0], .None, net).contains("non-decreasing")
+    assert make([0.0, 0.0, std.f64.NAN, 1.0], .None, net).contains("finite")
+    assert make([0.0, 1.0, 1.0, 2.0], .None, net).contains("empty parameter range")
+    assert make(k, .Some([[1.0, 1.0], [0.0, 1.0]]), net).contains("strictly positive")
+    assert make(k, .Some([[1.0, 1.0], [1.0]]), net).contains("dimensions must match")
+    assert make(k, .None, [net[0].clone()]).contains("at least 2 control rows")
+    assert make(k, .None, [net[0].clone(), [sc.ZERO]]).contains("rectangular")
+    assert why(try sc.cad.nurbs.Curve.new(1, k.clone(), [sc.ZERO], .None)).contains("invalid NURBS degree")
+    assert why(try sc.cad.nurbs.Curve.new(1, k, [sc.ZERO, sc.AXIS_X], .Some([1.0]))).contains("weight count")
+}

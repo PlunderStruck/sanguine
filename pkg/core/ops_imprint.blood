@@ -1,0 +1,263 @@
+namespace sc.ops
+
+/// A line to press into flat faces, without any depth.
+pub enum ImprintCurve {
+    /// Points on the face. On a level face they are the x and y of the world. On any other they count from the middle
+    /// of the face, sideways and up its slope.
+    Flat { points: Vec<sc.V2>, closed: bool }
+    /// Points in space, dropped straight onto the face.
+    Spatial { points: Vec<sc.V3>, closed: bool }
+    /// The sides of outlines with holes, in any order, as from [`extract_mesh_imprint_segments`].
+    Outline { sides: Vec<(sc.V2, sc.V2)> }
+}
+
+/// The outline of the top of a mesh, such as raised lettering, seen from above. Without a top, that of its underside.
+pub fn extract_mesh_imprint_segments(m: sc.Mesh) -> Vec<(sc.V2, sc.V2)> fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("imprint: source mesh is empty") }
+    let caps = [fi for fi in 0..m.faces.len() if m.face_normal(fi).z > 0.7]
+    if caps.is_empty() { caps = [fi for fi in 0..m.faces.len() if m.face_normal(fi).z < -0.7] }
+    if caps.is_empty() { fail sc.err("imprint: source mesh has no horizontal cap faces to project") }
+    // Corners in one place count as one, whether or not they are joined.
+    let grid = 1e-9 * std.f64.max(m.aabb().size().len(), 1e-300)
+    let mid = m.aabb().center()
+    let names: Map<(i64, i64), u64> = Map.new()
+    let places: Vec<sc.V2> = []
+    let left: Map<(u64, u64), u64> = Map.new()
+    for fi in caps {
+        let ids: Vec<u64> = [ {
+            let p = m.verts[v]
+            let key = (std.f64.round((p.x - mid.x) / grid).to_i64(), std.f64.round((p.y - mid.y) / grid).to_i64())
+            if !names.contains(key) {
+                names.insert(key, places.len())
+                places.push(sc.v2(p.x, p.y))
+            }
+            names.get(key) ?? 0
+        } for v in m.faces[fi].ring.view()]
+        for i in 0..ids.len() {
+            let (a, b) = (ids[i], ids[(i + 1) % ids.len()])
+            if a == b { continue }
+            // Sides that run both ways lie inside.
+            let back = left.get((b, a)) ?? 0
+            if back > 0 { left.insert((b, a), back - 1) } else { left.insert((a, b), (left.get((a, b)) ?? 0) + 1) }
+        }
+    }
+    let out: Vec<(sc.V2, sc.V2)> = []
+    left.for_each { e, count => if count > 0 { out.push((places[e.0], places[e.1])) } }
+    if out.is_empty() { fail sc.err("imprint: source mesh produced no boundary edges") }
+    out
+}
+
+/// Faces in one plane, and what is drawn on them.
+priv struct Canvas { faces: Vec<u64>, sheet: Sheet, strokes: Vec<Stroke>, near: f64 }
+/// Points added on the edges of a mesh, by the edge. Each is a place from the lower to the higher vertex, and a vertex.
+priv struct Splits { at: Map<(u64, u64), Vec<(f64, u64)>> }
+
+/// Press curves into the chosen flat faces, so that the edges of the mesh run along them. No point of the skin moves.
+/// Areas inside closed curves get the tag `imprint`, and `tag` if it says something else. Other parts that a curve cuts
+/// off get the tag `imprint_split`. Without `faces`, curves in space go to the faces they lie on and others to the top.
+pub fn imprint_curves_on_faces(m: sc.Mesh, curves: [sc.ops.ImprintCurve], faces: Option<sc.sel.Face>, tag: str, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("imprint: target mesh is empty") }
+    if curves.is_empty() { fail sc.err("imprint: no curves provided") }
+    if !(curves.all { c => is_drawable(c) }) { fail sc.err("imprint: a curve has a point that is not finite") }
+    let chosen = if faces is .Some(which) { which.select(m) } else { faces_under(m, curves) }
+    if chosen.is_empty() { fail sc.err("imprint: face selector matched 0 faces") }
+    let canvases = [canvas_of(m, g, curves) for g in flat_groups(m, chosen, false)]
+    let verts = m.verts.clone()
+    let splits = Splits { at: Map.new() }
+    for c in canvases { split_edges(m, c, mut splits, mut verts) }
+    let pieces: Vec<Piece> = []
+    let is_hit = false
+    let surfaces = m.surfaces.clone()
+    for c in canvases {
+        let start = pieces.len()
+        is_hit = draw_on(m, c, splits, mut verts, mut pieces)? || is_hit
+        settle_pieces(m, c, start, tag, mut pieces, mut surfaces)
+    }
+    if !is_hit { fail sc.err("imprint: curves did not intersect any selected planar face") }
+    let out = m.without_geometry()
+    out.verts = move verts
+    out.surfaces = move surfaces
+    let spans: Vec<sc.SmoothSpan> = []
+    let made: Vec<Vec<u64>> = [[] for _ in 0..m.faces.len()]
+    for i in 0..pieces.len() { made[pieces[i].face].push(i) }
+    for fi in 0..m.faces.len() {
+        let is_cut = false
+        for i in made[fi] {
+            if pieces[i].patch is .Some(p) {
+                is_cut = true
+                add_patch(mut out, m, pieces[i], p, op_id)
+            }
+        }
+        if !is_cut {
+            let f = with_splits(m, fi, splits)
+            if made[fi].len() > 0 {
+                let p = pieces[made[fi][0]]
+                if p.tags != f.tags || p.surface != f.surface {
+                    f.tags = p.tags.clone()
+                    f.surface = p.surface
+                    f.op_id = op_id
+                }
+            }
+            out.faces.push(move f)
+        }
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+    }
+    if spans.len() > 1 { out.smooth_spans = move spans } else if spans.len() == 1 { out.smooth = spans[0].smooth }
+    out
+}
+priv fn is_drawable(c: sc.ops.ImprintCurve) -> bool {
+    match c {
+        .Flat { points } => points.all { p => sc.sketch.is_finite(p) }
+        .Spatial { points } => points.all { p => p.is_finite() }
+        .Outline { sides } => sides.all { s => sc.sketch.is_finite(s.0) && sc.sketch.is_finite(s.1) }
+    }
+}
+/// The faces that points in space lie on, or else those in the nearest plane. Curves without height belong on top.
+priv fn faces_under(m: sc.Mesh, curves: [sc.ops.ImprintCurve]) -> Vec<u64> {
+    let points: Vec<sc.V3> = []
+    for c in curves { if c is .Spatial { points: p } { points.append_copy(p) } }
+    if points.is_empty() { return sc.sel.Face.Top.select(m) }
+    let off = [ {
+        let n = m.face_normal(fi)
+        let worst = if n.len_sq() < 0.5 { std.f64.INFINITY } else { 0.0 }
+        for p in points { worst = std.f64.max(worst, std.f64.abs(p.sub(m.verts[m.faces[fi].ring.at(0)]).dot(n))) }
+        worst
+    } for fi in 0..m.faces.len()]
+    let size = m.aabb().size().len()
+    let least = std.f64.INFINITY
+    for d in off { least = std.f64.min(least, d) }
+    let limit = std.f64.max(1e-3 * size, least + 1e-6 * size)
+    [fi for fi in 0..m.faces.len() if off[fi] <= limit && off[fi] < std.f64.INFINITY]
+}
+
+priv fn canvas_of(m: sc.Mesh, group: [u64], curves: [sc.ops.ImprintCurve]) -> Canvas {
+    let bb = sc.Aabb.empty()
+    let sum = sc.ZERO
+    let seen: Set<u64> = Set.new()
+    let n = sc.ZERO
+    for fi in group {
+        n = n.add(m.face_normal(fi).scale(m.face_area(fi)))
+        for v in m.faces[fi].ring.view() {
+            if !seen.insert(v) { continue }
+            sum = sum.add(m.verts[v])
+            bb.include(m.verts[v])
+        }
+    }
+    let size = bb.size().len()
+    let sheet = sheet_of(sum.div(seen.len().to_f64()), n.normalized())
+    let strokes: Vec<Stroke> = []
+    for c in curves {
+        match c {
+            .Flat { points, closed } => add_strokes(mut strokes, [p.sub(sheet.user) for p in points], closed, size)
+            .Spatial { points, closed } => add_strokes(mut strokes, [on_sheet(sheet, p) for p in points], closed, size)
+            .Outline { sides } => for s in sides { add_stroke(mut strokes, s.0.sub(sheet.user), s.1.sub(sheet.user), true, size) }
+        }
+    }
+    Canvas { faces: [fi for fi in group if is_flat(m, fi, sheet)], sheet, strokes, near: 1e-6 * size }
+}
+priv fn add_strokes(mut out: Vec<Stroke>, points: [sc.V2], closed: bool, size: f64) {
+    if points.len() < 2 { return }
+    for i in 1..points.len() { add_stroke(mut out, points[i - 1], points[i], closed && points.len() > 2, size) }
+    if closed && points.len() > 2 { add_stroke(mut out, points[points.len() - 1], points[0], true, size) }
+}
+priv fn add_stroke(mut out: Vec<Stroke>, a: sc.V2, b: sc.V2, closed: bool, size: f64) {
+    if !(b.sub(a).len() > 1e-12 * size) { return }
+    let far = 1e3 * size
+    if ([a.x, a.y, b.x, b.y].all { x => std.f64.abs(x) <= far }) {
+        out.push(Stroke { a, b, closed })
+        return
+    }
+    // The canvas lies round zero. A point extremely far from it would leave no digits for the places where curves cross.
+    let .Some((p, q)) = clipped(a, b, far) else { return }
+    let turned: fn(sc.V2) -> sc.V2 = { p => sc.v2(p.y, p.x) }
+    if clipped(turned(p), turned(q), far) is .Some((from, to)) { out.push(Stroke { a: turned(from), b: turned(to), closed }) }
+    // What lies beyond the right side still tells the inside of a closed curve.
+    if !closed || (p.x <= far && q.x <= far) { return }
+    let from = if p.x > far { p.y } else { height_at(turned(p), turned(q), far) }
+    let to = if q.x > far { q.y } else { height_at(turned(p), turned(q), far) }
+    out.push(Stroke { a: sc.v2(far, from), b: sc.v2(far, to), closed })
+}
+/// The part of a segment whose y lies within `far` of zero.
+priv fn clipped(a: sc.V2, b: sc.V2, far: f64) -> Option<(sc.V2, sc.V2)> {
+    if (a.y > far && b.y > far) || (a.y < -far && b.y < -far) { return .None }
+    let ends = [a, b]
+    for k in 0..2u64 { if std.f64.abs(ends[k].y) > far {
+        let y = std.f64.copysign(far, ends[k].y)
+        ends[k] = sc.v2(height_at(a, b, y), y)
+    } }
+    .Some((ends[0], ends[1]))
+}
+/// The x where a segment passes a y between its ends. Halves keep the largest numbers from running over.
+priv fn height_at(a: sc.V2, b: sc.V2, y: f64) -> f64 {
+    let (near, other) = if std.f64.abs(a.y) <= std.f64.abs(b.y) { (a, b) } else { (b, a) }
+    let t = (0.5 * y - 0.5 * near.y) / (0.5 * other.y - 0.5 * near.y)
+    near.x + 2.0 * ((0.5 * other.x - 0.5 * near.x) * t)
+}
+priv fn is_flat(m: sc.Mesh, fi: u64, sheet: Sheet) -> bool {
+    let ring = m.faces[fi].ring.view()
+    let bb = sc.Aabb.empty()
+    for v in ring { bb.include(m.verts[v]) }
+    let n = m.face_normal(fi)
+    if ring.len() < 3 || n.len_sq() < 0.5 { return false }
+    if !(ring.all { v => std.f64.abs(m.verts[v].sub(m.verts[ring[0]]).dot(n)) <= 1e-4 * bb.size().len() }) { return false }
+    sc.sketch.signed_area([on_sheet(sheet, m.verts[v]) for v in ring]) > 0.0
+}
+
+/// Add the points where curves meet the edges of a canvas. Both faces at an edge will use them.
+priv fn split_edges(m: sc.Mesh, c: Canvas, mut splits: Splits, mut verts: Vec<sc.V3>) {
+    let seen: Set<(u64, u64)> = Set.new()
+    for fi in c.faces {
+        let ring = m.faces[fi].ring.view()
+        for i in 0..ring.len() {
+            let e = sc.edge_key(ring[i], ring[(i + 1) % ring.len()])
+            if !seen.insert(e) { continue }
+            let (a, b) = (on_sheet(c.sheet, m.verts[e.0]), on_sheet(c.sheet, m.verts[e.1]))
+            let (lo, hi) = box_of([a, b])
+            let long = b.sub(a).len()
+            for s in c.strokes {
+                if !is_reached(s, lo, hi, c.near) { continue }
+                let on: Vec<f64> = []
+                for p in [s.a, s.b] { if near_segment(p, a, b, c.near) { on.push(p.sub(a).dot(b.sub(a)) / (long * long)) } }
+                if crossing_at(a, b, s.a, s.b) is .Some(t) { on.push(t) }
+                for t in on {
+                    if t * long <= c.near || (1.0 - t) * long <= c.near { continue }
+                    let there = splits.at.get(e) ?? []
+                    if (there.any { x => std.f64.abs(x.0 - t) * long <= c.near }) { continue }
+                    there.push((t, verts.len()))
+                    verts.push(m.verts[e.0].lerp(m.verts[e.1], t))
+                    there.sort()
+                    splits.at.insert(e, there)
+                }
+            }
+        }
+    }
+}
+/// The points on the side of a loop from `a` to `b`, in that order, each with how far along it is.
+priv fn Splits.on(s: Splits, a: u64, b: u64) -> Vec<(f64, u64)> {
+    let on = s.at.get(sc.edge_key(a, b)) ?? []
+    if a < b { return on }
+    [(1.0 - on[on.len() - 1 - i].0, on[on.len() - 1 - i].1) for i in 0..on.len()]
+}
+/// A face with the points on its sides added to its loop.
+priv fn with_splits(m: sc.Mesh, fi: u64, splits: Splits) -> sc.Face {
+    let f = m.faces[fi]
+    let ring: Vec<u64> = []
+    let uvs: Vec<[f32; 2]> = []
+    let colors: Vec<[f32; 4]> = []
+    for i in 0..f.ring.len() {
+        let j = (i + 1) % f.ring.len()
+        ring.push(f.ring.at(i))
+        if f.has_uvs() { uvs.push(f.uvs[i]) }
+        if f.has_colors() { colors.push(f.colors[i]) }
+        for (t, v) in splits.on(f.ring.at(i), f.ring.at(j)) {
+            ring.push(v)
+            if f.has_uvs() { uvs.push([mix(f.uvs[i][0], f.uvs[j][0], t), mix(f.uvs[i][1], f.uvs[j][1], t)]) }
+            if f.has_colors() { colors.push(color_between(f.colors[i], f.colors[j], t)) }
+        }
+    }
+    if ring.len() == f.ring.len() { return f.clone() }
+    let out = f.with_ring(sc.Ring.from(ring))
+    out.uvs = move uvs
+    out.colors = move colors
+    out
+}

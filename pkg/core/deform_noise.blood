@@ -1,0 +1,93 @@
+namespace sc.deform
+
+@overflow(wrap) priv fn scramble(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+/// The slope that grid point `(x, y, z)` was given at random, taken towards `d`: one of the twelve
+/// directions to the middles of a cube's edges, after Ken Perlin.
+@overflow(wrap) priv fn pull(x: i64, y: i64, z: i64, seed: u64, d: sc.V3) -> f64 {
+    let h = scramble(seed ^ 0x243F_6A88_85A3_08D3 ^ x.to_u64())
+    h = scramble(h ^ y.to_u64() * 0x9E37_79B9_7F4A_7C15)
+    h = scramble(h ^ z.to_u64() * 0xBF58_476D_1CE4_E5B9)
+    match h & 15 {
+        0 | 12 => d.x + d.y
+        1 | 13 => -d.x + d.y
+        2 => d.x - d.y
+        3 => -d.x - d.y
+        4 => d.x + d.z
+        5 => -d.x + d.z
+        6 => d.x - d.z
+        7 => -d.x - d.z
+        8 => d.y + d.z
+        9 | 14 => -d.y + d.z
+        10 => d.y - d.z
+        _ => -d.y - d.z
+    }
+}
+priv fn ease(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+/// Smooth random values from 0 to 1 that change about once per unit of length. The same place and seed always
+/// give the same value, on every machine.
+pub fn noise3(x: f64, y: f64, z: f64, seed: u64) -> f64 {
+    // Whole numbers would all land on grid points, where the noise is always one half.
+    let p = sc.v3(x + 0.3141592653589793, y + 0.2718281828459045, z + 0.1618033988749895)
+    let cell = sc.v3(std.f64.floor(p.x), std.f64.floor(p.y), std.f64.floor(p.z))
+    // Beyond this, numbers are too coarse to fall between grid points.
+    if !(cell.largest() < 1e15) { return 0.5 }
+    let i = [cell.x.to_i64(), cell.y.to_i64(), cell.z.to_i64()]
+    let d = p.sub(cell)
+    let (u, v, w) = (ease(d.x), ease(d.y), ease(d.z))
+    let row: fn([i64; 3], sc.V3, f64, u64, i64, i64) -> f64 = { i, d, u, seed, j, k =>
+        let e = sc.v3(d.x, d.y - j.to_f64(), d.z - k.to_f64())
+        let a = pull(i[0], i[1] + j, i[2] + k, seed, e)
+        a + u * (pull(i[0] + 1, i[1] + j, i[2] + k, seed, sc.v3(e.x - 1.0, e.y, e.z)) - a)
+    }
+    let near = row(i, d, u, seed, 0, 0)
+    near = near + v * (row(i, d, u, seed, 1, 0) - near)
+    let far = row(i, d, u, seed, 0, 1)
+    far = far + v * (row(i, d, u, seed, 1, 1) - far)
+    std.f64.clamp(0.5 + 0.5 * (near + w * (far - near)), 0.0, 1.0)
+}
+
+/// Rough random values from -1 to 1: `octaves` layers of noise (1 to 12), each twice as fine and half as strong.
+@overflow(wrap) pub fn fbm3(p: sc.V3, octaves: u64, seed: u64) -> f64 {
+    let sum = 0.0
+    let strength = 0.0
+    let part = 1.0
+    let fine = 1.0
+    for k in 0..std.num.clamp(octaves, 1, 12) {
+        let q = p.scale(fine)
+        sum += part * (2.0 * sc.deform.noise3(q.x, q.y, q.z, scramble(seed + k * 0x9E37_79B9_7F4A_7C15)) - 1.0)
+        strength += part
+        part = part * 0.5
+        fine = fine * 2.0
+    }
+    std.f64.clamp(sum / strength, -1.0, 1.0)
+}
+
+/// Push every vertex in or out by up to `amount`, following rough noise that changes about `scale` times per
+/// unit of length. The part is not cut any finer, and a large `amount` can make it run through itself.
+pub fn noise(m: sc.Mesh, amount: f64, scale: f64, octaves: u64, seed: u64) -> sc.Mesh fails { sc.Error } {
+    if !amount.is_finite() { fail sc.err("deform('noise'): amount must be finite (got ${sc.num(amount)})") }
+    if !(scale > 0.0 && scale.is_finite()) { fail sc.err("deform('noise'): scale must be finite and > 0 (got ${sc.num(scale)})") }
+    if octaves < 1 || octaves > 12 { fail sc.err("deform('noise'): octaves must be in 1..=12 (got $octaves)") }
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("deform('noise'): empty mesh") }
+    let out = Vec.filled(m.verts.len(), sc.ZERO)
+    for f in m.faces {
+        // Twice the area, pointing out of the face.
+        let n = sc.loop_normal(m.verts, f.ring.view())
+        if n.is_finite() { for v in f.ring.view() { out[v] = out[v].add(n) } }
+    }
+    let r = m.clone()
+    r.clear_surfaces()
+    r.clear_certs()
+    for i in 0..r.verts.len() {
+        let p = r.verts[i]
+        r.verts[i] = p.add(out[i].normalized().scale(amount * sc.deform.fbm3(p.scale(scale), octaves, seed)))
+    }
+    keep_sides(mut r, bodies(m))
+    r
+}

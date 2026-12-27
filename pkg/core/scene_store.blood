@@ -1,0 +1,148 @@
+namespace sc.scene
+
+/// A mesh and what is known about it. The checks that take long are done when first asked for.
+priv struct Stored {
+    mesh: sc.Mesh
+    /// Empty until `measured`. Only a loose mesh may be without.
+    inv: sc.check.Invariants
+    measured: bool = true
+    skin: Option<sc.check.Skin> = .None
+    features: Option<sc.feat.MeshFeatures> = .None
+    /// Which edges are wrong, once looked at. Empty when none is.
+    fault: Option<str> = .None
+}
+priv fn nothing_stored() -> Stored {
+    let mesh = sc.Mesh.new()
+    Stored { inv: sc.check.compute(mesh), mesh }
+}
+/// About how much memory a mesh takes, in some unit.
+priv fn weight_of(m: sc.Mesh) -> u64 { 64 + m.verts.len() + 4 * m.faces.len() }
+
+/// So much may pile up before the store is cleared, about the size of a part with 40,000 faces.
+priv const SLACK: u64 = 200_000
+/// More steps than undo and checkpoints can name together.
+priv const FEW_STEPS: u64 = 160
+
+/// The meshes and the steps back, each known by its number. A free place keeps an empty one.
+struct Store {
+    priv meshes: Vec<Stored> = []
+    priv free_meshes: Vec<u64> = []
+    /// Meshes that are no part but still have a user, see `scene_loose.blood`.
+    priv loose: Vec<u64> = []
+    priv steps: Vec<State> = []
+    priv free_steps: Vec<u64> = []
+    /// Of all meshes, and what may be reached before clearing.
+    priv weight: u64 = 0
+    priv full: u64 = SLACK
+    priv full_steps: u64 = FEW_STEPS
+    /// Lower only in tests, which want to see the store cleared often.
+    priv slack: u64 = SLACK
+}
+
+/// Put `item` in a free place or at the end, and say where.
+priv fn place<T>(mut items: Vec<T>, mut free: Vec<u64>, move item: T) -> u64 {
+    if free.try_pop() is .Some(i) {
+        items[i] = move item
+        return i
+    }
+    items.push(move item)
+    items.len() - 1
+}
+fn Scene.stored(s: Scene, id: u64) -> view Stored { s.store.meshes[id] }
+fn Scene.keep_mesh(mut s: Scene, move item: Stored) -> u64 {
+    let more = weight_of(item.mesh)
+    if s.store.weight + more > s.store.full {
+        s.clear_store()
+        s.store.full = std.num.max(2 * s.store.weight, s.store.weight + more) + s.store.slack
+    }
+    s.store.weight += more
+    place(mut s.store.meshes, mut s.store.free_meshes, move item)
+}
+/// Keep the scene as it is now, and say under which number.
+fn Scene.keep_step(mut s: Scene) -> u64 {
+    if s.store.free_steps.is_empty() && s.store.steps.len() >= s.store.full_steps {
+        s.clear_steps()
+        s.store.full_steps = std.num.max(FEW_STEPS, 2 * (s.store.steps.len() - s.store.free_steps.len()))
+    }
+    let now = s.now.clone()
+    place(mut s.store.steps, mut s.store.free_steps, move now)
+}
+
+/// Throw out steps that neither undo, a checkpoint nor an open edit names.
+priv fn Scene.clear_steps(mut s: Scene) {
+    let used: Vec<bool> = Vec.filled(s.store.steps.len(), false)
+    s.history.mark(mut used)
+    s.store.free_steps.clear()
+    for i in 0..used.len() {
+        if used[i] { continue }
+        s.store.steps[i] = State {}
+        s.store.free_steps.push(i)
+    }
+}
+/// Throw out meshes that no table names and nobody holds.
+priv fn Scene.clear_store(mut s: Scene) {
+    s.clear_steps()
+    let used: Vec<bool> = Vec.filled(s.store.meshes.len(), false)
+    mark_meshes(s.now, mut used)
+    for step in s.store.steps { mark_meshes(step, mut used) }
+    for id in s.store.loose { used[id] = true }
+    s.store.free_meshes.clear()
+    s.store.weight = 0
+    for i in 0..used.len() {
+        if used[i] {
+            s.store.weight += weight_of(s.store.meshes[i].mesh)
+            continue
+        }
+        s.store.meshes[i] = nothing_stored()
+        s.store.free_meshes.push(i)
+    }
+}
+priv fn mark_meshes(n: State, mut used: Vec<bool>) {
+    for p in n.parts { used[p.mesh] = true }
+    for c in n.copies { used[c.mesh] = true }
+}
+
+/// The slow checks of a mesh, done now if they were not yet. Unlike the lint, this also looks at parts that are no solid.
+fn Scene.skin(mut s: Scene, id: u64) -> sc.check.Skin needs { std.tasks.Tasks } {
+    if s.store.meshes[id].skin is .Some(k) { return k }
+    let k = skin_of(s.store.meshes[id].mesh, s.store.meshes[id].inv)
+    s.store.meshes[id].skin = .Some(k)
+    k
+}
+fn skin_of(m: sc.Mesh, inv: sc.check.Invariants) -> sc.check.Skin needs { std.tasks.Tasks } {
+    if inv.is_valid_solid() { return sc.check.skin(m, inv) }
+    let shells: sc.check.OverlapCheck = if inv.components > 1 { sc.check.check_overlapping_components(m) } else { .Clear }
+    sc.check.Skin { cavities: 0, shells, faces: if shells == .Overlap { .Clear } else { sc.check.check_self_intersections(m, sc.check.SELF_INTERSECTION_BUDGET) } }
+}
+/// Do the slow checks of all parts that still lack them, side by side.
+fn Scene.check_skins(mut s: Scene) needs { std.tasks.Tasks } {
+    let todo: Vec<u64> = []
+    for p in s.now.parts { if s.store.meshes[p.mesh].skin.is_none() { todo.push(p.mesh) } }
+    todo.sort()
+    todo.dedup()
+    if todo.is_empty() { return }
+    let skins = {
+        let meshes: [Stored] = s.store.meshes
+        std.tasks.par_map_dynamic(todo, 1, { id => skin_of(meshes[id].mesh, meshes[id].inv) })
+    }
+    for i in 0..todo.len() { s.store.meshes[todo[i]].skin = .Some(skins[i]) }
+}
+/// The bores, shafts, flats and walls of the mesh with that number. They are looked for once.
+pub fn Scene.features_of(mut s: Scene, id: u64) -> sc.feat.MeshFeatures needs { std.tasks.Tasks } {
+    if s.store.meshes[id].features is .Some(f) { return f.clone() }
+    let f = sc.feat.extract(s.store.meshes[id].mesh)
+    s.store.meshes[id].features = .Some(f.clone())
+    f
+}
+/// Which edges are wrong. Empty when none is.
+fn Scene.fault_of(mut s: Scene, id: u64) -> str {
+    if s.store.meshes[id].fault is .Some(f) { return f.clone() }
+    let f = fault_text(s.store.meshes[id].mesh, s.store.meshes[id].inv)
+    s.store.meshes[id].fault = .Some(f.clone())
+    f
+}
+/// Pinched and missing points leave every edge as it should be, so there is nothing to look for then.
+fn fault_text(m: sc.Mesh, inv: sc.check.Invariants) -> str {
+    if inv.boundary_edges == 0 && inv.non_manifold_edges == 0 && inv.consistent_winding { return "" }
+    sc.check.diagnose_bad_edges(m) ?? ""
+}

@@ -1,0 +1,99 @@
+/// Random scripts on a stage: whatever they say, each one ends, and what it leaves is sound or named in a warning.
+///
+/// `blood run --release fuzz.main -- FIRST COUNT [show]` runs one session of a few scripts for each seed from FIRST on, prints each that
+/// goes wrong and ends with 1 then. With `show` it prints every script before it runs, to find one that never ends or stops the program.
+/// `blood test --fuzz` can't do this: it runs in the virtual machine, which has too little memory for shapes.
+namespace fuzz
+
+/// The longest that a small script may take, also in a slow build on a busy machine.
+priv const PATIENCE_MS: u64 = 20_000
+
+/// What is wrong with the parts of the scene, going by nothing but their corners and faces.
+priv fn unsound(st: sc.script.Stage, warnings: [str]) -> Option<str> needs { std.tasks.Tasks } {
+    for p in st.scene.parts() {
+        let m = st.scene.get_part(p.name) catch { e => return .Some("${p.name}: ${e.text()}") }
+        // Nothing the kernel noted down about the mesh may answer for it.
+        let bare = sc.Mesh.new()
+        bare.verts = m.verts.clone()
+        bare.faces = m.faces.clone()
+        let i = sc.check.compute(bare)
+        let skin = sc.check.skin(bare, i)
+        let is_sound = i.is_valid_solid() && !i.has_negligible_volume() && skin.shells == .Clear && skin.faces == .Clear
+        if !is_sound && (st.scene.strict_manifold || !(warnings.any { w => w.contains(p.name) })) { return .Some("${p.name} is no sound solid: ${i.summary_line(p.name)} $skin") }
+    }
+    .None
+}
+/// All that a script can change, to see that one that fails changes nothing.
+priv fn state_of(st: sc.script.Stage) -> str {
+    let parts = [match try st.scene.get_invariants(p.name) { .Ok(i) => i.summary_line(p.name), .Err(e) => e.text() } for p in st.scene.parts()]
+    "$parts ${st.scene.scalars()} ${st.scene.forms()} ${st.scene.total_instance_count()} ${st.scene.now.unit}"
+}
+
+/// What came of one script.
+struct Ran { text: str, ms: u64, refused: Option<str> = .None, wrong: Option<str> = .None }
+fn run_one(mut st: sc.script.Stage, table: sc.lang.Table, text: str) -> Ran needs { std.sys.Fs, std.tasks.Tasks } {
+    let before = state_of(st)
+    let from = std.perf.now_ns()
+    let made = try st.eval(table, .Pipe, text)
+    let out = Ran { text: text.clone(), ms: (std.perf.now_ns() - from) / 1_000_000 }
+    match made {
+        .Ok(seen) => { out.wrong = unsound(st, seen.warnings) }
+        .Err(e) => {
+            let said = e.text()
+            let after = state_of(st)
+            if said.is_empty() || said.contains("internal:") { out.wrong = .Some("no proper error: $said") }
+            else if after != before { out.wrong = .Some("refused, but changed $before to $after") }
+            out.refused = .Some(said)
+        }
+    }
+    if out.ms > PATIENCE_MS { out.wrong = .Some("took ${out.ms} ms") }
+    out
+}
+/// A few scripts one after the other on one stage, up to the first that goes wrong. `tell` gets each before it runs.
+fn session(mut t: std.Tape, table: sc.lang.Table, tell: |str|) -> Vec<Ran> needs { std.sys.Fs, std.tasks.Tasks } {
+    let st = sc.script.Stage.on(sc.scene.Scene.new())
+    st.scene.strict_manifold = t.pick(4) != 0
+    st.scene.max_faces_per_part = 20_000
+    st.scene.checkpoint("start")
+    let out: Vec<Ran> = []
+    let names = 0u64
+    for _ in 0..1 + t.pick(6) {
+        let text = statements(mut t, table, st, mut names)
+        if t.pick(5) == 0 { text = miswritten(mut t, text) }
+        tell(text)
+        out.push(run_one(mut st, table, text))
+        if out[out.len() - 1].wrong.is_some() { break }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: FIRST COUNT [show]"); return 2 }
+    let first = std.num.parse_u64(args[0]) ?? 0
+    let count = std.num.parse_u64(args[1]) ?? 1
+    let show = args.len() > 2
+    let table = sc.lang.TABLE
+    let (all, refused, bad) = (0u64, 0u64, 0u64)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for seed in first..first + count {
+            let t = std.tape.fresh(seed)
+            let seen = session(mut t, table) { text => if show { std.sys.Stdio.eprintln("--- $seed\n$text") } }
+            for r in seen {
+                all += 1
+                if r.refused is .Some(why) {
+                    refused += 1
+                    if show { std.sys.Stdio.eprintln("refused: $why") }
+                }
+                if show || r.ms > 1000 { std.sys.Stdio.eprintln("$seed: ${r.ms} ms") }
+            }
+            let texts = [r.text.clone() for r in seen]
+            if seen[seen.len() - 1].wrong is .Some(what) {
+                bad += 1
+                std.sys.Stdio.eprintln("=== $seed\n${std.text.join(texts, "---\n")}wrong: $what")
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("$all scripts, $refused refused, $bad wrong")
+    if bad == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,443 @@
+/// Cutting and joining from scripts: which tool goes where, and what is said when a tool was moved.
+namespace sc.script
+
+/// A stage that holds parts made by the kernel.
+fn stage_with(parts: [(str, sc.Mesh)], strict: bool = false) -> sc.script.Stage needs { std.tasks.Tasks } fails { sc.scene.Error } {
+    let st = stage(strict)
+    for (name, m) in parts { let _ = st.scene.set_part(name, m.clone())? }
+    st
+}
+/// Runs a pipe script and gives what the scene says after it.
+fn look(mut st: sc.script.Stage, text: str) -> sc.scene.Observation needs { std.sys.Fs, std.tasks.Tasks } fails { sc.lang.Error } {
+    st.eval(sc.lang.Table.new(), .Pipe, text)?
+}
+/// The error of a script that must fail, or nothing.
+fn complaint(mut st: sc.script.Stage, text: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = look(mut st, text) catch { e => return e.text() }
+    ""
+}
+fn part_of(o: sc.scene.Observation, name: str) -> sc.check.Invariants fails { std.NotFound } { o.parts.get(name)?.clone() }
+fn all_warnings(o: sc.scene.Observation) -> str { std.text.join(o.warnings, " | ") }
+
+/// A block of whole size about the origin, turned by quarter turns, so that what it fills can be counted in cells.
+@derive(Copy) struct Block { x: u64, y: u64, z: u64 }
+fn any_block(mut t: std.Tape) -> Block { Block { x: 1 + t.pick(3), y: 1 + t.pick(3), z: 1 + t.pick(3) } }
+fn Block.text(b: Block) -> str { "box(${b.x}, ${b.y}, ${b.z})" }
+/// About x, then y, then z, as `rot=` turns.
+fn Block.turned(b: Block, quarters: [u64]) -> Block {
+    let out = b
+    if quarters[0] % 2 == 1 { out = Block { x: out.x, y: out.z, z: out.y } }
+    if quarters[1] % 2 == 1 { out = Block { x: out.z, y: out.y, z: out.x } }
+    if quarters[2] % 2 == 1 { out = Block { x: out.y, y: out.x, z: out.z } }
+    out
+}
+/// Whether the cell with middle `p` lies in the block when it stands at `at`.
+fn Block.has(b: Block, at: sc.V3, p: sc.V3) -> bool {
+    let d = p.sub(at)
+    std.f64.abs(d.x) < 0.5 * b.x.to_f64() && std.f64.abs(d.y) < 0.5 * b.y.to_f64() && std.f64.abs(d.z) < 0.5 * b.z.to_f64()
+}
+fn half_steps(mut t: std.Tape) -> f64 { 0.5 * t.pick(9).to_f64() - 2.0 }
+fn place_text(p: sc.V3) -> str { "(${p.x}, ${p.y}, ${p.z})" }
+
+test "every tool of a list is used at every place, turned first" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        verify.property(seed: 701, trials: 400) { mut t =>
+            let body = any_block(mut t)
+            let tools = [any_block(mut t) for _ in 0..1 + t.pick(3)]
+            let quarters: [u64; 3] = [t.pick(4), t.pick(4), t.pick(4)]
+            let places = [sc.v3(half_steps(mut t), half_steps(mut t), half_steps(mut t)) for _ in 0..t.pick(4)]
+            let kind = t.pick(3)
+            // One tool may stand alone or in a list, and so may one place.
+            let texts = [b.text() for b in tools]
+            let args: Vec<str> = [if texts.len() == 1 && t.pick(2) == 0 { texts[0].clone() } else { "[${std.text.join(texts, ", ")}]" }]
+            let spots = [place_text(p) for p in places]
+            if places.len() == 1 && t.pick(2) == 0 { args.push("at=${spots[0]}") } else if places.len() > 0 { args.push("at=[${std.text.join(spots, ", ")}]") }
+            if t.pick(3) > 0 { args.push("rot=(${90 * quarters[0]}, ${90 * quarters[1]}, ${90 * quarters[2]})") } else { quarters = [0, 0, 0] }
+            let script = "p = ${body.text()} | ${["add", "cut", "intersect"][kind]}(${std.text.join(args, ", ")})"
+            if places.is_empty() { places.push(sc.ZERO) }
+            let turned = [b.turned(quarters) for b in tools]
+            let cells: u64 = 0
+            let around = sc.Aabb.empty()
+            for i in 0..16 { for j in 0..16 { for k in 0..16 {
+                let p = sc.v3(0.5 * i.to_f64() - 3.75, 0.5 * j.to_f64() - 3.75, 0.5 * k.to_f64() - 3.75)
+                let (inside, hit) = (body.has(sc.ZERO, p), false)
+                for at in places { for b in turned { hit = hit || b.has(at, p) } }
+                if match kind { 0 => inside || hit, 1 => inside && !hit, _ => inside && hit } {
+                    cells += 1
+                    around.include(p.sub(sc.V3.splat(0.25)))
+                    around.include(p.add(sc.V3.splat(0.25)))
+                }
+            } } }
+            let st = stage()
+            let o = look(mut st, script) catch { e => return dbg("$script\n${e.text()}") == "" }
+            let got = part_of(o, "p") catch { std.NotFound => return false }
+            let right = std.f64.abs(got.volume - 0.125 * cells.to_f64()) < 1e-9 && (cells == 0 || (got.bbox_min.v3().sub(around.min).len() < 1e-9 && got.bbox_max.v3().sub(around.max).len() < 1e-9))
+            right || dbg("$script\n$cells cells, volume ${got.volume}") == ""
+        }
+    }
+}
+
+test "a soft edge meets the tool where at= puts it, and a list of tools is their union" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for op in ["smooth_add", "smooth_cut", "smooth_intersect"] {
+            let script = "tools = [box(1, 1, 3), box(3, 1, 1)]\na = box(2, 2, 2) | $op(box(1, 1, 3), 0.2, 0.25, at=(0.5, 0.25, 0))\nb = box(2, 2, 2) | $op(box(1, 1, 3, at=(0.5, 0.25, 0)), 0.2, 0.25)\nc = box(2, 2, 2) | $op([box(1, 1, 3), box(3, 1, 1)], 0.2, 0.25)\nd = box(2, 2, 2) | $op(box(1, 1, 3) | add(box(3, 1, 1)), 0.2, 0.25)"
+            let st = stage()
+            let o = look(mut st, script)?
+            for (one, other) in [("a", "b"), ("c", "d")] {
+                let (x, y) = (part_of(o, one)?, part_of(o, other)?)
+                std.test.assert_eq("$op $one volume", x.volume, y.volume)
+                assert x.bbox_min == y.bbox_min && x.bbox_max == y.bbox_max && x.faces == y.faces && x.volume > 0.0
+            }
+        }
+    }
+}
+
+test "soft cuts that end on lines of their grid leave no slivers" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for tool in ["[box(1,1,1), box(0.5,0.5,4)]", "box(1,1,1)", "box(0.5,0.5,4)"] {
+            let st = stage(true)
+            let i = part_of(look(mut st, "a = box(2,2,2) | smooth_cut($tool, 0.2, 0.1)")?, "a")?
+            assert i.is_valid_solid() && i.degenerate_faces == 0
+        }
+    }
+}
+
+test "solids that touch in a point or along an edge stay two solids" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let parts = [("rod", sc.prim.cylinder(1.0, 2.0, 64, 1)), ("diamond", sc.prim.cylinder(1.0, 1.0, 4, 1))]
+        for (script, volume, genus, max) in [
+            ("p = box(2,2,2) | add(box(1,1,1), at=(1.5,1.5,1.5))", 9.0f64, 0i64, sc.v3(2.0, 2.0, 2.0)),
+            ("p = rod | add(box(2,2,2),at=(2,0,0))", 8.0 + 64.0 * std.f64.sin(2.0 * std.f64.PI / 64.0), 0, sc.v3(3.0, 1.0, 1.0)),
+            ("p = box(4,4,1) | cut(box(2,2,2)) | add(diamond)", 14.0, 1, sc.v3(2.0, 2.0, 0.5)),
+        ] {
+            let st = stage_with(parts, true)?
+            let o = look(mut st, script)?
+            let p = part_of(o, "p")?
+            assert o.ok && p.watertight && p.consistent_winding && p.components == 2 && p.bbox_max.v3() == max
+            std.test.assert_eq("genus of $script", p.genus, genus)
+            assert std.f64.abs(p.volume - volume) < 1e-9
+        }
+    }
+}
+
+test "a result with nothing in it is explained" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage()
+        let _ = look(mut st, "x = box(1, 1, 1) | intersect(box(1, 1, 1), at=(5, 0, 0))")?
+        let said = all_warnings(st.scene.observe(0.0))
+        assert said.contains("part 'x' is empty") && said.contains("do not overlap") && !said.contains("invalid solid")
+        let strict = stage(true)
+        assert complaint(mut strict, "p = box(2,2,2) | cut(box(3,3,3))").contains("empty result")
+    }
+}
+
+/// Two boxes that almost share an edge. The kernel can answer it exactly, so these tests ask for a moved tool.
+const NEAR: str = "p = box(2,2,2)|add(box(1,1,1,rot=(0,0,0.0000001)),at=(1.499999,1,1.5))"
+const EXACT: str = "p = box(2,2,2) | add(box(2,2,2), at=(1,0,0))"
+/// A stage whose kernel always moves the tool a little.
+fn shaky(strict: bool = false) -> sc.script.Stage {
+    let st = stage(strict)
+    st.nudging = .Always
+    st
+}
+fn moved_tool_warnings(o: sc.scene.Observation) -> Vec<str> { [w.clone() for w in o.warnings if w.contains(sc.bool.APPROXIMATE_CODE)] }
+/// What a strict scene says about a tool that had to be moved. It must be a broken invariant and leave no part behind.
+fn strict_refusal(dialect: sc.lang.Dialect, text: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let st = shaky(true)
+    match try st.eval(sc.lang.Table.new(), dialect, text) {
+        .Ok(_) => "no error"
+        .Err(e) => {
+            let kept = !st.scene.part_names().is_empty() || st.scene.now.boolean_approximate
+            if e is .Invariant { .. } && !kept { e.text() } else { "not a clean refusal: ${e.text()}" }
+        }
+    }
+}
+
+test "a moved tool is reported with its line, and a strict scene refuses it" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for script in [NEAR, "p = box(2,2,2) | add(box(1,1,1,rot=(0,0,0.0000001)),at=(1.499999,1.5,1.5))"] {
+            assert strict_refusal(.Pipe, script).contains(sc.bool.APPROXIMATE_CODE)
+            let st = shaky()
+            let o = look(mut st, script)?
+            let said = moved_tool_warnings(o)
+            assert o.ok && o.boolean_approximate && said.len() == 1 && said[0].contains("line 1: | add()")
+            let rest = said[0][said[0].find("displacement=")? + 13..].clone()
+            let far = std.num.parse_f64(rest[..rest.find(" ")?])?
+            assert far > 1e-6 && far < 1e-3
+            let p = part_of(o, "p")?
+            assert p.is_valid_solid() && p.non_manifold_edges == 0 && std.f64.abs(p.volume - 9.0) < 0.01
+            // Left to itself the kernel needs no moved tool.
+            let calm = stage(true)
+            let exact = look(mut calm, script)?
+            assert exact.ok && !exact.boolean_approximate && exact.warnings.is_empty() && std.f64.abs(part_of(exact, "p")?.volume - 9.0) < 1e-5
+        }
+    }
+}
+
+test "exact cuts say nothing, and the warning names the statement it belongs to" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let parts = [
+            ("rod", sc.prim.cylinder(1.0, 2.0, 64, 1)), ("diamond", sc.prim.cylinder(1.0, 1.0, 4, 1)), ("wide", sc.prim.cylinder(1.5, 1.0, 4, 1))
+            ("disc", sc.prim.cylinder(2.0, 2.0, 64, 1)), ("bore", sc.prim.cylinder(1.0, 3.0, 64, 1))
+        ]
+        for strict in [false, true] { for script in [
+            EXACT, "p = box(2,2,2) | add(box(1,1,1), at=(1.5,1.5,1.5))", "p = rod | add(box(2,2,2),at=(2,0,0))"
+            "p = box(4,4,1) | cut(box(2,2,2)) | add(diamond)", "p = disc | cut(bore)", "p = box(4,4,1) | cut(box(2,2,2)) | add(wide)"
+        ] {
+            let st = stage_with(parts, strict)?
+            let o = look(mut st, script)?
+            assert o.ok && !o.boolean_approximate && moved_tool_warnings(o).is_empty()
+        } }
+        let st = stage()
+        st.nudging = .Always
+        let _ = look(mut st, NEAR.replace("p =", "a ="))?
+        st.nudging = .IfNeeded
+        let o = look(mut st, "\n${EXACT.replace("p =", "b =")}")?
+        assert moved_tool_warnings(o).len() == 1 && std.f64.abs(part_of(o, "b")?.volume - 12.0) < 1e-9 && part_of(o, "b")?.components == 1
+        let other = shaky()
+        assert moved_tool_warnings(look(mut other, "\n\n$NEAR")?)[0].starts_with("line 3: | add(): ")
+    }
+}
+
+test "a moved tool is reported from compact scripts and from joins inside an expression" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let cases: Vec<(sc.lang.Dialect, str)> = [
+            (.Compact, "new a box 2 2 2\nnew b box 1 1 1 @ 1.499999 1 1.5\nadd a b")
+            (.Compact, "new a box 2 2 2\nadd a box 1 1 1 @ 1.499999 1 1.5")
+            (.Pipe, "p=union([box(2,2,2),box(1,1,1,rot=(0,0,0.0000001),at=(1.499999,1,1.5))])")
+            (.Pipe, "p=box(9,9,9) | intersect([box(2,2,2),box(1,1,1,rot=(0,0,0.0000001),at=(1.499999,1,1.5))])")
+        ]
+        for (dialect, script) in cases {
+            let st = shaky()
+            let o = st.eval(sc.lang.Table.new(), dialect, script)?
+            assert o.boolean_approximate && !moved_tool_warnings(o).is_empty()
+            assert strict_refusal(dialect, script).contains(sc.bool.APPROXIMATE_CODE)
+        }
+    }
+}
+
+test "a failed script leaves no report behind, and undo takes one back" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = shaky()
+        let _ = look(mut st, "base=box(1,1,1)")?
+        let (rev, was) = (st.scene.revision(), st.scene.get_part("base")?.to_owned())
+        assert complaint(mut st, "$NEAR\nq=box(-1,1,1)") != ""
+        assert st.scene.revision() == rev && st.scene.get_part("base")?.verts == was.verts && st.scene.part_names() == ["base"]
+        assert !st.scene.observe(0.0).boolean_approximate
+        assert look(mut st, NEAR)?.boolean_approximate
+        // What was cut with a moved tool stays that way, so the next script says it too.
+        let o = look(mut st, "q=box(1,1,1,at=(10,0,0))")?
+        assert o.boolean_approximate && !moved_tool_warnings(o).is_empty()
+        let _ = st.scene.take_warnings()
+        assert st.scene.observe(0.0).boolean_approximate
+        assert st.scene.lint(sc.check.LintOptions {}).findings.any({ f => f.code is .SanguineBooleanApproximate })
+        st.scene.strict_manifold = true
+        st.nudging = .IfNeeded
+        match try look(mut st, EXACT) {
+            .Ok(_) => assert false
+            .Err(e) => assert e is .Invariant { .. } && e.text().contains(sc.bool.APPROXIMATE_CODE)
+        }
+        assert (try st.scene.export_scene("stl")).is_err() && (try st.scene.export_part(.None, "glb")).is_err()
+        st.scene.undo()?
+        assert st.scene.observe(0.0).boolean_approximate
+        st.scene.undo()?
+        assert !st.scene.observe(0.0).boolean_approximate
+        assert !look(mut st, EXACT)?.boolean_approximate
+        assert st.scene.export_scene("stl")?.len() > 84
+    }
+}
+
+test "the refusal of a moved tool names both solids and three ways out" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let said = strict_refusal(.Pipe, "_cutter = box(1, 1, 1, rot=(0, 0, 0.0000001))\nbody = box(2, 2, 2) | add(_cutter, at=(1.499999, 1.0, 1.5))")
+        assert said.contains("SANGUINE_BOOLEAN_APPROXIMATE") && said.contains("[operands: body add _cutter]")
+        assert said.contains("offset the cutter by a small epsilon") && said.contains("or split it")
+        let tool = sc.prim.box(1.0, 1.0, 1.0, 2)
+        tool.rotate_deg(0.0, 0.0, 1e-7)
+        tool.translate(sc.v3(1.499999, 1.0, 1.5))
+        let scene = stage_with([("hull", sc.prim.box(2.0, 2.0, 2.0, 1)), ("rib_tool", tool)], true)?.scene
+        match try scene.boolean_parts("hull", "rib_tool", .Union, false, .Always) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.text().contains("[operands: hull add rib_tool]") && e.text().contains("offset the cutter by a small epsilon") && e.text().contains("or split it")
+        }
+        let bare = sc.bool.ToolNudge { kind: .Difference, op_id: 1, attempt: 1, displacement: 1e-5, near: sc.ZERO, plane: .None, suggested_delta: 0.01 }
+        let text = sc.bool.tool_nudge_warning([bare]) ?? ""
+        assert text.contains("offset the cutter by a small epsilon") && text.contains("extend cutter past") && text.contains("or split it")
+    }
+}
+
+test "two small cuts far apart open a thin ball the same way together and one by one" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage_with([("ball", sc.prim.sphere(150.0, 96, 48, 1)), ("hollow", sc.prim.sphere(146.0, 96, 48, 2)), ("bit", sc.prim.sphere(10.5, 16, 12, 3))], true)?
+        let (p, q) = ("(27.019099381420435, -140.73012566119922, 37.0)", "(128.77727803391915, -64.51117005739926, 34.04)")
+        let o = look(mut st, "both = ball | cut(hollow) | cut(bit, at=[$p, $q])\neach = ball | cut(hollow) | cut(bit, at=$p) | cut(bit, at=$q)")?
+        for name in ["both", "each"] {
+            let v = part_of(o, name)?
+            assert v.is_valid_solid() && v.non_manifold_edges == 0 && v.boundary_edges == 0 && v.genus == 1 && !sc.check.has_self_intersections(st.scene.get_part(name)?)
+        }
+        assert std.f64.abs(part_of(o, "both")?.volume - part_of(o, "each")?.volume) < 1e-6
+    }
+}
+
+fn stood(m: sc.Mesh, rx: f64, ry: f64, at: sc.V3) -> sc.Mesh {
+    let out = m.clone()
+    out.rotate_deg(rx, ry, 0.0)
+    out.translate(at)
+    out
+}
+test "a ball as wide as the rod it is cut from needs no moved tool" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let (bar, ball) = (sc.prim.cylinder(0.5, 1.0, 32, 1), sc.prim.sphere(0.5, 32, 16, 2))
+        let (up, low) = (sc.v3(0.0, -0.5, 0.25), sc.v3(0.0, -0.5, 0.0))
+        for (rod, tool) in [
+            (stood(bar, 0.0, 0.0, up), stood(ball, 0.0, 90.0, low)), (stood(bar, 0.0, 90.0, sc.v3(0.0, 1.0, -0.5)), stood(ball, 90.0, 0.0, sc.v3(0.25, 1.0, -0.5)))
+            (stood(bar, 0.0, 0.0, up), stood(ball, 90.0, 0.0, low)), (stood(bar, 0.0, 0.0, up), stood(ball, 0.0, 0.0, low))
+        ] {
+            let st = stage_with([("rod", rod.clone()), ("ball", tool.clone())], true)?
+            let o = look(mut st, "a = rod | cut(ball)")?
+            let a = part_of(o, "a")?
+            assert !o.boolean_approximate && a.watertight && a.non_manifold_edges == 0 && a.boundary_edges == 0 && std.f64.abs(a.volume - 0.345) < 0.01
+        }
+    }
+}
+
+test "a list of meshes stands for its union wherever one mesh does" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "bar = union([box(1, 1, 1, at=(i * 0.5, 0, 0)) for i in range(3)])
+_holes = [cyl(0.1, 2, at=(x, 0, 0)) for x in range(-1, 2)]
+plate = box(4, 2, 0.2) | cut(_holes)
+grid = box(4, 4, 0.2) | cut(_holes, at=[(0, -1, 0), (0, 1, 0)])
+lens = box(4, 1, 1) | intersect([box(1, 1, 1, at=(-1, 0, 0)), box(1, 1, 1, at=(1, 0, 0))])")?
+        assert part_of(o, "bar")?.watertight && part_of(o, "bar")?.components == 1 && std.f64.abs(part_of(o, "bar")?.volume - 2.0) < 1e-6
+        assert part_of(o, "plate")?.genus == 3 && part_of(o, "grid")?.genus == 6 && std.f64.abs(part_of(o, "lens")?.volume - 2.0) < 1e-6
+        std.test.assert_eq("parts", st.scene.part_names(), ["bar", "grid", "lens", "plate"])
+        let list = stage(true)
+        let l = look(mut list, "posts = [cyl(0.1, 1, segs=8, at=(i * 0.5, 0, 0.5)) for i in range(5)] | flat()\n_parts = [box(1, 1, 1)]\none = _parts | move(0, 0, 1)")?
+        let posts = part_of(l, "posts")?
+        assert is_whole(posts) && posts.components == 5 && std.f64.abs(posts.bbox_max.v3().x - posts.bbox_min.v3().x - 2.2) < 1e-6
+        std.test.assert_eq("parts of lists", list.scene.part_names(), ["one", "posts"])
+        assert complaint(mut list, "a = [] | flat()").contains("empty list") && complaint(mut list, "a = [box(1, 1, 1), 2] | flat()").contains("item 1 is not a mesh")
+    }
+}
+
+test "cuts through a smoothed gear leave one closed solid" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (gear, op, genus) in [
+            ("21, module=0.55, h=0.5", "cut(box(0.5,0.5,2))", 1i64), ("21, module=0.55, h=0.23", "intersect(box(2.28,0.88,3.59))", 0)
+            ("12, module=0.81, h=0.27", "cut(box(0.5,0.5,2))", 1), ("16, module=0.81, h=0.27", "cut(box(0.5,0.5,2))", 1)
+        ] {
+            let st = stage(true)
+            let o = look(mut st, "g = gear($gear) | subsurf(1)\np = g | $op")?
+            let p = part_of(o, "p")?
+            assert p.is_valid_solid() && p.components == 1 && p.genus == genus && p.volume > 0.0 && p.volume < part_of(o, "g")?.volume
+        }
+    }
+}
+
+test "thin leaning sheets join into a roof" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "def tri(p, q, r) = sheet([[p, q], [r, r]], t=0.02)
+a1 = (0, 0, 6)
+a2 = (4, -30, 7)
+c2 = (34, -26, 15)
+c1 = (30, 1, 15)
+c1b = (29, 5, 16)
+n0 = (25, 10, 5)
+c4 = (59, 8, 15)
+roof = add([tri(a1, a2, c2), tri(a1, c2, c1), tri(a1, c1b, n0), tri(n0, c1b, c4)])")?
+        let roof = part_of(o, "roof")?
+        assert !o.boolean_approximate && o.warnings.is_empty() && is_whole(roof) && roof.genus == 0
+        std.test.assert_eq("volume ${roof.volume}", std.f64.abs(roof.volume - 25.112) < 0.05, true)
+    }
+}
+
+test "a shallow flat on a rod is there however the rod is turned" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for angle in [0.0f64, 2.8125, 5.625, 8.4375] {
+            let st = stage()
+            let o = look(mut st, "units(\"mm\")\npart = cyl(10, 8, segs=32, rot=(0, 0, $angle)) | cut(box(2, 8, 12, at=(10.97, 0, 0)))")?
+            assert part_of(o, "part")?.is_valid_solid() && std.f64.abs(part_of(o, "part")?.bbox_max.v3().x - 9.97) < 1e-4
+            let step = std.text.from_utf8(st.scene.export_part(.Some("part"), "step")?)?
+            std.test.assert_eq("round faces at $angle", step.split("=CYLINDRICAL_SURFACE(").len(), 2)
+            std.test.assert_eq("flat faces at $angle", step.split("=PLANE(").len(), 4)
+        }
+    }
+}
+
+test "a hollow is no loose piece, and a second lump is one" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (script, loose) in [
+            ("carton = box(70, 40, 120) | cut(box(69, 39, 119))", false), ("block = box(4, 4, 4) | cut(sphere(1))", false)
+            ("block = box(4, 4, 4) | cut(box(1, 1, 1, at=(-1, 0, 0))) | cut(box(1, 1, 1, at=(1, 0, 0)))", false)
+            ("_hollow = box(4, 4, 4) | cut(box(2, 2, 2))\ninst(_hollow, at=[(0, 0, 0), (10, 0, 0)])", false)
+            ("two = box(1, 1, 1) | add(box(1, 1, 1, at=(4, 0, 0)))", true), ("two = box(4, 4, 4) | cut(box(2, 2, 2)) | add(box(1, 1, 1, at=(6, 0, 0)))", true)
+        ] {
+            let st = stage()
+            assert look(mut st, script)?.ok
+            let said = [f.message.clone() for f in st.scene.lint(sc.check.LintOptions {}).findings if f.code is .FloatingShell]
+            let want: Vec<str> = if loose { ["2 disconnected shells in one part (overlap/union or split into named parts)"] } else { [] }
+            std.test.assert_eq(script, said, want)
+        }
+    }
+}
+
+test "the report of a moved tool says where, and what to do" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let said = strict_refusal(.Pipe, "p = box(2, 2, 2) | add(box(1, 1, 1, at=(1.499999, 1.0, 1.5), rot=(0, 0, 1e-7)))")
+        assert said.contains(sc.bool.APPROXIMATE_CODE) && said.contains("Failing seam near (") && said.contains("fix:") && said.contains("by +")
+        let tool = stood(sc.prim.box(1.0, 1.0, 1.0, 2), 0.0, 0.0, sc.v3(1.499999, 1.0, 1.5))
+        let r = sc.bool.batch_report(sc.prim.box(2.0, 2.0, 2.0, 1), [tool], .Union, "", 3, .Always)?
+        let text = sc.bool.tool_nudge_warning(r.nudges) ?? ""
+        assert text.contains("Failing seam near (") && text.contains("fix: increase overlap past")
+        let open = sc.prim.box(2.0, 2.0, 2.0, 10)
+        let _ = open.faces.try_pop()
+        for f in mut open.faces { f.tags.add("imported") }
+        let why = sc.check.diagnose_bad_edges(open) ?? ""
+        assert why.contains("at (") && why.contains("repair()")
+    }
+}
+
+test "lists of numbers and of meshes join with +, and a union takes the result" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage()
+        let o = look(mut st, "xs = [1, 2] + [3, 4]\nu = union([box(0.5, 0.5, 0.5, at=(x * 2, 0, 0)) for x in xs])
+piped = [box(1, 1, 1)] + [cyl(0.5, 1, at=(2, 0, 0))] | union()\ncalled = union([box(1, 1, 1)] + [cyl(0.5, 1, at=(2, 0, 0))])")?
+        let u = part_of(o, "u")?
+        assert is_whole(u) && u.components == 4 && std.f64.abs(u.bbox_min.v3().x - 1.75) < 1e-6 && std.f64.abs(u.bbox_max.v3().x - 8.25) < 1e-6
+        for name in ["piped", "called"] { assert part_of(o, name)?.watertight && part_of(o, name)?.components == 2 }
+        for (script, why) in [
+            ("v = [1] + 2", "line 1: arithmetic: '+' requires two numbers or two lists"), ("v = 2 + [1]", "line 1: arithmetic: '+' requires two numbers or two lists")
+            ("v = [1] - [2]", "line 1: arithmetic: expected number")
+        ] { std.test.assert_eq(script, complaint(mut st, script), why) }
+        for script in ["a = [i for i in range(300)]\nb = [i for i in range(300)]\nc = a + b", "c = [i for i in range(512)] + [1]"] {
+            assert complaint(mut st, script).contains("exceeds limit (512)")
+        }
+    }
+}
+
+test "a comprehension runs over any list and a union takes the result" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage()
+        let o = look(mut st, "numbers = union([box(1, 1, 1, at=(x, 0, 0)) for x in [-2, 0, 2]])
+pts = [(0, 0, 0), (2, 0, 0)]\npoints = union([box(1, 1, 1, at=p) for p in pts])
+meshes = [m | move(0, 0, 2) for m in [box(1, 1, 1), cyl(0.5, 1, at=(3, 0, 0))]] | union()
+xs = [x * 2 for x in []]\nys = xs + [1, 3]\nafter_none = union([box(1, 1, 1, at=(y, 0, 0)) for y in ys])")?
+        assert is_whole(part_of(o, "numbers")?) && std.f64.abs(part_of(o, "numbers")?.volume - 3.0) < 1e-6 && std.f64.abs(part_of(o, "meshes")?.bbox_min.v3().z - 1.5) < 1e-6
+        for (name, pieces) in [("numbers", 3u64), ("points", 2), ("meshes", 2), ("after_none", 2)] { std.test.assert_eq(name, part_of(o, name)?.components, pieces) }
+        let why = complaint(mut st, "xs = [x for x in 123]")
+        assert why.contains("expected 'range(...)' or list after 'in'") && why.contains("123")
+        assert complaint(mut st, "xs = [x for x in [${std.text.join(["0" for _ in 0..2049], ", ")}]]").contains("exceeds limit (2048)")
+    }
+}
+
+test "a remeshed ring is cut level with its grid without moving the tool" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for z in [-53.7f64, -49.7, -45.7] {
+            let st = stage(true)
+            let o = look(mut st, "ring = torus(15, 5) | remesh(voxel_size=1)\nhalf = ring | cut(box(100, 100, 100, at=(0, 0, $z)))")?
+            assert !o.boolean_approximate && is_whole(part_of(o, "half")?) && part_of(o, "half")?.volume > 0.0
+        }
+    }
+}

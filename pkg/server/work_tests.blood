@@ -1,0 +1,128 @@
+namespace sc.server
+
+priv fn ask(path: str, json: str) -> Answer needs { std.tasks.Tasks } { work(path, std.bytes.of_str(json), sc.lang.Table.new()) }
+priv fn text(a: Answer) -> str { std.text.from_utf8_lossy(a.body) }
+/// The value at `path` in a JSON answer, as text.
+priv fn at(a: Answer, path: str) -> str { std.json.encode(sc.export.find(std.json.Value.parse(text(a)) ?? .Null, path)) }
+priv fn header(a: Answer, name: str) -> str {
+    for h in a.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+/// The status and the error.
+priv fn trouble(a: Answer) -> str { "${a.status} ${sc.export.find(std.json.Value.parse(text(a)) ?? .Null, "error").as_str() ?? text(a)}" }
+
+test "a cut that had to be shifted is shown as numbers, never as a model" {
+    // This kernel cuts the shape of that report exactly, so the mark is set by hand.
+    let code = "{\"code\":\"p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))\",\"strict\":false,\"format\":"
+    for (format, shifted, status) in [("json", true, 200u64), ("stl", true, 422), ("glb", true, 422), ("json", false, 200), ("stl", false, 200)] {
+        let script = Script.read(std.json.Value.parse("$code\"$format\"}")?)?
+        script.scene.now.boolean_approximate = shifted
+        let a = provide { std.tasks.PoolTasks, std.sys.Fs.Empty } { run(move script, sc.lang.Table.new(), std.perf.now_ns())? }
+        std.test.assert_eq(format, a.status, status)
+        if status == 422 { assert at(a, "ok") == "false" && trouble(a).contains("SANGUINE_BOOLEAN_APPROXIMATE") }
+        if format == "json" { std.test.assert_eq(format, at(a, "boolean_approximate"), "$shifted") }
+    }
+}
+
+/// The size of the model in an answer.
+priv fn size_of(a: Answer, format: str) -> sc.V3 needs { std.tasks.Tasks } fails { sc.Error } { sc.io.read_mesh(a.body, format, sc.import.Options {})?.aabb().size() }
+priv fn changed(asset: Vec<u8>, format: str, out: str, more: str) -> sc.V3 needs { std.tasks.Tasks } fails { sc.Error } {
+    let a = ask("/v1/process", "{\"asset_base64\":\"${sc.codec.base64_encode(asset)}\",\"input_format\":\"$format\",\"output_format\":\"$out\"$more}")
+    if a.status != 200 { fail sc.err(trouble(a)) }
+    size_of(a, out)?
+}
+test "a model keeps its size, whatever unit the file and the request are in" {
+    provide { std.tasks.PoolTasks } {
+        let close: fn(sc.V3, sc.V3) -> bool = { a, b => a.sub(b).len() < 1e-6 * b.len() }
+        let small = sc.prim.box(0.1, 0.2, 0.3, 1)
+        let glb = sc.io.write_mesh(small, "glb", sc.io.WriteOptions {})?
+        let metres = small.aabb().size()
+        for unit in ["m", "cm", "mm", "in"] { assert close(changed(glb, "glb", "glb", ",\"unit\":\"$unit\"")?, metres) }
+        assert close(changed(glb, ".GLB", "stl", ",\"unit\":\"mm\"")?, metres.scale(1000.0))
+        // An STL file names no unit, so it is taken to be in the one asked for.
+        let stl = sc.io.write_mesh(sc.prim.box(10.0, 20.0, 30.0, 1), "stl", sc.io.WriteOptions {})?
+        assert close(changed(stl, "stl", "stl", ",\"unit\":\"mm\"")?, sc.v3(10.0, 20.0, 30.0))
+        // These files say their unit themselves.
+        for format in ["gltf", "3mf", "usda", "dae"] {
+            let file = sc.io.write_mesh(sc.prim.box(10.0, 20.0, 30.0, 1), format, sc.io.WriteOptions { unit: .Millimeter })?
+            assert close(changed(file, format, "glb", "")?, sc.v3(0.01, 0.02, 0.03)) && close(changed(file, format, "stl", ",\"unit\":\"cm\"")?, sc.v3(1.0, 2.0, 3.0))
+        }
+    }
+}
+
+test "a model can be scaled, set down and thinned out" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.io.write_mesh(sc.prim.sphere(1.0, 32, 16, 1), "obj", sc.io.WriteOptions {})?
+        let asset = "{\"asset_base64\":\"${sc.codec.base64_encode(ball)}\",\"input_format\":\"obj\",\"output_format\":\"obj\""
+        let a = ask("/v1/process", "$asset,\"scale\":[1,2,3],\"center_z0\":true}")
+        let box = sc.io.read_mesh(a.body, "obj", sc.import.Options {})?.aabb()
+        assert std.f64.abs(box.min.z) < 1e-6 && std.f64.abs(box.max.z - 6.0) < 1e-6 && std.f64.abs(box.max.y - 2.0) < 1e-6 && a.kind == "text/plain; charset=utf-8" && header(a, "X-Sanguine-Watertight") == "true"
+        let thin = ask("/v1/process", "$asset,\"target_faces\":200}")
+        assert std.num.parse_u64(header(thin, "X-Sanguine-Faces"))? <= 200 && std.num.parse_u64(header(a, "X-Sanguine-Faces"))? > 400
+        assert ask("/v1/process", "$asset,\"decimate\":0.5,\"target_faces\":null}").status == 200
+        for (more, says) in [
+            ("\"scale\":0", "400 'scale' values must be finite and non-zero"), ("\"scale\":[1,2]", "400 'scale' must be a non-zero number or 3-element array [sx, sy, sz]"), ("\"scale\":[1,2,\"3\"]", "400 'scale' must be a non-zero number or 3-element array [sx, sy, sz]"),
+            ("\"decimate\":\"0.5\"", "400 'decimate' must be a number, got \"0.5\""), ("\"target_faces\":-1", "400 'target_faces' must be a whole number that is not negative, got -1"), ("\"unit\":\"x\"", "400 unknown unit 'x'"), ("\"yup\":1", "400 'yup' must be a boolean, got 1"),
+        ] { assert trouble(ask("/v1/process", "$asset,$more}")).starts_with(says) }
+        assert trouble(ask("/v1/process", "{\"asset_base64\":5}")) == "400 missing 'asset_base64'" && trouble(ask("/v1/process", "{\"asset_base64\":\"%\"}")) == "400 invalid base64 byte 0x25"
+        assert trouble(ask("/v1/process", "{\"asset_base64\":\"\",\"input_format\":\"a/b\"}")).starts_with("422 unsupported import extension '.a/b'")
+    }
+}
+
+priv fn boxes(more: str) -> Answer needs { std.tasks.Tasks } { ask("/v1/eval", "{\"code\":\"a = box(1,1,1)\\nb = box(2,2,2)\"$more}") }
+test "a script gives numbers, text, models and pictures" { provide { std.tasks.PoolTasks } {
+    let a = boxes("")
+    assert a.status == 200 && at(a, "parts.b.volume") == "8.0" && at(a, "ok") == "true" && at(a, "diff").contains("+a") && text(a).starts_with("{\"boolean_approximate\":false,\"diff\":") && header(a, "X-Sanguine-Exec-Ms").contains(".")
+    assert text(boxes(",\"format\":\"text\"")).starts_with("OK") && boxes(",\"format\":\"text\"").kind == "text/plain; charset=utf-8"
+    for (format, kind) in [("glb", "model/gltf-binary"), (".STL", "model/stl"), ("3mf", "model/3mf"), ("step", "application/step"), ("png", "image/png"), ("svg", "image/svg+xml"), ("ply", "application/octet-stream")] {
+        let a = boxes(",\"format\":\"$format\",\"size\":128")
+        std.test.assert_eq(format, "${a.status} ${a.kind}", "200 $kind")
+        assert header(a, "X-Sanguine-Watertight") == "true" && header(a, "X-Sanguine-NonManifold") == "0" && header(a, "X-Sanguine-Verts") == "8" && !a.body.is_empty()
+    }
+    assert size_of(boxes(",\"format\":\"stl\""), "stl")? == sc.v3(2.0, 2.0, 2.0) && size_of(boxes(",\"format\":\"stl\",\"part\":\"a\""), "stl")? == sc.v3(1.0, 1.0, 1.0)
+    assert text(boxes(",\"format\":\"svg\"")).contains("SANGUINE PART") && text(boxes(",\"format\":\"svg\",\"unit\":\"mm\"")).contains("mm")
+    assert trouble(boxes(",\"format\":\"stl\",\"part\":\"x\"")) == "422 unknown part 'x' (existing parts: a, b)" && trouble(boxes(",\"format\":\"nope\"")).starts_with("400 unsupported export extension '.nope'")
+} }
+
+test "what is wrong with a request to run a script is said" { provide { std.tasks.PoolTasks } {
+    for (json, says) in [
+        ("", "400 invalid JSON: "), ("{\"code\":", "400 invalid JSON: "), ("[]", "400 missing 'code' string"), ("{\"code\":5}", "400 missing 'code' string"), ("{\"code\":\"\",\"strict\":\"no\"}", "400 'strict' must be a boolean, got \"no\""),
+        ("{\"code\":\"\",\"size\":1.5}", "400 'size' must be a whole number that is not negative, got 1.5"), ("{\"code\":\"\",\"dialect\":\"x\"}", "400 unknown dialect"), ("{\"code\":\"\",\"unit\":5}", "400 'unit' must be a string, got 5"),
+        ("{\"code\":\"\",\"assets\":[]}", "400 'assets' must be an object of base64 strings"), ("{\"code\":\"\",\"assets\":{\"a.glb\":5}}", "400 asset 'a.glb' must be a base64 string"), ("{\"code\":\"\",\"assets\":{\"a.glb\":\"!\"}}", "400 asset 'a.glb' base64 decode: invalid base64 byte 0x21"),
+        ("{\"code\":\"a = nope(1)\"}", "422 line 1: "), ("{\"code\":\"a = load(\\\"/etc/passwd.obj\\\")\"}", "422 line 1: load(): filesystem import disabled in sandboxed mode; upload '/etc/passwd.obj' in request assets"),
+        ("{\"code\":\"include(\\\"/etc/passwd\\\")\"}", "422 line 1: "),
+    ] {
+        let got = trouble(ask("/v1/eval", json))
+        std.test.assert_eq("$json gives $got", got.starts_with(says), true)
+    }
+    let many = std.text.join(["a$i = 1" for i in 0..1100], "\\n")
+    assert trouble(ask("/v1/eval", "{\"code\":\"$many\"}")).contains("1024")
+    // An asset is found by its name.
+    let ball = sc.codec.base64_encode(sc.io.write_mesh(sc.prim.box(1.0, 1.0, 1.0, 1), "glb", sc.io.WriteOptions {})?)
+    assert at(ask("/v1/eval", "{\"code\":\"a = load(\\\"b.glb\\\")\",\"unit\":\"cm\",\"assets\":{\"b.glb\":\"$ball\"}}"), "parts.a.size.0") == "100.0"
+} }
+
+/// JSON with holes, scraps and other bytes in it.
+priv fn json_scraps(mut t: std.Tape) -> Vec<u8> {
+    let pieces: Vec<str> = [
+        "{", "}", "[", "]", ",", ":", "\"code\":", "\"a = box(1,1,1)\"", "\"format\":", "\"png\"", "\"glb\"", "\"json\"", "\"svg\"", "\"size\":", "0", "5", "-1", "1e400", "null", "true", "\"unit\":", "\"mm\"", "\"assets\":{\"x.glb\":\"Z2xURg==\"}", "\"part\":", "\"a\"",
+        "\"asset_base64\":", "\"Z2xURg==\"", "\"input_format\":", "\"output_format\":", "\"obj\"", "\"scale\":", "\"decimate\":", "\"target_faces\":", "\"center_z0\":", "\"dialect\":", "\"compact\"", "\\", "\"",
+        "{\"code\":\"a = box(1,1,1)\",", "{\"asset_base64\":\"diAwIDAgMAp2IDEgMCAwCnYgMCAxIDAKZiAxIDIgMwo=\",\"input_format\":\"obj\",",
+    ]
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(12) {
+        let piece = std.bytes.of_str(pieces[t.pick(pieces.len())])
+        if t.pick(12) == 0 { out.push(t.pick(256).to_u8()) } else { out.append_copy(piece) }
+    }
+    if t.pick(2) == 0 { out.append_copy(std.bytes.of_str("\"x\":1}")) }
+    out
+}
+test "no body at all brings a worker down" {
+    provide { std.tasks.PoolTasks } {
+        let table = sc.lang.Table.new()
+        verify.property(seed: 8201, trials: 300) { mut t =>
+            let a = work(if t.pick(2) == 0 { "/v1/eval" } else { "/v1/process" }, json_scraps(mut t), table)
+            a.status == 200 || ((a.status == 400 || a.status == 422) && at(a, "ok") == "false" && at(a, "error").len() > 4)
+        }
+    }
+}

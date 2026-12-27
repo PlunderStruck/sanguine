@@ -1,0 +1,140 @@
+namespace sc.import
+
+/// What must agree before two points become one vertex.
+@derive(Copy, Eq) struct Spot { x: u64, y: u64, z: u64 }
+/// The spot of a point that only an equal one may join.
+@inline fn Spot.of(p: sc.V3) -> Spot {
+    let bits: fn(f64) -> u64 = { x => if x == 0.0 { 0 } else { x.to_bits() } }
+    Spot { x: bits(p.x), y: bits(p.y), z: bits(p.z) }
+}
+fn Spot.all_of(points: [sc.V3]) -> Vec<Spot> needs { std.tasks.Tasks } {
+    let out: Vec<Spot> = Vec.filled(points.len, Spot { x: 0, y: 0, z: 0 })
+    std.tasks.par_for_chunks_mut(mut out, SHARE) { s, mut part => for i in 0..part.len { part[i] = Spot.of(points[s * SHARE + i]) } }
+    out
+}
+
+/// How many things a thread takes at once, and over how many tables the spots are dealt out.
+priv const SHARE: u64 = 16384
+priv const TABLES: u64 = 16 // written out where it is the length of an array
+priv const FREE: u64 = 18446744073709551615
+
+
+/// A hash drawn by a file from a family in which two spots share all 32 bits once in 2^32 draws, so
+/// no file can hold points that all land in one place and make the lookup crawl.
+@derive(Copy) struct Hash { priv by: [u64; 7] }
+fn Hash.new(file: [u8]) -> Hash needs { std.tasks.Tasks } {
+    let sums = std.tasks.par_map_dynamic([k for k in 0..file.len() / 262144 + 1], 1) { k => std.hash.blake3(file[k * 262144..std.num.min(file.len(), (k + 1) * 262144)]) }
+    let all = std.hash.Blake3.new()
+    for s in sums { all.update(s) }
+    let b: [u8; 56] = [0; 56]
+    all.finish_into(mut b)
+    let word: fn([u8], u64) -> u64 = { b, i => std.bytes.load_u64_le(b, i * 8) }
+    Hash { by: [word(b, 0), word(b, 1), word(b, 2), word(b, 3), word(b, 4), word(b, 5), word(b, 6)] }
+}
+@inline(always) @overflow(wrap) priv fn Hash.at(h: Hash, s: Spot) -> u64 {
+    let low: u64 = 0xffff_ffff
+    (h.by[0] + h.by[1] * (s.x & low) + h.by[2] * (s.x >> 32) + h.by[3] * (s.y & low) + h.by[4] * (s.y >> 32) + h.by[5] * (s.z & low) + h.by[6] * (s.z >> 32)) >> 32
+}
+
+/// The spots of one share, table by table: the hash above, the spot's number below.
+priv struct Dealt { marks: Vec<u64>, ends: [u64; 16] }
+priv fn deal(spots: [Spot], h: Hash, from: u64, to: u64) -> Dealt {
+    let marks: Vec<u64> = Vec.with_capacity(to - from)
+    let count: [u64; 16] = [0; 16]
+    for i in from..to {
+        let mark = h.at(spots[i]) << 32 | i
+        marks.push(mark)
+        count[mark >> 60] += 1
+    }
+    let at: [u64; 16] = [0; 16]
+    for t in 1..TABLES { at[t] = at[t - 1] + count[t - 1] }
+    let out: Vec<u64> = Vec.filled(marks.len(), 0)
+    for mark in marks {
+        let t = mark >> 60
+        out[at[t]] = mark
+        at[t] += 1
+    }
+    Dealt { marks: move out, ends: at }
+}
+priv fn Dealt.of_table(d: Dealt, t: u64) -> [u64] { d.marks.view_of()[(if t == 0 { 0 } else { d.ends[t - 1] })..d.ends[t]] }
+
+/// For every spot of table `t`, in order, the number of the first one equal to it.
+priv fn settle(spots: [Spot], dealt: [Dealt], t: u64) -> Vec<u32> {
+    let total: u64 = 0
+    for d in dealt { total += d.of_table(t).len }
+    let out: Vec<u32> = Vec.with_capacity(total)
+    let bits: u64 = 8
+    let table: Vec<u64> = Vec.filled(256, FREE)
+    let held: u64 = 0
+    for d in dealt {
+        for mark in d.of_table(t) {
+            let me = mark & 0xffff_ffff
+            // The four bits above chose the table.
+            let at = mark << 4 >> 64 - bits
+            loop {
+                let there = table[at]
+                if there == FREE { break }
+                if there >> 32 == mark >> 32 && spots[there & 0xffff_ffff] == spots[me] { break }
+                at = at + 1 & (1 << bits) - 1
+            }
+            if table[at] != FREE {
+                out.push((table[at] & 0xffff_ffff).to_u32())
+                continue
+            }
+            table[at] = mark
+            out.push(me.to_u32())
+            held += 1
+            if held * 2 < 1 << bits { continue }
+            bits += 1
+            let old = std.mem.replace(mut table, Vec.filled(1 << bits, FREE))
+            for m in old {
+                if m == FREE { continue }
+                let to = m << 4 >> 64 - bits
+                while table[to] != FREE { to = to + 1 & (1 << bits) - 1 }
+                table[to] = m
+            }
+        }
+    }
+    out
+}
+
+/// For every spot the number of the first one equal to it.
+fn firsts(spots: [Spot], h: Hash) -> Vec<u32> needs { std.tasks.Tasks } {
+    let dealt = std.tasks.par_map_dynamic(sc.shares(spots.len(), SHARE), 1) { r => deal(spots, h, r.0, r.1) }
+    let settled = std.tasks.par_map_dynamic([t for t in 0..TABLES], 1) { t => settle(spots, dealt, t) }
+    // Where the answers for each share start in each table.
+    let starts: Vec<[u64; 16]> = [[0; 16]]
+    for s in 0..dealt.len() {
+        let next = starts[s]
+        for t in 0..TABLES { next[t] += dealt[s].of_table(t).len }
+        starts.push(next)
+    }
+    let out: Vec<u32> = Vec.filled(spots.len(), 0)
+    std.tasks.par_for_chunks_mut(mut out, SHARE) { s, mut part =>
+        for t in 0..TABLES {
+            let answers = settled[t].view_of()[starts[s][t]..]
+            let marks = dealt[s].of_table(t)
+            for i in 0..marks.len { part[(marks[i] & 0xffff_ffff) - s * SHARE] = answers[i] }
+        }
+    }
+    out
+}
+
+/// The loops of a mesh being read, one after the other in `ids`. Each ends before its number in `ends`.
+struct Loops { ids: Vec<u32>, ends: Vec<u32> }
+fn Loops.add(mut l: Loops, ids: [u32]) {
+    for v in ids { l.ids.push(v) }
+    l.ends.push(l.ids.len().to_u32())
+}
+/// Add these loops to `m` as faces.
+fn Loops.add_to(l: Loops, mut m: sc.Mesh) needs { std.tasks.Tasks } {
+    let first = m.next_lineage
+    let faces = std.tasks.par_map_dynamic([f.to_u32() for f in 0..l.ends.len()], 4096) { f =>
+        let from = if f == 0 { 0 } else { l.ends[f.to_u64() - 1].to_u64() }
+        let ids = l.ids.view_of()[from..l.ends[f.to_u64()].to_u64()]
+        let ring = if ids.len == 3 { sc.Ring.tri(ids[0].to_u64(), ids[1].to_u64(), ids[2].to_u64()) } else { sc.Ring.from([v.to_u64() for v in ids]) }
+        sc.Face { ring: move ring, lineage: first + f.to_u64(), tags: sc.Tags.one("imported") }
+    }
+    m.next_lineage += faces.len()
+    if m.faces.is_empty() { m.faces = move faces } else { for f in move faces { m.faces.push(move f) } }
+}

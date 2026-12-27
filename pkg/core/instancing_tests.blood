@@ -1,0 +1,261 @@
+namespace sc.inst
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(1_000_001).to_f64() / 1e6 }
+priv fn point(mut t: std.Tape, r: f64) -> sc.V3 { sc.v3(real(mut t, -r, r), real(mut t, -r, r), real(mut t, -r, r)) }
+priv fn placed(mut t: std.Tape, r: f64) -> sc.inst.Trs {
+    let k = real(mut t, 0.2, 4.0)
+    let even = t.pick(2) == 0
+    let scale = if even { sc.V3.splat(k) } else { sc.v3(k, real(mut t, 0.2, 4.0), real(mut t, 0.2, 4.0)) }
+    // Quarter turns are where a quaternion's parts vanish.
+    let turn = if t.pick(2) == 0 { point(mut t, 360.0) } else { sc.v3(90.0 * t.pick(4).to_f64(), 90.0 * t.pick(4).to_f64(), 90.0 * t.pick(4).to_f64()) }
+    sc.inst.Trs.from_translation_rot_deg_scale(point(mut t, r), turn, scale)
+}
+priv fn near(a: sc.V3, b: sc.V3, eps: f64) -> bool { a.sub(b).len() <= eps }
+
+test "turning by quaternion, by matrix and by angles agree" {
+    verify.property(seed: 471, trials: 1000) { mut t =>
+        let a = placed(mut t, 5.0)
+        let turn = point(mut t, 360.0)
+        let r = sc.M3.euler_xyz_deg(turn.x, turn.y, turn.z)
+        let q = sc.inst.Quat.from_mat3(r)
+        let v = point(mut t, 3.0)
+        let back = sc.inst.Trs.from_mat3_translation(a.linear_mat3(), a.translation) ?? { return false }
+        let undo = r.inverse() ?? { return false }
+        near(v.mul_mat3(q.to_mat3()), v.rotate_euler_xyz_deg(turn.x, turn.y, turn.z), 1e-12)
+            && std.f64.abs(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0) < 1e-12 && q.w >= 0.0
+            && near(back.apply_point(v), a.apply_point(v), 1e-9) && near(v.mul_mat3(r).mul_mat3(undo), v, 1e-12) && std.f64.abs(r.det() - 1.0) < 1e-12
+    }
+}
+
+test "a chain of placements, a parent's view and the glTF axes" {
+    verify.property(seed: 472, trials: 1000) { mut t =>
+        let a = placed(mut t, 5.0)
+        let b = placed(mut t, 5.0)
+        let v = point(mut t, 3.0)
+        let ok = true
+        if a.compose(b) is .Some(c) { ok = near(c.apply_point(v), a.apply_point(b.apply_point(v)), 0.05) } else { ok = a.is_nonuniform_scale() }
+        let parent = a
+        parent.scale = sc.V3.splat(1.0)
+        ok = ok && near(parent.apply_point(b.relative_to_rigid(parent).apply_point(v)), b.apply_point(v), 1e-9)
+        let up: fn(sc.V3) -> sc.V3 = { p => sc.v3(p.x, p.z, -p.y) }
+        ok = ok && near(b.to_gltf_space(true, 0.001).apply_point(up(v).scale(0.001)), up(b.apply_point(v)).scale(0.001), 1e-12)
+        ok && near(b.to_gltf_space(false, 0.001).apply_point(v.scale(0.001)), b.apply_point(v).scale(0.001), 1e-12)
+    }
+}
+
+test "a matrix that flattens, mirrors or skews is no placement" {
+    let refused: fn(sc.M3) -> bool = { m => sc.inst.Trs.from_mat3_translation(m, sc.ZERO).is_none() }
+    assert refused(sc.M3.from_columns(sc.AXIS_X, sc.AXIS_Y, sc.ZERO)) && refused(sc.M3.from_columns(sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z.neg()))
+    assert refused(sc.M3.from_columns(sc.AXIS_X, sc.v3(0.5, 1.0, 0.0), sc.AXIS_Z)) && refused(sc.M3.from_columns(sc.AXIS_X, sc.AXIS_Y, sc.v3(0.0, 0.0, std.f64.NAN)))
+    // Millimetres turned into kilometres are still a fine placement.
+    for k in [1e-6f64, 1e6] { assert !refused(sc.M3.from_columns(sc.AXIS_X.scale(k), sc.AXIS_Y.scale(k), sc.AXIS_Z.scale(k))) }
+}
+
+test "a mirrored placement still points outwards" {
+    let m = sc.inst.Trs { scale: sc.v3(-1.0, 1.0, 1.0) }.transform_mesh(sc.test_block(2.0, 3.0, 4.0))
+    assert m.is_closed_solid() && std.f64.abs(m.signed_volume() - 24.0) < 1e-9
+}
+
+test "a placed copy takes its exact surfaces along" {
+    verify.property(seed: 473, trials: 200) { mut t =>
+        let m = sc.test_block(1.0, 2.0, 3.0)
+        let p = placed(mut t, 20.0)
+        let out = p.transform_mesh(m)
+        let room = p.transform_aabb(m.aabb())
+        let ok = near(room.join(out.aabb()).size(), room.size(), 1e-9)
+        for i in 0..8u64 { ok = ok && near(out.verts[i], p.apply_point(m.verts[i]), 1e-9) }
+        for f in out.faces {
+            let .Some(s) = f.surface else { return false }
+            for v in f.ring.view() { ok = ok && std.f64.abs(out.surfaces[s.id.to_u64()].signed_distance(out.verts[v])) < 1e-9 }
+        }
+        ok
+    }
+}
+
+priv fn shown(meshes: [view sc.Mesh]) -> sc.inst.SharedScene {
+    sc.inst.deduplicate_scene_nodes(meshes, [sc.inst.Node { name: "part_$i", mesh: i } for i in 0..meshes.len()])
+}
+
+test "a moved copy and a stretched, turned copy share one mesh" {
+    let bar = sc.test_block(0.4, 0.2, 1.2)
+    let moved = bar.clone()
+    moved.translate(sc.v3(3.5, -1.25, 0.8))
+    let bent = bar.clone()
+    bent.scale(sc.v3(1.5, 0.75, 2.0))
+    bent.rotate_deg(25.0, -40.0, 65.0)
+    bent.translate(sc.v3(-2.0, 4.0, 1.1))
+    let out = shown([bar, moved, bent])
+    assert out.prototypes == [0] && out.repeats == sc.inst.Repeats { moved: 1, turned: 1 }
+    let all: Vec<view sc.Mesh> = [bar, moved, bent]
+    for x in out.instances {
+        for i in 0..8u64 {
+            let want = all[x.node].verts[i]
+            assert near(x.trs.apply_point(bar.verts[i]), want, 1e-6)
+            let v = bar.verts[i]
+            assert near(x.trs.to_gltf_space(true, 1.0).apply_point(sc.v3(v.x, v.z, -v.y)), sc.v3(want.x, want.z, -want.y), 1e-6)
+        }
+    }
+}
+
+test "a copy turned on the spot has no hair of a move" {
+    let slab = sc.test_block(2.2, 0.14, 1.4)
+    slab.translate(sc.v3(0.0, 0.0, 0.8))
+    let turned = slab.clone()
+    turned.rotate_deg(0.0, 0.0, 45.0)
+    let back = slab.clone()
+    back.rotate_deg(0.0, 0.0, -45.0)
+    let out = shown([slab, turned, back])
+    assert out.prototypes == [0] && out.repeats.turned == 2
+    for x in out.instances { assert x.trs.translation == sc.ZERO }
+}
+
+test "a mirrored copy keeps its own mesh" {
+    let a = sc.test_cylinder(0.3, 1.0, 16)
+    let b = a.clone()
+    for v in mut b.verts { v.x = -v.x }
+    assert shown([a, b]).prototypes == [0, 1]
+}
+
+test "a copy that would look different keeps its own mesh" {
+    let a = sc.test_cylinder(1.0, 1.0, 12)
+    for f in mut a.faces { f.uvs = [[0.25, 0.5] for _ in 0..f.ring.len()] }
+    for i in 0..11u64 {
+        let b = a.clone()
+        match i {
+            0 => { b.faces[3].uvs[1] = [0.26, 0.5] }
+            1 => { b.faces[3].colors = Vec.filled(4, [1.0, 0.0, 0.0, 1.0]) }
+            2 => { b.smooth.weighted = !b.smooth.weighted }
+            3 => { b.smooth_spans = [sc.SmoothSpan { face_end: 14, smooth: sc.Smooth { angle_deg: .Some(80.0) } }] }
+            4 => { let _ = b.add_material(sc.Material { name: "red", color: [1.0, 0.0, 0.0, 1.0] }) }
+            5 => { b.faces[2].ring.reverse() }
+            6 => { b.tangent_mode = .Some(.Mikk) }
+            7 => { b.verts[3].z += 0.01 }
+            8 => { b.faces[0].tags.add("bevel") }
+            // Stretched to three times its height a ring of 30 degree bends stays round, but squeezed flat it gets sharp ones.
+            9 => { b.scale(sc.v3(1.0, 0.1, 1.0)) }
+            _ => { b.faces.swap(0, 1) }
+        }
+        assert shown([a, b]).prototypes == [0, 1]
+    }
+    let tall = a.clone()
+    tall.scale(sc.v3(1.0, 1.0, 3.0))
+    assert shown([a, tall]).prototypes == [0]
+}
+
+test "a stretched copy keeps its own mesh where its shading or its cuts differ" {
+    // Round all over: the mean of the directions round a point does not stretch along.
+    let round = sc.test_cylinder(1.0, 1.0, 12)
+    round.smooth = sc.Smooth { angle_deg: .Some(180.0) }
+    let wide = round.clone()
+    wide.scale(sc.v3(2.0, 1.0, 1.0))
+    assert shown([round, wide]).prototypes == [0, 1]
+    // The ends are cut along the shorter diagonal, and one of them is not flat.
+    let post = sc.test_cylinder(1.0, 1.0, 4)
+    post.smooth = sc.Smooth { angle_deg: .None }
+    for v in mut post.verts { if v.x > 0.5 && v.z > 0.0 { v.z += 0.2 } }
+    post.scale(sc.v3(2.0, 1.0, 1.0))
+    let (taller, turned) = (post.clone(), post.clone())
+    taller.scale(sc.v3(1.0, 1.0, 3.0))
+    turned.scale(sc.v3(0.25, 1.0, 1.0))
+    assert shown([post, taller]).prototypes == [0] && shown([post, turned]).prototypes == [0, 1]
+}
+
+test "a copy has the stored directions of its pattern, turned along with it" {
+    let ball = sc.test_block(1.0, 2.0, 3.0)
+    let outwards: Vec<sc.V3> = []
+    for f in ball.faces { for v in f.ring.view() { outwards.push(ball.verts[v].normalized()) } }
+    let up: Vec<sc.V3> = Vec.filled(outwards.len(), sc.v3(0.0, 0.0, 1.0))
+    ball.set_exact(outwards)
+    let turned = ball.clone()
+    turned.scale(sc.v3(1.5, 0.75, 2.0))
+    turned.rotate_deg(25.0, -40.0, 65.0)
+    assert turned.has_exact_normals() && shown([ball, turned]).prototypes == [0]
+    // The same shape with the usual directions, and with others.
+    let flat = ball.clone()
+    flat.exact = .None
+    let other = ball.clone()
+    other.set_exact(up)
+    assert shown([ball, flat]).prototypes == [0, 1] && shown([flat, ball]).prototypes == [0, 1] && shown([ball, other]).prototypes == [0, 1]
+}
+
+test "a tiny part is not the pattern of a far larger one" {
+    let big = sc.test_block(1.0, 2.0, 3.0)
+    let tiny = big.clone()
+    tiny.scale(sc.V3.splat(1e-8))
+    assert shown([tiny, big]).prototypes == [0, 1]
+    assert shown([big, tiny]).prototypes == [0]
+}
+
+test "every node of a shared scene still stands where it stood" {
+    verify.property(seed: 474, trials: 150) { mut t =>
+        let meshes: Vec<sc.Mesh> = [sc.test_block(1.0, 2.0, 3.0), sc.test_cylinder(1.0, 2.0, 7), sc.Mesh.new()]
+        for _ in 0..t.pick(6) {
+            let copy = placed(mut t, 10.0).transform_mesh(meshes[t.pick(3)])
+            meshes.push(move copy)
+        }
+        let nodes = [sc.inst.Node { name: "n$i", mesh: t.pick(meshes.len()), trs: if t.pick(3) == 0 { sc.inst.Trs {} } else { placed(mut t, 10.0) } } for i in 0..t.pick(12)]
+        let views: Vec<view sc.Mesh> = []
+        for i in 0..meshes.len() {
+            let m: view sc.Mesh = meshes[i]
+            views.push(m)
+        }
+        let out = sc.inst.deduplicate_scene_nodes(views, nodes)
+        let full = [i for i in 0..nodes.len() if !meshes[nodes[i].mesh].verts.is_empty()]
+        let ok = [x.node for x in out.instances] == full && out.repeats.same + out.repeats.moved + out.repeats.turned + out.prototypes.len() == full.len()
+        for x in out.instances {
+            let want = nodes[x.node].trs.transform_mesh(meshes[nodes[x.node].mesh])
+            let proto = meshes[out.prototypes[x.proto]]
+            let eps = 2e-3 * want.aabb().size().len()
+            for i in 0..want.verts.len() { ok = ok && near(x.trs.apply_point(proto.verts[i]), want.verts[i], eps) }
+        }
+        ok
+    }
+}
+
+test "how copies are packed" {
+    let one = sc.inst.ClusterPackFeatures {
+        instance_count: 1, faces_per_instance: 120, spatial_spread_ratio: 1.0, same_group_fraction: 1.0, allow_gpu_instancing: false, preserve_node_names: false
+    }
+    assert sc.inst.choose_scene_pack_strategy(one) == .Standalone
+    let many = one
+    many.instance_count = 64
+    assert sc.inst.choose_scene_pack_strategy(many) == .DataInstance
+    many.allow_gpu_instancing = true
+    many.spatial_spread_ratio = 3.0
+    assert sc.inst.choose_scene_pack_strategy(many) == .GpuInstance
+    many.spatial_spread_ratio = 28.0
+    assert sc.inst.choose_scene_pack_strategy(many) == .GpuInstanceSpatialCells
+    many.preserve_node_names = true
+    assert sc.inst.choose_scene_pack_strategy(many) == .DataInstance
+    many.preserve_node_names = false
+    // Close calls, on both sides.
+    let want: Vec<(u64, f64, u64, f64, sc.inst.ScenePackStrategy)> = [
+        (3, 1.0, 120, 1.0, .DataInstance), (4, 1.0, 120, 1.0, .GpuInstance), (15, 8.0, 120, 1.0, .GpuInstance), (16, 7.9, 120, 1.0, .GpuInstance)
+        (16, 8.0, 1, 0.0, .GpuInstanceSpatialCells), (13, 8.0, 8, 0.47, .DataInstance), (13, 8.0, 8, 0.46, .GpuInstance)
+        (13, 8.0, 7, 1.0, .GpuInstance), (14, 8.0, 8, 1.0, .GpuInstance), (64, std.f64.NAN, 120, 1.0, .GpuInstance)
+    ]
+    for w in want {
+        let f = sc.inst.ClusterPackFeatures {
+            instance_count: w.0, faces_per_instance: w.2, spatial_spread_ratio: w.1, same_group_fraction: w.3, allow_gpu_instancing: true, preserve_node_names: false
+        }
+        assert sc.inst.choose_scene_pack_strategy(f) == w.4
+    }
+}
+
+test "regions hold every copy once and do not overlap" {
+    verify.property(seed: 475, trials: 300) { mut t =>
+        let at = [point(mut t, 5.0) for _ in 0..t.pick(40) + 1]
+        let chosen = [i for i in 0..at.len() if t.pick(4) != 0]
+        let cells = sc.inst.partition_spatial_cells(at, chosen)
+        let all: Vec<u64> = []
+        for c in cells { for i in c { all.push(i) } }
+        all.sort_unstable()
+        let ok = all == chosen && cells.len() <= 8 && (chosen.len() >= 8 || cells.len() == 1)
+        for a in 0..cells.len() { for b in 0..a {
+            let x = sc.Aabb.of([at[i] for i in cells[a]])
+            let y = sc.Aabb.of([at[i] for i in cells[b]])
+            ok = ok && !x.overlaps(y, 0.0)
+        } }
+        ok
+    }
+}

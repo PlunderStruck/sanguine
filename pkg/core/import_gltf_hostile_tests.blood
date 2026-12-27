@@ -1,0 +1,210 @@
+namespace sc.import
+
+priv fn refused(file: [u8], options: Options) -> str needs { std.tasks.Tasks } { if (try { glb_parts(file, options)? }) is .Err(e) { e.msg.clone() } else { "" } }
+priv fn box_file() -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } { sc.export.glb(sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0)), .{})? }
+priv fn rows(n: u64, row: |u64| -> str) -> str { "[${std.text.join([row(i) for i in 0..n], ",")}]" }
+
+test "node graphs without an end are given up" {
+    provide { std.tasks.PoolTasks } {
+        let file = box_file()?
+        let nodes: fn(str) -> [(str, str); 1] = { v => [("nodes", v.clone())] }
+        // Every node twice inside the one before: 2^60 paths.
+        let blowup = rows(60, { i => if i == 59 { "{}" } else { "{\"children\":[${i + 1},${i + 1}]}" } })
+        assert refused(sc.export.edited(file, nodes(blowup))?, .{}) == "GLB node hierarchy exceeds max traversal budget (16384; possible cycle or DAG blowup)"
+        let loop_file = sc.export.edited(file, nodes(r#"[{"mesh":0,"children":[1,1]},{"children":[0,0]}]"#))?
+        assert refused(loop_file, .{}) == "GLB exceeds max mesh instance budget (4096)"
+        // One node inside itself stops at the depth limit, and the box is there 65 times.
+        assert glb(sc.export.edited(file, nodes(r#"[{"mesh":0,"translation":[0,0,9],"children":[0]}]"#))?, .{})?.faces.len() == 65 * 6
+        // A long list of children counts before it is followed.
+        assert refused(sc.export.edited(file, [("nodes", "[{\"children\":${rows(20000, { _ => "1" })}},{\"mesh\":0}]")])?, .{}) == "GLB node hierarchy exceeds max traversal budget (16384; possible cycle or DAG blowup)"
+        assert refused(sc.export.edited(file, [("nodes", "[{\"children\":${rows(5000, { _ => "1" })}},{\"mesh\":0}]")])?, .{}) == "GLB exceeds max mesh instance budget (4096)"
+    }
+}
+test "work is counted, also when nothing comes of it" {
+    provide { std.tasks.PoolTasks } {
+        let file = box_file()?
+        // 4,000 nodes show the same mesh, whose triangles are all flat.
+        let ids = sc.export.whole_at(sc.export.doc_of(file)?, "meshes.0.primitives.0.indices")
+        let flat = sc.export.edited(file, [("nodes", rows(4000, { _ => "{\"mesh\":0}" })), ("scenes", ""), ("accessors.$ids.count", "36"), ("meshes.0.primitives.0.mode", "5")])?
+        let (json, bin) = sc.export.split_glb(flat)?
+        let start = sc.export.whole_at(sc.export.doc_of(flat)?, "bufferViews.${sc.export.whole_at(sc.export.doc_of(flat)?, "accessors.$ids.bufferView")}.byteOffset")
+        for i in 0..72u64 { bin[start + i] = 0 }
+        assert refused(sc.export.joined(json, bin)?, max_faces: 2000) == "GLB exceeds max face budget (2000)"
+        // The same with whole boxes: faces and positions have a limit for the scene.
+        let many = sc.export.edited(file, [("nodes", rows(50, { _ => "{\"mesh\":0}" })), ("scenes", "")])?
+        for apart in [false, true] {
+            let why = if apart { refused(many, max_faces: 100) } else { refusal(try { glb(many, max_faces: 100)? }) }
+            assert why.contains("max face budget")
+        }
+        assert glb(many, max_faces: 50 * 12)?.faces.len() == 50 * 6
+    }
+}
+test "numbers that promise more than the file holds are refused" {
+    provide { std.tasks.PoolTasks } {
+        let file = box_file()?
+        let big: fn() -> str = { => "1152921504606846976" }
+        for (path, to, why) in [
+            ("accessors.0.count", big(), "out of bounds"), ("accessors.0.count", "25", ""), ("accessors.0.byteOffset", big(), "out of bounds"), ("bufferViews.0.byteOffset", "18446744073709551615", "out of bounds"), ("bufferViews.0.byteStride", big(), "out of bounds"),
+            ("bufferViews.0.byteStride", "1", "out of bounds"), ("bufferViews.0.buffer", "1", "glTF bufferView references missing buffer 1"), ("accessors.0.componentType", "5125", "GLB unsupported POSITION componentType 5125"),
+            ("accessors.0.sparse", "{}", "sparse"), ("accessors.0.bufferView", "99", "OOB"), ("meshes.0.primitives.0.attributes.POSITION", "99", "GLB POSITION accessor OOB"), ("meshes.0.primitives.0.indices", "99", "GLB indices accessor OOB"),
+            ("asset", "7", ""), ("scene", "9", ""), ("scenes.0.nodes", "[7]", "contains no triangle meshes"), ("scenes.0.nodes", "[]", "contains no triangle meshes"), ("accessors", "{}", "GLB missing accessors"),
+        ] {
+            let said = refused(sc.export.edited(file, [(path.clone(), to.clone())])?, .{})
+            if why == "" { assert said == "" || said.contains("bounds") } else if !said.contains(why) { assert "$path $to: $said" == why }
+        }
+    }
+}
+test "notes about quads and surfaces cannot make a small file slow" {
+    provide { std.tasks.PoolTasks } {
+        let file = box_file()?
+        let at = "meshes.0.primitives.0.extras"
+        let long = rows(100000, { _ => "[0,4294967295]" })
+        assert glb(sc.export.edited(file, [("$at.quad_tris", long.clone())])?, .{})?.faces.len() == 6
+        assert glb(sc.export.edited(file, [("$at.quad_pairs", long.clone())])?, .{})?.faces.len() <= 12
+        let zero = rows(100000, { _ => "[0,1]" })
+        assert glb(sc.export.edited(file, [("$at.sanguine_tri_surfaces", zero), ("meshes.0.extras.sanguine_surfaces", r#"[{"k":"plane","o":[0,0,0],"n":[0,0,1]}]"#)])?, .{})?.surfaces.is_empty()
+        let whole = "[[18446744073709551615,1]]"
+        let m = glb(sc.export.edited(file, [("$at.sanguine_tri_surfaces", whole), ("meshes.0.extras.sanguine_surfaces", r#"[{"k":"plane","o":[0,0,0],"n":[0,0,1]}]"#)])?, .{})?
+        assert m.surfaces.len() == 1 && m.faces.all { f => f.surface.is_some() }
+    }
+}
+test "long lists and long names are bounded" {
+    provide { std.tasks.PoolTasks } {
+        let file = box_file()?
+        for list in ["accessors", "images", "nodes", "materials"] {
+            assert refused(sc.export.edited(file, [(list.clone(), rows(262145, { _ => "{}" }))])?, .{}) == "glTF list '$list' has more than 262144 entries"
+        }
+        let name = std.text.repeat("n", 20000)
+        let deep = sc.export.edited(file, [("nodes", "[{\"name\":\"$name\",\"children\":${rows(4000, { _ => "1" })}},{\"mesh\":0}]")])?
+        assert refused(deep, .{}) == "GLB group paths and part names exceed the import size budget"
+        let data = "\"data:;base64,${std.text.repeat("AAAA", 1000)}\""
+        let json = sc.export.with(std.json.Value.parse(sc.export.split_glb(file)?.0)?, "buffers.0.uri", data)
+        assert refusal(try { gltf(std.bytes.of_str(json), max_bytes: 2900)? }) == "base64 payload exceeds max size (2900 bytes)"
+    }
+}
+test "gpu instances are read, and counted" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        let w = sc.export.GlbWriter.new(.{})
+        let id = w.add_mesh(m, "bolt")? ?? 9
+        w.add_copies(id, "bolt", [sc.inst.Trs.from_translation(sc.v3(i.to_f64() * 2.0, 0.0, 0.0)) for i in 0..5u64], "rack")
+        let file = w.finish()?
+        let parts = glb_parts(file, .{})?.parts
+        assert [p.name.clone() for p in parts] == ["bolt", "bolt_2", "bolt_3", "bolt_4", "bolt_5"] && parts.all { p => p.group == "rack" }
+        assert glb(file, .{})?.aabb().max.x == 9.0
+        let doc = sc.export.doc_of(file)?
+        let at = "nodes.1.extensions.EXT_mesh_gpu_instancing.attributes.TRANSLATION"
+        let accessor = "accessors.${sc.export.whole_at(doc, at)}"
+        for (path, to, why) in [
+            ("$accessor.count", "4097", "GLB instance count outside import budget"), ("$accessor.count", "0", "GLB instance count outside import budget"), ("$accessor.count", "9", "instance accessor out of bounds"),
+            ("$accessor.type", "\"VEC4\"", "unsupported TRANSLATION accessor layout"), ("$accessor.componentType", "5123", "unsupported TRANSLATION component type"), (at.clone(), "99", "missing instance accessor"), (at.clone(), "null", "invalid instance accessor"),
+            ("nodes.1.extensions.EXT_mesh_gpu_instancing.attributes", "{}", "missing GPU instance attributes"),
+        ] { assert refused(sc.export.edited(file, [(path.clone(), to.clone())])?, .{}) == why }
+        assert refused(file, frames: true) == "frames=true does not support GPU instancing"
+    }
+}
+
+/// The path of some value in a document.
+priv fn any_path(mut t: std.Tape, v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            if items.len() == 0 || t.pick(6) == 0 { return "" }
+            let i = t.pick(items.len())
+            let rest = any_path(mut t, items.get(i))
+            if rest.len() == 0 { "$i" } else { "$i.$rest" }
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 || t.pick(8) == 0 { return "" }
+            let i = t.pick(keys.len())
+            let rest = any_path(mut t, values.get(i))
+            if rest.len() == 0 { keys.get(i).clone() } else { "${keys.get(i)}.$rest" }
+        }
+        _ => ""
+    }
+}
+priv const ODD: [str; 24] = [
+    "0", "1", "2", "3", "-1", "0.5", "65535", "4294967295", "18446744073709551615", "1e300", "-1e39", "\"\"", "null", "true", "[]", "{}", "[0]", "[0,0,0]", "[1e300,1e300,1e300]", "[0,0,0,0]",
+    "5120", "5125", "[[0,99]]", "\"data:;base64,AAAA\"",
+]
+/// A GLB file with a few values of its document changed for odd ones, or for others of the same document.
+priv fn odd_file(mut t: std.Tape, good: [u8]) -> Vec<u8> {
+    let r: Option<Vec<u8>> = try {
+        let (json, bin) = sc.export.split_glb(good)?
+        for _ in 0..1 + t.pick(3) {
+            let doc = std.json.Value.parse(json)?
+            let at = any_path(mut t, doc)
+            let kind = t.pick(8)
+            let to = if kind == 0 { "" } else if kind == 1 { sc.export.find(doc, any_path(mut t, doc)).encode() } else { ODD[t.pick(24)] }
+            if at.len() > 0 { json = sc.export.with(doc, at, to) }
+        }
+        sc.export.joined(json, bin)?
+    }
+    r ?? []
+}
+/// A few boxes in groups, copied and turned, with quads, planes, pictures and colours: small enough to break often.
+priv fn small_scene(mut t: std.Tape) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let kind = t.pick(4)
+    if kind == 0 { return two_boxes()? }
+    if kind == 1 { return grid_box(5122, true, -32767.0, 32767.0)? }
+    if kind == 2 { return sc.export.glb(sc.export.textured_box(), .{})? }
+    let w = sc.export.GlbWriter.new(.{})
+    let box = sc.export.with_planes(sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0)))
+    for f in mut box.faces { f.colors = [[0.5, 0.25, 1.0, 1.0] for _ in 0..4u64] }
+    let id = w.add_mesh(box, "box")? ?? 0
+    w.set_frame("a", sc.inst.Trs.from_translation(sc.AXIS_X))
+    w.add_node(id, "one", at: sc.export.any_place(mut t), group: "a/b")
+    w.add_copies(id, "two", [sc.export.any_place(mut t), sc.export.any_place(mut t)], "a")
+    w.finish()?
+}
+/// Something that claims to be a GLB file, made from a small scene or from any other.
+priv fn hostile_file(mut t: std.Tape, small: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let kind = t.pick(8)
+    if kind == 0 { return t.bytes(400) }
+    let made: Option<Vec<u8>> = try { if small { small_scene(mut t)? } else { sc.export.any_scene(mut t)? } }
+    let good = made ?? []
+    if kind < 3 { spoiled(mut t, good, ["{", "}", "[", ",", "0", "9", "-", "\"POSITION\"", "null"]) } else { odd_file(mut t, good) }
+}
+priv fn survives(file: [u8]) -> bool needs { std.tasks.Tasks } {
+    let small = Options { max_faces: 3000, max_bytes: 100000 }
+    let a = if (try { glb(file, small)? }) is .Ok(m) { is_sound(m) && m.faces.len() <= 3000 } else { true }
+    let b = if (try { glb_parts(file, small)? }) is .Ok(s) { s.parts.all { p => is_sound(p.mesh) && p.name.len() > 0 } } else { true }
+    a && b
+}
+test "spoiled glb files are read soundly or refused" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 85, trials: 1500) { mut t => survives(hostile_file(mut t, t.bool())) }
+    }
+}
+test "fuzz glb" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let _ = seed
+        assert survives(hostile_file(mut t, true))
+    }
+}
+/// The document of a GLB file with its bytes inside, as a `.gltf` file.
+priv fn as_gltf(file: [u8]) -> Vec<u8> {
+    let r: Option<Vec<u8>> = try {
+        if file.len < 28 || std.bytes.load_u32_le(file, 12).to_u64() > file.len - 28 { return file.to_vec() }
+        let (json, bin) = sc.export.split_glb(file)?
+        std.bytes.of_str(sc.export.with(std.json.Value.parse(json)?, "buffers.0.uri", "\"data:application/octet-stream;base64,${std.enc.base64_str(bin, .Standard)}\""))
+    }
+    r ?? file.to_vec()
+}
+test "a gltf file with its bytes inside reads like the glb file" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 86, trials: 100) { mut t =>
+            let file = sc.export.any_scene(mut t) catch { e => return sc.export.refused(mut t, e) }
+            let a = glb_noted(file, .{}) catch { e => return sc.export.refused(mut t, e) }
+            let b = gltf_noted(as_gltf(file), .{}) catch { e => return sc.export.refused(mut t, e) }
+            a.0 == b.0 && a.1 == b.1
+        }
+    }
+}
+test "fuzz gltf" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let _ = seed
+        let file = as_gltf(hostile_file(mut t, true))
+        if t.bool() { file = spoiled(mut t, file, ["data:", ";base64,", "=", "%", "\"uri\":null,"]) }
+        if (try { gltf(file, max_faces: 3000, max_bytes: 100000)? }) is .Ok(m) { assert is_sound(m) }
+    }
+}

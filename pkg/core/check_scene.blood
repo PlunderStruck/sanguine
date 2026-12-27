@@ -1,0 +1,179 @@
+namespace sc.check
+
+/// The checks of one part that look at every pair of faces. They are worth keeping as long as the part does not change.
+@derive(Copy, Eq, Show) pub struct Skin {
+    /// Shells that only bound a void inside the part.
+    pub cavities: u64
+    pub shells: sc.check.OverlapCheck
+    pub faces: sc.check.OverlapCheck
+}
+/// Look for shells and faces that pass through each other. `inv` are the measures of `m`; a part that is no solid has none.
+pub fn skin(m: sc.Mesh, inv: sc.check.Invariants) -> sc.check.Skin needs { std.tasks.Tasks } {
+    let s = sc.check.Skin { cavities: 0, shells: .Clear, faces: .Clear }
+    if !inv.is_valid_solid() { return s }
+    if inv.components > 1 {
+        s.cavities = sc.check.count_sealed_cavities(m)
+        s.shells = sc.check.check_overlapping_components(m)
+    }
+    if s.shells != .Overlap { s.faces = sc.check.check_self_intersections(m, sc.check.SELF_INTERSECTION_BUDGET) }
+    s
+}
+
+/// A part of a scene for the lint.
+pub struct LintPart {
+    pub name: str
+    pub mesh: view sc.Mesh
+    /// Its measures and skin, when they are known already.
+    pub inv: Option<sc.check.Invariants> = .None
+    pub skin: Option<sc.check.Skin> = .None
+    /// It only served to make other parts.
+    pub consumed: bool = false
+}
+/// Where one copy of a part stands: its points go through the matrix, then move.
+pub struct LintCopy { pub name: str, pub turn: sc.M3, pub shift: sc.V3 }
+/// A part that a scene shows only through copies.
+pub struct LintCopies { pub name: str, pub mesh: view sc.Mesh, pub copies: Vec<sc.check.LintCopy> }
+/// What the lint looks at, parts and copies in the scene's order.
+pub struct LintScene {
+    pub parts: Vec<sc.check.LintPart> = []
+    pub copies: Vec<sc.check.LintCopies> = []
+    /// A cut or union in the history had to shift its tool.
+    pub boolean_approximate: bool = false
+    /// Warnings kept from smoothing.
+    pub seam_warnings: Vec<str> = []
+}
+
+/// Check every part on its own, then how the parts meet.
+pub fn lint(scene: sc.check.LintScene, o: sc.check.LintOptions) -> sc.check.LintReport needs { std.tasks.Tasks } {
+    let r = sc.check.LintReport { clean: true, findings: [], contacts: [] }
+    if scene.boolean_approximate {
+        warn(mut r.findings, .SanguineBooleanApproximate, "scene", "A Boolean used a shifted tool. Its displacement does not bound the output error.")
+    }
+    for w in scene.seam_warnings { warn(mut r.findings, .SubsurfSeamWrinkle, "scene", w) }
+    let shown = [i for i in 0..scene.parts.len() if o.include_consumed_helpers || !scene.parts[i].consumed]
+    let things = shown.len() + scene.copies.len()
+    if things == 0 { warn(mut r.findings, .EmptyScene, "scene", "no parts or instances to check") }
+
+    let bodies: Vec<Body> = []
+    for i in shown {
+        let p = scene.parts[i]
+        let inv = if p.inv is .Some(v) { v.clone() } else { sc.check.compute(p.mesh) }
+        let skin = p.skin ?? sc.check.skin(p.mesh, inv)
+        sc.check.lint_part(p.name, p.mesh, inv, skin.cavities, things, o, mut r.findings)
+        if skin.shells == .Overlap {
+            warn(mut r.findings, .OverlappingShells, p.name, "overlapping multi-shell mesh (${inv.components} components overlap; boolean-union or split)")
+        } else if skin.faces == .Overlap {
+            warn(mut r.findings, .SelfIntersection, p.name, "self-intersecting surface (faces of one shell pass through each other)")
+        }
+        bodies.push(Body { name: p.name.clone(), mesh: p.mesh, turn: .None, bounds: sc.Aabb { min: inv.bbox_min.v3(), max: inv.bbox_max.v3() } })
+    }
+    for ci in 0..scene.copies.len() {
+        let c = scene.copies[ci]
+        if c.copies.is_empty() { continue }
+        let inv = sc.check.compute(c.mesh)
+        let skin = sc.check.skin(c.mesh, inv)
+        sc.check.lint_part(c.name, c.mesh, inv, skin.cavities, things, o, mut r.findings)
+        if skin.shells == .Overlap {
+            warn(mut r.findings, .OverlappingShells, c.name, "instance prototype has overlapping shells (${inv.components} components)")
+        } else if skin.faces == .Overlap {
+            warn(mut r.findings, .SelfIntersection, c.name, "self-intersecting instance prototype")
+        }
+        for k in c.copies {
+            let bounds = sc.Aabb.empty()
+            for v in c.mesh.verts { bounds.include(v.mul_mat3(k.turn).add(k.shift)) }
+            bodies.push(Body { name: k.name.clone(), mesh: c.mesh, turn: .Some((k.turn, k.shift)), bounds })
+        }
+    }
+    meet_all(move bodies, o, mut r)
+    r.clean = r.findings.all { f => f.severity == .Info && f.message.contains("intended:") }
+    r
+}
+
+/// A part or a copy where it stands.
+priv struct Body { name: str, mesh: view sc.Mesh, turn: Option<(sc.M3, sc.V3)>, bounds: sc.Aabb }
+priv fn shape_of(b: Body) -> sc.spatial.Shape needs { std.tasks.Tasks } {
+    let s = sc.spatial.shape(b.mesh)
+    if b.turn is .Some(t) { s.moved({ p => p.mul_mat3(t.0).add(t.1) }) } else { s }
+}
+
+/// So many pairs of parts are measured at most.
+priv const MOST_PAIRS: u64 = 4096
+/// So many further pairs are looked at only to say how many were left out.
+priv const MOST_COUNTED: u64 = 65_536
+/// Pairs of parts that may meet, in order of where they start along x.
+priv struct Near { pairs: Vec<(u64, u64)>, skipped: u64, counted_all: bool }
+priv fn near_pairs(bodies: [Body], reach: f64, everything: bool) -> Near {
+    let out = Near { pairs: [], skipped: 0, counted_all: true }
+    let counted: u64 = 0
+    for i in 0..bodies.len() { for j in i + 1..bodies.len() {
+        if out.skipped > 0 {
+            if counted == MOST_COUNTED {
+                out.counted_all = false
+                return out
+            }
+            counted += 1
+        }
+        if bodies[j].bounds.min.x > bodies[i].bounds.max.x + reach { break }
+        if !everything && !bodies[i].bounds.overlaps(bodies[j].bounds, reach) { continue }
+        if out.pairs.len() < MOST_PAIRS {
+            out.pairs.push(if bodies[i].name <= bodies[j].name { (i, j) } else { (j, i) })
+        } else if everything {
+            out.skipped = bodies.len() * (bodies.len() - 1) / 2 - MOST_PAIRS
+            return out
+        } else {
+            out.skipped += 1
+        }
+    } }
+    out
+}
+priv fn meet_all(move bodies: Vec<Body>, o: sc.check.LintOptions, mut r: sc.check.LintReport) needs { std.tasks.Tasks } {
+    bodies.sort_by { a, b => a.bounds.min.x.cmp(b.bounds.min.x).then(a.name.cmp(b.name)) }
+    let all = sc.Aabb.empty()
+    for b in bodies { all = all.join(b.bounds) }
+    // To list pairs that are apart, look at all of them.
+    let reach = if o.report_disjoint { std.f64.INFINITY } else if o.contact_tolerance is .Some(t) { std.f64.max(t, 1e-12) } else { o.grazing_ratio * all.size().len() }
+    let near = near_pairs(bodies, reach, o.report_disjoint)
+    near.pairs.sort_by { a, b => bodies[a.0].name.cmp(bodies[b.0].name).then(bodies[a.1].name.cmp(bodies[b.1].name)) }
+
+    // Most parts have no neighbour, so prepare a part when it is first needed.
+    let shapes: Vec<Option<sc.spatial.Shape>> = [.None for _ in bodies]
+    for (i, j) in near.pairs {
+        for k in [i, j] { if shapes[k] is .None { shapes[k] = .Some(shape_of(bodies[k])) } }
+        let .Some(sa) = shapes[i] else { continue }
+        let .Some(sb) = shapes[j] else { continue }
+        let (kind, dist) = sc.spatial.contact(sa, sb, o.grazing_ratio, o.contact_tolerance, o.report_disjoint)
+        let a = bodies[i]
+        let b = bodies[j]
+        if kind != .Disjoint || o.report_disjoint { r.contacts.push(sc.spatial.PartContact { a: a.name.clone(), b: b.name.clone(), kind, min_distance: dist }) }
+        let both = "${a.name}<->${b.name}"
+        if kind == .Intersecting {
+            if a.mesh.intents.contains("seated") || b.mesh.intents.contains("seated") {
+                r.findings.push(sc.check.LintFinding { severity: .Info, code: .PartIntersection, part: both, message: "parts volumetrically interpenetrate (intended: seated)" })
+            } else if !(o.allow_seated_hardware_overlaps && is_hardware(a, b)) {
+                warn(mut r.findings, .PartIntersection, both, "parts volumetrically interpenetrate (add clearance or boolean-union)")
+            }
+        } else if kind == .NearGap {
+            let gap = sc.fixed(dist, 5)
+            if a.mesh.intents.contains("reveal") || b.mesh.intents.contains("reveal") {
+                r.findings.push(sc.check.LintFinding { severity: .Info, code: .GrazingGap, part: both, message: "micro-gap (min_dist=$gap; intended: reveal)" })
+            } else {
+                warn(mut r.findings, .GrazingGap, both, "unintended micro-gap (min_dist=$gap); seat flush with on()/align() or widen clearance")
+            }
+        }
+    }
+    if near.skipped > 0 {
+        let count = if near.counted_all { "$MOST_PAIRS of ${MOST_PAIRS + near.skipped} candidate pairs checked, ${near.skipped} skipped" }
+            else { "$MOST_PAIRS candidate pairs checked, at least ${near.skipped} skipped" }
+        warn(mut r.findings, .ContactCheckIncomplete, "scene", "contact check reached its pair budget ($count)")
+    }
+}
+/// Whether one of two parts is small enough to be a screw or a pin in the other.
+priv fn is_hardware(a: Body, b: Body) -> bool {
+    let volume: fn(Body) -> f64 = { b =>
+        let grown = if b.turn is .Some(t) { std.f64.abs(sc.AXIS_X.mul_mat3(t.0).cross(sc.AXIS_Y.mul_mat3(t.0)).dot(sc.AXIS_Z.mul_mat3(t.0))) } else { 1.0 }
+        std.f64.abs(b.mesh.signed_volume()) * grown
+    }
+    let x = volume(a)
+    let y = volume(b)
+    std.f64.min(x, y) < 0.15 * std.f64.max(x, y)
+}

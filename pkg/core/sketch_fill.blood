@@ -1,0 +1,258 @@
+namespace sc.sketch
+
+/// An outline and the vertex id each of its points stands for.
+pub struct Outline { pub points: Vec<sc.V2>, pub ids: Vec<u64> }
+
+/// Cut a counter-clockwise outline with clockwise holes into triangles of vertex ids.
+pub fn triangulate_with_holes(outer: sc.sketch.Outline, holes: [sc.sketch.Outline]) -> Vec<[u64; 3]> {
+    if outer.points.len() < 3 || outer.points.len() != outer.ids.len() { return [] }
+    let ring = sc.sketch.Outline { points: outer.points.clone(), ids: outer.ids.clone() }
+    let left: Vec<Reach> = []
+    for hi in 0..holes.len() {
+        let h = holes[hi]
+        if h.points.len() < 3 || h.points.len() != h.ids.len() { continue }
+        let far: u64 = 0
+        for k in 1..h.points.len() { if h.points[k].x >= h.points[far].x { far = k } }
+        left.push(Reach { hole: hi, corner: far, x: h.points[far].x })
+    }
+    // The hole reaching furthest along X goes first, so a bridge never has to pass a later hole.
+    left.sort_by { a, b => compare(b.x, a.x) }
+    for k in 0..left.len() {
+        let at = left[k]
+        let pending = [r.hole for r in left[k + 1..left.len()]]
+        let from = bridge(ring.points, holes, at, pending, outer.points)
+        ring = spliced(ring, from, holes[at.hole], at.corner)
+    }
+    clip(ring)
+}
+/// The corner of a hole that reaches furthest along X.
+@derive(Copy) priv struct Reach { hole: u64, corner: u64, x: f64 }
+
+/// Walk `ring` to `from`, go round the hole from `corner` and back, then finish the ring.
+priv fn spliced(ring: sc.sketch.Outline, from: u64, hole: sc.sketch.Outline, corner: u64) -> sc.sketch.Outline {
+    let n = hole.points.len()
+    let out = sc.sketch.Outline { points: Vec.with_capacity(ring.points.len() + n + 2), ids: Vec.with_capacity(ring.points.len() + n + 2) }
+    for i in 0..from + 1 { out.add(ring, i) }
+    for k in 0..n + 1 { out.add(hole, (corner + k) % n) }
+    for i in from..ring.points.len() { out.add(ring, i) }
+    out
+}
+priv fn Outline.add(mut o: sc.sketch.Outline, from: sc.sketch.Outline, i: u64) {
+    o.points.push(from.points[i])
+    o.ids.push(from.ids[i])
+}
+
+/// The corner of `ring` to join a hole to: the nearest one whose joining line stays inside the region.
+priv fn bridge(ring: [sc.V2], holes: [sc.sketch.Outline], at: Reach, pending: [u64], outer: [sc.V2]) -> u64 {
+    let own = holes[at.hole].points
+    let n = ring.len()
+    let hp = own[at.corner]
+    let before = own[(at.corner + own.len() - 1) % own.len()]
+    let after = own[(at.corner + 1) % own.len()]
+    let order = Nearest.new(ring, hp)
+    while order.next() is .Some(i) {
+        let p = ring[i]
+        // A corner met twice faces two ways; only the copy that looks at the hole will do.
+        if !opens_to(ring[(i + n - 1) % n], p, ring[(i + 1) % n], hp) || !opens_to(before, hp, after, p) { continue }
+        if crosses_loop(hp, p, ring) || crosses_loop(hp, p, own) { continue }
+        if passes_corner(hp, p, ring) || passes_corner(hp, p, own) { continue }
+        if (pending.any { h => passes_corner(hp, p, holes[h].points) || crosses_loop(hp, p, holes[h].points) }) { continue }
+        let mid = hp.lerp(p, 0.5)
+        if !sc.sketch.point_in_loop(mid, outer) || (holes.any { h => sc.sketch.point_in_loop(mid, h.points) }) { continue }
+        return i
+    }
+    // Only input that crosses itself gets here: settle for a line that crosses no side.
+    order = Nearest.new(ring, hp)
+    while order.next() is .Some(i) { if !crosses_loop(hp, ring[i], ring) && !crosses_loop(hp, ring[i], own) { return i } }
+    0
+}
+/// The corners of a ring from near to far, those behind the point counting as further away. One of the first few
+/// nearly always serves, so only a long search sorts them.
+priv struct Nearest { far: Vec<f64>, picked: u64, rest: Vec<u64> }
+priv fn Nearest.new(ring: [sc.V2], to: sc.V2) -> Nearest {
+    let away: fn(sc.V2) -> f64 = { d => d.len_sq() * (if d.x < -1e-9 { 10.0 } else { 1.0 }) }
+    Nearest { far: [away(p.sub(to)) for p in ring], picked: 0, rest: [] }
+}
+priv fn Nearest.next(mut s: Nearest) -> Option<u64> {
+    if s.picked == s.far.len() { return .None }
+    s.picked += 1
+    let by_scan: u64 = 12
+    if s.picked > by_scan {
+        if s.picked == by_scan + 1 {
+            // Sorted from far to near, to be taken from the end.
+            s.rest = [i for i in 0..s.far.len() if s.far[i] >= 0.0]
+            let far = s.far.view_of()
+            s.rest.sort_by { a, b => compare(far[b], far[a]).then(b.cmp(a)) }
+        }
+        return s.rest.try_pop()
+    }
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for i in 0..s.far.len() {
+        let d = s.far[i]
+        if d < 0.0 || d >= least && s.far[best] >= 0.0 { continue }
+        least = d
+        best = i
+    }
+    s.far[best] = -1.0
+    .Some(best)
+}
+/// Does the direction from `a` to `b` point into the region on the left of the path `prev`, `a`, `next`?
+priv fn opens_to(prev: sc.V2, a: sc.V2, next: sc.V2, b: sc.V2) -> bool {
+    let past = sc.sketch.turn(a, next, b) > 0.0
+    let short = sc.sketch.turn(prev, a, b) > 0.0
+    if sc.sketch.turn(prev, a, next) > 0.0 { past && short } else { past || short }
+}
+@inline priv fn boxes_clear(a: sc.V2, b: sc.V2, c: sc.V2, d: sc.V2) -> bool {
+    std.f64.max(c.x, d.x) < std.f64.min(a.x, b.x) - 1e-9 || std.f64.min(c.x, d.x) > std.f64.max(a.x, b.x) + 1e-9
+        || std.f64.max(c.y, d.y) < std.f64.min(a.y, b.y) - 1e-9 || std.f64.min(c.y, d.y) > std.f64.max(a.y, b.y) + 1e-9
+}
+priv fn crosses_loop(a: sc.V2, b: sc.V2, poly: [sc.V2]) -> bool {
+    let c = poly[poly.len() - 1]
+    for d in poly {
+        if c != a && d != a && c != b && d != b && !boxes_clear(a, b, c, d) && sc.sketch.segments_cross(a, b, c, d) { return true }
+        c = d
+    }
+    false
+}
+/// Does a corner of `poly` lie on the line from `a` to `b`, ends left out?
+priv fn passes_corner(a: sc.V2, b: sc.V2, poly: [sc.V2]) -> bool {
+    let eps = 1e-9 * std.f64.max(b.sub(a).len(), 1.0)
+    for p in poly {
+        if p == a || p == b || boxes_clear(a, b, p, p) { continue }
+        let q = sc.sketch.closest_on_segment(p, a, b)
+        if q.sub(p).len() <= eps && q.sub(a).len() > eps && q.sub(b).len() > eps { return true }
+    }
+    false
+}
+
+/// Ear clipping on an outline that may run along a bridge twice. Always the first corner that can be
+/// cut, so the triangles depend only on the order of the points.
+priv fn clip(ring: sc.sketch.Outline) -> Vec<[u64; 3]> {
+    let pts = ring.points
+    let n = pts.len()
+    let c = Clip { next: [(i + 1) % n for i in 0..n], prev: [(i + n - 1) % n for i in 0..n], blocker: Vec.filled(n, NONE), gone: Vec.filled(n, false), dents: Dents.new(pts) }
+    for i in 0..n { if c.corner(pts, i) <= c.dents.slack { c.dents.add(pts, i) } }
+    let out: Vec<[u64; 3]> = Vec.with_capacity(n)
+    let head: u64 = 0
+    for left in 0..n - 2 {
+        let count = n - left
+        let ear = if count == 3 { head } else { c.first_ear(pts, head, count) }
+        let a = ring.ids[c.prev[ear]]
+        let b = ring.ids[ear]
+        let d = ring.ids[c.next[ear]]
+        if a != b && b != d && d != a { out.push(if count == 3 { [b, d, a] } else { [a, b, d] }) }
+        if ear == head { head = c.next[ear] }
+        c.remove(pts, ear)
+    }
+    out
+}
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The corners that can lie in the way of cutting another one, by the square of a grid they stand in. Each square
+/// starts a chain in `first` that goes on in `then`.
+priv struct Dents { low: sc.V2, scale: sc.V2, side: u64, first: Vec<u64>, then: Vec<u64>, listed: Vec<bool>, slack: f64 }
+priv fn Dents.new(pts: [sc.V2]) -> Dents {
+    let low = pts[0]
+    let high = pts[0]
+    for p in pts {
+        low = sc.v2(sc.lesser(low.x, p.x), sc.lesser(low.y, p.y))
+        high = sc.v2(sc.greater(high.x, p.x), sc.greater(high.y, p.y))
+    }
+    let size = std.f64.max(high.x - low.x, high.y - low.y)
+    let side: u64 = 1
+    while side < 64 && side * side * 4 < pts.len { side += 1 }
+    let cells: fn(f64, u64) -> f64 = { w, side => if w > 0.0 { side.to_f64() / w } else { 0.0 } }
+    Dents { low, scale: sc.v2(cells(high.x - low.x, side), cells(high.y - low.y, side)), side, first: Vec.filled(side * side, NONE), then: Vec.filled(pts.len, NONE), listed: Vec.filled(pts.len, false), slack: 1e-13 * size * size }
+}
+/// The column and row of a point, or of the nearest square when it lies outside.
+@inline priv fn Dents.square(d: Dents, x: f64, y: f64) -> (u64, u64) {
+    let last = (d.side - 1).to_f64()
+    (sc.within((x - d.low.x) * d.scale.x, 0.0, last).to_u64(), sc.within((y - d.low.y) * d.scale.y, 0.0, last).to_u64())
+}
+priv fn Dents.add(mut d: Dents, pts: [sc.V2], i: u64) {
+    if d.listed[i] { return }
+    d.listed[i] = true
+    let (cx, cy) = d.square(pts[i].x, pts[i].y)
+    d.then[i] = d.first[cy * d.side + cx]
+    d.first[cy * d.side + cx] = i
+}
+
+/// The corners not cut yet, as a linked ring. `blocker` remembers a corner that lies in the way of
+/// cutting this one.
+priv struct Clip { next: Vec<u64>, prev: Vec<u64>, blocker: Vec<u64>, gone: Vec<bool>, dents: Dents }
+
+@inline priv fn Clip.corner(c: Clip, pts: [sc.V2], i: u64) -> f64 { sc.sketch.turn(pts[c.prev[i]], pts[i], pts[c.next[i]]) }
+
+priv fn Clip.first_ear(mut c: Clip, pts: [sc.V2], head: u64, count: u64) -> u64 {
+    let i = head
+    for _ in 0..count {
+        if c.blocker[i] == NONE || c.gone[c.blocker[i]] {
+            if c.corner(pts, i) > c.dents.slack {
+                c.blocker[i] = c.in_the_way(pts, i, -c.dents.slack)
+                if c.blocker[i] == NONE { return i }
+            }
+        }
+        i = c.next[i]
+    }
+    // Nothing can be cut cleanly. Take the widest corner with nothing truly inside it, else the widest of all.
+    let best = head
+    let most = -std.f64.INFINITY
+    for pass in 0..2u64 {
+        for _ in 0..count {
+            let w = c.corner(pts, i)
+            if w > most && (pass == 1 || (w > 0.0 && c.in_the_way(pts, i, 0.0) == NONE)) {
+                most = w
+                best = i
+            }
+            i = c.next[i]
+        }
+        if most > -std.f64.INFINITY { return best }
+    }
+    best
+}
+/// A corner deeper than `margin` inside the triangle that cutting corner `i` would remove.
+priv fn Clip.in_the_way(mut c: Clip, pts: [sc.V2], i: u64, margin: f64) -> u64 {
+    let p = pts[c.prev[i]]
+    let q = pts[i]
+    let r = pts[c.next[i]]
+    // A negative margin lets the triangle grow about its middle by this part of its size, and so does rounding.
+    let grown = sc.lesser(3.0 * (0.01 * c.dents.slack - margin) / sc.sketch.turn(p, q, r), 1e300)
+    let low = sc.v2(sc.lesser(p.x, sc.lesser(q.x, r.x)), sc.lesser(p.y, sc.lesser(q.y, r.y)))
+    let high = sc.v2(sc.greater(p.x, sc.greater(q.x, r.x)), sc.greater(p.y, sc.greater(q.y, r.y)))
+    let more = high.sub(low).scale(grown)
+    let (x0, y0) = c.dents.square(low.x - more.x, low.y - more.y)
+    let (x1, y1) = c.dents.square(high.x + more.x, high.y + more.y)
+    for cy in y0..=y1 {
+        for cx in x0..=x1 {
+            let at = cy * c.dents.side + cx
+            let before = NONE
+            let k = c.dents.first[at]
+            while k != NONE {
+                let next = c.dents.then[k]
+                if c.gone[k] {
+                    if before == NONE { c.dents.first[at] = next } else { c.dents.then[before] = next }
+                    k = next
+                    continue
+                }
+                let v = pts[k]
+                // A bridge visits its ends twice, and those copies touch the triangle without blocking it.
+                if v != p && v != q && v != r && sc.sketch.turn(p, q, v) > margin && sc.sketch.turn(q, r, v) > margin && sc.sketch.turn(r, p, v) > margin { return k }
+                before = k
+                k = next
+            }
+        }
+    }
+    NONE
+}
+priv fn Clip.remove(mut c: Clip, pts: [sc.V2], i: u64) {
+    let p = c.prev[i]
+    let q = c.next[i]
+    c.gone[i] = true
+    c.next[p] = q
+    c.prev[q] = p
+    for k in [p, q] {
+        c.blocker[k] = NONE
+        if c.corner(pts, k) <= c.dents.slack { c.dents.add(pts, k) }
+    }
+}

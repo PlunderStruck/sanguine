@@ -1,0 +1,284 @@
+namespace sc.bool
+
+/// The result, or a failed test with the message.
+fn must(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op, name: str, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } {
+    try { sc.bool.op(a, b, kind, name, op_id)? } catch { sc.Error { msg } => { assert msg == ""; sc.Mesh.new() } }
+}
+fn message_of(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op) -> str needs { std.tasks.Tasks } {
+    try { let _ = sc.bool.op(a, b, kind)?; "" } catch { sc.Error { msg } => msg }
+}
+fn report(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op, nudging: sc.bool.Nudging) -> sc.bool.Outcome needs { std.tasks.Tasks } {
+    try { sc.bool.op_report(a, b, kind, "", 3, nudging)? } catch { sc.Error { msg } => { assert msg == ""; sc.bool.Outcome { mesh: sc.Mesh.new() } } }
+}
+const KINDS: [sc.bool.Op; 3] = [.Union, .Difference, .Intersect]
+
+/// A ball in two colours, and a small box in an empty corner of the space round it.
+fn ball_and_corner_box() -> (sc.Mesh, sc.Mesh) {
+    let a = solid_ball(1.0, 16, 8, 0)
+    a.materials.push(sc.Material.standard())
+    let accent = a.add_material(sc.Material { name: "accent", color: [0.9, 0.2, 0.1, 1.0] })
+    for fi in 0..a.faces.len() { if fi % 2 == 0 { a.faces[fi].mat_id = accent } }
+    a.smooth = sc.Smooth { angle_deg: .Some(35.0), weighted: true }
+    a.pivot = .Some(.Center)
+    a.tangent_mode = .Some(.Mikk)
+    let b = moved(solid_box(0.125, 0.125, 0.125, 0), 0.875, 0.875, 0.875)
+    b.materials.push(sc.Material { name: "tool", color: [0.2, 0.3, 0.8, 1.0] })
+    for f in mut b.faces { f.colors = [[0.4f32, 0.2f32, 0.7f32, 1.0f32] for _ in 0..f.ring.len()] }
+    (a, b)
+}
+/// Settings of the part and everything on the first faces come from the base.
+fn keeps_base(m: sc.Mesh, a: sc.Mesh) -> bool {
+    if m.smooth != a.smooth || m.pivot != a.pivot || m.tangent_mode != a.tangent_mode { return false }
+    for fi in 0..a.faces.len() { if m.faces[fi].mat_id != a.faces[fi].mat_id || m.faces[fi].surface != a.faces[fi].surface { return false } }
+    true
+}
+test "joining a solid that lies apart keeps everything on both" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = ball_and_corner_box()
+        let m = must(a, b, .Union, "tool", 7)
+        assert faults(m) == "" && sc.bool.connected_face_groups(m).len() == 2 && keeps_base(m, a)
+        assert m.materials.len() == 3 && m.materials[1] == a.materials[1] && m.materials[2] == b.materials[0]
+        assert m.surfaces.len() == a.surfaces.len() + b.surfaces.len() && m.faces.len() == a.faces.len() + b.faces.len()
+        for fi in 0..a.faces.len() { assert m.faces[fi].ring == a.faces[fi].ring && m.faces[fi].op_id == 0 }
+        for k in 0..b.faces.len() {
+            let f = m.faces[a.faces.len() + k]
+            assert f.mat_id == 2 && f.op_id == 7 && f.colors == b.faces[k].colors && f.tags.has("bool:tool") && f.lineage == b.faces[k].lineage
+            assert (f.surface is .Some(r) && b.faces[k].surface is .Some(s) && r.id.to_u64() == a.surfaces.len() + s.id.to_u64() && r.same_sense == s.same_sense)
+        }
+    }
+}
+test "parts without materials get the default one" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = ball_and_corner_box()
+        let plain = b.clone()
+        plain.materials.clear()
+        for f in mut plain.faces { f.mat_id = 1 }
+        let m = must(a, plain, .Union, "", 7)
+        assert m.materials == a.materials && m.faces.len() == a.faces.len() + 6
+        for fi in a.faces.len()..m.faces.len() { assert m.faces[fi].mat_id == 0 }
+        let bare = a.clone()
+        bare.materials.clear()
+        for f in mut bare.faces { f.mat_id = 0 }
+        m = must(bare, b, .Union, "", 7)
+        assert m.materials == [sc.Material.standard(), b.materials[0].clone()]
+        for fi in 0..m.faces.len() { assert m.faces[fi].mat_id == (if fi < a.faces.len() { 0 } else { 1 }) }
+        // The same look is not stored twice.
+        m = must(a, moved(a.clone(), 3.0, 0.0, 0.0), .Union, "", 7)
+        assert m.materials == a.materials && m.faces[a.faces.len()].mat_id == 1
+    }
+}
+test "a cut that misses changes nothing" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = ball_and_corner_box()
+        let m = must(a, b, .Difference, "tool", 7)
+        assert keeps_base(m, a) && m.materials == a.materials && m.surfaces == a.surfaces && m.verts == a.verts && m.faces.len() == a.faces.len()
+        for fi in 0..a.faces.len() { assert m.faces[fi].ring == a.faces[fi].ring }
+        assert must(a, b, .Intersect, "", 7).faces.is_empty()
+    }
+}
+test "walls of a cut come from the tool, turned round" {
+    provide { std.tasks.PoolTasks } {
+        let a = solid_box(2.0, 2.0, 2.0, 1)
+        let b = moved(solid_box(1.0, 1.0, 1.0, 2), 0.0, 1.499999, 0.0)
+        let look = sc.Material { name: "tool" }
+        b.materials.push(look.clone())
+        let m = must(a, b, .Difference, "slot", 9)
+        let walls: u64 = 0
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            let .Some(r) = f.surface else { assert false; continue }
+            assert m.surfaces[r.id.to_u64()].oriented_normal(m.face_centroid(fi), r.same_sense).dot(m.face_normal(fi)) > 0.999999
+            assert r.same_sense != f.tags.has("bool:slot") && f.op_id == (if r.same_sense { 1 } else { 9 })
+            if r.same_sense { continue }
+            walls += 1
+            assert m.materials[f.mat_id.to_u64()] == look && r.id.to_u64() >= a.surfaces.len()
+        }
+        assert walls == 5 && faults(m) == ""
+    }
+}
+test "the tool counts as newer than all of the base" {
+    provide { std.tasks.PoolTasks } {
+        let b = moved(solid_box(1.0, 1.0, 1.0, 2), 0.5, 0.5, 0.5)
+        for (base_id, asked, want) in [(1u32, 3u32, 3u32), (5, 3, 6), (std.u32.MAX, 3, std.u32.MAX)] {
+            let m = must(solid_box(1.0, 1.0, 1.0, base_id), b, .Union, "", asked)
+            for f in m.faces { assert f.op_id == want || f.op_id == base_id }
+            assert m.faces.any { f => f.op_id == want }
+        }
+    }
+}
+test "boxes joined flush leave one box with clean corners" {
+    provide { std.tasks.PoolTasks } {
+        let m = must(solid_box(2.0, 2.0, 2.0, 1), moved(solid_box(2.0, 2.0, 2.0, 2), 1.0, 0.0, 0.0), .Union, "", 3)
+        assert m.signed_volume() == 12.0 && faults(m) == "" && m.verts.len() == 12 && m.faces.len() == 10
+        // Flush in all but one direction, and cut back to a plain box.
+        let l = must(solid_box(2.0, 2.0, 2.0, 1), moved(solid_box(2.0, 2.0, 2.0, 2), 1.0, 1.0, 0.0), .Difference, "", 3)
+        assert l.signed_volume() == 6.0 && l.verts.len() == 12 && l.faces.len() == 8
+        let half = must(solid_box(2.0, 2.0, 2.0, 1), moved(solid_box(2.0, 4.0, 4.0, 2), 1.0, 0.0, 0.0), .Difference, "", 3)
+        assert half.signed_volume() == 4.0 && half.verts.len() == 8 && half.faces.len() == 6
+    }
+}
+test "nothing left is an empty mesh" {
+    provide { std.tasks.PoolTasks } {
+        let a = solid_box(2.0, 2.0, 2.0, 1)
+        for x in [a.clone(), solid_ball(1.0, 24, 12, 1), solid_torus(1.0, 0.4, 24, 12, 1), solid_cylinder(1.0, 1.0, 32, 1)] {
+            assert must(x, x, .Difference, "", 2).faces.is_empty()
+            assert std.f64.abs(must(x, x, .Intersect, "", 2).signed_volume() - x.signed_volume()) < 1e-9 && must(x, x, .Union, "", 2).faces.len() == x.faces.len()
+        }
+        assert must(a, solid_box(3.0, 3.0, 3.0, 1), .Difference, "", 2).faces.is_empty()
+        assert must(a, moved(a.clone(), 2.0, 0.0, 0.0), .Intersect, "", 2).faces.is_empty()
+        // Empty operands.
+        let none = sc.Mesh.new()
+        assert must(none, a, .Union, "", 2).faces.len() == 6 && must(a, none, .Union, "", 2).faces.len() == 6
+        assert must(a, none, .Difference, "", 2).faces.len() == 6 && must(none, a, .Difference, "", 2).faces.is_empty() && must(a, none, .Intersect, "", 2).faces.is_empty()
+    }
+}
+
+/// Colours from low to high by height.
+fn gradient_at(z: f64, at: f64) -> [f64; 4] {
+    let t = std.f64.clamp((z - at + 1.0) / 2.0, 0.0, 1.0)
+    [0.9 + t * -0.8, 0.2 + t * 0.1, 0.1 + t * 0.8, 1.0]
+}
+fn painted(move m: sc.Mesh, at: f64) -> sc.Mesh {
+    for f in mut m.faces { f.colors = [{
+        let c = gradient_at(m.verts[v].z, at)
+        [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()]
+    } for v in f.ring.view()] }
+    m
+}
+/// How many faces are painted, or `.None` when one has the wrong colour somewhere. Tool faces were painted round `tool_at`.
+fn painted_faces(m: sc.Mesh, tool_at: Option<f64>, slack: f64) -> Option<u64> {
+    let n: u64 = 0
+    for f in m.faces {
+        let tool = f.tags.has("bool:box")
+        if tool && tool_at.is_none() { if f.colors.len() > 0 { return .None }; continue }
+        if !f.has_colors() { return .None }
+        for i in 0..f.ring.len() {
+            let want = gradient_at(m.verts[f.ring.at(i)].z, if tool { tool_at ?? 0.0 } else { 0.0 })
+            for k in 0..4u64 { if std.f64.abs(f.colors[i][k].to_f64() - want[k]) > slack { return .None } }
+        }
+        n += 1
+    }
+    .Some(n)
+}
+test "corner colours follow the faces" {
+    provide { std.tasks.PoolTasks } {
+        // Most faces of the ball stay whole, a few are cut; both must show the same paint.
+        let ball = painted(solid_ball(1.0, 32, 16, 1), 0.0)
+        for kind in KINDS {
+            let m = must(ball, moved(solid_box(0.8, 0.8, 0.8, 2), 0.2, 0.1, 0.9), kind, "box", 3)
+            let n = painted_faces(m, .None, 1e-6) ?? 0
+            assert n > 0 && n < m.faces.len()
+            m = must(painted(solid_box(2.0, 2.0, 2.0, 1), 0.0), moved(solid_box(1.0, 1.0, 1.0, 2), 1.0, 0.0, 0.0), kind, "box", 3)
+            n = painted_faces(m, .None, 1e-6) ?? 0
+            assert n > 0 && n < m.faces.len()
+        }
+        let both = must(ball, painted(moved(solid_ball(1.0, 32, 16, 1), 0.0, 0.0, 1.2), 1.2), .Union, "box", 3)
+        assert (painted_faces(both, .Some(1.2), 1e-6) ?? 0) == both.faces.len()
+    }
+}
+test "flush faces of two parts keep their own colours" {
+    provide { std.tasks.PoolTasks } {
+        let a = solid_box(2.0, 2.0, 1.0, 1)
+        let b = moved(solid_box(2.0, 2.0, 1.0, 2), 2.0, 0.0, 0.0)
+        let red: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+        let blue: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+        for f in mut a.faces { f.colors = [red for _ in 0..f.ring.len()] }
+        for f in mut b.faces { f.colors = [blue for _ in 0..f.ring.len()] }
+        let m = must(a, b, .Union, "b", 3)
+        let tops = [false, false]
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            assert f.has_colors()
+            let is_red = f.colors[0] == red
+            for c in f.colors { assert c == (if is_red { red } else { blue }) }
+            for v in f.ring.view() { assert std.f64.abs(m.verts[v].x - (if is_red { 0.0 } else { 2.0 })) <= 1.0 }
+            if m.face_normal(fi).z > 0.5 { if is_red { tops[1] = true } else { tops[0] = true } }
+        }
+        assert tops == [true, true]
+    }
+}
+
+/// Texture places that tell where a corner is.
+fn mapped(move m: sc.Mesh, off: f32) -> sc.Mesh {
+    for f in mut m.faces { f.uvs = [[off + m.verts[v].x.to_f32(), m.verts[v].z.to_f32()] for v in f.ring.view()] }
+    m
+}
+test "every corner tells where it lies in its source face" {
+    provide { std.tasks.PoolTasks } {
+        let fan = solid_box(2.0, 2.0, 2.0, 1)
+        let faces: Vec<sc.Face> = []
+        for fi in 0..6u64 {
+            let c = fan.add_vert(fan.face_centroid(fi))
+            for k in 0..4u64 { faces.push(fan.faces[fi].with_ring(sc.Ring.tri(fan.faces[fi].ring.at(k), fan.faces[fi].ring.after(k), c))) }
+        }
+        fan.faces = move faces
+        let b = mapped(moved(solid_box(0.8, 0.8, 0.8, 2), 0.2, 0.1, 0.9), 2.0f32)
+        for base in [mapped(solid_ball(1.0, 32, 16, 1), 0.0f32), mapped(move fan, 0.0f32)] {
+            for kind in KINDS {
+                let seen: Vec<(sc.bool.Source, sc.bool.CornerSample)> = []
+                let r: Option<(sc.Mesh, Vec<sc.bool.Source>)> = try { .Some(sc.bool.op_with_corner_map(base, b, kind, "tool", 3) { s, c => seen.push((s, c)) }?) } catch { sc.Error { msg: _ } => .None }
+                let .Some((m, from)) = r else { assert false; return }
+                assert from.len() == m.faces.len() && from.any({ s => s is .Tool(_) })
+                let k: u64 = 0
+                for fi in 0..m.faces.len() {
+                    let f = m.faces[fi]
+                    let (tool, id) = match from[fi] { .Base(i) => (false, i), .Tool(i) => (true, i) }
+                    let src = one_of(base, b, tool)
+                    assert f.lineage == src.faces[id].lineage && f.has_uvs()
+                    for i in 0..f.ring.len() {
+                        let p = m.verts[f.ring.at(i)]
+                        assert std.f64.abs(f.uvs[i][0].to_f64() - p.x - (if tool { 2.0 } else { 0.0 })) < 1e-6 && std.f64.abs(f.uvs[i][1].to_f64() - p.z) < 1e-6
+                        let (s, c) = seen[k]
+                        k += 1
+                        let q = sc.ZERO
+                        for j in 0..3u64 { q = q.add_scaled(src.verts[src.faces[id].ring.at(c.indices[j])], c.weights[j]) }
+                        assert s == from[fi] && q.sub(p).len() < 1e-9
+                    }
+                }
+                assert k == seen.len()
+            }
+        }
+        let broken = mapped(solid_box(2.0, 2.0, 2.0, 1), 0.0f32)
+        broken.faces[0].uvs.truncate(3)
+        let called = false
+        let why = try { let _ = sc.bool.op_with_corner_map(broken, b, .Difference) { _, _ => called = true }?; "" } catch { sc.Error { msg } => msg }
+        assert !called && why == "incomplete UV array on base face 0: 3 UVs for 4 vertices"
+    }
+}
+test "faces away from the cut stay as they were" {
+    provide { std.tasks.PoolTasks } {
+        let b = moved(solid_box(0.7, 0.6, 0.8, 2), 0.13, 0.17, 0.9)
+        for bump in [0.0f64, 0.000002, 0.15] {
+            // Bent or not, a face the tool does not reach goes through untouched.
+            let a = mapped(solid_box(2.0, 2.0, 2.0, 1), 0.0f32)
+            a.verts[0].z += bump
+            let m = must(a, b, .Difference, "", 3)
+            assert faults(m) == ""
+            for fi in 1..6u64 {
+                let n: u64 = 0
+                for f in m.faces { if f.lineage == a.faces[fi].lineage && !f.tags.is_empty() && f.tags.at(0) == a.faces[fi].tags.at(0) && f.op_id == 1 {
+                    n += 1
+                    assert f.ring.len() == 4 && f.uvs == a.faces[fi].uvs
+                } }
+                assert n == 1
+            }
+        }
+    }
+}
+test "a corner sample mixes what the corners carry" {
+    let c = sc.bool.CornerSample { indices: [2, 0, 1], weights: [0.5, 0.5, 0.0] }
+    let paint: Vec<[f32; 4]> = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]]
+    assert c.interpolate_color(paint) == .Some([0.5, 0.0, 0.5, 0.5])
+    assert c.interpolate_color(paint[0..2]).is_none()
+    assert c.interpolate_uv([[1.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 1.0f32]]) == .Some([0.5, 0.5])
+    let half = std.f64.sqrt(0.5).to_f32()
+    let normals: Vec<[f32; 3]> = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]
+    assert c.interpolate_normal(normals) == .Some([half, half, 0.0])
+    // Opposite normals have no middle.
+    assert c.interpolate_normal([[1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [-1.0f32, 0.0f32, 0.0f32]]).is_none()
+    // On a corner its value comes back bit for bit, not made to length one.
+    let hit = sc.bool.CornerSample { indices: c.indices, weights: [1.0, 0.0, 0.0] }
+    normals[2] = [0.8, -0.0, 0.6]
+    let .Some(n) = hit.interpolate_normal(normals) else { assert false; return }
+    for k in 0..3u64 { assert n[k].to_bits() == normals[2][k].to_bits() }
+}

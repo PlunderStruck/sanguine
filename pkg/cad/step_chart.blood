@@ -1,0 +1,243 @@
+namespace sc.cad.step
+
+/// A surface that faces can lie on, with a flat map: every point has a place (u, v), and going from u to v on
+/// the map turns against the clock as seen from the side the surface looks to.
+enum Sheet {
+    Flat(sc.cad.Frame)
+    /// A cylinder, or a cone whose radius grows by `slope` per unit along the axis. U is the angle, V the height.
+    Tube { frame: sc.cad.Frame, radius: f64, slope: f64 }
+    /// U and V are longitude and latitude.
+    Ball { frame: sc.cad.Frame, radius: f64 }
+    /// U goes round the axis, V round the tube.
+    Donut { frame: sc.cad.Frame, major: f64, minor: f64 }
+    Patch(sc.cad.nurbs.Finder)
+}
+
+/// A sheet with what its map looks like.
+struct Chart {
+    sheet: sc.cad.step.Sheet
+    /// How far to go along U and V to come back to the same point; zero when that never happens.
+    wrap: sc.V2
+    /// Values of V where a whole line of the map is one point: the poles of a ball, the tips of a cone or of a ring
+    /// that reaches its axis.
+    low: Option<f64>
+    high: Option<f64>
+    /// The map looks at the sheet from behind.
+    behind: bool = false
+    /// How much a sheet with two bends turns for one step along U and along V, or zero when lengths tell more.
+    turns: sc.V2 = sc.v2(0.0, 0.0)
+    /// How far faces on a cone go from its tip. What is much nearer to the tip than that is the tip.
+    reach: f64 = 0.0
+}
+/// Where a point lies on the map. `pole` is set when U means nothing there: -1 at the low end of V, 1 at the high end.
+@derive(Copy, Eq, Show) struct Spot { at: sc.V2, pole: i64 }
+
+fn Chart.flat(frame: sc.cad.Frame) -> sc.cad.step.Chart { sc.cad.step.Chart { sheet: .Flat(frame), wrap: sc.v2(0.0, 0.0), low: .None, high: .None } }
+
+/// The chart for an exact surface.
+fn Chart.of(s: sc.Surface) -> sc.cad.step.Chart {
+    let frame = sc.cad.Frame { origin: s.origin, x: s.ref_dir, y: s.axis.cross(s.ref_dir), z: s.axis }
+    let around = sc.v2(std.f64.TAU, 0.0)
+    match s.shape {
+        // No file names a rolling ball, so none comes from one. They hold its skin as a spline.
+        .Plane | .Rolled { .. } => Chart.flat(frame)
+        .Cylinder(radius) => sc.cad.step.Chart { sheet: .Tube { frame, radius, slope: 0.0 }, wrap: around, low: .None, high: .None }
+        .Cone { base_radius, semi_angle } => {
+            let slope = std.f64.tan(semi_angle)
+            sc.cad.step.Chart { sheet: .Tube { frame, radius: base_radius, slope }, wrap: around, low: .Some(-base_radius / slope), high: .None }
+        }
+        .Sphere(radius) => sc.cad.step.Chart { sheet: .Ball { frame, radius }, wrap: around, low: .Some(-std.f64.PI / 2.0), high: .Some(std.f64.PI / 2.0) }
+        .Torus { major, minor } => {
+            // A ring that cuts through itself has two skins, and each starts and ends in a tip on the axis.
+            let tip: Option<f64> = if std.f64.abs(major) > minor * (1.0 + 1e-9) { .None } else { .Some(std.f64.acos(std.f64.clamp(-major / minor, -1.0, 1.0))) }
+            let low: Option<f64> = match tip { .Some(v) => .Some(-v), .None => .None }
+            sc.cad.step.Chart { sheet: .Donut { frame, major, minor }, wrap: sc.v2(std.f64.TAU, if tip.is_some() { 0.0 } else { std.f64.TAU }), low, high: tip, turns: sc.v2(1.0, 1.0) }
+        }
+    }
+}
+
+/// Whether the whole side of a patch at one end of V (or of U) is a single point.
+priv fn shrinks(f: sc.cad.nurbs.Finder, along_u: bool, last: bool) -> bool {
+    let ((u0, u1), (v0, v1)) = f.surface.domain()
+    let side = f.surface.line(if along_u { if last { v1 } else { v0 } } else { if last { u1 } else { u0 } }, along_u)
+    sc.Aabb.of(side.sample(8)).size().len() <= 1e-7 * f.size
+}
+fn Chart.patch(move s: sc.cad.nurbs.Surface) -> sc.cad.step.Chart {
+    let finder = sc.cad.nurbs.Finder.new(move s)
+    let behind = false
+    // Poles sit at the ends of V here. A patch that shrinks at an end of U is turned round.
+    if !shrinks(finder, true, false) && !shrinks(finder, true, true) && (shrinks(finder, false, false) || shrinks(finder, false, true)) {
+        finder = sc.cad.nurbs.Finder.new(finder.surface.transposed())
+        behind = true
+    }
+    let ((u0, u1), (v0, v1)) = finder.surface.domain()
+    let wrap = sc.v2(if finder.closed_u { u1 - u0 } else { 0.0 }, if finder.closed_v { v1 - v0 } else { 0.0 })
+    let low: Option<f64> = if shrinks(finder, true, false) { .Some(v0) } else { .None }
+    let high: Option<f64> = if shrinks(finder, true, true) { .Some(v1) } else { .None }
+    if low.is_some() || high.is_some() { wrap.y = 0.0 }
+    // Steps between the lines that a patch needs tell how much it turns. A straight way counts as one step.
+    let (us, vs) = (patch_lines(finder, true, (u0, u1), (v0, v1), TURN), patch_lines(finder, false, (v0, v1), (u0, u1), TURN))
+    let turns = sc.v2((us.len() - 1).to_f64() / (u1 - u0), (vs.len() - 1).to_f64() / (v1 - v0))
+    sc.cad.step.Chart { sheet: .Patch(move finder), wrap, low, high, behind, turns }
+}
+
+priv fn angle_spot(p: sc.V3, v: f64, tiny: f64, side: i64) -> sc.cad.step.Spot {
+    if std.f64.hypot(p.x, p.y) <= tiny { return sc.cad.step.Spot { at: sc.v2(0.0, v), pole: side } }
+    sc.cad.step.Spot { at: sc.v2(std.f64.atan2(p.y, p.x), v), pole: 0 }
+}
+/// Take in the points of another face on it.
+fn Chart.reach_to(mut c: sc.cad.step.Chart, points: [sc.V3]) {
+    let .Tube { frame, slope, .. } = c.sheet else { return }
+    if slope == 0.0 { return }
+    let tip = frame.point_out(sc.v3(0.0, 0.0, c.low ?? 0.0))
+    for p in points { c.reach = std.f64.max(c.reach, p.sub(tip).len()) }
+}
+/// Find a point on the map. `near` is the place of the point before it.
+fn Chart.locate(c: sc.cad.step.Chart, p: sc.V3, near: Option<sc.V2>) -> sc.cad.step.Spot {
+    match c.sheet {
+        .Flat(frame) => {
+            let q = frame.point_in(p)
+            sc.cad.step.Spot { at: sc.v2(q.x, q.y), pole: 0 }
+        }
+        .Tube { frame, radius, slope } => {
+            let q = frame.point_in(p)
+            let tip = c.low ?? 0.0
+            let size = std.f64.max(std.f64.max(radius, c.reach), std.f64.abs(q.z - tip))
+            angle_spot(q, q.z, if slope == 0.0 { 0.0 } else { 1e-7 * size }, -1)
+        }
+        .Ball { frame, radius } => {
+            let q = frame.point_in(p)
+            angle_spot(q, std.f64.atan2(q.z, std.f64.hypot(q.x, q.y)), 1e-7 * radius, if q.z < 0.0 { -1 } else { 1 })
+        }
+        .Donut { frame, major, minor } => {
+            let q = frame.point_in(p)
+            let v = std.f64.atan2(q.z, std.f64.hypot(q.x, q.y) - major)
+            let .Some(tip) = c.high else { return sc.cad.step.Spot { at: sc.v2(std.f64.atan2(q.y, q.x), v), pole: 0 } }
+            let side = if v < 0.0 { -1.0 } else { 1.0 }
+            if q.sub(sc.v3(0.0, 0.0, side * minor * std.f64.sin(tip))).len() <= 1e-7 * minor { return sc.cad.step.Spot { at: sc.v2(0.0, side * tip), pole: side.to_i64() } }
+            sc.cad.step.Spot { at: sc.v2(std.f64.atan2(q.y, q.x), v), pole: 0 }
+        }
+        .Patch(finder) => {
+            for (end, side) in [(c.low, -1i64), (c.high, 1i64)] {
+                let .Some(v) = end else { continue }
+                if finder.surface.eval(finder.surface.domain().0.0, v).sub(p).len() <= 1e-7 * finder.size { return sc.cad.step.Spot { at: sc.v2(0.0, v), pole: side } }
+            }
+            let (at, _) = finder.find(p, near)
+            sc.cad.step.Spot { at, pole: 0 }
+        }
+    }
+}
+
+/// A parameter brought back into the range of a patch that closes.
+priv fn into(x: f64, range: (f64, f64), wrap: f64) -> f64 {
+    if wrap > 0.0 && (x < range.0 || x > range.1) { return range.0 + std.f64.rem_euclid(x - range.0, wrap) }
+    std.f64.clamp(x, range.0, range.1)
+}
+/// The point at a place of the map, and the way the sheet looks there.
+fn Chart.point(c: sc.cad.step.Chart, at: sc.V2) -> (sc.V3, sc.V3) {
+    let (s, k) = (std.f64.sin(at.x), std.f64.cos(at.x))
+    match c.sheet {
+        .Flat(frame) => (frame.point_out(sc.v3(at.x, at.y, 0.0)), frame.z)
+        .Tube { frame, radius, slope } => {
+            let r = radius + slope * at.y
+            (frame.point_out(sc.v3(r * k, r * s, at.y)), frame.dir_out(sc.v3(k, s, -slope)).normalized())
+        }
+        .Ball { frame, radius } => {
+            let flat = std.f64.cos(at.y)
+            let n = sc.v3(flat * k, flat * s, std.f64.sin(at.y))
+            (frame.point_out(n.scale(radius)), frame.dir_out(n))
+        }
+        .Donut { frame, major, minor } => {
+            let flat = std.f64.cos(at.y)
+            let r = major + minor * flat
+            (frame.point_out(sc.v3(r * k, r * s, minor * std.f64.sin(at.y))), frame.dir_out(sc.v3(flat * k, flat * s, std.f64.sin(at.y))))
+        }
+        .Patch(finder) => {
+            let (u, v) = finder.surface.domain()
+            let p = sc.v2(into(at.x, u, c.wrap.x), into(at.y, v, c.wrap.y))
+            let (point, normal) = finder.surface.eval_with_normal(p.x, p.y)
+            // At a pole only the way there gives the sheet a direction.
+            let aside = 1e-3 * (v.1 - v.0)
+            if c.low.is_some() && p.y - v.0 < 1e-3 * aside { return (point, finder.surface.eval_with_normal(p.x, v.0 + aside).1) }
+            if c.high.is_some() && v.1 - p.y < 1e-3 * aside { return (point, finder.surface.eval_with_normal(p.x, v.1 - aside).1) }
+            (point, normal)
+        }
+    }
+}
+
+/// How long one step along U and along V is on the sheet, at a place of the map.
+fn Chart.local(c: sc.cad.step.Chart, at: sc.V2) -> sc.V2 {
+    match c.sheet {
+        .Flat(_) => sc.v2(1.0, 1.0)
+        .Tube { radius, slope, .. } => sc.v2(std.f64.abs(radius + slope * at.y), std.f64.hypot(1.0, slope))
+        .Ball { radius, .. } => sc.v2(radius * std.f64.cos(at.y), radius)
+        .Donut { major, minor, .. } => sc.v2(major + minor * std.f64.cos(at.y), minor)
+        .Patch(finder) => {
+            let (u, v) = finder.surface.domain()
+            let t = finder.surface.eval_with_partials(into(at.x, u, c.wrap.x), into(at.y, v, c.wrap.y))
+            sc.v2(t.du.len(), t.dv.len())
+        }
+    }
+}
+/// What to multiply a piece of the map by so that triangles that are even there are good ones on the sheet. Where a
+/// sheet bends both ways that is how much it turns: on a thin ring, a step round the axis is as good as one round the
+/// tube though it is many times longer. Other sheets go by length, as an average.
+fn Chart.stretch(c: sc.cad.step.Chart, lo: sc.V2, hi: sc.V2) -> sc.V2 {
+    if c.turns.x > 0.0 && c.turns.y > 0.0 { return c.turns }
+    let both = sc.v2(0.0, 0.0)
+    for i in 0..3u64 { for j in 0..3u64 {
+        both = both.add(c.local(sc.v2(lo.x + (hi.x - lo.x) * (i.to_f64() + 0.5) / 3.0, lo.y + (hi.y - lo.y) * (j.to_f64() + 0.5) / 3.0)).scale(1.0 / 9.0))
+    } }
+    // Neither side may shrink to nothing, or the map would lose its shape.
+    let most = std.f64.max(both.x, both.y)
+    if !(most > 0.0 && most < 1e200) { return sc.v2(1.0, 1.0) }
+    sc.v2(std.f64.max(both.x, 1e-4 * most), std.f64.max(both.y, 1e-4 * most))
+}
+
+/// Lines of the map to put points on inside a piece from `lo` to `hi`, close enough for the sheet to look round.
+/// Sheets that are straight in one direction need none.
+fn Chart.lines(c: sc.cad.step.Chart, lo: sc.V2, hi: sc.V2, start: f64, turn: f64) -> (Vec<f64>, Vec<f64>) {
+    match c.sheet {
+        .Flat(_) | .Tube { .. } => ([], [])
+        .Ball { .. } | .Donut { .. } => {
+            // A shallow piece gets as many steps as a short arc does, or it would lose a good part of its bulge.
+            let least = sc.cad.nurbs.LEAST_STEPS
+            let step = std.f64.min(sc.radians(turn), (hi.x - lo.x) / least.to_f64())
+            let first = start - std.f64.floor((start - lo.x) / step) * step
+            let us = [first + i.to_f64() * step for i in 0..((hi.x - first) / step + 1.5).to_u64()]
+            let rows = std.num.max(std.f64.ceil((hi.y - lo.y) / sc.radians(turn) - 1e-9).to_u64(), least)
+            (move us, [lo.y + (hi.y - lo.y) * (i.to_f64() / rows.to_f64()) for i in 1..rows])
+        }
+        .Patch(finder) => {
+            let (u, v) = finder.surface.domain()
+            // Only the mesh tells the shape of a free patch, so it gets finer steps than a round body does.
+            let fine = if c.wrap == sc.v2(0.0, 0.0) { 0.5 * turn } else { turn }
+            let us = patch_lines(finder, true, u, v, fine)
+            let vs = patch_lines(finder, false, v, u, fine)
+            (repeat(us, lo.x, hi.x, c.wrap.x), repeat(vs, lo.y, hi.y, c.wrap.y))
+        }
+    }
+}
+/// The parameters where the most curved of a few lines across a patch needs points. Straight ones give only the ends.
+priv fn patch_lines(f: sc.cad.nurbs.Finder, along_u: bool, own: (f64, f64), other: (f64, f64), turn: f64) -> Vec<f64> {
+    let best: Vec<f64> = []
+    for i in 0..5u64 {
+        let line = f.surface.line(other.0 + (other.1 - other.0) * (i.to_f64() / 4.0), along_u)
+        let ts = line.params_between(own.0, own.1, turn)
+        if ts.len() > best.len() { best = move ts }
+    }
+    // A wild patch must not ask for more points than a face can use.
+    let keep = (best.len() + 127) / 128
+    [best[i] for i in 0..best.len() if i % keep == 0 || i + 1 == best.len()]
+}
+priv fn repeat(ts: [f64], lo: f64, hi: f64, wrap: f64) -> Vec<f64> {
+    if ts.len() < 3 && wrap == 0.0 { return [] }
+    if wrap == 0.0 { return ts.to_vec() }
+    let out: Vec<f64> = []
+    let k = std.f64.floor((lo - ts[0]) / wrap)
+    while ts[0] + k * wrap < hi && out.len() < 1024 {
+        for i in 0..ts.len() - 1 { out.push(ts[i] + k * wrap) }
+        k += 1.0
+    }
+    out
+}

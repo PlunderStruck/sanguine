@@ -1,0 +1,108 @@
+/// The MCP server: `sanguine-mcp [--root DIR]... [--log FILE] [--max-faces N] [--max-import-bytes N]`.
+namespace sc.mcp
+
+/// Starts this program as the helper that has the scene. What comes after it are the rules, as JSON.
+priv const ENGINE: str = "--engine"
+
+priv const HELP: str = """
+$NAME $VERSION — headless 3D modelling for AI agents, as an MCP server on standard input and output
+
+USAGE:
+$NAME [--root DIR]... [--log FILE] [--max-faces N] [--max-import-bytes N]
+$NAME --version
+$NAME --help
+
+--root DIR             Files may only be read and written in this folder. It may be given more than once.
+--log FILE             Write a line of JSON for every call.
+--max-faces N          Most faces of an imported file and of any one part.
+--max-import-bytes N   Largest file that may be imported.
+
+The same is set by SANGUINE_MCP_ROOT, SANGUINE_MCP_LOG, SANGUINE_MAX_FACES and SANGUINE_MAX_IMPORT_BYTES.
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    let args = [a.clone() for a in std.os.args()]
+    provide { std.tasks.PoolTasks } {
+        if args.len() == 2 && args[0] == ENGINE { return work(args[1]) }
+        if sc.stdio.asked_about(args, NAME, VERSION, HELP) is .Some(text) { return sc.stdio.exit_code(try sc.stdio.print(text)) }
+        match try Setup.read(args) {
+            .Ok(s) => { serve(s); 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("ERR: ${e.msg}"); 2 }
+        }
+    }
+}
+/// What the arguments and the environment come to.
+pub struct Setup {
+    pub rules: sc.stdio.Rules
+    pub log: Option<str>
+    /// The folder to work in, or nothing for the one the program was started in.
+    pub dir: str = ""
+}
+pub fn Setup.read(args: Vec<str>) -> Setup needs { std.sys.Env, std.sys.Fs } fails { sc.Error } {
+    let s = Setup { rules: sc.stdio.Rules.from_env(), log: log_path(args, std.sys.Env.var("SANGUINE_MCP_LOG")) }
+    // A blank or missing folder is an error: without it the server would start with no limit at all.
+    s.rules.roots = sc.roots.parse_roots_from(args, std.sys.Env.var(sc.roots.ROOT_ENV))?
+    let i: u64 = 0
+    while i < args.len() {
+        if limit(args, "--max-faces", mut i)? is .Some(n) { s.rules.max_faces = n } else if limit(args, "--max-import-bytes", mut i)? is .Some(n) { s.rules.max_bytes = n } else if args[i] is "--root" | "--log" { i += 1 } else if !args[i].starts_with("--root=") && !args[i].starts_with("--log=") {
+            // A slip like `--roots DIR` must not start a server without a limit.
+            fail sc.err("unknown argument '${args[i]}' (run `$NAME --help`)")
+        }
+        i += 1
+    }
+    if s.rules.roots.is_empty() { return s }
+    let first = s.rules.roots[0]
+    let _ = std.sys.Fs.resolve(".") catch { e => fail sc.err("cannot resolve launch directory: ${sc.stdio.io_text(e.kind)}") }
+    let here = sc.roots.canonical_path(".")?
+    if s.rules.roots.any({ r => here == r || r == "/" || here.starts_with("$r/") }) { return s }
+    // A client may start the server anywhere. Its work belongs in the project, while the journal stays where it was asked for.
+    let _ = std.sys.Fs.stat(std.path.join(first, ".")) catch { e => fail sc.err("cannot enter --root '$first': ${sc.stdio.io_text(e.kind)}") }
+    s.dir = first.clone()
+    if s.log is .Some(path) { s.log = .Some(std.path.join(here, path)) }
+    s
+}
+/// The number that option `name` gives at argument `i`, which moves on to the option's value if that stands apart.
+priv fn limit(args: Vec<str>, name: str, mut i: u64) -> Option<u64> fails { sc.Error } {
+    let raw = if args[i] == name {
+        if i + 1 == args.len() { fail sc.err("$name requires a positive integer") }
+        i += 1
+        args[i]
+    } else if args[i].starts_with("$name=") { args[i][name.len() + 1..] } else { return .None }
+    let n = std.num.parse_u64(raw) ?? 0
+    if n == 0 { fail sc.err("$name must be a positive integer (got '$raw')") }
+    .Some(n)
+}
+
+priv fn serve(s: Setup) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let program = std.sys.Process.self_path() ?? "/proc/self/exe"
+    let helper = std.sync.Mutex.new(sc.stdio.Helper.new(program, [ENGINE, std.json.encode(s.rules)], s.dir))
+    let lines: std.sync.Channel<sc.stdio.Line> = std.sync.Channel.new(4)
+    scope {
+        let reader = fork { read_lines(lines) }
+        run_apart(helper, s.log, lines)
+        // The reader may still wait for a client that no longer listens, and nothing else is left to do.
+        std.os.exit(0)
+        reader.join_ok()
+    }
+    std.sync.Channel.release(move lines)
+    std.sync.Mutex.into_inner(move helper).end()
+}
+priv fn run_apart(helper: std.sync.Mutex<sc.stdio.Helper>, log: Option<str>, lines: std.sync.Channel<sc.stdio.Line>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let front = Front.new(log)
+    provide { Apart(helper), FromTask(lines) } { front.run() }
+}
+
+/// Be the helper: hold the scene and do what the messages on standard input say, until it closes.
+priv fn work(json: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let .Ok(rules) = (try std.json.decode<sc.stdio.Rules>(json)) else { return 2 }
+    let e = Engine.new(rules)
+    let asked: std.sync.Channel<Vec<Vec<u8>>> = std.sync.Channel.new(1)
+    scope {
+        let ears = fork { sc.stdio.hear(asked) }
+        while (try asked.recv()) is .Ok(parts) { sc.stdio.reply(e.reply(parts)) }
+        ears.join_ok()
+    }
+    std.sync.Channel.release(move asked)
+    0
+}

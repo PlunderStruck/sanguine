@@ -1,0 +1,105 @@
+namespace sc.print
+
+/// One of several parts on the same plate, where it stands, in mm.
+pub struct Part { pub name: str, pub mesh: sc.Mesh }
+
+/// Every part of a plate as one mesh.
+pub fn merged(parts: [sc.print.Part]) -> sc.Mesh {
+    let out = sc.Mesh.new()
+    for p in parts { out.append(p.mesh) }
+    out
+}
+
+/// The box around every part of a plate.
+pub fn bounds_of(parts: [sc.print.Part]) -> sc.Aabb {
+    let out = sc.Aabb.empty()
+    for p in parts { for v in p.mesh.verts { out.include(v) } }
+    out
+}
+/// Every part of a plate in mm.
+pub fn parts_in_mm(parts: [sc.print.Part], scale_to_mm: f64) -> Vec<sc.print.Part> fails { sc.Error } {
+    if !std.f64.is_finite(scale_to_mm) || scale_to_mm <= 0.0 { fail sc.err("invalid unit or scale: scale must be finite and > 0, got ${sc.num(scale_to_mm)}") }
+    let out: Vec<sc.print.Part> = [sc.print.Part { name: p.name.clone(), mesh: mesh_in_mm(p.mesh, scale_to_mm) } for p in parts]
+    for p in out { if p.mesh.verts.any({ v => !v.is_finite() }) { fail sc.err(TOO_LARGE.clone()) } }
+    out
+}
+
+/// Check all parts of a plate together: what `audit` checks, the gaps between them, and how each stands on the bed.
+/// Faces are numbered through all parts in the order given.
+pub fn audit_parts(parts: [sc.print.Part], printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> sc.print.Report needs { std.tasks.Tasks } {
+    let broken = parts.any { p => !p.mesh.verts.all({ v => v.is_finite() }) || !p.mesh.faces.all({ f => f.ring.view().all({ v => v < p.mesh.verts.len() }) }) }
+    if broken {
+        let faces: u64 = 0
+        for p in parts { faces += p.mesh.faces.len() }
+        let r = unreadable(faces, printer, material, options, "scene contains non-finite vertex coordinates or out-of-bounds vertex indices")
+        r.issues[0].count = std.num.max(faces, 1)
+        return r
+    }
+    let r = audit(merged(parts), printer, material, options)
+    let empty = [p.name.clone() for p in parts if p.mesh.verts.is_empty() || p.mesh.faces.is_empty()]
+    let solid = [i for i in 0..parts.len() if !parts[i].mesh.verts.is_empty() && !parts[i].mesh.faces.is_empty()]
+    if empty.len() > 0 && parts.len() > 0 {
+        r.checks.watertight = .Fail
+        if solid.len() < 2 { r.checks.clearance = .Skipped }
+        r.issues.push(sc.print.Issue {
+            check: "watertight", severity: .Critical, count: empty.len()
+            message: "scene contains empty part(s) with no vertices or faces: ${std.text.join(empty, ", ")}"
+        })
+    }
+    if solid.len() > 1 {
+        let rules = rules_for(printer, material, options)
+        let first: Vec<u64> = [0]
+        for p in parts { first.push(first[first.len() - 1] + p.mesh.faces.len()) }
+        check_clearance(parts, solid, first, rules, mut r)
+        if rules.tech == .Fdm {
+            let bed_z = if options.placement == .Fixed { 0.0 } else { r.stats.bbox_min_mm[2] }
+            for i in solid {
+                let m = parts[i].mesh
+                let s = skin_of(m)
+                // A part above the bed is held by others or floats, which the island check tells.
+                if s.bounds.min.z > bed_z + bed_reach(rules.layer_mm) { continue }
+                let stance = stance_of(m, s, bed_z, rules.layer_mm)
+                for f in mut stance.faces { f += first[i] }
+                check_bed(stance, rules, bed_z, .Some(parts[i].name.clone()), mut r)
+            }
+        }
+    }
+    r.settle()
+    r
+}
+
+/// Parts printed together must not touch, or they come out as one. `first[i]` is the number of the first face of part `i`.
+priv fn check_clearance(parts: [sc.print.Part], solid: [u64], first: [u64], rules: Rules, mut r: sc.print.Report) {
+    let soups = [soup_of(p.mesh) for p in parts]
+    let limit = rules.min_clearance_mm
+    let least = std.f64.INFINITY
+    for i in solid {
+        for j in solid {
+            if j <= i { continue }
+            let a = soups[i]
+            let b = soups[j]
+            let gap = box_gap(a.box, b.box)
+            if gap > limit + 1.0 && gap > least { continue }
+            let found = apart(a, b)
+            least = std.f64.min(least, found.mm)
+            if !found.overlap && found.mm >= limit { continue }
+            let severity = if found.overlap || found.mm < 0.5 * limit { sc.print.Severity.Critical } else { sc.print.Severity.Warning }
+            let reach = if found.overlap { 0.5 } else { limit + 0.5 }
+            let faces = [first[i] + f for f in faces_near(parts[i].mesh, b.box, reach)]
+            for f in faces_near(parts[j].mesh, a.box, reach) { faces.push(first[j] + f) }
+            r.mark_all(faces, severity)
+            r.checks.clearance = r.checks.clearance.or(severity.status())
+            r.issues.push(sc.print.Issue {
+                check: "clearance", severity, count: std.num.max(faces.len(), 1), affected_faces: move faces
+                message: if found.overlap { "parts '${parts[i].name}' and '${parts[j].name}' intersect (collision)" }
+                    else { "clearance between '${parts[i].name}' and '${parts[j].name}' is ${sc.fixed(found.mm, 3)} mm (< ${sc.fixed(limit, 2)} mm limit)" }
+                location_mm: .Some(numbers(found.at)), measured_value: .Some(found.mm), threshold_value: .Some(limit)
+            })
+        }
+    }
+    r.stats.min_part_clearance_mm = if std.f64.is_finite(least) { .Some(least) } else { .None }
+}
+priv fn faces_near(m: sc.Mesh, box: sc.Aabb, reach: f64) -> Vec<u64> {
+    let boxes = sc.bvh.face_boxes(m)
+    [f for f in 0..boxes.len() if boxes[f].overlaps(box, reach)]
+}

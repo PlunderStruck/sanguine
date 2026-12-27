@@ -1,0 +1,254 @@
+namespace sc.lang
+
+@derive(Eq, Show) pub enum Tok {
+    Name(str)
+    Num(f64)
+    Text(str)
+    LParen, RParen, LBracket, RBracket
+    Comma, Colon, Assign
+    Eq, Ne, Lt, Le, Gt, Ge
+    Pipe, Plus, Minus, Arrow, Star, StarStar, Percent, Slash, SlashSlash
+    Newline, End
+}
+
+/// One token and the 1-based line it starts on.
+pub struct Token { pub tok: sc.lang.Tok, pub line: u64 }
+
+/// How an error message names a token.
+pub fn Tok.describe(t: sc.lang.Tok) -> str {
+    match t {
+        .Name(s) => "identifier '$s'"
+        .Num(v) => "number '${sc.num(v)}'"
+        .Text(s) => "string \"$s\""
+        .Newline => "end of line"
+        .End => "end of input"
+        _ => "'${t.symbol()}'"
+    }
+}
+
+/// The characters of a fixed token, and nothing for the rest.
+pub fn Tok.symbol(t: sc.lang.Tok) -> str {
+    match t {
+        .LParen => "(", .RParen => ")", .LBracket => "[", .RBracket => "]"
+        .Comma => ",", .Colon => ":", .Assign => "="
+        .Eq => "==", .Ne => "!=", .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">="
+        .Pipe => "|", .Plus => "+", .Minus => "-", .Arrow => "->"
+        .Star => "*", .StarStar => "**", .Percent => "%", .Slash => "/", .SlashSlash => "//"
+        .Name(_) | .Num(_) | .Text(_) | .Newline | .End => ""
+    }
+}
+
+pub fn Tok.is_name(t: sc.lang.Tok, word: str) -> bool { if t is .Name(s) { s == word } else { false } }
+
+pub fn Tok.is_compare(t: sc.lang.Tok) -> bool { t is .Eq | .Ne | .Lt | .Le | .Gt | .Ge }
+
+/// Said where `//` looks meant as a comment.
+priv const NO_COMMENT: str = "'//' is floor division, not a comment; start comments with '#'"
+
+priv struct Lexer {
+    out: Vec<sc.lang.Token>
+    line: u64 = 1
+    /// Open brackets minus closed ones. Extra closers make it negative, and newlines only count at zero.
+    depth: i64 = 0
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_word_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+priv fn is_word(b: u8) -> bool { is_word_start(b) || is_digit(b) }
+priv fn at(src: str, i: u64) -> u8 { if i < src.len() { src.byte(i) } else { 0 } }
+
+priv fn Lexer.push(mut lx: sc.lang.Lexer, move tok: sc.lang.Tok) { lx.out.push(sc.lang.Token { tok: move tok, line: lx.line }) }
+
+priv fn Lexer.after_newline(lx: sc.lang.Lexer) -> bool { lx.out.len() == 0 || lx.out[lx.out.len() - 1].tok is .Newline }
+
+priv fn skip_comment(src: str, from: u64) -> u64 {
+    let i = from
+    while i < src.len() && src.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Joins a run of blank lines and comments into one line end. A line that starts with `|`, or a sum
+/// that is not finished, goes on instead.
+priv fn Lexer.line_end(mut lx: sc.lang.Lexer, src: str, from: u64) -> u64 {
+    let i = from + 1
+    lx.line += 1
+    if lx.depth != 0 { return i }
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' {
+            lx.line += 1
+            i += 1
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+        } else if b == '#' {
+            i = skip_comment(src, i)
+        } else { break }
+    }
+    let next = at(src, i)
+    let goes_on = next == '|' || (next == '+' && !lx.after_newline())
+        || (lx.out.len() > 0 && lx.out[lx.out.len() - 1].tok is .Plus)
+    if !goes_on { lx.push(.Newline) }
+    i
+}
+
+priv fn Lexer.number(mut lx: sc.lang.Lexer, src: str, from: u64) -> u64 fails { sc.lang.Error } {
+    let i = from + 1
+    while i < src.len() {
+        let b = src.byte(i)
+        let before = src.byte(i - 1)
+        let sign = (b == '+' || b == '-') && (before == 'e' || before == 'E')
+        if !(is_digit(b) || b == '.' || b == 'e' || b == 'E' || sign) { break }
+        i += 1
+    }
+    let text = src[from..i]
+    let v = std.num.parse_f64(text) catch { _ => fail bad("line ${lx.line}: invalid number '$text'") }
+    if !std.f64.is_finite(v) {
+        fail bad("line ${lx.line}: non-finite number '$text' (out of range)")
+    }
+    lx.push(.Num(v))
+    i
+}
+
+/// Text runs to the next quote of the same kind: no escapes, and it may span lines.
+priv fn Lexer.text(mut lx: sc.lang.Lexer, src: str, from: u64) -> u64 fails { sc.lang.Error } {
+    let quote = src.byte(from)
+    let start_line = lx.line
+    let i = from + 1
+    while i < src.len() && src.byte(i) != quote {
+        if src.byte(i) == '\n' { lx.line += 1 }
+        i += 1
+    }
+    if i >= src.len() { fail bad("line $start_line: unterminated string literal") }
+    lx.out.push(sc.lang.Token { tok: .Text(src[from + 1..i].clone()), line: start_line })
+    i + 1
+}
+
+/// A colon outside brackets only appears in blocks other languages have.
+priv fn Lexer.colon_error(lx: sc.lang.Lexer) -> str {
+    let start: u64 = 0
+    for i in 0..lx.out.len() { if lx.out[i].tok is .Newline { start = i + 1 } }
+    let rest = lx.out.view_of()[start..]
+    if starts_for(rest, 0) { return statement_for_error(lx.line) }
+    if rest.len() > 0 && rest[0].tok.is_name("if") && !(rest.len() > 1 && rest[1].tok is .Assign) {
+        return statement_if_error(lx.line)
+    }
+    "line ${lx.line}: unexpected character ':'"
+}
+
+priv fn statement_for_error(line: u64) -> str {
+    "line $line: Sanguine-Pipe has no imperative 'for' loop; use a list comprehension instead: [expr for x in range(n)] or [expr for x in list] (e.g. union([box(1, 1, 1, at=(x, 0, 0)) for x in [-2, 0, 2]]))"
+}
+
+priv fn statement_if_error(line: u64) -> str {
+    "line $line: Sanguine-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])"
+}
+
+/// Reads one token that is neither space, text, number nor name, and returns where the next starts.
+priv fn Lexer.symbol(mut lx: sc.lang.Lexer, src: str, i: u64) -> u64 fails { sc.lang.Error } {
+    let b = src.byte(i)
+    let next = at(src, i + 1)
+    let long: Option<sc.lang.Tok> =
+        if b == '=' && next == '=' { .Some(.Eq) }
+        else if b == '!' && next == '=' { .Some(.Ne) }
+        else if b == '<' && next == '=' { .Some(.Le) }
+        else if b == '>' && next == '=' { .Some(.Ge) }
+        else if b == '-' && next == '>' { .Some(.Arrow) }
+        else if b == '*' && next == '*' { .Some(.StarStar) }
+        else if b == '/' && next == '/' { .Some(.SlashSlash) }
+        else { .None }
+    if long is .Some(tok) {
+        if tok is .SlashSlash && lx.depth == 0 && lx.after_newline() {
+            fail bad("line ${lx.line}: $NO_COMMENT")
+        }
+        lx.push(tok.clone())
+        return i + 2
+    }
+    if b == '(' || b == '[' { lx.depth += 1 }
+    if b == ')' || b == ']' { lx.depth -= 1 }
+    let tok: sc.lang.Tok = match b {
+        '(' => .LParen
+        ')' => .RParen
+        '[' => .LBracket
+        ']' => .RBracket
+        ',' => .Comma
+        '=' => .Assign
+        '<' => .Lt
+        '>' => .Gt
+        '|' => .Pipe
+        '+' => .Plus
+        '-' => .Minus
+        '*' => .Star
+        '/' => .Slash
+        '%' => .Percent
+        ';' => .Newline
+        ':' if lx.depth > 0 => .Colon
+        ':' if lx.depth == 0 => fail bad(lx.colon_error())
+        '!' => fail bad("line ${lx.line}: unexpected character '!' (use 'not' for negation or '!=' for inequality)")
+        '&' => fail bad("line ${lx.line}: unexpected character '&' (use 'and' for logical AND)")
+        _ => {
+            let c = ""
+            c.push_char(std.text.decode_char(src, i).c)
+            fail bad("line ${lx.line}: unexpected character '$c'")
+        }
+    }
+    lx.push(move tok)
+    i + 1
+}
+
+/// Reads the token, blank or comment at `i`, and returns where the next one starts.
+priv fn Lexer.step(mut lx: sc.lang.Lexer, src: str, i: u64) -> u64 fails { sc.lang.Error } {
+    let b = src.byte(i)
+    if b == ' ' || b == '\t' || b == '\r' { return i + 1 }
+    if b == '\\' && at(src, i + 1) == '\n' {
+        lx.line += 1
+        return i + 2
+    }
+    if b == '\\' && at(src, i + 1) == '\r' && at(src, i + 2) == '\n' {
+        lx.line += 1
+        return i + 3
+    }
+    if b == '#' { return skip_comment(src, i) }
+    if b == '\n' { return lx.line_end(src, i) }
+    if b == '"' || b == '\'' { return lx.text(src, i)? }
+    if is_digit(b) || (b == '.' && is_digit(at(src, i + 1))) { return lx.number(src, i)? }
+    if !is_word_start(b) { return lx.symbol(src, i)? }
+    let end = i
+    while end < src.len() && is_word(src.byte(end)) { end += 1 }
+    lx.push(.Name(src[i..end].clone()))
+    end
+}
+
+/// Splits a whole script into tokens; the last one is always `End`. Runs before any statement does,
+/// so a bad character anywhere stops the script.
+pub fn tokenize(src: str) -> Vec<sc.lang.Token> fails { sc.lang.Error } {
+    let lx = sc.lang.Lexer { out: [] }
+    let i: u64 = 0
+    while i < src.len() { i = lx.step(src, i)? }
+    lx.push(.End)
+    lx.out
+}
+
+/// A `//` outside brackets and texts: its place in the line, and its number among the tokens of the script.
+@derive(Copy) priv struct Slashes { at: u64, tok: u64 }
+
+/// Every `//` of line `n` with something behind it that could be a comment, and the tokens of the script. What cannot be read as a token stands
+/// there as a colon, which belongs to no expression.
+priv fn open_slashes(lines: Vec<str>, n: u64) -> (Vec<sc.lang.Slashes>, Vec<sc.lang.Token>) {
+    let src = std.text.join(lines, "\n")
+    let start: u64 = 0
+    for l in lines.view_of()[..n - 1] { start += l.len() + 1 }
+    let end = start + std.text.trim_end(lines[n - 1]).len()
+    let found: Vec<sc.lang.Slashes> = []
+    let lx = sc.lang.Lexer { out: [] }
+    let i: u64 = 0
+    while i < src.len() {
+        if i >= start && i + 2 < end && lx.depth == 0 && src[i..].starts_with("//") { found.push(.{ at: i - start, tok: lx.out.len() }) }
+        let .Ok(next) = (try lx.step(src, i)) else {
+            lx.push(.Colon)
+            break
+        }
+        i = next
+    }
+    lx.push(.End)
+    (found, lx.out)
+}

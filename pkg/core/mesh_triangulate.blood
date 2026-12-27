@@ -1,0 +1,167 @@
+namespace sc
+
+/// Which diagonal cuts a four-cornered face: true for corner 0 to 2. A dented face has only one
+/// diagonal inside it; otherwise the shorter one wins.
+pub fn quad_split_02(v0: sc.V3, v1: sc.V3, v2: sc.V3, v3: sc.V3) -> bool {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let e3 = v3.sub(v0)
+    let n = e1.cross(e2).add(e2.cross(e3))
+    let size = std.f64.max(e2.len_sq(), v3.sub(v1).len_sq())
+    if n.len_sq() <= 1e-30 * size * size { n = sc.ZERO }
+    // A corner in the middle of a straight side must not be cut off as a triangle without area.
+    let sliver = 1e-9 * n.len_sq()
+    let ok02 = e1.cross(e2).dot(n) > sliver && e2.cross(e3).dot(n) > sliver
+    let f2 = v2.sub(v1)
+    let f3 = v3.sub(v1)
+    let f0 = v0.sub(v1)
+    let ok13 = f2.cross(f3).dot(n) > sliver && f3.cross(f0).dot(n) > sliver
+    if ok02 != ok13 { ok02 } else { e2.len_sq() <= f3.len_sq() }
+}
+
+@derive(Copy) priv struct P2 { x: f64, y: f64 }
+@inline priv fn turn(a: P2, b: P2, c: P2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+/// Compared with the area of a square as wide as the face.
+priv const SLACK: f64 = 1e-12
+@inline priv fn inside(p: P2, a: P2, b: P2, c: P2) -> bool {
+    turn(a, b, p) >= -SLACK && turn(b, c, p) >= -SLACK && turn(c, a, p) >= -SLACK
+}
+
+/// Cut face `fi` into triangles, as positions in the face's own loop. Appends to `out`.
+pub fn Mesh.triangulate_face_into(m: sc.Mesh, fi: u64, mut out: Vec<[u64; 3]>) {
+    let ids = m.faces[fi].ring.view()
+    let n = ids.len()
+    if n < 3 { return }
+    if n == 3 {
+        out.push([0, 1, 2])
+        return
+    }
+    if n == 4 {
+        if sc.quad_split_02(m.verts[ids[0]], m.verts[ids[1]], m.verts[ids[2]], m.verts[ids[3]]) {
+            out.push([0, 1, 2])
+            out.push([0, 2, 3])
+        } else {
+            out.push([1, 2, 3])
+            out.push([1, 3, 0])
+        }
+        return
+    }
+    let o = m.verts[ids[0]]
+    let size = 0.0
+    for id in ids { size = std.f64.max(size, m.verts[id].sub(o).len()) }
+    let around = sc.loop_normal(m.verts, ids)
+    if !(around.len() > 1e-15 * size * size) { return }
+    let normal = around.scale(1.0 / around.len())
+    let u = normal.cross(if std.f64.abs(normal.x) < 0.9 { sc.AXIS_X } else { sc.AXIS_Y }).normalized()
+    let v = normal.cross(u).normalized()
+    // Measured in sizes of the face, so that small faces are cut like large ones.
+    let pts: Vec<P2> = Vec.with_capacity(n)
+    for id in ids {
+        let d = m.verts[id].sub(o).scale(1.0 / size)
+        pts.push(P2 { x: d.dot(u), y: d.dot(v) })
+    }
+    clip_ears(pts, ids, mut out)
+}
+
+/// Ear clipping. It starts as a fan from the last corner, which finishes convex faces in one pass,
+/// and falls back to a full search from the first corner that cannot be cut that way.
+priv fn clip_ears(pts: [P2], ids: [u64], mut out: Vec<[u64; 3]>) {
+    let n = pts.len()
+    let first: u64 = 0
+    while first + 3 < n && fan_ear(pts, first) {
+        out.push([n - 1, first, first + 1])
+        first += 1
+    }
+    if first + 3 == n {
+        out.push([first, first + 1, first + 2])
+        return
+    }
+    let left = [i for i in first..n]
+    // What keeps each corner from being cut: a corner in its way, itself when it is not a bulge, or not known yet.
+    // It holds until that corner is cut or a neighbour changes, so few corners are searched for twice.
+    let blocker: Vec<u64> = Vec.filled(n, UNKNOWN)
+    while left.len() > 3 {
+        let k = left.len()
+        let cut: Option<u64> = .None
+        for i in 0..k {
+            let c = left[i]
+            if blocker[c] != UNKNOWN { continue }
+            blocker[c] = in_the_way(pts, ids, left, i)
+            if blocker[c] == UNKNOWN {
+                cut = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = cut else { break }
+        let (before, ear, after) = (left[(i + k - 1) % k], left[i], left[(i + 1) % k])
+        out.push([before, ear, after])
+        let _ = left.remove(i) ?? 0
+        for c in left { if blocker[c] == ear { blocker[c] = UNKNOWN } }
+        blocker[before] = UNKNOWN
+        blocker[after] = UNKNOWN
+    }
+    // Whatever cannot be clipped crosses itself; a fan keeps every edge used.
+    for i in 1..left.len() - 1 { out.push([left[0], left[i], left[i + 1]]) }
+}
+/// Can the fan from the last corner cut off corner `first`? Every later corner must clear the new diagonal.
+priv fn fan_ear(pts: [P2], first: u64) -> bool {
+    let n = pts.len()
+    let a = pts[n - 1]
+    let c = pts[first + 1]
+    if turn(a, pts[first], c) <= SLACK { return false }
+    for i in first + 2..n - 1 { if turn(c, a, pts[i]) >= -SLACK { return false } }
+    true
+}
+priv const UNKNOWN: u64 = 0xffff_ffff_ffff_ffff
+/// What keeps corner `i` of `left` from being cut off, or `UNKNOWN` when nothing does.
+priv fn in_the_way(pts: [P2], ids: [u64], left: [u64], i: u64) -> u64 {
+    let k = left.len()
+    let prev = left[(i + k - 1) % k]
+    let curr = left[i]
+    let next = left[(i + 1) % k]
+    let a = pts[prev]
+    let b = pts[curr]
+    let c = pts[next]
+    if turn(a, b, c) <= SLACK { return curr }
+    for j in left {
+        // A corner visited twice (a slit to a hole) may touch the ear at its own vertex.
+        let v = ids[j]
+        if v != ids[prev] && v != ids[curr] && v != ids[next] && inside(pts[j], a, b, c) { return j }
+    }
+    UNKNOWN
+}
+
+pub fn Mesh.triangulate_face_corners(m: sc.Mesh, fi: u64) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = []
+    m.triangulate_face_into(fi, mut out)
+    out
+}
+/// Cut face `fi` into triangles of vertex ids.
+pub fn Mesh.triangulate_face(m: sc.Mesh, fi: u64) -> Vec<[u64; 3]> {
+    let ids = m.faces[fi].ring.view()
+    let out = m.triangulate_face_corners(fi)
+    for t in mut out { t = [ids[t[0]], ids[t[1]], ids[t[2]]] }
+    out
+}
+
+/// The same mesh with every face cut into triangles. Faces keep their lineage, tags and corner data.
+pub fn Mesh.triangulated(m: sc.Mesh) -> sc.Mesh {
+    let out = sc.Mesh {
+        verts: m.verts.clone(), materials: m.materials.clone(), smooth: m.smooth, pivot: m.pivot, tangent_mode: m.tangent_mode
+        decals: m.decals.clone(), surfaces: m.surfaces.clone(), next_lineage: m.next_lineage
+    }
+    let tris: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        tris.clear()
+        m.triangulate_face_into(fi, mut tris)
+        for t in tris {
+            let g = f.with_ring(sc.Ring.tri(f.ring.at(t[0]), f.ring.at(t[1]), f.ring.at(t[2])))
+            if f.has_uvs() { g.uvs = [f.uvs[t[0]], f.uvs[t[1]], f.uvs[t[2]]] }
+            if f.has_colors() { g.colors = [f.colors[t[0]], f.colors[t[1]], f.colors[t[2]]] }
+            out.faces.push(move g)
+        }
+        if m.smooth_spans.len() > 0 && out.faces.len() > 0 { sc.push_span(mut out.smooth_spans, out.faces.len(), m.face_smooth(fi)) }
+    }
+    out
+}

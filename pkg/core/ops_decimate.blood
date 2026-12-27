@@ -1,0 +1,402 @@
+namespace sc.ops
+
+/// Make a mesh coarser, down to `ratio` of its triangles or to `target` ones. At least 4 and a twentieth of them stay.
+/// The result has only triangles. Open edges, edges that bend by more than 40 degrees, and borders between names,
+/// materials, colours and pieces of a texture map stay where they are, so it can end up finer than asked. A skin that
+/// was closed stays closed, and one that did not pass through itself still does not.
+pub fn decimate_mesh(m: sc.Mesh, ratio: f64, target: Option<u64>, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail sc.err("decimate: empty mesh") }
+    if !std.f64.is_finite(ratio) || ratio <= 0.0 || ratio > 1.0 {
+        fail sc.err("decimate: ratio must be finite and in (0, 1] (got ${sc.num(ratio)}). Use faces= for an absolute target.")
+    }
+    let start = shrink_of(m)
+    let count = start.tris.len()
+    let goal = if target is .Some(n) { std.num.max(n, 4) } else { std.f64.max(std.f64.round(count.to_f64() * std.f64.max(ratio, 0.05)), 4.0).to_u64() }
+    if count <= goal { return m.clone() }
+    let is_clean = sc.check.check_self_intersections(m, sc.check.SELF_INTERSECTION_BUDGET) == .Clear
+    while true {
+        let s = shrink_of(m)
+        // Without a guard, collapses may push the skin through itself. A mesh that already does has none.
+        let guard: Vec<sc.bool.CollapseIndex> = []
+        if is_clean && sc.bool.CollapseIndex.new(sc.Aabb.of(s.verts), s.verts, [t.ids for t in s.tris]) is .Some(x) { guard.push(move x) }
+        let left = count
+        while left > goal {
+            // An edge that could not go may go once its surroundings have changed.
+            let now = collapse_edges(mut s, goal, left, mut guard)
+            if now == left { break }
+            left = now
+        }
+        let out = rebuilt(m, s, op_id)
+        if !is_clean { return out }
+        if sc.check.check_self_intersections(out, sc.check.SELF_INTERSECTION_BUDGET) == .Clear {
+            out.certify(true, false)
+            return out
+        }
+        // The full check sees the result in another frame than the index does. Where the two disagree, do less.
+        if count - left <= 4 { return m.clone() }
+        goal = count - (count - left) / 2
+    }
+    m.clone()
+}
+
+/// An edge to collapse. `age` tells whether its ends have changed since.
+@derive(Copy) priv struct Cheap { cost: f64, u: u64, v: u64, age: u64 }
+/// What becomes of an edge: both ends go `to` one place, which is `keep` when that end does not move.
+@derive(Copy) priv struct Merge { cost: f64, to: sc.V3, keep: Option<u64> }
+
+/// Triangles whose edges one thread looks at in one go.
+priv const TRIS_AT_ONCE: u64 = 512
+/// Collapse the cheapest edge again and again until `goal` triangles are left or no edge may go. Starts with `live`
+/// triangles and returns how many are left.
+priv fn collapse_edges(mut s: Shrink, goal: u64, live: u64, mut guard: Vec<sc.bool.CollapseIndex>) -> u64 needs { std.tasks.Tasks } {
+    let age = Vec.filled(s.verts.len(), 0u64)
+    let next = cheapest(std.tasks.par_map_dynamic([k for k in 0..(s.tris.len() + TRIS_AT_ONCE - 1) / TRIS_AT_ONCE], 1) { k =>
+        costs_of(s, k * TRIS_AT_ONCE, std.num.min((k + 1) * TRIS_AT_ONCE, s.tris.len()))
+    })
+    let live = live
+    // All of these are only here to use their room again.
+    let list: Vec<u64> = []
+    let (near_u, near_v, kept, done): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+    let (ways, spare): (Vec<Merge>, Vec<Merge>) = ([], [])
+    let incident: Vec<(u64, [u64; 3])> = []
+    while live > goal {
+        let .Some(e) = pop_cheapest(mut next) else { break }
+        let (u, v) = (e.u, e.v)
+        if !s.alive[u] || !s.alive[v] || age[u] + age[v] != e.age { continue }
+        list.clear()
+        list.append_copy(s.around[u])
+        for t in s.around[v] { if !list.contains(t) { list.push(t) } }
+        if !joins_cleanly(s, u, v, list, mut near_u, mut near_v) { continue }
+        incident.clear()
+        for t in list { incident.push((t, s.tris[t].ids)) }
+        merges_of(s, u, v, mut ways)
+        for to in ways {
+            if !keeps_faces(s, u, v, to, list) { continue }
+            if guard.len() > 0 && !guard[0].try_collapse(u, v, to.to, s.verts, incident) { continue }
+            live -= merge(mut s, u, v, to, list, mut kept)
+            age[u] += 1
+            done.clear()
+            for t in s.around[u] {
+                for w in s.tris[t].ids {
+                    if w == u || done.contains(w) { continue }
+                    done.push(w)
+                    let k = sc.edge_key(u, w)
+                    if cost_of(s, k.0, k.1, mut spare) is .Some(cost) { add_cheap(mut next, Cheap { cost, u: k.0, v: k.1, age: age[u] + age[w] }) }
+                }
+            }
+            break
+        }
+    }
+    live
+}
+/// The edges of some triangles that may go. The first triangle at an edge speaks for all of them.
+priv fn costs_of(s: Shrink, from: u64, to: u64) -> Vec<Cheap> {
+    let out: Vec<Cheap> = []
+    let ways: Vec<Merge> = []
+    for i in from..to {
+        if !s.tris[i].alive { continue }
+        for k in 0..3u64 {
+            let e = sc.edge_key(s.tris[i].ids[k], s.tris[i].ids[(k + 1) % 3])
+            if !(s.around[e.0].find({ t => corner_at(s.tris[t].ids, e.1).is_some() }) == .Some(i)) { continue }
+            if cost_of(s, e.0, e.1, mut ways) is .Some(cost) { out.push(Cheap { cost, u: e.0, v: e.1, age: 0 }) }
+        }
+    }
+    out
+}
+
+priv fn cost_of(s: Shrink, u: u64, v: u64, mut ways: Vec<Merge>) -> Option<f64> {
+    merges_of(s, u, v, mut ways)
+    if ways.is_empty() { .None } else { .Some(ways[0].cost) }
+}
+/// The places where the ends of an edge may meet, the cheapest first. Empty when neither end may give way.
+priv fn merges_of(s: Shrink, u: u64, v: u64, mut out: Vec<Merge>) {
+    let on_line = is_line(s, u, v)
+    let a = s.hold[u]
+    let b = s.hold[v]
+    let at_u = Merge { cost: 0.0, to: s.verts[u], keep: .Some(u) }
+    let at_v = Merge { cost: 0.0, to: s.verts[v], keep: .Some(v) }
+    out.clear()
+    if on_line {
+        if b == .Line { out.push(at_u) }
+        if a == .Line { out.push(at_v) }
+    } else {
+        if b == .Free { out.push(at_u) }
+        if a == .Free { out.push(at_v) }
+    }
+    if out.is_empty() { return }
+    let q = quadric_sum(s.quadrics[u], s.quadrics[v])
+    let len_sq = s.verts[u].sub(s.verts[v]).len_sq()
+    if a == .Free && b == .Free && !s.exact[u] && !s.exact[v] {
+        out.push(Merge { cost: 0.0, to: s.verts[u].lerp(s.verts[v], 0.5), keep: .None })
+        if quadric_best(q) is .Some(p) {
+            let off = sc.closest_on_segment(p, s.verts[u], s.verts[v]).sub(p).len_sq()
+            if off <= 0.25 * len_sq { out.push(Merge { cost: 0.0, to: p, keep: .None }) }
+        }
+    }
+    for i in 0..out.len() {
+        let slip = s.slip[u] + s.slip[v] + slip_of(s, u, v, out[i])
+        let area = q.xx + q.yy + q.zz
+        out[i].cost = quadric_at(q, out[i].to) + area * slip * slip + 1e-10 * len_sq
+    }
+    // There are at most four. Among equals the first stays first.
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && out[k].cost < out[k - 1].cost {
+            out.swap(k, k - 1)
+            k -= 1
+        }
+    }
+}
+
+/// Whether the skin round an edge stays a proper skin when its ends meet, with no hole or line closed up.
+priv fn joins_cleanly(s: Shrink, u: u64, v: u64, list: [u64], mut near_u: Vec<u64>, mut near_v: Vec<u64>) -> bool {
+    near_u.clear()
+    near_v.clear()
+    let shared = [0u64, 0]
+    let n: u64 = 0
+    for t in list {
+        let ids = s.tris[t].ids
+        let at_u = corner_at(ids, u) is .Some(_)
+        let at_v = corner_at(ids, v) is .Some(_)
+        for w in ids {
+            if w == u || w == v { continue }
+            if at_u && !near_u.contains(w) { near_u.push(w) }
+            if at_v && !near_v.contains(w) { near_v.push(w) }
+            if at_u && at_v {
+                if n == 2 { return false }
+                shared[n] = w
+                n += 1
+            }
+        }
+    }
+    let common: u64 = 0
+    for w in near_u {
+        if !near_v.contains(w) { continue }
+        if is_line(s, u, w) && is_line(s, v, w) { return false }
+        common += 1
+    }
+    if n == 0 || common != n { return false }
+    if n == 1 { return true }
+    // Four triangles that close up on their own would fold flat.
+    let closes_u = false
+    let closes_v = false
+    for t in list {
+        let ids = s.tris[t].ids
+        if corner_at(ids, shared[0]) is .None || corner_at(ids, shared[1]) is .None { continue }
+        if corner_at(ids, u) is .Some(_) { closes_u = true } else { closes_v = true }
+    }
+    !(closes_u && closes_v)
+}
+
+/// Whether every triangle that stays keeps its side up, has some area, and is not turned over in the texture map.
+priv fn keeps_faces(s: Shrink, u: u64, v: u64, to: Merge, list: [u64]) -> bool {
+    let paints: Vec<Repaint> = if (list.any { t => s.has_uvs[s.tris[t].face] }) { paints_of(s, u, v, to) } else { [] }
+    for r in paints {
+        let t = s.tris[r.tri]
+        if !s.has_uvs[t.face] { continue }
+        let new = t.uv
+        new[corner_at(t.ids, u) ?? { corner_at(t.ids, v) ?? 0 }] = r.look.uv
+        let was = uv_area(t.uv)
+        if was != 0.0 && !(uv_area(new) / was > 1e-3) { return false }
+    }
+    for ti in list {
+        let t = s.tris[ti]
+        if corner_at(t.ids, u) is .Some(_) && corner_at(t.ids, v) is .Some(_) { continue }
+        let p = [if w == u || w == v { to.to } else { s.verts[w] } for w in t.ids]
+        let new = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        let old = tri_normal(s.verts, t.ids)
+        let long = std.f64.max(p[1].sub(p[0]).len_sq(), std.f64.max(p[2].sub(p[1]).len_sq(), p[0].sub(p[2]).len_sq()))
+        // Height over the longest side, as a share of that side.
+        let slim = new.len() / long
+        if !(new.len() > 1e-9 * std.f64.sqrt(long)) { return false }
+        if slim < 1e-3 {
+            let was = s.verts[t.ids[1]].sub(s.verts[t.ids[0]]).len_sq()
+            for k in 1..3u64 { was = std.f64.max(was, s.verts[t.ids[(k + 1) % 3]].sub(s.verts[t.ids[k]]).len_sq()) }
+            if slim < 0.5 * old.len() / was { return false }
+        }
+        let n = new.normalized()
+        if old.len() > 1e-12 && n.dot(old.normalized()) < 0.25 { return false }
+        if t.n.len_sq() > 0.5 && n.dot(t.n) < 0.25 { return false }
+    }
+    true
+}
+
+priv fn uv_area(t: [[f32; 2]; 3]) -> f64 {
+    let (x, y) = (t[0][0].to_f64(), t[0][1].to_f64())
+    (t[1][0].to_f64() - x) * (t[2][1].to_f64() - y) - (t[1][1].to_f64() - y) * (t[2][0].to_f64() - x)
+}
+
+/// Join `v` into `u`. Returns how many triangles are gone. `kept` only lends its room.
+priv fn merge(mut s: Shrink, u: u64, v: u64, to: Merge, list: [u64], mut kept: Vec<u64>) -> u64 {
+    let slip = s.slip[u] + s.slip[v] + slip_of(s, u, v, to)
+    let paints = paints_of(s, u, v, to)
+    for r in paints {
+        let k = corner_at(s.tris[r.tri].ids, u) ?? { corner_at(s.tris[r.tri].ids, v) ?? 0 }
+        s.tris[r.tri].uv[k] = r.look.uv
+        s.tris[r.tri].color[k] = r.look.color
+    }
+    let gone: u64 = 0
+    kept.clear()
+    for ti in list {
+        let k = corner_at(s.tris[ti].ids, v)
+        if k is .Some(i) {
+            if corner_at(s.tris[ti].ids, u) is .Some(_) {
+                s.tris[ti].alive = false
+                gone += 1
+                for w in s.tris[ti].ids { if w != u && w != v { drop_from(mut s.around[w], ti) } }
+                continue
+            }
+            s.tris[ti].ids[i] = u
+        }
+        kept.push(ti)
+        for w in s.tris[ti].ids {
+            if w == u || !is_line(s, v, w) { continue }
+            let _ = s.lines.insert(sc.edge_key(u, w))
+        }
+    }
+    std.mem.swap(mut s.around[u], mut kept)
+    s.around[v] = []
+    s.alive[v] = false
+    s.quadrics[u] = quadric_sum(s.quadrics[u], s.quadrics[v])
+    s.slip[u] = slip
+    s.exact[u] = s.exact[u] || s.exact[v]
+    if s.hold[u] == .Free || s.hold[v] == .Fixed { s.hold[u] = s.hold[v] }
+    s.old[u] = if to.keep is .Some(w) { s.old[w] } else { .None }
+    s.verts[u] = to.to
+    gone
+}
+
+/// Take one number out and keep the others in order.
+priv fn drop_from(mut list: Vec<u64>, x: u64) {
+    let n: u64 = 0
+    for i in 0..list.len() {
+        if list[i] == x { continue }
+        list[n] = list[i]
+        n += 1
+    }
+    list.truncate(n)
+}
+
+/// Texture place and colour at a corner.
+priv struct Look { uv: [f32; 2], color: [f32; 4] }
+/// A new look for the corner that triangle `tri` has at the edge.
+priv struct Repaint { tri: u64, look: Look }
+
+priv fn look_at(t: Tri, v: u64) -> Look {
+    let k = corner_at(t.ids, v) ?? 0
+    Look { uv: t.uv[k], color: t.color[k] }
+}
+priv fn mix(a: f32, b: f32, t: f64) -> f32 { if t <= 0.0 { a } else if t >= 1.0 { b } else { (a.to_f64() * (1.0 - t) + b.to_f64() * t).to_f32() } }
+priv fn is_painted(s: Shrink, t: Tri) -> bool { s.has_uvs[t.face] || s.has_colors[t.face] }
+priv fn is_at(s: Shrink, ti: u64, v: u64) -> bool { corner_at(s.tris[ti].ids, v) is .Some(_) }
+
+/// The looks at the ends of an edge follow the edge to the new place, on each side of a line on its own.
+priv fn paints_of(s: Shrink, u: u64, v: u64, to: Merge) -> Vec<Repaint> {
+    let out: Vec<Repaint> = []
+    if !s.is_painted { return out }
+    let along = s.verts[v].sub(s.verts[u])
+    let part = if to.keep == .Some(u) { 0.0 } else if to.keep == .Some(v) { 1.0 } else { std.f64.clamp(to.to.sub(s.verts[u]).dot(along) / std.f64.max(along.len_sq(), 1e-300), 0.0, 1.0) }
+    for end in [u, v] {
+        if to.keep == .Some(end) { continue }
+        let list = s.around[end]
+        for i in 0..list.len() {
+            let t = s.tris[list[i]]
+            if !is_at(s, list[i], u) || !is_at(s, list[i], v) || !is_painted(s, t) { continue }
+            let a = look_at(t, u)
+            let b = look_at(t, v)
+            for ti in fan_of(s, end, list, i, true) {
+                if (is_at(s, ti, u) && is_at(s, ti, v)) || (out.any { r => r.tri == ti }) { continue }
+                out.push(Repaint { tri: ti, look: Look {
+                    uv: [mix(a.uv[0], b.uv[0], part), mix(a.uv[1], b.uv[1], part)]
+                    color: [mix(a.color[0], b.color[0], part), mix(a.color[1], b.color[1], part), mix(a.color[2], b.color[2], part), mix(a.color[3], b.color[3], part)]
+                } })
+            }
+        }
+    }
+    out
+}
+
+/// How much a slip of colours or texture counts next to a slip of the shape by the size of the mesh.
+priv const PAINT_WEIGHT: f64 = 0.1
+
+/// How far the look at the places of the old ends is off after a merge.
+priv fn slip_of(s: Shrink, u: u64, v: u64, to: Merge) -> f64 {
+    if !s.is_painted { return 0.0 }
+    if !(s.around[u].any { t => is_painted(s, s.tris[t]) }) && !(s.around[v].any { t => is_painted(s, s.tris[t]) }) { return 0.0 }
+    let paints = paints_of(s, u, v, to)
+    let list = s.around[u].clone()
+    list.append_copy(s.around[v])
+    let worst = 0.0
+    for end in [u, v] {
+        if to.keep == .Some(end) { continue }
+        for gone in s.around[end] {
+            if !is_at(s, gone, u) || !is_at(s, gone, v) { continue }
+            let was = look_at(s.tris[gone], end)
+            let nearest = std.f64.INFINITY
+            let slip = 0.0
+            for ti in list {
+                let t = s.tris[ti]
+                if (is_at(s, ti, u) && is_at(s, ti, v)) || !is_painted(s, t) { continue }
+                let p = [if w == u || w == v { to.to } else { s.verts[w] } for w in t.ids]
+                let .Some((off, w)) = sc.closest_weights(s.verts[end], [p[0], p[1], p[2]]) else { continue }
+                let looks = [ {
+                    let l = look_at(t, t.ids[k])
+                    for r in paints { if r.tri == ti && (t.ids[k] == u || t.ids[k] == v) { l = Look { uv: r.look.uv, color: r.look.color } } }
+                    l
+                } for k in 0..3u64]
+                let miss = 0.0
+                if s.has_uvs[t.face] {
+                    for c in 0..2u64 { miss = std.f64.max(miss, s.uv_scale * std.f64.abs(blended(w, looks[0].uv[c], looks[1].uv[c], looks[2].uv[c]) - was.uv[c].to_f64())) }
+                }
+                if s.has_colors[t.face] {
+                    for c in 0..4u64 { miss = std.f64.max(miss, std.f64.abs(blended(w, looks[0].color[c], looks[1].color[c], looks[2].color[c]) - was.color[c].to_f64())) }
+                }
+                // On a border both sides are as near. The one that looks right is the right one.
+                if std.f64.sqrt(off) + PAINT_WEIGHT * miss < nearest {
+                    nearest = std.f64.sqrt(off) + PAINT_WEIGHT * miss
+                    slip = PAINT_WEIGHT * miss
+                }
+            }
+            worst = std.f64.max(worst, slip)
+        }
+    }
+    worst
+}
+priv fn blended(w: [f64; 3], a: f32, b: f32, c: f32) -> f64 { w[0] * a.to_f64() + w[1] * b.to_f64() + w[2] * c.to_f64() }
+
+/// The mesh that is left. The triangles of a face keep its lineage.
+priv fn rebuilt(m: sc.Mesh, s: Shrink, op_id: u32) -> sc.Mesh {
+    let out = m.without_geometry()
+    let bb = m.aabb()
+    let near = 1e-6 * bb.size().len()
+    let spans: Vec<sc.SmoothSpan> = []
+    let ids: Vec<Option<u64>> = [.None for _ in s.verts]
+    for t in s.tris {
+        if !t.alive { continue }
+        let ring: Vec<u64> = []
+        for v in t.ids {
+            if ids[v] is .None {
+                ids[v] = .Some(out.verts.len())
+                out.verts.push(if s.old[v] is .Some(o) { m.verts[o] } else { s.verts[v].scale(bb.size().len()).add(bb.center()) })
+            }
+            ring.push(ids[v] ?? 0)
+        }
+        let f = m.faces[t.face]
+        let g = sc.Face { ring: sc.Ring.tri(ring[0], ring[1], ring[2]), lineage: f.lineage, op_id, tags: f.tags.clone(), mat_id: f.mat_id }
+        if s.has_uvs[t.face] { g.uvs = t.uv.to_vec() }
+        if s.has_colors[t.face] { g.colors = t.color.to_vec() }
+        if f.surface is .Some(r) {
+            let on = m.surfaces[r.id.to_u64()]
+            let off = near
+            for v in f.ring.view() { off = std.f64.max(off, std.f64.abs(on.signed_distance(m.verts[v]))) }
+            // A coarse triangle can have its corners on a tight round and still lie across it.
+            let mid = out.verts[ring[0]].add(out.verts[ring[1]]).add(out.verts[ring[2]]).scale(1.0 / 3.0)
+            let is_along = on.oriented_normal(mid, r.same_sense).dot(tri_normal(out.verts, [ring[0], ring[1], ring[2]]).normalized()) > 0.75
+            if is_along && (ring.all { v => std.f64.abs(on.signed_distance(out.verts[v])) <= off }) { g.surface = f.surface }
+        }
+        out.faces.push(move g)
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(t.face))
+    }
+    if spans.len() > 1 { out.smooth_spans = move spans } else if spans.len() == 1 { out.smooth = spans[0].smooth }
+    out
+}

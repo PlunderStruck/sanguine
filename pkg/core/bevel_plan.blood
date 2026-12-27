@@ -1,0 +1,98 @@
+namespace sc.bevel
+
+/// Everything known about a bevel before its final size is chosen. `ways` tells how the strips were joined at each vertex.
+priv struct Plan { w: Work, k: Skin, loops: Vec<Vec<Vec<u64>>>, room: Room, lone: bool, ways: Map<u64, u64> }
+
+/// Regions that one thread takes at a time.
+priv const REGIONS: u64 = 16
+/// `ways` has the first way to try at a vertex where that is not the usual one.
+priv fn plan(m: sc.Mesh, adj: sc.EdgeAdjacency, move picked: Picked, form: Form, reach: Vec<(Reach, Reach)>, grid: bool, move ways: Map<u64, u64>) -> Plan needs { std.tasks.Tasks } fails { sc.Error } {
+    let size = m.aabb().size().len()
+    let most = reach.fold(0.0) { x, r => std.f64.max(x, std.f64.max(std.f64.max(r.0.low, r.0.high), std.f64.max(r.1.low, r.1.high))) }
+    let fans = m.fans()
+    let at: Vec<u64> = []
+    for key in picked.keys {
+        at.push(key.0)
+        at.push(key.1)
+    }
+    at.sort()
+    at.dedup()
+    let seeds: Vec<u64> = []
+    for v in at { for c in fans.of(v) { seeds.push(c.face.to_u64()) } }
+    seeds.sort()
+    seeds.dedup()
+    let regions = regions_of(m, adj, picked, seeds, 1e-7 * size)
+    let w = Work { m: m.clone(), regions: move regions, form, reach: reach.clone(), tol: 1e-9 * most, size_tol: 1e-7 * size, grid, picked: move picked }
+    let starts: Vec<u64> = [0]
+    for f in m.faces { starts.push(starts[starts.len() - 1] + f.ring.len()) }
+    let n = w.picked.keys.len()
+    let k = Skin {
+        spots: [], at: [[] for _ in 0..starts[m.faces.len()]], starts: move starts
+        low: [End { ids: [], marks: [] } for _ in 0..n], high: [End { ids: [], marks: [] } for _ in 0..n], patches: [], rounds: Vec.filled(n, (.None, .None)), balls: []
+    }
+    let lone = true
+    for v in at {
+        let fan = fan_at(m, v, fans.of(v))?
+        aim(m, adj, w.picked, w.regions, mut fan, w.size_tol)
+        let before = k.patches.len()
+        ways.insert(v, solve_vertex(w, adj, fan, ways.get(v) ?? 0, mut k)?)
+        if k.patches.len() > before || at_most_one(w, adj, fan) == false { lone = false }
+    }
+    let loops = std.tasks.par_map_dynamic([id for id in 0..w.regions.faces.len()], REGIONS) { id => loops_of(m, adj, w.picked, w.regions, id, k) }
+    let room = room_for(m, k, w.regions, loops, w.picked, std.f64.min(1e-3 * most, w.size_tol))
+    Plan { w: move w, k: move k, loops: move loops, room, lone, ways: move ways }
+}
+priv fn at_most_one(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> bool {
+    let n: u64 = 0
+    for i in 0..fan.at.len() { if adj.find(fan.v, far_end(fan, w.m, i)) is .Some(e) { if w.picked.at[e] != NONE { n += 1 } } }
+    n <= 1
+}
+
+/// The largest part of the asked size there is room for, and whether it uses up a side of the part completely.
+priv fn most_of(r: Room) -> (f64, bool) {
+    // A side may vanish; a corner may not touch the border across. When both happen at once it is the same event.
+    if r.strike < r.vanish * (1.0 - 1e-6) { (r.strike, false) } else { (r.vanish, true) }
+}
+
+/// What is wrong with a finished bevel, if anything. One proven sound is marked so. `Torn` is a face that could not be filled.
+priv enum Flaw { Torn(str), Open { boundary: u64, non_manifold: u64 }, Folded { near: sc.V3 } }
+priv fn flaw_of(mut b: Built, before: sc.Mesh, was_closed: bool) -> Option<Flaw> needs { std.tasks.Tasks } {
+    // Nearly every bevel closes, so the search for folds in a large one does not wait for the answer.
+    let (is_open, finding) = if b.mesh.faces.len() < TRIANGLES / 2 { (was_closed && !b.mesh.is_closed_solid(), crosses(b.mesh, b.donors, b.strips, before, was_closed)) } else {
+        scope {
+            let opened = fork { was_closed && !b.mesh.is_closed_solid() }
+            let found = crosses(b.mesh, b.donors, b.strips, before, was_closed)
+            (std.tasks.Task.join_ok(move opened), found)
+        }
+    }
+    if is_open {
+        let (_, boundary, non_manifold) = sc.check.closure(b.mesh)
+        return .Some(.Open { boundary, non_manifold })
+    }
+    match finding {
+        .Folds(near) => .Some(.Folded { near })
+        .Proven(clean) => {
+            b.mesh.certify(clean, false)
+            .None
+        }
+    }
+}
+
+/// Where the skin runs through itself at `near`, have the strips at the nearest vertex joined in the next way. False
+/// when there is none left.
+priv fn next_way(m: sc.Mesh, mut ways: Map<u64, u64>, near: sc.V3) -> bool {
+    let best: Option<(f64, u64)> = .None
+    for v in ways.keys() {
+        let far = m.verts[v].sub(near).len_sq()
+        if best is .Some(b) { if far > b.0 || (far == b.0 && v > b.1) { continue } }
+        best = .Some((far, v))
+    }
+    let .Some(at) = best else { return false }
+    let way = (ways.get(at.1) ?? WAYS) + 1
+    if way > WAYS { return false }
+    ways.insert(at.1, way)
+    true
+}
+/// How often to try again. In 1200 random parts no bevel came right after more than 7 tries. Large parts take longer,
+/// so they get fewer.
+priv fn tries(m: sc.Mesh) -> u64 { std.num.clamp(80000 / m.faces.len(), 3, 8) }

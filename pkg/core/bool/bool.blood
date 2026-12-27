@@ -1,0 +1,103 @@
+namespace sc.bool
+
+/// How two solids are combined. The first one is the base, the second one the tool.
+@derive(Copy, Eq, Show, Hash) pub enum Op { Union, Difference, Intersect }
+
+/// May a tool be moved a little when its place gives no exact answer? `Always` moves it even without need, to try
+/// out how a caller reports it.
+@derive(Copy, Eq, Show, Hash) pub enum Nudging { Never, IfNeeded, Always }
+
+/// A result and the tools that had to be moved to get it. With no `nudges` it is exact.
+pub struct Outcome {
+    pub mesh: sc.Mesh
+    pub nudges: Vec<sc.bool.ToolNudge> = []
+}
+
+/// Combine two solids exactly. The tool's faces get `op_id`, or a higher one so that they count as newer than the
+/// base's, and the tag `bool:<name>` when there is a name. Corners, tags, lineage, materials, surfaces, texture places
+/// and colours come along. Fails when the solids have no exact combination.
+pub fn op(base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, name: str = "", op_id: u32 = 0) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let r = answer(base, tool, kind, .Never, true, naming(base, name, op_id))?
+    r.built.mesh
+}
+/// Like [`op`], but may move the tool as `nudging` says, and tells when it did.
+pub fn op_report(
+    base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, name: str = "", op_id: u32 = 0, nudging: sc.bool.Nudging = .IfNeeded
+) -> sc.bool.Outcome needs { std.tasks.Tasks } fails { sc.Error } {
+    let r = answer(base, tool, kind, nudging, true, naming(base, name, op_id))?
+    sc.bool.Outcome { mesh: r.built.mesh, nudges: if r.nudge is .Some(n) { [n] } else { [] } }
+}
+
+/// Combine `base` with every tool in turn. Tools that are clear of each other go together.
+pub fn batch(base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op, name: str = "", op_id: u32 = 0) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let r = sc.bool.batch_report(base, tools, kind, name, op_id, .Never)?
+    r.mesh
+}
+/// Like [`batch`], but may move tools as `nudging` says, and tells when it did.
+pub fn batch_report(
+    base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op, name: str = "", op_id: u32 = 0, nudging: sc.bool.Nudging = .IfNeeded
+) -> sc.bool.Outcome needs { std.tasks.Tasks } fails { sc.Error } {
+    let groups = tool_groups(base, tools, kind)
+    if groups.is_empty() { return sc.bool.Outcome { mesh: base.clone() } }
+    let out = sc.bool.Outcome { mesh: sc.Mesh.new() }
+    for k in 0..groups.len() {
+        let on = one_of(base, out.mesh, k > 0)
+        let named = naming(on, name, op_id)
+        let r = if groups[k].len() == 1 { answer(on, tools[groups[k][0]], kind, nudging, true, named)? } else { answer(on, side_by_side(tools, groups[k]), kind, nudging, true, named)? }
+        if r.nudge is .Some(n) { out.nudges.push(n) }
+        out.mesh = move r.built.mesh
+    }
+    out
+}
+/// Tools that stand clear of each other as one mesh, which is as sound as each is alone.
+priv fn side_by_side(tools: [sc.Mesh], group: [u64]) -> sc.Mesh {
+    let merged = tools[group[0]].clone()
+    let (clean, whole) = merged.certified()
+    for i in group[1..] {
+        merged.append(tools[i])
+        let c = tools[i].certified()
+        clean = clean && c.0
+        whole = whole && c.1
+    }
+    merged.certify(clean, whole)
+    merged
+}
+/// Which tools can go together: those whose boxes are clear of each other. Overlapping tools in one mesh would
+/// count twice where they overlap.
+priv fn tool_groups(base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op) -> Vec<Vec<u64>> {
+    if kind is .Intersect { return [[i] for i in 0..tools.len()] }
+    let all = [t.aabb() for t in tools]
+    let far = base.aabb()
+    for b in all { far = far.join(b) }
+    clear_groups(move all, 1e-6 * largest(far), true)
+}
+
+/// Join all separate parts of a mesh that overlap into one solid. A mesh in one piece comes back as it is.
+pub fn union_components(m: sc.Mesh, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { join_parts(m, .Some(op_id))? }
+
+/// Combine two solids and tell which face of the base or tool each face of the result comes from. `on_corner` hears,
+/// for every corner of the result in order, where it lies in that face. It is not called when the call fails.
+pub fn op_with_corner_map(
+    base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, name: str = "", op_id: u32 = 0, on_corner: (sc.bool.Source, sc.bool.CornerSample) -> ()
+) -> (sc.Mesh, Vec<sc.bool.Source>) needs { std.tasks.Tasks } fails { sc.Error } {
+    for label in ["base", "tool"] {
+        let m = one_of(base, tool, label == "tool")
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            if f.uvs.len() > 0 && !f.has_uvs() { fail sc.err("incomplete UV array on $label face $fi: ${f.uvs.len()} UVs for ${f.ring.len()} vertices") }
+        }
+    }
+    let r = answer(base, tool, kind, .Never, false, naming(base, name, op_id))?
+    let m = r.built.mesh
+    let from = r.built.from
+    // Triangles of each source face, the base's faces first, made when first needed.
+    let tris: Vec<Vec<[u64; 3]>> = [[] for _ in 0..base.faces.len() + tool.faces.len()]
+    for k in 0..m.faces.len() {
+        let (in_tool, fi) = match from[k] { .Base(i) => (false, i), .Tool(i) => (true, i) }
+        let src = one_of(base, tool, in_tool)
+        let at = if in_tool { base.faces.len() + fi } else { fi }
+        if tris[at].is_empty() { tris[at] = src.triangulate_face_corners(fi) }
+        for v in m.faces[k].ring.view() { on_corner(from[k], sample_corner(src, fi, tris[at], m.verts[v])) }
+    }
+    (m, from)
+}

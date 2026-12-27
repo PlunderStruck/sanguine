@@ -1,0 +1,176 @@
+/// The scripts of `testdata/` against the answers written down below them.
+///
+/// A block of a file is `=== pipe` or `=== compact`, the script, `--- answer` and the answer: the error alone, or
+///
+///     warning: ..                          one for each
+///     instances: .. and query: ..          the copies, and the answers to questions
+///     NAME: volume V area A box X Y Z to X Y Z
+///     glb: ..                              what stands in the GLB file for the part, with `=== show looks`
+///     ok                                   or `not ok`
+///
+/// Two blocks may come first. `=== start` holds lines that every script begins with; the parts they make are not listed.
+/// `=== show` names what else is written down: `counts` for the points, faces and holes of each part, `faces` for its
+/// faces alone, `looks` for the GLB file. A `glb:` line is a sticker, a part whose origin is elsewhere, or a material of a
+/// part with means over its surface: `facing` is how squarely the shading of the corners faces the way the triangle does (1
+/// when flat), `uv`, `color` and `tangent` are those of the corners. The file is in metres with Y up.
+namespace sc.script
+
+/// `start` holds lines that every script begins with, and `known` the parts they make. `show` says what is written down of a part.
+priv struct Recorded { start: str, known: Vec<str>, show: str, all: Vec<Answer> }
+priv struct Answer { dialect: sc.lang.Dialect, script: str, want: str }
+
+priv fn recorded(name: str) -> Recorded needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let near = "testdata/$name"
+    let path = if std.sys.Fs.exists(near)? { near } else { "pkg/script/testdata/$name" }
+    let out = Recorded { start: "", known: [], show: "", all: [] }
+    for block in "\n${std.sys.Fs.read_text(path)?}".split("\n=== ") {
+        let head = block.find("\n") ?? block.len()
+        let kind = block[..head]
+        if kind.starts_with("show ") { out.show = kind[5..].clone() }
+        if head == block.len() { continue }
+        let rest = block[head + 1..].clone()
+        if kind == "start" {
+            out.start = "$rest\n"
+            let st = stage()
+            outcome(mut st, out.start)
+            out.known = st.scene.part_names()
+        }
+        let cut = rest.find("\n--- answer\n") ?? { continue }
+        let want = rest[cut + 12..].trim_end().clone()
+        out.all.push(Answer { dialect: if kind == "compact" { .Compact } else { .Pipe }, script: rest[..cut].clone(), want })
+    }
+    out
+}
+
+/// What a script leaves on an empty scene, as the files have it.
+priv fn answer(table: sc.lang.Table, r: Answer, all: Recorded) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let st = stage()
+    let seen = st.eval(table, r.dialect, "${all.start}${r.script}") catch { e => return e.text() }
+    let lines = ["warning: $w" for w in seen.warnings]
+    let queries = seen.text.find("\nquery: ") ?? seen.text.len()
+    let head = seen.text[..queries].clone()
+    for l in head.split("\n") { if l.starts_with("instances: ") { lines.push(l.clone()) } }
+    if queries < seen.text.len() { lines.push(seen.text[queries + 1..].trim_end().clone()) }
+    for (name, p) in seen.parts.entries() {
+        if all.known.contains(name) { continue }
+        let counts = if all.show.contains("counts") { "points ${p.verts} faces ${p.faces} genus ${p.genus} " } else if all.show.contains("faces") { "faces ${p.faces} " } else { "" }
+        lines.push("$name: ${counts}volume ${p.volume} area ${p.surface_area} box ${triple(p.bbox_min)} to ${triple(p.bbox_max)}")
+    }
+    if all.show.contains("looks") { if (try st.scene.glb()) is .Ok(file) { lines.append_move(looks_of(file, all.known)?) } }
+    lines.push(if seen.ok { "ok" } else { "not ok" })
+    std.text.join(lines, "\n")
+}
+priv fn triple(t: sc.check.Triple) -> str {
+    let v = t.v3()
+    "${v.x} ${v.y} ${v.z}"
+}
+
+/// A line for each sticker, moved origin, and material of a part in a scene file.
+priv fn looks_of(glb: [u8], known: Vec<str>) -> Vec<str> fails { std.Malformed, std.json.Bad } {
+    let (json, bin) = sc.export.split_glb(glb)?
+    let doc = std.json.Value.parse(json)?
+    let out: Vec<str> = []
+    let text: fn(std.json.Value, str) -> str = { v, path => sc.export.text_at(v, path) }
+    for i in 0..count(doc, "asset.extras.sanguine_decals") {
+        let s = sc.export.find(doc, "asset.extras.sanguine_decals.$i")
+        let mode = text(s, "mode")
+        let l = "glb: ${text(s, "part")} sticker ${text(s, "name")} ${if mode == "" { "-" } else { mode }}:"
+        for k in ["origin", "right", "up", "normal", "size"] { l.push(" $k${row(s, k)}") }
+        if !known.contains(text(s, "part")) { out.push(l) }
+    }
+    for i in 0..count(doc, "nodes") {
+        let node = sc.export.find(doc, "nodes.$i")
+        let name = text(node, "name")
+        if known.contains(name) { continue }
+        if row(node, "translation") != "" { out.push("glb: $name stands at${row(node, "translation")}") }
+        let mesh = "meshes.${sc.export.whole_at(node, "mesh")}.primitives"
+        for k in 0..count(doc, mesh) { out.push("glb: $name ${shown(doc, bin, sc.export.find(doc, "$mesh.$k"))}") }
+    }
+    out.sort()
+    out
+}
+priv fn count(doc: std.json.Value, path: str) -> u64 {
+    let v = sc.export.find(doc, path)
+    if v.is_array() { v.len() } else { 0 }
+}
+/// The numbers at `path`, each after a space. Nothing when there are none or all are 0.
+priv fn row(v: std.json.Value, path: str) -> str {
+    let r = [sc.export.find(v, "$path.$i").as_f64() ?? 0.0 for i in 0..count(v, path)]
+    if r.all({ x => std.f64.abs(x) < 1e-9 }) { "" } else { std.text.join([" $x" for x in r], "") }
+}
+/// The material of a primitive, and the means of what its corners say, weighted by area.
+priv fn shown(doc: std.json.Value, bin: [u8], p: std.json.Value) -> str {
+    let points = sc.export.rows_of(doc, bin, sc.export.whole_at(p, "attributes.POSITION"))
+    let normals = sc.export.rows_of(doc, bin, sc.export.whole_at(p, "attributes.NORMAL"))
+    let ids = sc.export.rows_of(doc, bin, sc.export.whole_at(p, "indices"))
+    let ways: Vec<Vec<Vec<f64>>> = []
+    let sums: Vec<Vec<f64>> = []
+    let words: Vec<str> = []
+    for (kind, word, n) in [("TEXCOORD_0", "uv", 2u64), ("COLOR_0", "color", 4), ("TANGENT", "tangent", 3)] {
+        if !sc.export.has(p, "attributes.$kind") { continue }
+        ways.push(sc.export.rows_of(doc, bin, sc.export.whole_at(p, "attributes.$kind")))
+        sums.push(Vec.filled(n, 0.0))
+        words.push(word.clone())
+    }
+    let v: fn([f64]) -> sc.V3 = { r => sc.v3(r[0], r[1], r[2]) }
+    let (whole, facing) = (0.0f64, 0.0f64)
+    for t in 0..ids.len() / 3 {
+        let c = [ids[3 * t + k][0].to_u64() for k in 0..3]
+        let a = v(points[c[0]])
+        let n = v(points[c[1]]).sub(a).cross(v(points[c[2]]).sub(a))
+        whole += n.len()
+        for i in c {
+            facing += n.dot(v(normals[i])) / 3.0
+            for w in 0..ways.len() { for j in 0..sums[w].len() { sums[w][j] += n.len() * ways[w][i][j] / 3.0 } }
+        }
+    }
+    let name = if sc.export.has(p, "material") { sc.export.text_at(doc, "materials.${sc.export.whole_at(p, "material")}.name") } else { "-" }
+    let out = "$name: facing ${facing / whole}"
+    for w in 0..words.len() { out.push(" ${words[w]}${std.text.join([" ${x / whole}" for x in sums[w]], "")}") }
+    out
+}
+
+/// The same words, and numbers that agree in the digits written down. Those out of a scene file have only five decimals.
+priv fn agrees(got: str, want: str) -> bool {
+    let (a, b) = (got.split("\n"), want.split("\n"))
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let (x, y) = (a[i].split(" "), b[i].split(" "))
+        if x.len() != y.len() { return false }
+        for k in 0..x.len() {
+            if x[k] == y[k] { continue }
+            let n = std.num.parse_f64(x[k]) catch { std.Malformed => return false }
+            let m = std.num.parse_f64(y[k]) catch { std.Malformed => return false }
+            let room = if a[i].starts_with("glb: ") { 2e-5 * std.f64.max(1.0, std.f64.abs(n)) } else { 1e-8 * std.f64.max(0.1, std.f64.abs(n)) }
+            if !(std.f64.abs(n - m) <= room) { return false }
+        }
+    }
+    true
+}
+
+/// Runs every script of a file, or one of several shares of them, so that no test takes long. `least` guards against a file that is not read.
+priv fn check_answers(name: str, least: u64, share: u64 = 0, of: u64 = 1) -> () needs { std.test.Asserts, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let table = sc.lang.Table.new()
+    let kept = recorded(name)?
+    std.test.assert_eq("scripts in $name: ${kept.all.len()}", kept.all.len() >= least, true)
+    for i in 0..kept.all.len() {
+        if i % of != share { continue }
+        let r = kept.all[i]
+        let got = answer(table, r, kept)?
+        std.test.assert_eq("${r.script}\n--- expected\n${r.want}\n--- got\n$got", agrees(got, r.want), true)
+    }
+}
+
+test "curves and outlines answer as written down" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("curves.txt", 403)? } }
+test "questions about parts answer as written down" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("measure.txt", 212)? } }
+test "copies, groups and history answer as written down" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("whole.txt", 147)? } }
+test "shapes, forms and files answer as written down" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("solids.txt", 144)? } }
+test "moving, bending and painting answer as written down" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("looks.txt", 166)? } }
+test "joins and edits answer as written down, first quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("edits.txt", 491, 0, 4)? } }
+test "joins and edits answer as written down, second quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("edits.txt", 491, 1, 4)? } }
+test "joins and edits answer as written down, third quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("edits.txt", 491, 2, 4)? } }
+test "joins and edits answer as written down, last quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("edits.txt", 491, 3, 4)? } }
+test "longer scripts answer as written down, first quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("shipped.txt", 77, 0, 4)? } }
+test "longer scripts answer as written down, second quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("shipped.txt", 77, 1, 4)? } }
+test "longer scripts answer as written down, third quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("shipped.txt", 77, 2, 4)? } }
+test "longer scripts answer as written down, last quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_answers("shipped.txt", 77, 3, 4)? } }

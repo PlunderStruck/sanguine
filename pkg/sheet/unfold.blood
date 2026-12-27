@@ -1,0 +1,114 @@
+namespace sc.sheet
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum BendDirection { Up, Down }
+/// Where the brake presses: the middle of a bend on the flat sheet.
+@derive(Copy, Eq, Show, std.Json) pub struct FlatBendLine {
+    pub edge: sc.sheet.FlangeEdge
+    pub direction: sc.sheet.BendDirection
+    pub angle_deg: f64
+    pub radius: f64
+    pub bend_allowance: f64
+    pub start: sc.spatial.Pair
+    pub end: sc.spatial.Pair
+}
+/// The flat sheet to cut out before bending.
+@derive(Eq, Show, std.Json) pub struct FlatPattern {
+    pub name: str
+    pub thickness: f64
+    pub k_factor: f64
+    pub flat_width: f64
+    pub flat_depth: f64
+    /// Length of every cut, holes included.
+    pub cut_perimeter: f64
+    /// Counter-clockwise, closed from the last point to the first.
+    pub outer_contour: Vec<sc.spatial.Pair>
+    pub bend_lines: Vec<sc.sheet.FlatBendLine>
+    pub holes: Vec<sc.sheet.Hole>
+}
+
+priv fn pair(p: sc.V2) -> sc.spatial.Pair { sc.spatial.Pair { x: p.x, y: p.y } }
+priv fn step(p: sc.V2, d: sc.V2, by: f64) -> sc.V2 { sc.v2(p.x + d.x * by, p.y + d.y * by) }
+
+/// Flatten a part into the sheet to cut, with a line for every bend.
+pub fn unfold(p: sc.sheet.Part) -> sc.sheet.FlatPattern fails { sc.Error } {
+    let l = p.layout()?
+    let half = sc.v2(0.5 * p.width, 0.5 * p.depth)
+    let outside = [sc.v2(-half.x, -half.y), sc.v2(half.x, -half.y), half, sc.v2(-half.x, half.y)]
+    let contour: Vec<sc.V2> = []
+    let first = 0
+    for i in 0..4 {
+        let before = (i + 3) % 4
+        match (l.sides[before], l.sides[i]) {
+            (.None, .None) => contour.push(outside[i])
+            (.Some(a), .None) => {
+                contour.push(step(outside[i], OUT[before], a.reach()))
+                if a.reach() > 1e-9 { contour.push(outside[i]) }
+            }
+            (.None, .Some(b)) => {
+                if b.reach() > 1e-9 { contour.push(outside[i]) }
+                contour.push(step(outside[i], OUT[i], b.reach()))
+            }
+            (.Some(a), .Some(b)) => {
+                // The slit that keeps the two flanges apart goes in as far as both bends start.
+                let from = step(l.corners[i], ALONG[before], -RELIEF)
+                let to = step(l.corners[i], ALONG[i], RELIEF)
+                contour.push(step(from, OUT[before], a.flat()))
+                contour.push(from)
+                contour.push(l.corners[i])
+                contour.push(to)
+                contour.push(step(to, OUT[i], b.flat()))
+            }
+        }
+        if i == 0 { first = contour.len() - 1 }
+    }
+    let n = contour.len()
+    let outer_contour = [pair(contour[(first + i) % n]) for i in 0..n]
+    let cut_perimeter = 0.0
+    for i in 0..n {
+        let a = outer_contour[i]
+        let b = outer_contour[(i + 1) % n]
+        cut_perimeter += std.f64.hypot(b.x - a.x, b.y - a.y)
+    }
+    for h in p.holes { cut_perimeter += std.f64.PI * h.diameter }
+    let bend_lines: Vec<sc.sheet.FlatBendLine> = []
+    for i in l.order {
+        let lead = match l.sides[(i + 3) % 4] { .Some(s) => s.bend.outside_setback, .None => 0.0 }
+        if l.sides[i] is .Some(s) { bend_lines.push(bend_line(s, i, outside[i], lead)) }
+    }
+    let past = [match s { .Some(s) => s.reach(), .None => 0.0 } for s in l.sides]
+    sc.sheet.FlatPattern {
+        name: p.name.clone(), thickness: p.thickness, k_factor: l.k
+        flat_width: p.width + past[1] + past[3], flat_depth: p.depth + past[2] + past[0]
+        cut_perimeter, outer_contour
+        bend_lines
+        holes: p.holes.clone()
+    }
+}
+/// `corner` is where the side starts on the outside, `lead` how much of it the flange before it takes.
+priv fn bend_line(s: Strip, side: u64, corner: sc.V2, lead: f64) -> sc.sheet.FlatBendLine {
+    let middle = step(corner, OUT[side], 0.5 * s.bend.bend_allowance - s.bend.outside_setback)
+    let a = step(middle, ALONG[side], lead + s.from)
+    let b = step(middle, ALONG[side], lead + s.to)
+    // North and west run backwards along their side. A drawing reads better from left to right and upwards.
+    let (start, end) = if side < 2 { (a, b) } else { (b, a) }
+    sc.sheet.FlatBendLine {
+        edge: s.edge, direction: if s.up { .Up } else { .Down }, angle_deg: s.bend.angle_deg, radius: s.bend.inside_radius
+        bend_allowance: s.bend.bend_allowance, start: pair(start), end: pair(end)
+    }
+}
+
+/// The flat sheet as a drawing for laser cutters and press brakes: an AutoCAD R12 DXF in millimetres with the
+/// layers `CUT`, `HOLE`, `BEND_UP` and `BEND_DOWN`.
+pub fn FlatPattern.to_r12_dxf(f: sc.sheet.FlatPattern) -> str {
+    let s = "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n"
+    for (layer, color) in [("CUT", 7u64), ("HOLE", 3), ("BEND_UP", 1), ("BEND_DOWN", 5)] { s.push("0\nLAYER\n2\n$layer\n70\n0\n62\n$color\n6\nCONTINUOUS\n") }
+    s.push("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+    for i in 0..f.outer_contour.len() { push_line(mut s, "CUT", f.outer_contour[i], f.outer_contour[(i + 1) % f.outer_contour.len()]) }
+    for h in f.holes { s.push("0\nCIRCLE\n8\nHOLE\n10\n${sc.fixed(h.x, 6)}\n20\n${sc.fixed(h.y, 6)}\n30\n0.0\n40\n${sc.fixed(h.diameter * 0.5, 6)}\n") }
+    for b in f.bend_lines { push_line(mut s, match b.direction { .Up => "BEND_UP", .Down => "BEND_DOWN" }, b.start, b.end) }
+    s.push("0\nENDSEC\n0\nEOF\n")
+    s
+}
+priv fn push_line(mut s: str, layer: str, a: sc.spatial.Pair, b: sc.spatial.Pair) {
+    s.push("0\nLINE\n8\n$layer\n10\n${sc.fixed(a.x, 6)}\n20\n${sc.fixed(a.y, 6)}\n30\n0.0\n11\n${sc.fixed(b.x, 6)}\n21\n${sc.fixed(b.y, 6)}\n31\n0.0\n")
+}

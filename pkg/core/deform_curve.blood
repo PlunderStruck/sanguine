@@ -1,0 +1,185 @@
+namespace sc.deform
+
+/// Finest cutting per piece of the path.
+priv const MAX_SUBDIVS: u64 = 16
+
+/// The path as measured: its points, the length up to each one, and a frame that rides along without twisting.
+priv struct Track { at: Vec<sc.V3>, far: Vec<f64>, right: Vec<sc.V3>, up: Vec<sc.V3> }
+
+/// Bend a part along a path, its middle line on the path and its whole length stretched to the path's.
+///
+/// The part is cut at every corner of the path and into `subdivs` slices between corners (1 to 16), or fewer
+/// where that would make too many triangles.
+pub fn curve(m: sc.Mesh, path: [sc.V3], axis: sc.deform.Axis, op_id: u32, subdivs: u64 = 1) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if path.len() < 2 { fail sc.err("deform_curve requires at least 2 path points") }
+    if path.len() > 256 { fail sc.err("deform_curve exceeds 256 path points") }
+    if subdivs == 0 { fail sc.err("deform_curve requires subdivs >= 1") }
+    if !(path.all { p => p.is_finite() }) { fail sc.err("deform_curve path has a point that is not a number") }
+    let track = track_along(path)
+    let total = track.far[track.far.len() - 1]
+    if total == 0.0 { fail sc.err("deform_curve path has zero length") }
+    let cur = fresh_triangles(m, op_id)
+    let bb = cur.aabb()
+    let c = bb.center()
+    let lo = axis.of(bb.min)
+    let len = axis.of(bb.size())
+    // Somewhere the part is folded back. It may still be sound there, when the fold is small.
+    let tight: Option<sc.V3> = .None
+    let made = made_clear(m, std.num.min(subdivs, MAX_SUBDIVS), MAX_SUBDIVS, { n => slice_at(cur.clone(), axis, path_planes(cur, axis, track.far, n, lo, len), op_id) }) { flat =>
+        let at = flat.verts.clone()
+        for v in mut at {
+            let s = if len > 0.0 { std.f64.clamp((axis.of(v) - lo) / len, 0.0, 1.0) * total } else { 0.0 }
+            let (x, y) = across(axis, v.sub(c))
+            v = track.place(track.piece(s), s, x, y)
+            if tight.is_none() && track.is_folded(s, x, y) { tight = .Some(v) }
+        }
+        at
+    }
+    if made is .Some(out) { return out.clone() }
+    if tight is .Some(p) {
+        fail sc.err("deform_curve: the path turns too sharply near (${sc.fixed(p.x, 3)}, ${sc.fixed(p.y, 3)}, ${sc.fixed(p.z, 3)}) for a part this thick, so it would run through itself; use a gentler path or a thinner part")
+    }
+    fail sc.err("deform_curve: the path comes too close to itself for a part this thick, so it would run through itself; use a path with more room or a thinner part")
+}
+
+/// The two directions across `axis`, in the order the frame of the path takes them.
+priv fn across(axis: Axis, p: sc.V3) -> (f64, f64) {
+    match axis {
+        .X => (p.y, p.z)
+        .Y => (p.x, p.z)
+        .Z => (p.x, p.y)
+    }
+}
+
+/// Where to cut a part from `lo` over `len` so that the cuts meet the corners of the path.
+priv fn path_planes(m: sc.Mesh, axis: Axis, far: [f64], subdivs: u64, lo: f64, len: f64) -> Vec<f64> {
+    let total = far[far.len() - 1]
+    let n = subdivs
+    loop {
+        let out: Vec<f64> = []
+        for i in 1..far.len() { for k in 0..n {
+            let t = (far[i - 1] + (far[i] - far[i - 1]) * k.to_f64() / n.to_f64()) / total
+            // Cuts closer together than this would only make slivers.
+            if t > 1e-7 && t < 1.0 - 1e-7 && (out.is_empty() || lo + len * t - out[out.len() - 1] > 1e-7 * len) { out.push(lo + len * t) }
+        } }
+        if count_pieces(m, axis, out) <= MAX_TRIANGLES { return out }
+        if n > 1 {
+            n -= 1
+            continue
+        }
+        while out.len() > 2 && count_pieces(m, axis, out) > MAX_TRIANGLES { out = [out[2 * i] for i in 0..(out.len() + 1) / 2] }
+        return out
+    }
+}
+
+priv fn track_along(path: [sc.V3]) -> Track {
+    let at: Vec<sc.V3> = [path[0]]
+    let far: Vec<f64> = [0.0]
+    for p in path[1..] {
+        let step = p.sub(at[at.len() - 1]).len()
+        if step == 0.0 { continue }
+        far.push(far[far.len() - 1] + step)
+        at.push(p)
+    }
+    let right: Vec<sc.V3> = []
+    let up: Vec<sc.V3> = []
+    let n = at.len()
+    let last = sc.AXIS_X
+    // The two ends of a ring look the same way, so that they meet flat.
+    let is_ring = n > 2 && at[0].sub(at[n - 1]).len() <= 1e-9 * far[n - 1]
+    for i in 0..n {
+        let ahead = at[std.num.min(i + 1, n - 1)].sub(at[if i > 0 { i - 1 } else { 0 }]).normalized()
+        if is_ring && (i == 0 || i == n - 1) { ahead = at[1].sub(at[n - 2]).normalized() }
+        // Straight back on itself: keep facing the way it came.
+        if ahead == sc.ZERO { ahead = last }
+        let side = if i == 0 {
+            ahead.cross(if std.f64.abs(ahead.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_Y }).normalized()
+        } else {
+            turned_with(right[i - 1], last, ahead)
+        }
+        right.push(side)
+        up.push(ahead.cross(side).normalized())
+        last = ahead
+    }
+    Track { at: move at, far: move far, right: move right, up: move up }
+}
+/// `v` carried along by the smallest turn that takes direction `from` to `to`.
+priv fn turned_with(v: sc.V3, from: sc.V3, to: sc.V3) -> sc.V3 {
+    let axis = from.cross(to)
+    let s = axis.len()
+    if s <= 1e-9 { return v }
+    let k = axis.div(s)
+    let angle = std.f64.atan2(s, from.dot(to))
+    let c = std.f64.cos(angle)
+    v.scale(c).add(k.cross(v).scale(std.f64.sin(angle))).add(k.scale(k.dot(v) * (1.0 - c))).normalized()
+}
+
+/// The piece of the path that holds the place `s` along it.
+priv fn Track.piece(t: Track, s: f64) -> u64 {
+    let after = planes_below(t.far, s, false)
+    std.num.min(if after > 0 { after - 1 } else { 0 }, t.at.len() - 2)
+}
+/// The point `x` to the right of and `y` above the place `s`, which lies on piece `i`.
+priv fn Track.place(t: Track, i: u64, s: f64, x: f64, y: f64) -> sc.V3 {
+    let f = std.f64.clamp((s - t.far[i]) / (t.far[i + 1] - t.far[i]), 0.0, 1.0)
+    let right = t.right[i].scale(1.0 - f).add(t.right[i + 1].scale(f)).normalized()
+    let up = t.up[i].scale(1.0 - f).add(t.up[i + 1].scale(f)).normalized()
+    t.at[i].scale(1.0 - f).add(t.at[i + 1].scale(f)).add(right.scale(x)).add(up.scale(y))
+}
+/// Whether the line at `x`, `y` beside the path runs backwards where it passes `s`.
+priv fn Track.is_folded(t: Track, s: f64, x: f64, y: f64) -> bool {
+    let i = t.piece(s)
+    let j = if s >= t.far[i + 1] && i + 2 < t.at.len() { i + 1 } else { i }
+    for k in [i, j] {
+        let run = t.place(k, t.far[k + 1], x, y).sub(t.place(k, t.far[k], x, y))
+        let along = t.at[k + 1].sub(t.at[k])
+        if run.dot(along) < -1e-9 * along.len_sq() { return true }
+    }
+    false
+}
+
+/// Move the box round a part to eight new corners and carry the part along, straight lines between them.
+///
+/// The corners are the lowest and highest ends in the order 000, 100, 010, 110, 001, 101, 011, 111, each digit
+/// being X, Y and Z.
+pub fn lattice(m: sc.Mesh, corners: [sc.V3; 8], op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.faces.is_empty() { fail sc.err("lattice: empty mesh") }
+    for p in corners { if !p.is_finite() { fail sc.err("lattice: a corner is not a number") } }
+    let bb = m.aabb()
+    let size = bb.size()
+    let share: fn(f64, f64) -> f64 = { d, len => if len > 0.0 { std.f64.clamp(d / len, 0.0, 1.0) } else { 0.0 } }
+    let up = false
+    let down = false
+    let made = made_clear(m, 6, 24, { n => sc.deform.subdivide(m, .Z, n, op_id) }) { flat =>
+        let at = flat.verts.clone()
+        for v in mut at {
+            let d = v.sub(bb.min)
+            let w: [f64; 3] = [share(d.x, size.x), share(d.y, size.y), share(d.z, size.z)]
+            v = in_cage(corners, w)
+            let side = cage_side(corners, w)
+            up = up || side > 0.0
+            down = down || side < 0.0
+        }
+        at
+    }
+    if made is .Some(out) { return out.clone() }
+    if up && down { fail sc.err("lattice: these corners fold the part through itself; keep them in the order 000, 100, 010, 110, 001, 101, 011, 111 of (x, y, z)") }
+    fail sc.err("lattice: a wall is too thin for its flat faces to follow these corners, so it would run through itself; use thicker walls or a smaller change")
+}
+/// The point at shares `w` of the way between eight corners.
+priv fn in_cage(c: [sc.V3; 8], w: [f64; 3]) -> sc.V3 {
+    let low = mixed(mixed(c[0], c[1], w[0]), mixed(c[2], c[3], w[0]), w[1])
+    let high = mixed(mixed(c[4], c[5], w[0]), mixed(c[6], c[7], w[0]), w[1])
+    mixed(low, high, w[2])
+}
+/// Exact at both ends, unlike `a + (b - a) * t`.
+priv fn mixed(a: sc.V3, b: sc.V3, t: f64) -> sc.V3 { a.scale(1.0 - t).add(b.scale(t)) }
+/// 1 where the cage keeps left and right, -1 where it mirrors them, 0 where it is squashed flat.
+priv fn cage_side(c: [sc.V3; 8], w: [f64; 3]) -> f64 {
+    let (u, v, t) = (w[0], w[1], w[2])
+    let dx = mixed(mixed(c[1].sub(c[0]), c[3].sub(c[2]), v), mixed(c[5].sub(c[4]), c[7].sub(c[6]), v), t)
+    let dy = mixed(mixed(c[2].sub(c[0]), c[3].sub(c[1]), u), mixed(c[6].sub(c[4]), c[7].sub(c[5]), u), t)
+    let dz = mixed(mixed(c[4].sub(c[0]), c[5].sub(c[1]), u), mixed(c[6].sub(c[2]), c[7].sub(c[3]), u), v)
+    let turn = dx.dot(dy.cross(dz))
+    if std.f64.abs(turn) <= 1e-9 * dx.len() * dy.len() * dz.len() { 0.0 } else { sign(turn) }
+}

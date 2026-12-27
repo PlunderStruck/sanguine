@@ -1,0 +1,253 @@
+namespace sc.script
+
+priv const TALL_OBJ: str = "v -0.5 0 -0.5\nv 0.5 0 -0.5\nv 0.5 0 0.5\nv -0.5 0 0.5\nv -0.5 3 -0.5\nv 0.5 3 -0.5\nv 0.5 3 0.5\nv -0.5 3 0.5\nf 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 4 8 5 1\n"
+
+/// One open triangle: x and y up to 1. A glTF file has Y up.
+priv fn triangle_file(json: str) -> Vec<u8> fails { sc.Error } {
+    let bin = std.bytes.Bytes.new()
+    for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] { bin.push_u32_le(std.f32.to_bits(v)) }
+    sc.export.joined(json, bin.view_of())?
+}
+priv const TRIANGLE: str = r#""meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]"#
+/// `hand` on `arm`, a quarter turn about its own Z, on `body`.
+priv fn arm_json() -> str {
+    let nodes = r#"[{"name":"body","children":[1],"translation":[3,0,0]},{"name":"arm","children":[2],"matrix":[0,1,0,0,-1,0,0,0,0,0,1,0,0,2,0,1]},{"name":"hand","mesh":0}]"#
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":$nodes,$TRIANGLE}"
+}
+
+priv fn origin(doc: std.json.Value, node: u64) -> Vec<f64> { [sc.export.find(doc, "nodes.$node.translation.$k").as_f64() ?? 0.0 for k in 0..3u64] }
+
+/// The place of each mesh in the tree of a GLB file, in alphabetical order.
+priv fn mesh_paths(glb: [u8]) -> Vec<str> fails { std.Malformed, std.json.Bad } {
+    let doc = sc.export.doc_of(glb)?
+    let out: Vec<str> = []
+    let todo: Vec<(u64, str)> = []
+    for i in 0..64u64 { if sc.export.whole_at(doc, "scenes.0.nodes.$i") != std.u64.MAX { todo.push((sc.export.whole_at(doc, "scenes.0.nodes.$i"), "")) } }
+    while todo.try_pop() is .Some((at, above)) {
+        let path = "$above${sc.export.text_at(doc, "nodes.$at.name")}"
+        if sc.export.whole_at(doc, "nodes.$at.mesh") != std.u64.MAX { out.push(path.clone()) }
+        for i in 0..64u64 { if sc.export.whole_at(doc, "nodes.$at.children.$i") != std.u64.MAX { todo.push((sc.export.whole_at(doc, "nodes.$at.children.$i"), "$path/")) } }
+    }
+    out.sort()
+    out
+}
+
+test "yup= says which way a file has up" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage(true)
+        st.scene.insert_asset("tall.obj", std.bytes.of_str(TALL_OBJ))
+        let tall = sc.prim.box(1.0, 1.0, 3.0, 1)
+        for up in [true, false] { st.scene.insert_asset("up$up.obj", sc.io.write_mesh(tall, "obj", .{ yup: .Some(up) })?) }
+        assert outcome(mut st, "a = load(\"tall.obj\")\nb = load(\"tall.obj\", yup=true)\nc = load(\"tall.obj\", yup=false)\nd = load(\"uptrue.obj\")\ne = load(\"upfalse.obj\")\nf = load(\"tall.obj\", true, at=[(0, 0, 0), (5, 0, 0)], z0=2)") == "ok"
+        for (name, up) in [("a", false), ("b", true), ("c", false), ("d", true), ("e", true)] {
+            std.test.assert_eq(name, st.solid(name)?.aabb().size().sub(if up { sc.v3(1.0, 1.0, 3.0) } else { sc.v3(1.0, 3.0, 1.0) }).len() < 1e-6, true)
+        }
+        let two = st.solid("f")?.aabb()
+        assert two.size().sub(sc.v3(6.0, 1.0, 3.0)).len() < 1e-6 && sc.probe.near(two.min.z, 2.0)
+    }
+}
+
+test "a file that can not be read gets advice" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage(true)
+        for ext in ["step", "STP"] {
+            std.sys.write_text("/part.$ext", "ISO-10303-21;\nEND-ISO-10303-21;\n")?
+            let said = outcome(mut st, "p = load(\"/part.$ext\")")
+            assert said.contains("(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)") && said.contains("sanguine-cad import-step")
+        }
+        assert outcome(mut st, "p = load(\"/none.stl\")") == "line 1: load(): read /none.stl: no such file (usage: load(\"path.glb|obj|stl\", yup=, union=false))"
+        st.scene.files.allow = false
+        for ext in ["STEP", "stp"] {
+            let said = outcome(mut st, "p = load(\"plate.$ext\")")
+            assert said.contains("filesystem import disabled") && said.contains("sanguine-cad import-step") && !said.contains("upload 'plate.")
+        }
+        let said = outcome(mut st, "p = load(\"plate.glb\")")
+        assert said.contains("upload 'plate.glb'") && !said.contains("sanguine-cad")
+        // A skin with a hole is not the fault of a cutter.
+        st.scene.insert_asset("sheet.obj", std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"))
+        let said = outcome(mut st, "p = load(\"sheet.obj\")")
+        assert said.contains("B=3") && said.contains("| solidify(t)") && !said.contains("cutter") && st.scene.part_names().is_empty()
+    }
+}
+
+test "a correction is tried without reading any file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("/there.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?
+        let st = stage()
+        for path in ["example.obj", "/there.obj"] {
+            let said = outcome(mut st, "part = cube(1,2,3)\nother = load(\"$path\")")
+            std.test.assert_eq(said, said.contains("; fix: part = box(1,2,3)") && said.contains("next: line 2:") && said.contains("filesystem import disabled"), true)
+            assert st.scene.files.allow && st.scene.part_names().is_empty()
+        }
+    }
+}
+
+test "what a file has and a scene can not keep is named" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let table = sc.lang.Table.new()
+        let plain = sc.io.write_mesh(sc.prim.box(1.0, 1.0, 1.0, 1), "glb", .{})?
+        let bumpy = sc.export.edited(plain, [("materials", "[{\"normalTexture\":{\"index\":0}}]"), ("meshes.0.primitives.0.material", "0")])?
+        let st = stage(true)
+        st.scene.insert_asset("plain.glb", move plain)
+        st.scene.insert_asset("bumpy.glb", move bumpy)
+        assert st.eval(table, .Pipe, "x = load(\"plain.glb\")")?.warnings.is_empty()
+        for call in ["x = load", "x = load_solid", "load_scene"] {
+            let seen = st.eval(table, .Pipe, "$call(\"bumpy.glb\")")?
+            assert seen.warnings.len() == 1 && seen.warnings[0].contains("GLB features not kept on import: normal maps") && seen.warnings[0].starts_with("line 1: ")
+        }
+        st.scene.insert_asset("packed.glb", sc.export.joined("{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"meshes\":[]}", [])?)
+        let said = outcome(mut st, "x = load(\"packed.glb\")")
+        assert said.contains("KHR_draco_mesh_compression") && said.contains("gltf-transform copy")
+    }
+}
+
+test "lengths of a file come into the unit of the script" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage(true)
+        st.scene.insert_asset("a.glb", sc.io.write_mesh(sc.prim.box(20.0, 10.0, 5.0, 1), "glb", unit: .Millimeter)?)
+        st.scene.insert_asset("a.stl", sc.io.write_mesh(sc.prim.box(20.0, 10.0, 5.0, 1), "stl", unit: .Millimeter)?)
+        assert outcome(mut st, "units(\"mm\")\na = load(\"a.glb\")\nb = load_solid(\"a.glb\")\nc = load(\"a.stl\")") == "ok"
+        for name in ["a", "b", "c"] { assert st.solid(name)?.aabb().size().sub(sc.v3(20.0, 10.0, 5.0)).len() < 1e-4 }
+    }
+}
+
+/// A scene file: two boxes that overlap, each a part of its own.
+priv fn two_boxes() -> Vec<u8> needs { std.tasks.Tasks } fails { sc.scene.Error } {
+    let s = sc.scene.Scene.new()
+    let _ = s.add_box("left", 2.0, 2.0, 2.0, sc.ZERO)?
+    let _ = s.add_box("right", 2.0, 2.0, 2.0, sc.v3(1.0, 0.0, 0.0))?
+    s.glb()?
+}
+test "load_solid joins what load leaves apart" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage()
+        st.scene.insert_asset("two.glb", two_boxes()?)
+        assert outcome(mut st, "a = load_solid(\"two.glb\")\nb = load(\"two.glb\")\nc = load(\"two.glb\", union=true)") == "ok"
+        for name in ["a", "c"] { assert sc.probe.near(st.solid(name)?.signed_volume(), 12.0, 1e-6) && sc.probe.facts(st.solid(name)?).parts == 1 }
+        assert sc.probe.near(st.scene.get_part("b")?.signed_volume(), 16.0, 1e-6)
+    }
+}
+
+test "load_scene places parts, and their names stand for them afterwards" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage()
+        st.scene.insert_asset("two.glb", two_boxes()?)
+        assert outcome(mut st, "left = box(9, 9, 9)\nload_scene(\"two.glb\")\nc = left\nd = right") == "ok"
+        std.test.assert_eq("parts", st.scene.part_names(), ["c", "d", "left", "right"])
+        for name in ["c", "d", "left", "right"] { assert sc.probe.near(st.solid(name)?.signed_volume(), 8.0, 1e-6) }
+        // It is part of the edit that a wrong line takes back.
+        assert outcome(mut st, "left = box(1, 1, 1)\nload_scene(\"two.glb\")\nbox(-1, 1, 1)").starts_with("line 3:")
+        assert sc.probe.near(st.solid("left")?.signed_volume(), 8.0, 1e-6)
+    }
+}
+
+test "load_scene keeps the groups parts are in" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let source = stage()
+        assert outcome(mut source, "a = box(1, 2, 1)\nb = box(1, 2, 1, at=(3, 0, 0))\nc = box(1, 1, 1, at=(6, 0, 0))") == "ok"
+        source.scene.set_part_group("a", "house/floor")?
+        source.scene.set_part_group("b", "house/roof")?
+        let file = source.scene.glb()?
+        std.test.assert_eq("written", mesh_paths(file)?, ["c", "house/floor/a", "house/roof/b"])
+
+        let back = stage()
+        assert outcome(mut back, "c = box(1, 1, 1)") == "ok"
+        back.scene.set_part_group("c", "old")?
+        back.scene.insert_asset("house.glb", move file)
+        assert outcome(mut back, "load_scene(\"house.glb\")") == "ok"
+        assert back.scene.part_group("a") == .Some("house/floor") && back.scene.part_group("b") == .Some("house/roof") && back.scene.part_group("c") == .None
+        std.test.assert_eq("written again", mesh_paths(back.scene.glb()?)?, ["c", "house/floor/a", "house/roof/b"])
+
+        // From another program: a node without a name is left out of the path, its place is not.
+        let other = stage()
+        let nodes = r#"[{"name":"Scene","children":[1]},{"translation":[5,0,0],"children":[2]},{"name":"arm","children":[3]},{"name":"hand","mesh":0},{"name":"free","mesh":0}]"#
+        other.scene.insert_asset("arm.glb", triangle_file("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,4]}],\"nodes\":$nodes,$TRIANGLE}")?)
+        assert outcome(mut other, "load_scene(\"arm.glb\", yup=false)") == "ok"
+        assert other.scene.part_group("hand") == .Some("Scene/arm") && other.scene.part_group("free") == .None
+        assert sc.probe.near(other.scene.get_part("hand")?.aabb().min.x, 5.0)
+        std.test.assert_eq("written by another", mesh_paths(other.scene.glb()?)?, ["Scene/arm/hand", "free"])
+    }
+}
+
+test "load_scene keeps the axes of groups with frames=true" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage()
+        st.scene.insert_asset("arm.glb", triangle_file(arm_json())?)
+        assert outcome(mut st, "load_scene(\"arm.glb\", frames=true)") == "ok"
+        let first = st.scene.glb()?
+        let doc = sc.export.doc_of(first)?
+        // The export has groups in the order of their paths: body, then body/arm.
+        let arm = [i for i in 0..8u64 if sc.export.text_at(doc, "nodes.$i.name") == "arm"][0]
+        assert origin(doc, arm) == [0.0, 2.0, 0.0]
+        assert sc.probe.near(std.f64.abs((sc.export.find(doc, "nodes.$arm.rotation.2").as_f64() ?? 0.0)), std.f64.sqrt(0.5), 1e-6)
+
+        // An edit of the part leaves the axes of its group alone.
+        let moved = st.scene.get_part("hand")?.to_owned()
+        moved.translate(sc.v3(1.0, 0.0, 0.0))
+        let _ = st.scene.set_part("hand", move moved)?
+        let edited = st.scene.glb()?
+        let doc = sc.export.doc_of(edited)?
+        assert origin(doc, arm) == [0.0, 2.0, 0.0] && sc.probe.near(sc.import.glb(edited, .{})?.aabb().min.x, 3.0, 1e-6)
+        for bad in [r#""scale":[1,2,1]"#, r#""scale":[-1,1,1]"#, r#""scale":[1,1,0]"#, r#""matrix":[1,0,0,0,0.2,1,0,0,0,0,1,0,0,0,0,1]"#] {
+            let json = std.text.replace(std.text.replace(arm_json(), "\"translation\":[3,0,0]", bad), "body", "new")
+            st.scene.insert_asset("bad.glb", triangle_file(json)?)
+            assert outcome(mut st, "load_scene(\"bad.glb\", frames=true)").contains("rigid") && st.scene.glb()? == edited
+        }
+
+        // A pivot moves the group's origin and keeps its axes, until the file is loaded without them.
+        let _ = outcome(mut st, "load_scene(\"arm.glb\", frames=true)")
+        st.scene.set_group_pivot("body/arm", .Point(sc.v3(4.0, 0.0, 3.0)))?
+        let doc = sc.export.doc_of(st.scene.glb()?)?
+        assert origin(doc, arm) == [1.0, 3.0, 0.0]
+        let box = sc.import.glb(st.scene.glb()?, .{})?.aabb()
+        assert box.min.sub(sc.v3(2.0, 0.0, 2.0)).len() < 1e-6 && box.max.sub(sc.v3(3.0, 0.0, 3.0)).len() < 1e-6
+        st.scene.set_group_pivot("body/arm", .Origin)?
+        assert st.scene.glb()? == first
+        assert outcome(mut st, "load_scene(\"arm.glb\")") == "ok"
+        let bare = stage()
+        bare.scene.insert_asset("arm.glb", triangle_file(arm_json())?)
+        assert outcome(mut bare, "load_scene(\"arm.glb\")") == "ok" && bare.scene.glb()? == st.scene.glb()?
+    }
+}
+
+test "heights and sizes come from data files" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = stage(true)
+        st.scene.files.allow = false
+        st.scene.insert_asset("relief.asc", std.bytes.of_str("ncols 4\nnrows 4\nxllcorner 0\nyllcorner 0\ncellsize 2.0\n1 2 2 1\n2 5 5 2\n2 5 5 2\n1 2 2 1\n"))
+        st.scene.insert_asset("dims.csv", std.bytes.of_str("name,w,h\nplate,10,4\npost,2,8\n"))
+        st.scene.insert_asset("cfg.json", std.bytes.of_str("{\"enclosure\":{\"w\":20,\"d\":12,\"h\":6},\"holes\":[[-6,0,0],[6,0,0]]}"))
+        let script = "a = heightfield(\"relief.asc\", base=0.0, z_scale=0.5)\nb = heightfield([[1, 2, 1], [2, 4, 2], [1, 2, 1]], cell=1.5, base=0.0)\nrows = load_csv(\"dims.csv\", header=true)\nc = box(rows[0][1], rows[0][2], 2)\nd = box(load_json(\"cfg.json\", key=\"enclosure.w\"), load_json(\"cfg.json\", key=\"enclosure.d\"), load_json(\"cfg.json\", key=\"enclosure.h\"))\ne = cyl(1.5, 8, at=load_json(\"cfg.json\", key=\"holes\"))"
+        std.test.assert_eq("script", outcome(mut st, script), "ok")
+        assert st.solid("a")?.aabb().size().sub(sc.v3(6.0, 6.0, 2.5)).len() < 1e-9 && st.solid("b")?.aabb().size().sub(sc.v3(3.0, 3.0, 4.0)).len() < 1e-9
+        assert st.solid("c")?.aabb().size().sub(sc.v3(10.0, 4.0, 2.0)).len() < 1e-9 && st.solid("d")?.aabb().size().sub(sc.v3(20.0, 12.0, 6.0)).len() < 1e-9
+        assert sc.probe.facts(st.solid("e")?).parts == 2 && outcome(mut st, "x = load_json(\"/etc/hosts\")").contains("disabled")
+    }
+}
+
+test "a height file gives what its numbers give in the script" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        verify.property(seed: 146, trials: 40) { mut t =>
+            let (rows, cols) = (2 + t.pick(4), 2 + t.pick(4))
+            let z = [[sc.probe.real(mut t, 0.5, 3.0) for _ in 0..cols] for _ in 0..rows]
+            let sep = [",", ", ", " ", "\t"][t.pick(4)]
+            let end = if t.pick(2) == 0 { "\n" } else { "\r\n" }
+            let text = ""
+            for row in z { text.push("${std.text.join(["$v" for v in row], sep)}$end") }
+            let cell = sc.probe.real(mut t, 0.1, 4.0)
+            let st = stage(true)
+            st.scene.insert_asset("a.csv", std.bytes.of_str(text))
+            // A grid file from a map has a head with the size of a cell, in any case.
+            st.scene.insert_asset("a.asc", std.bytes.of_str("NCOLS $cols\nnrows $rows\nxllcorner 7\nYLLCORNER -3\ncellsize $cell\n$text"))
+            let given = std.text.join(["[${std.text.join(["$v" for v in row], ", ")}]" for row in z], ", ")
+            let ok = outcome(mut st, "a = heightfield([$given], cell=$cell)\nb = heightfield(\"a.csv\", cell=$cell)\n") == "ok"
+            let grid = sep.contains(",") || outcome(mut st, "c = heightfield(\"a.asc\")") == "ok" && st.scene.get_part("c")?.verts == st.scene.get_part("a")?.verts
+            ok && st.scene.get_part("a")?.verts == st.scene.get_part("b")?.verts && grid
+        }
+        let st = stage()
+        for (text, why) in [("", "heightfield"), ("1,2\n3\n", "heightfield"), ("1,2\n3,x\n", "invalid elevation 'x'"), ("ncols 2\nnrows 2\n1 2 3\n", "heightfield")] {
+            st.scene.insert_asset("a.csv", std.bytes.of_str(text))
+            std.test.assert_eq(text, outcome(mut st, "a = heightfield(\"a.csv\")").contains(why), true)
+        }
+    }
+}

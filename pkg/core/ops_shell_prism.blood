@@ -1,0 +1,174 @@
+namespace sc.ops
+
+/// One side of a prism's outline: its first vertex, and the upright face below it.
+@derive(Copy) priv struct PrismSide { v: u64, wall: u64 }
+/// A solid with a flat floor, a flat ceiling and upright walls, seen from above. The inside of the solid lies to the
+/// left of every outline.
+priv struct Prism { up: sc.V3, lo: f64, hi: f64, floor: u64, ceiling: u64, outlines: Vec<Vec<PrismSide>> }
+
+/// Read a solid as a prism along `up`. `.None` when it is not one.
+priv fn prism_of(j: Job, up: sc.V3) -> Option<Prism> {
+    let m = j.m
+    let near = 1e-7 * m.aabb().size().len()
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for p in m.verts {
+        lo = std.f64.min(lo, p.dot(up))
+        hi = std.f64.max(hi, p.dot(up))
+    }
+    let out = Prism { up, lo, hi, floor: 0, ceiling: 0, outlines: [] }
+    let floors: u64 = 0
+    let is_top = Vec.filled(m.faces.len(), false)
+    for fi in 0..m.faces.len() {
+        let level = m.face_normal(fi).dot(up)
+        let at = if level > 0.0 { hi } else { lo }
+        let is_end = m.faces[fi].ring.view().all { v => std.f64.abs(m.verts[v].dot(up) - at) <= near }
+        if level > 0.5 && is_end {
+            is_top[fi] = true
+            out.ceiling = fi
+        } else if level < -0.5 && is_end {
+            out.floor = fi
+            floors += 1
+        } else if !(std.f64.abs(level) <= 1e-6) { return .None }
+    }
+    if floors == 0 || !is_top.contains(true) || (is_open(j) && j.open != is_top) { return .None }
+    let adj = m.build_adjacency()
+    let rim: Vec<(u64, u64)> = []
+    let walls: Map<u64, u64> = Map.new()
+    for e in 0..adj.len() {
+        let on = adj.sides(e)
+        if on.len() != 2 || on[0].forward == on[1].forward { return .None }
+        let a = is_top[on[0].face.to_u64()]
+        if a == is_top[on[1].face.to_u64()] { continue }
+        let (top, wall) = if a { (on[0], on[1]) } else { (on[1], on[0]) }
+        let (u, v) = side_ends(adj, e, top)
+        rim.push((u, v))
+        walls.insert(u, wall.face.to_u64())
+    }
+    for ring in rings_from(rim)? { out.outlines.push([PrismSide { v, wall: walls.get(v) ?? 0 } for v in ring]) }
+    .Some(move out)
+}
+
+/// A moved outline, and whether it bounds the inside from without, round a hole, or round a piece within a hole that
+/// closed up.
+@derive(Copy, Eq) priv enum Bound { Outer, Hole, Island }
+
+/// Hollow out a prism by moving its outline inwards. `.None` when the solid is no prism along `up`.
+priv fn prism_cavity(j: Job, skins: [Skin], up: sc.V3) -> Option<Cavity> fails { sc.Error } {
+    let .Some(prism) = prism_of(j, up) else { return .None }
+    let m = j.m
+    let size = m.aabb().size().len()
+    let frame = plane_frame(up.scale(prism.hi), up, size)
+    // The outline work has fixed tolerances, so it sees every part in the same size.
+    let flat = [[flat_of(frame, m.verts[s.v]).scale(1.0 / size) for s in o] for o in prism.outlines]
+    let nest = sc.sketch.nest_of(flat)
+    let loops: Vec<Vec<sc.V2>> = []
+    let kind: Vec<Bound> = []
+    for i in 0..flat.len() {
+        let is_hole = nest[i].depth % 2 == 1
+        if (sc.sketch.signed_area(flat[i]) > 0.0) == is_hole { return .None }
+        let moved = sc.sketch.offset(flat[i], (if is_hole { j.t } else { -j.t }) / size) catch { _ =>
+            fail sc.err(if is_hole { "shell thickness exceeds hole offset clearance" } else { "shell thickness exceeds wall or notch width" })
+        }
+        for l in moved {
+            let turns_left = sc.sketch.signed_area(l) > 0.0
+            kind.push(if !is_hole { .Outer } else if turns_left { .Island } else { .Hole })
+            loops.push(l.clone())
+        }
+    }
+    if outlines_that_meet(loops, 1e-9) is .Some(pair) {
+        fail sc.err(if kind[pair.0] == .Outer || kind[pair.1] == .Outer { "shell thickness exceeds wall clearance around hole" } else { "shell thickness exceeds clearance between adjacent holes" })
+    }
+    let inner = sc.sketch.nest_of(loops)
+    let out = Cavity { verts: [], faces: [], mouth: [], prism: true }
+    let height = prism.hi - prism.lo
+    let ceiling = if is_open(j) { prism.hi } else { prism.hi - j.t }
+    let rings: Vec<Vec<u64>> = []
+    let used: Vec<Vec<sc.V2>> = []
+    let mouth: Vec<Option<u64>> = [.None for _ in m.verts]
+    let matched = true
+    for i in 0..loops.len() {
+        // A hole outside every cavity cuts nothing: the solid is thick enough there to stay whole.
+        if kind[i] != .Outer && inner[i].depth == 0 { continue }
+        if kind[i] == .Hole && inner[i].depth % 2 == 0 { fail sc.err("shell thickness exceeds clearance between adjacent holes") }
+        let on = matched_sides(flat, loops[i], j.t / size)
+        let n = on.len()
+        let ring: Vec<u64> = []
+        for k in 0..n {
+            let before = on[(k + n - 1) % n]
+            let start = up_of(frame, loops[i][k].scale(size))
+            let old: Option<u64> = .None
+            // Between two sides that were neighbours before, the old corner is the better place to start from.
+            if before is .Some(a) && on[k] is .Some(b) && a.0 == b.0 && (a.1 + 1) % flat[a.0].len() == b.1 {
+                old = .Some(prism.outlines[b.0][b.1].v)
+                start = m.verts[prism.outlines[b.0][b.1].v]
+            }
+            let pulls: Vec<Pull> = []
+            for s in [before, on[k]] { if s is .Some(at) { pulls.push(Pull { skin: skins[prism.outlines[at.0][at.1].wall], goal: -j.t, angle: 1.0 }) } }
+            let p = pulled(start, pulls, size)?
+            ring.push(out.verts.len())
+            if old is .Some(v) { mouth[v] = .Some(out.verts.len() + 1) } else { matched = false }
+            out.verts.push(p.add(up.scale(prism.lo + j.t - p.dot(up))))
+            out.verts.push(p.add(up.scale(ceiling - p.dot(up))))
+        }
+        for k in 0..n {
+            // A side cut off a sharp corner runs along no wall; the wall before it stands in for it.
+            let at = on[k] ?? { on[(k + n - 1) % n] ?? (0, 0) }
+            let next = ring[(k + 1) % n]
+            out.faces.push(CavityFace { ring: [ring[k], next, next + 1, ring[k] + 1], behind: prism.outlines[at.0][at.1].wall })
+        }
+        rings.push(move ring)
+        used.push(loops[i].clone())
+    }
+    if rings.is_empty() || height <= 0.0 { return .None }
+    for piece in filled_between(used, rings)? {
+        out.faces.push(CavityFace { ring: [piece[piece.len() - 1 - k] for k in 0..piece.len()], behind: prism.floor })
+        if !is_open(j) { out.faces.push(CavityFace { ring: [v + 1 for v in piece], behind: prism.ceiling }) }
+    }
+    if is_open(j) && matched && (prism.outlines.all { o => o.all { s => mouth[s.v] is .Some(_) } }) { out.mouth = move mouth }
+    .Some(move out)
+}
+
+/// For each side of a moved outline, the outline and the side it comes from: parallel to it, `t` to its right.
+priv fn matched_sides(flat: [Vec<sc.V2>], outline: [sc.V2], t: f64) -> Vec<Option<(u64, u64)>> {
+    let near = 1e-9 + 1e-6 * t
+    let n = outline.len()
+    [ {
+        let p = outline[k]
+        let q = outline[(k + 1) % n]
+        let best = std.f64.INFINITY
+        let at: Option<(u64, u64)> = .None
+        for o in 0..flat.len() {
+            for i in 0..flat[o].len() {
+                let a = flat[o][i]
+                let side = flat[o][(i + 1) % flat[o].len()].sub(a)
+                let len = side.len()
+                if !(len > 0.0) { continue }
+                let dir = side.scale(1.0 / len)
+                if q.sub(p).dot(dir) <= 0.0 { continue }
+                let off = std.f64.max(std.f64.abs(dir.cross(p.sub(a)) - t), std.f64.abs(dir.cross(q.sub(a)) - t))
+                if off > near { continue }
+                // Among sides on one line, the one that lies beside this piece.
+                let along = p.lerp(q, 0.5).sub(a).dot(dir)
+                let miss = off / near + std.f64.max(std.f64.max(-along, along - len), 0.0)
+                if miss < best {
+                    best = miss
+                    at = .Some((o, i))
+                }
+            }
+        }
+        at
+    } for k in 0..n]
+}
+
+/// A closed cavity in a solid that is a prism along another direction.
+priv fn sideways_cavity(j: Job, skins: [Skin]) -> Option<Cavity> {
+    if is_open(j) { return .None }
+    let m = j.m
+    let widest: u64 = 0
+    for fi in 0..m.faces.len() { if m.faces[fi].ring.len() > m.faces[widest].ring.len() { widest = fi } }
+    for up in [sc.AXIS_X, sc.AXIS_Y, m.face_normal(widest)] {
+        if (try prism_cavity(j, skins, up)) is .Ok(.Some(c)) { return .Some(c.clone()) }
+    }
+    .None
+}

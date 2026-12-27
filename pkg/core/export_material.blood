@@ -1,0 +1,134 @@
+namespace sc.export
+
+/// `x` held between 0 and 1. A value that is not a number becomes 0, because JSON has no way to write it.
+priv fn unit64(x: f32) -> f64 { if x >= 1.0 { 1.0 } else if x > 0.0 { x.to_f64() } else { 0.0 } }
+fn unit(x: f32) -> f32 { unit64(x).to_f32() }
+
+/// Display sRGB (IEC 61966-2-1) to the linear light glTF stores.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let x = unit64(c)
+    (if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }).to_f32()
+}
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let x = unit64(c)
+    (if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }).to_f32()
+}
+/// A corner's colour `own` as the light that shows `own * base` when a program multiplies it by the light of the
+/// material's colour `base`. Light times light is darker than colour times colour.
+pub fn tint_to_light(own: f32, base: f32) -> f32 {
+    let light = srgb_to_linear(base)
+    if light > 0.0 { unit(srgb_to_linear(unit(own) * unit(base)) / light) } else { srgb_to_linear(own) }
+}
+/// The other way round, for reading.
+pub fn tint_from_light(light: f32, base: f32) -> f32 {
+    if unit(base) > 0.0 { unit(linear_to_srgb(unit(light) * srgb_to_linear(base)) / base) } else { linear_to_srgb(light) }
+}
+/// Opacity is linear on both sides, so it is only clamped.
+pub fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
+    [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), unit(c[3])]
+}
+pub fn linear_rgba_to_srgb(c: [f32; 4]) -> [f32; 4] {
+    [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), unit(c[3])]
+}
+
+/// Write the texts of `items` as the JSON list `key`, or nothing when there are none. A text's place
+/// in the map is its index in the list, so equal materials share one entry.
+fn put_list(mut j: std.json.Writer, key: str, items: [str]) fails { sc.Error } {
+    if items.len() == 0 { return }
+    j.key(key)
+    j.begin_array()
+    for text in items { put_json(mut j, text)? }
+    j.end_array()
+}
+fn put_json(mut j: std.json.Writer, text: str) fails { sc.Error } { j.raw(text) catch { e => fail sc.err("bad JSON in the glTF file: ${e.format()}") } }
+
+/// The images, samplers and textures of one file. Image bytes go into the file once, however many
+/// materials use them.
+struct Images { images: Vec<str>, samplers: Map<str, ()>, textures: Map<str, ()>, seen: Map<str, ()> }
+fn Images.new() -> Images { Images { images: [], samplers: Map.new(), textures: Map.new(), seen: Map.new() } }
+
+/// glTF texture index for `t`, copying its image into `bin` the first time.
+fn Images.texture(mut s: Images, t: sc.Texture, mut bin: Buffer) -> u64 {
+    let image = s.seen.ensure("${t.mime}:${std.enc.hex_32(std.hash.blake3(t.data))}", ())
+    if image == s.images.len() {
+        let j = std.json.Writer.new()
+        j.begin_object()
+        j.field_u64("bufferView", bin.add_image(t.data))
+        j.field_str("mimeType", t.mime)
+        if t.name.len() > 0 { j.field_str("name", t.name) }
+        j.end_object()
+        s.images.push(j.finish())
+    }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("source", image)
+    if t.sampler != [0, 0, 0, 0] { j.field_u64("sampler", s.samplers.ensure(sampler_json(t.sampler), ())) }
+    j.end_object()
+    s.textures.ensure(j.finish(), ())
+}
+priv fn sampler_json(v: [u16; 4]) -> str {
+    let names = ["magFilter", "minFilter", "wrapS", "wrapT"]
+    let j = std.json.Writer.new()
+    j.begin_object()
+    for i in 0..4u64 { if v[i] != 0 { j.field_u64(names[i], v[i].to_u64()) } }
+    j.end_object()
+    j.finish()
+}
+
+priv fn rgb(mut j: std.json.Writer, key: str, c: [f32]) {
+    j.key(key)
+    j.begin_array()
+    for x in c { j.f32(x) }
+    j.end_array()
+}
+
+/// `mat` as glTF writes it: linear colours, and blending when the colour or any vertex is see-through.
+/// The glTF extensions it needs are added to `used`.
+fn material_json(mat: sc.Material, see_through: bool, base_tex: Option<u64>, emissive_tex: Option<u64>, mut used: Vec<str>) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("name", mat.name)
+    j.key("pbrMetallicRoughness")
+    j.begin_object()
+    rgb(mut j, "baseColorFactor", srgb_rgba_to_linear(mat.color))
+    j.field_f32("metallicFactor", unit(mat.metallic))
+    j.field_f32("roughnessFactor", unit(mat.roughness))
+    if base_tex is .Some(i) { texture_ref(mut j, "baseColorTexture", i) }
+    j.end_object()
+    if see_through || mat.is_alpha_blended() { j.field_str("alphaMode", "BLEND") }
+    if mat.double_sided { j.field_bool("doubleSided", true) }
+    if emissive_tex is .Some(i) { texture_ref(mut j, "emissiveTexture", i) }
+
+    let strength = std.f64.min(mat.emissive_strength.to_f64(), 3.0e38)
+    let glows = mat.has_emissive()
+    if glows { rgb(mut j, "emissiveFactor", [srgb_to_linear(mat.emissive[0]), srgb_to_linear(mat.emissive[1]), srgb_to_linear(mat.emissive[2])]) }
+    let extra: Vec<(str, str, f32)> = []
+    if glows && std.f64.abs(strength - 1.0) > 1e-4 { extra.push(("KHR_materials_emissive_strength", "emissiveStrength", strength.to_f32())) }
+    if unit(mat.transmission).to_f64() > 1e-4 { extra.push(("KHR_materials_transmission", "transmissionFactor", unit(mat.transmission))) }
+    let ior = std.f64.clamp(mat.ior.to_f64(), 1.0, 3.0)
+    if std.f64.abs(ior - 1.5) > 1e-4 { extra.push(("KHR_materials_ior", "ior", ior.to_f32())) }
+    if extra.len() > 0 {
+        j.key("extensions")
+        j.begin_object()
+        for e in extra {
+            if !used.contains(e.0) { used.push(e.0.clone()) }
+            j.key(e.0)
+            j.begin_object()
+            j.field_f32(e.1, e.2)
+            j.end_object()
+        }
+        j.end_object()
+    }
+    j.end_object()
+    j.finish()
+}
+priv fn texture_ref(mut j: std.json.Writer, key: str, index: u64) {
+    j.key(key)
+    j.begin_object()
+    j.field_u64("index", index)
+    j.end_object()
+}
+/// What see-through vertex colours are drawn with when the mesh has no material of its own.
+fn blend_material() -> sc.Material {
+    sc.Material { name: "vcolor_blend", color: [1.0, 1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.55 }
+}

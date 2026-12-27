@@ -1,0 +1,108 @@
+namespace sc.ops
+
+/// Mirror a mesh across the plane through the origin that is square to `axis`: `x`, `y` or `z`. With `union` the
+/// mirror image is joined to the original, and otherwise takes its place.
+pub fn mirror_mesh(m: sc.Mesh, axis: str, union: bool, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let turn = match std.text.ascii_lower_str(axis) {
+        "x" => sc.v3(-1.0, 1.0, 1.0)
+        "y" => sc.v3(1.0, -1.0, 1.0)
+        "z" => sc.v3(1.0, 1.0, -1.0)
+        _ => fail sc.err("invalid mirror axis '$axis' (use x, y, z)")
+    }
+    let image = m.clone()
+    image.scale(turn)
+    if !union { return image }
+    need_finite(m, "mirror")?
+    sc.bool.op(m, image, .Union, "mirror", op_id)?
+}
+
+/// How copies are put together.
+@derive(Copy) pub struct Repeat {
+    /// Join copies that touch or overlap into one solid. Otherwise they only stand beside each other.
+    pub union: bool = true
+    /// Fail when the result has more faces. 0 is no limit.
+    pub max_faces: u64 = 0
+}
+priv const MOST_COPIES: u64 = 256
+priv const MOST_UNIONS: u64 = 64
+
+/// `count` copies in a row, each `step` further than the one before. The first one stays in place.
+pub fn array_linear(m: sc.Mesh, count: u64, step: sc.V3, op_id: u32, how: sc.ops.Repeat = sc.ops.Repeat {}) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if count == 0 { fail sc.err("array count must be >= 1") }
+    if !step.is_finite() { fail sc.err("array step must be finite (got ${sc.num(step.x)}, ${sc.num(step.y)}, ${sc.num(step.z)})") }
+    if count > MOST_COPIES {
+        fail sc.err("array count $count exceeds limit ($MOST_COPIES). Split into batches of $MOST_COPIES or use inst(proto, at=[...])")
+    }
+    need_in_reach(m, step.len() * (count - 1).to_f64(), "array: a row of", false)?
+    let copies: Vec<sc.Mesh> = [m.clone()]
+    for i in 1..count {
+        let copy = m.clone()
+        copy.translate(step.scale(i.to_f64()))
+        copies.push(move copy)
+    }
+    assembled(m, copies, op_id, how, "array", "separate instances or reduce count")?
+}
+
+/// `count` copies spread evenly round `axis`, `radius` away from it: along Y for the X axis, along X for the others.
+pub fn array_radial(m: sc.Mesh, count: u64, radius: f64, axis: str, op_id: u32, how: sc.ops.Repeat = sc.ops.Repeat {}) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if count == 0 { fail sc.err("radial array count must be >= 1") }
+    if !std.f64.is_finite(radius) { fail sc.err("radial array radius must be finite") }
+    let ax = std.text.ascii_lower_str(axis)
+    if ax != "x" && ax != "y" && ax != "z" { fail sc.err("invalid radial array axis '$axis' (use x, y, or z)") }
+    if count > MOST_COPIES {
+        fail sc.err("radial array count $count exceeds limit ($MOST_COPIES). Split into batches of $MOST_COPIES or use inst(proto, at=[...], rot=[...])")
+    }
+    need_in_reach(m, radius, "radial array: radius", false)?
+    let first = m.clone()
+    if radius != 0.0 { first.translate(if ax == "x" { sc.v3(0.0, radius, 0.0) } else { sc.v3(radius, 0.0, 0.0) }) }
+    let copies: Vec<sc.Mesh> = [first.clone()]
+    for i in 1..count {
+        let copy = first.clone()
+        let a = 360.0 * i.to_f64() / count.to_f64()
+        match ax {
+            "x" => copy.rotate_deg(a, 0.0, 0.0)
+            "y" => copy.rotate_deg(0.0, a, 0.0)
+            _ => copy.rotate_deg(0.0, 0.0, a)
+        }
+        copies.push(move copy)
+    }
+    assembled(m, copies, op_id, how, "radial array", "increase r or reduce count")?
+}
+
+/// Put copies together. Copies that are clear of each other are joined to the rest in one go, so a row of touching
+/// ones takes two rounds however long it is.
+priv fn assembled(m: sc.Mesh, copies: [sc.Mesh], op_id: u32, how: sc.ops.Repeat, what: str, advice: str) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let boxes = [c.aabb() for c in copies]
+    let round_of = Vec.filled(copies.len(), 0u64)
+    let rounds: Vec<sc.Mesh> = [copies[0].clone()]
+    let unions: u64 = 0
+    if how.union {
+        let all = boxes[0]
+        for b in boxes { all = all.join(b) }
+        // Copies this close are taken to touch. A few too many cost only time.
+        let near = 1e-9 * std.f64.max(all.size().len(), std.f64.max(all.min.len(), all.max.len()))
+        let tree = sc.bvh.build(boxes.clone())
+        for i in 1..copies.len() {
+            let taken = Vec.filled(rounds.len(), false)
+            tree.each_near_box(boxes[i], near) { j => if j < i { taken[round_of[j]] = true } }
+            if taken.contains(true) { unions += 1 }
+            round_of[i] = taken.index_of(false) ?? taken.len()
+            if round_of[i] == rounds.len() { rounds.push(copies[i].clone()) } else { rounds[round_of[i]].append(copies[i]) }
+        }
+        if unions > MOST_UNIONS { fail sc.err("overlapping $what CSG unions exceed limit ($MOST_UNIONS); $advice") }
+    } else { for i in 1..copies.len() { rounds[0].append(copies[i]) } }
+    let out = rounds[0].clone()
+    if copies.len() > 1 { check_faces(out, how, what)? }
+    if rounds.len() > 1 { for r in rounds { need_finite(r, what)? } }
+    for r in 1..rounds.len() {
+        out = sc.bool.op(out, rounds[r], .Union, "", op_id)?
+        check_faces(out, how, "$what union")?
+    }
+    if !how.union { out.placement_count = std.num.max(m.placement_count, 1).saturating_mul(copies.len()) }
+    out
+}
+priv fn check_faces(m: sc.Mesh, how: sc.ops.Repeat, what: str) fails { sc.Error } {
+    if how.max_faces > 0 && m.faces.len() > how.max_faces {
+        fail sc.err("$what exceeded face limit (${m.faces.len()} > ${how.max_faces}); reduce count or simplify input")
+    }
+}

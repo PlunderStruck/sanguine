@@ -1,0 +1,283 @@
+namespace sc.fmt.ply
+
+@derive(Copy) priv enum Kind { I8, U8, I16, U16, I32, U32, F32, F64 }
+@derive(Copy) priv enum Order { Ascii, Little, Big }
+/// What a property means to us.
+@derive(Copy) priv enum Role { X, Y, Z, Red, Green, Blue, Alpha, Corners, Other }
+/// A value, or a list of them when `count` says how its length is stored.
+priv struct Prop { role: Role, name: str, item: Kind, count: Option<Kind> }
+priv struct Element { name: str, count: u64, props: Vec<Prop> }
+
+priv fn kind_of(name: str) -> Kind fails { sc.Error } {
+    match name {
+        "char" | "int8" => .I8,
+        "uchar" | "uint8" => .U8,
+        "short" | "int16" => .I16,
+        "ushort" | "uint16" => .U16,
+        "int" | "int32" => .I32,
+        "uint" | "uint32" => .U32,
+        "float" | "float32" => .F32,
+        "double" | "float64" => .F64,
+        _ => fail sc.err("unsupported PLY property type '$name'"),
+    }
+}
+priv fn Kind.size(k: Kind) -> u64 { match k { .I8 | .U8 => 1, .I16 | .U16 => 2, .I32 | .U32 | .F32 => 4, .F64 => 8 } }
+priv fn role_of(name: str) -> Role {
+    match name {
+        "x" => .X,
+        "y" => .Y,
+        "z" => .Z,
+        "red" | "r" => .Red,
+        "green" | "g" => .Green,
+        "blue" | "b" => .Blue,
+        "alpha" | "a" => .Alpha,
+        _ => .Other,
+    }
+}
+/// Bytes and shorts run over their whole range, floats from 0 to 1.
+priv fn shade(v: f64, k: Kind) -> f32 {
+    if !std.f64.is_finite(v) { return 1.0 }
+    let full = match k { .F32 | .F64 => 1.0, .U16 => 65_535.0, _ => 255.0 }
+    std.f64.clamp(v / full, 0.0, 1.0).to_f32()
+}
+
+/// Where the header ends and the data starts.
+priv fn header_end(bytes: [u8]) -> (u64, u64) fails { sc.Error } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        let last = if end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
+        if std.bytes.eq(bytes[at..last], "end_header") { return (at, std.num.min(end + 1, bytes.len)) }
+        at = end + 1
+    }
+    fail sc.err("PLY missing 'end_header'")
+}
+priv fn need(word: Option<view str>, what: str) -> str fails { sc.Error } { if word is .Some(x) { x.to_owned() } else { fail sc.err("PLY $what") } }
+
+priv struct Header { order: Order, elements: Vec<Element> }
+priv fn read_header(text: str) -> Header fails { sc.Error } {
+    let w = sc.fmt.Words.over(text)
+    let first = true
+    let order: Option<Order> = .None
+    let elements: Vec<Element> = []
+    while w.line() {
+        let word = w.word() ?? { continue }
+        if first {
+            if word != "ply" || w.word().is_some() { fail sc.err("PLY file must start with 'ply'") }
+            first = false
+            continue
+        }
+        match word {
+            "format" => {
+                let kind = need(w.word(), "format missing kind")?
+                order = .Some(match kind { "ascii" => .Ascii, "binary_little_endian" => .Little, "binary_big_endian" => .Big, _ => fail sc.err("unsupported PLY format '$kind'") })
+            },
+            "element" => {
+                let name = need(w.word(), "element missing name")?
+                let count = sc.fmt.whole(need(w.word(), "element missing count")?, "PLY element count")?
+                if elements.any({ e => e.name == name }) { fail sc.err("PLY declares element '$name' twice") }
+                elements.push(Element { name, count, props: [] })
+            },
+            "property" => {
+                if elements.is_empty() { fail sc.err("PLY property before element declaration") }
+                let kind = need(w.word(), "property missing type")?
+                let count: Option<Kind> = .None
+                if kind == "list" {
+                    count = .Some(kind_of(need(w.word(), "list missing count type")?)?)
+                    kind = need(w.word(), "list missing item type")?
+                }
+                let item = kind_of(kind)?
+                let name = need(w.word(), if count.is_some() { "list missing name" } else { "property missing name" })?
+                let e = elements.len() - 1
+                elements[e].props.push(Prop { role: if count.is_some() { .Other } else { role_of(name) }, name, item, count })
+            },
+            _ => {},
+        }
+    }
+    if first { fail sc.err("PLY file must start with 'ply'") }
+    Header { order: order ?? { fail sc.err("PLY missing format declaration") }, elements }
+}
+
+/// Hands out the values of the data part one at a time, whatever way they are stored.
+priv struct Body { order: Order, bytes: view [u8], at: u64, words: sc.fmt.Words }
+priv fn Body.value(mut b: Body, k: Kind, element: str) -> f64 fails { sc.Error } {
+    if b.order is .Ascii {
+        let word = b.words.word() ?? { fail sc.err("truncated ASCII PLY $element property") }
+        return std.num.parse_f64(word) ?? { fail sc.err("PLY $element value: invalid float literal") }
+    }
+    if b.bytes.len - b.at < k.size() { fail sc.err("truncated binary PLY payload") }
+    let raw: u64 = 0
+    for i in 0..k.size() {
+        let byte = b.bytes[b.at + i].to_u64()
+        raw = if b.order is .Big { raw << 8 | byte } else { raw | byte << (8 * i) }
+    }
+    b.at += k.size()
+    match k {
+        .U8 | .U16 | .U32 => raw.to_f64(),
+        .I8 => (if raw >= 128 { raw.to_i64() - 256 } else { raw.to_i64() }).to_f64(),
+        .I16 => (if raw >= 32_768 { raw.to_i64() - 65_536 } else { raw.to_i64() }).to_f64(),
+        .I32 => (if raw >= 2_147_483_648 { raw.to_i64() - 4_294_967_296 } else { raw.to_i64() }).to_f64(),
+        .F32 => std.f32.from_bits(raw.to_u32()).to_f64(),
+        .F64 => std.f64.from_bits(raw),
+    }
+}
+/// A count or an index.
+priv fn Body.whole(mut b: Body, k: Kind, what: str) -> u64 fails { sc.Error } {
+    if b.order is .Ascii {
+        let word = b.words.word() ?? { fail sc.err("truncated ASCII $what") }
+        return sc.fmt.whole(word, what)?
+    }
+    let v = b.value(k, what)?
+    if !(v >= 0.0 && v < 9e15) { fail sc.err("invalid negative or out-of-range PLY index/count") }
+    v.to_u64()
+}
+/// Go to the next row. Only text has rows to look for.
+priv fn Body.row(mut b: Body, what: str) fails { sc.Error } {
+    if b.order is .Ascii { if !b.words.full_line() { fail sc.err("truncated ASCII PLY $what data") } }
+}
+
+/// The colour and place found in one row.
+priv struct Row { at: [f64; 3] = [0.0, 0.0, 0.0], color: [f32; 4] = [1.0, 1.0, 1.0, 1.0], corners: Vec<u64> = [] }
+priv fn read_row(mut b: Body, e: Element, mut row: Row, verts: u64) fails { sc.Error } {
+    b.row(e.name)?
+    row.corners = []
+    for p in e.props {
+        if p.count is .Some(k) {
+            let n = b.whole(k, "PLY face count")?
+            for _ in 0..n {
+                if p.role is .Corners {
+                    let v = b.whole(p.item, "PLY face index")?
+                    if v >= verts { fail sc.err("PLY face vertex index out of bounds") }
+                    row.corners.push(v)
+                } else if b.order is .Ascii {
+                    if b.words.word().is_none() { fail sc.err("truncated ASCII PLY ${e.name} list item") }
+                } else { let _ = b.value(p.item, e.name)? }
+            }
+            continue
+        }
+        let v = b.value(p.item, e.name)?
+        match p.role {
+            .X => row.at[0] = v,
+            .Y => row.at[1] = v,
+            .Z => row.at[2] = v,
+            .Red => row.color[0] = shade(v, p.item),
+            .Green => row.color[1] = shade(v, p.item),
+            .Blue => row.color[2] = shade(v, p.item),
+            .Alpha => row.color[3] = shade(v, p.item),
+            _ => {},
+        }
+    }
+}
+priv fn is_coloured(e: Element) -> bool { e.props.any { p => p.role is .Red || p.role is .Green || p.role is .Blue } }
+
+/// Read a PLY file, text or binary, with any property layout, faces of any size and colours on points or faces.
+pub fn read(bytes: [u8]) -> sc.Mesh fails { sc.Error } {
+    sc.fmt.check_size(bytes, "PLY")?
+    let (end, start) = header_end(bytes)?
+    let head = read_header(sc.fmt.text_of(bytes[..end], "PLY header")?)?
+    let text = if head.order is .Ascii { sc.fmt.text_of(bytes[start..], "ASCII PLY body")? } else { "" }
+    let body = Body { order: head.order, bytes: bytes[start..], at: 0, words: sc.fmt.Words.over(text) }
+    let points: Vec<sc.V3> = []
+    let colors: Vec<[f32; 4]> = []
+    let out = sc.fmt.Builder.new()
+    let budget = sc.fmt.Budget.new("PLY")
+    let row = Row {}
+    for e in mut head.elements {
+        match e.name {
+            "vertex" => {
+                if e.count > sc.fmt.MAX_VERTS { fail sc.err("PLY exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+                let coloured = is_coloured(e)
+                for _ in 0..e.count {
+                    read_row(mut body, e, mut row, 0)?
+                    let p = sc.V3.from_array(row.at)
+                    if !p.is_finite() { fail sc.err("PLY contains non-finite vertex coordinate") }
+                    points.push(p)
+                    if coloured { colors.push(row.color) }
+                }
+            },
+            "face" => {
+                if e.count > sc.fmt.MAX_FACES { fail sc.err("PLY exceeds max face budget (${sc.fmt.MAX_FACES})") }
+                mark_corners(mut e)
+                let coloured = is_coloured(e)
+                for _ in 0..e.count {
+                    read_row(mut body, e, mut row, points.len())?
+                    let paint = if !colors.is_empty() { [colors[v] for v in row.corners] } else if coloured { [row.color for _ in row.corners] } else { [] }
+                    out.face(mut budget, [out.point(points[v]) for v in row.corners], paint, 0, false)?
+                }
+            },
+            _ => {
+                if head.order is .Ascii { for _ in 0..e.count { if !body.words.full_line() { break } } } else if !e.props.is_empty() {
+                    for _ in 0..e.count { read_row(mut body, e, mut row, 0)? }
+                }
+            },
+        }
+    }
+    out.finish("PLY")? ?? { fail sc.err("PLY contained no valid faces") }
+}
+/// The corner list goes by its name; a file that names it otherwise has it as its first list.
+priv fn mark_corners(mut e: Element) {
+    let found: Option<u64> = .None
+    for i in 0..e.props.len() {
+        if e.props[i].count.is_none() { continue }
+        if e.props[i].name == "vertex_indices" || e.props[i].name == "vertex_index" {
+            found = .Some(i)
+            break
+        }
+        if found.is_none() { found = .Some(i) }
+    }
+    if found is .Some(i) { e.props[i].role = .Corners }
+}
+
+priv fn header(format: str, p: sc.fmt.Painted) -> str {
+    let colors = if p.colors.is_empty() { "" } else { "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n" }
+    "ply\nformat $format 1.0\ncomment Exported by ${sc.fmt.PRODUCER}\nelement vertex ${p.points.len()}\nproperty float x\nproperty float y\nproperty float z\n${colors}element face ${p.loops.len()}\nproperty list uchar int vertex_indices\nend_header\n"
+}
+priv fn check(mesh: sc.Mesh) fails { sc.Error } {
+    if mesh.verts.is_empty() || mesh.faces.is_empty() { fail sc.err("cannot export empty mesh to PLY") }
+    sc.fmt.check_finite(mesh, "PLY")?
+}
+
+/// Binary PLY, little-endian. Some programs read the first face's number of corners for all, so when faces differ in
+/// that they are cut into triangles.
+pub fn write(mesh: sc.Mesh) -> Vec<u8> fails { sc.Error } {
+    check(mesh)?
+    let p = sc.fmt.painted_points(mesh, sc.fmt.same_corners(mesh, MOST_CORNERS))
+    let out = std.bytes.Bytes.new()
+    out.push_str(header("binary_little_endian", p))
+    for i in 0..p.points.len() {
+        for x in mesh.verts[p.points[i]].to_f32_array() { out.push_u32_le(std.f32.to_bits(x)) }
+        if !p.colors.is_empty() { out.push_bytes(p.colors[i]) }
+    }
+    for ring in p.loops {
+        out.push_byte(ring.len().to_u8())
+        for v in ring.view() { out.push_u32_le(v.to_u32()) }
+    }
+    out.into_vec()
+}
+/// The most corners that the one byte for their count can say.
+priv const MOST_CORNERS: u64 = 255
+/// PLY as text.
+pub fn write_ascii(mesh: sc.Mesh) -> Vec<u8> fails { sc.Error } {
+    check(mesh)?
+    let p = sc.fmt.painted_points(mesh, MOST_CORNERS)
+    let out = header("ascii", p)
+    push_body(mut out, mesh, p)
+    std.bytes.of_str(out)
+}
+/// One line for each point, its place and then its colour if it has one, and one for each loop, its number of corners
+/// and then their points.
+pub fn push_body(mut out: str, mesh: sc.Mesh, p: sc.fmt.Painted) {
+    for i in 0..p.points.len() {
+        sc.fmt.push_point(mut out, mesh.verts[p.points[i]])
+        if !p.colors.is_empty() { for c in p.colors[i] { out.push(" $c") } }
+        out.push("\n")
+    }
+    for ring in p.loops {
+        out.push_u64(ring.len())
+        for v in ring.view() {
+            out.push(" ")
+            out.push_u64(v)
+        }
+        out.push("\n")
+    }
+}

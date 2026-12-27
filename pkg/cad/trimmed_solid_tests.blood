@@ -1,0 +1,257 @@
+namespace sc.cad
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol * std.f64.max(std.f64.abs(b), 1.0) }
+/// Below zero when the solid has no exact volume.
+priv fn exact(s: sc.cad.AnalyticSolid) -> f64 { s.exact_volume ?? -1.0 }
+
+/// A rod of radius `r` along Z of `f`, cut off by two planes `z = h + a x + b y`, with its flats at the given turns.
+@derive(Copy, Show) priv struct Cut { h: f64, a: f64, b: f64 }
+priv fn cut_rod(f: sc.cad.Frame, r: f64, turns: [f64], low: Cut, high: Cut) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let n = turns.len()
+    for c in [low, high] {
+        for t in turns {
+            let (s, k) = std.f64.sin_cos(t * std.f64.TAU)
+            let _ = m.add_vert(f.point_out(sc.v3(r * k, r * s, c.h + c.a * r * k + c.b * r * s)))
+        }
+    }
+    let wall = m.add_surface(sc.Surface.cylinder(f.point_out(sc.v3(0.0, 0.0, 77.0)), f.z, r))
+    for i in 0..n {
+        let j = (i + 1) % n
+        let fi = m.add_face([i, j, n + j, n + i], 1, "side")
+        m.faces[fi].surface = .Some(sc.SurfaceRef { id: wall, same_sense: true })
+    }
+    let down = m.add_face([n - 1 - i for i in 0..n], 1, "bottom")
+    let up = m.add_face([n + i for i in 0..n], 1, "top")
+    // The lower plane is recorded pointing into the rod, which its face then has to turn round.
+    for (fi, c, sense) in [(down, low, false), (up, high, true)] {
+        let plane = sc.Surface.plane(f.point_out(sc.v3(0.0, 0.0, c.h)), f.dir_out(sc.v3(-c.a, -c.b, 1.0)))
+        m.faces[fi].surface = .Some(sc.SurfaceRef { id: m.add_surface(plane), same_sense: sense })
+    }
+    m
+}
+
+test "a ring has its exact volume and area however many sides it has" {
+    provide { std.tasks.PoolTasks } {
+        let ring = std.f64.PI * (16.0 * 16.0 - 10.0 * 10.0) * 8.0
+        for segs in [16u64, 24, 64, 128] {
+            let s = analytic_solid(sc.prim.pipe(16.0, 10.0, 8.0, segs, 1)?)?
+            assert close(exact(s), ring, 1e-14)
+            assert close(s.exact_area, std.f64.PI * (2.0 * 156.0 + 2.0 * 26.0 * 8.0), 1e-14)
+            let a = s.audit_consistency()
+            assert a.step_ready && a.faceted_face_count == 0 && a.analytic_face_groups == 4 && a.adjacency_pairs == 4
+            assert (a.volume_delta_pct ?? 0.0) > 0.03 && a.mesh_volume < ring
+            let text = s.export_step_strict(.Millimeter)?
+            assert text.contains("CYLINDRICAL_SURFACE") && text.contains("PLANE")
+            let i = sc.cad.step.load(text)?
+            assert i.is_watertight() && i.summary.unit == "mm" && close(exact(analytic_solid(i.parts[0].mesh.clone())?), ring, 1e-12)
+            let bores = s.faces.count { f => if f is .Cylinder { concave_bore, diameter, height, .. } { concave_bore && diameter == 20.0 && height == 8.0 } else { false } }
+            assert bores == 1
+        }
+    }
+}
+
+test "a rod, a box and what they refuse" {
+    let rod = analytic_cylinder(5.0, 20.0, 3)?
+    assert rod.faces.len() == 3 && close(exact(rod), 500.0 * std.f64.PI, 1e-14)
+    let b = analytic_box(2.0, 3.0, 4.0)?
+    assert exact(b) == 24.0 && b.exact_area == 52.0 && b.adjacency.len() == 12
+    for bad in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert (try analytic_cylinder(bad, 1.0, 32)) is .Err(e) && e.msg == "invalid CNC profile or option: cylinder radius and height must be finite and > 0"
+        assert (try analytic_box(1.0, bad, 1.0)) is .Err(e) && e.msg == "invalid CNC profile or option: box dimensions must be > 0"
+    }
+    assert (try analytic_solid(sc.Mesh.new())) is .Err(e) && e.msg == "invalid or empty geometry: empty mesh"
+}
+
+test "a plate with a hole has exact areas and volume" {
+    let s = analytic_solid(bored_plate(40.0, 30.0, 10.0, 8.0, 32))?
+    assert close(exact(s), (1200.0 - 64.0 * std.f64.PI) * 10.0, 1e-14)
+    let lids = 0.0
+    for f in s.faces { if f is .Plane { exact_area, normal, .. } && std.f64.abs(normal.at.z) == 1.0 { lids += exact_area } }
+    assert close(lids, 2.0 * (1200.0 - 64.0 * std.f64.PI), 1e-13)
+}
+
+test "a rod cut off at any two angles, anywhere, has its exact volume and areas" {
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let r = [0.01f64, 1.0, 30.0][t.pick(3)]
+        let f = sc.cad.step.any_frame(mut t, [0.0f64, 10.0, 1000.0][t.pick(3)] * r)
+        let low = Cut { h: r * (sc.cad.step.part(mut t) - 6.0), a: 1.5 * sc.cad.step.part(mut t), b: 1.5 * sc.cad.step.part(mut t) }
+        let high = Cut { h: r * (sc.cad.step.part(mut t) + 6.0), a: 1.5 * sc.cad.step.part(mut t), b: if t.pick(4) == 0 { 0.0 } else { sc.cad.step.part(mut t) } }
+        // Flats of uneven width, the widest near a tenth of a turn.
+        let turns: Vec<f64> = []
+        let at: f64 = 0.0
+        while at < 0.995 {
+            turns.push(at)
+            at += 0.01 + t.pick(100).to_f64() / 1000.0
+        }
+        let .Ok(s) = try analytic_solid(cut_rod(f, r, turns, low, high)) else { return false }
+        let base = std.f64.PI * r * r
+        let lids = base * (std.f64.sqrt(1.0 + low.a * low.a + low.b * low.b) + std.f64.sqrt(1.0 + high.a * high.a + high.b * high.b))
+        // Far from the origin the corners themselves are only good to the last digit of their place.
+        let tol = 1e-13 * std.f64.max(1.0, f.origin.len() / r)
+        std.f64.abs(exact(s) / (base * (high.h - low.h)) - 1.0) < tol
+            && std.f64.abs(s.exact_area / (lids + 2.0 * std.f64.PI * r * (high.h - low.h)) - 1.0) < tol
+    }
+}
+
+/// A block with its four upright edges rounded to radius `r`, `segs` flats to each.
+priv fn rounded_block(w: f64, d: f64, h: f64, r: f64, segs: u64) -> sc.Mesh {
+    let outline: Vec<sc.V2> = []
+    let corners = [sc.v2(1.0, 1.0), sc.v2(-1.0, 1.0), sc.v2(-1.0, -1.0), sc.v2(1.0, -1.0)]
+    for k in 0..4u64 {
+        let c = corners[k]
+        let middle = sc.v2(c.x * (w / 2.0 - r), c.y * (d / 2.0 - r))
+        for i in 0..segs + 1 {
+            let (s, x) = std.f64.sin_cos((k.to_f64() + i.to_f64() / segs.to_f64()) * std.f64.PI / 2.0)
+            outline.push(sc.v2(middle.x + r * x, middle.y + r * s))
+        }
+    }
+    let m = prism(outline, -h / 2.0, h / 2.0)
+    for k in 0..4u64 {
+        let sum = sc.ZERO
+        for i in 0..segs + 1 { sum = sum.add(m.verts[k * (segs + 1) + i]) }
+        let c = m.verts[k * (segs + 1)].add(m.verts[k * (segs + 1) + segs])
+        let corner = sc.v3(if c.x > 0.0 { w / 2.0 - r } else { r - w / 2.0 }, if c.y > 0.0 { d / 2.0 - r } else { r - d / 2.0 }, 0.0)
+        let id = m.add_surface(sc.Surface.cylinder(corner, sc.AXIS_Z, r))
+        for i in 0..segs { m.faces[2 + k * (segs + 1) + i].surface = .Some(sc.SurfaceRef { id, same_sense: true }) }
+    }
+    m
+}
+
+test "a block with rounded edges is measured by its shape, not by the box around it" {
+    let pi = std.f64.PI
+    let s = analytic_solid(rounded_block(20.0, 12.0, 5.0, 2.0, 6))?
+    assert close(exact(s), (240.0 - (4.0 - pi) * 4.0) * 5.0, 1e-13)
+    assert close(s.exact_area, 2.0 * (240.0 - (4.0 - pi) * 4.0) + 5.0 * (2.0 * (16.0 + 8.0) + 2.0 * pi * 2.0), 1e-13)
+    assert s.faces.count { f => if f is .Cylinder { concave_bore, .. } { !concave_bore } else { false } } == 4
+}
+
+test "a hole across a round bar is measured along the true edge of the two walls" {
+    let m = sc.cad.step.whole_part(sc.cad.step.crossed_cylinder(), "cyl_crosshole")?
+    // What the hole takes out: 4 sqrt(5^2 - y^2) sqrt(1.5^2 - y^2) summed over y, by y = 1.5 sin a.
+    let taken = 0.0
+    let steps: u64 = 200
+    for i in 0..steps {
+        let a = (i.to_f64() + 0.5) / steps.to_f64() * std.f64.PI
+        let (s, c) = std.f64.sin_cos(a)
+        taken += 4.0 * std.f64.sqrt(25.0 - 2.25 * c * c) * 2.25 * s * s * std.f64.PI / steps.to_f64()
+    }
+    assert close(exact(analytic_solid(m)?), 250.0 * std.f64.PI - taken, 1e-10)
+}
+
+test "a solid that is open, partly unknown or falsely labelled has no exact volume" {
+    provide { std.tasks.PoolTasks } {
+        let ring = sc.prim.pipe(16.0, 10.0, 8.0, 24, 1)?
+        let open = ring.clone()
+        let _ = open.faces.pop()?
+        assert exact(analytic_solid(open)?) < 0.0
+
+        let vague = ring.clone()
+        vague.faces[0].surface = .None
+        let v = analytic_solid(vague)?
+        assert exact(v) < 0.0 && v.faceted_face_count == 1 && !v.audit_consistency().step_ready
+        assert (try v.export_step_strict(.Meter)) is .Err(e) && e.msg.contains("1 faceted face(s)") && e.msg.starts_with("export error: ")
+
+        let wrong = ring.clone()
+        for s in mut wrong.surfaces { if s.shape is .Cylinder(r) && r == 10.0 { s.shape = .Cylinder(10.01) } }
+        assert exact(analytic_solid(wrong.clone())?) < 0.0
+        // With a label this far off the writer falls back to flat faces, which is just what a strict export must not hide.
+        for s in mut wrong.surfaces { if s.shape is .Cylinder(r) && r == 10.01 { s.shape = .Cylinder(10.5) } }
+        assert (try analytic_solid(wrong)?.export_step_strict(.Meter)) is .Err(e) && e.msg.ends_with("24 flat face(s) would stand in for curved surfaces that do not fit the mesh")
+
+        let bare = ring.clone()
+        bare.clear_surfaces()
+        assert (try analytic_solid(bare)?.export_step_strict(.Meter)) is .Err(e) && e.msg.contains("faceted")
+    }
+}
+
+test "two records of one cylinder count as one wall" {
+    let m = sc.prim.cylinder(5.0, 20.0, 32, 1)
+    let twin: Option<u32> = .None
+    for fi in 0..m.faces.len() {
+        let .Some(own) = m.faces[fi].surface else { continue }
+        if !(m.surfaces[own.id.to_u64()].shape is .Cylinder(_)) || m.face_centroid(fi).x < 0.0 { continue }
+        if twin == .None { twin = .Some(m.add_surface(m.surfaces[own.id.to_u64()].translated(sc.v3(0.0, 0.0, 3.0)))) }
+        m.faces[fi].surface = .Some(sc.SurfaceRef { id: twin ?? 0, same_sense: true })
+    }
+    let s = analytic_solid(m)?
+    assert s.faces.len() == 4 && close(exact(s), 500.0 * std.f64.PI, 1e-13)
+}
+
+priv fn drilled_ring(segs: u64) -> sc.cad.AnalyticSolid needs { std.tasks.Tasks } fails { sc.Error } { analytic_cylinder(16.0, 8.0, segs)?.cut_cylinder(sc.ZERO, sc.AXIS_Z, 10.0, 12.0, segs)? }
+
+test "a drilled ring has its exact volume however coarse it is, and only an exact one may be saved strictly" {
+    provide { std.tasks.PoolTasks } {
+        let expected = std.f64.PI * (256.0 - 100.0) * 8.0
+        let (coarse, fine) = (drilled_ring(24)?, drilled_ring(64)?)
+        for r in [coarse.clone(), fine] {
+            let a = r.audit_consistency()
+            assert a.step_ready && a.faceted_face_count == 0
+            assert close(exact(r), expected, 1e-12)
+        }
+        let text = coarse.export_step_strict(.Millimeter)?
+        assert text.contains("CYLINDRICAL_SURFACE") && text.contains("PLANE")
+        let back = sc.cad.step.load(std.bytes.of_str(text))?
+        assert back.parts.all { p => p.mesh.is_closed_solid() } && back.parts.len() == 1
+        assert std.f64.abs(back.parts[0].mesh.signed_volume() - expected) < 0.02 * expected
+        let bare = coarse.mesh.clone()
+        bare.clear_surfaces()
+        assert (try analytic_solid(bare)?.export_step_strict(.Millimeter)) is .Err(e) && e.msg.contains("faceted")
+    }
+}
+
+test "a drilled hole is exact in any direction" {
+    provide { std.tasks.PoolTasks } {
+        let block = analytic_box(40.0, 30.0, 20.0)?
+        // Straight down, from below, along the other axes and on the slant, each straight through.
+        for (axis, inside) in [(sc.AXIS_Z, 20.0f64), (sc.AXIS_Z.neg(), 20.0), (sc.AXIS_X, 40.0), (sc.AXIS_Y.neg(), 30.0)] {
+            let s = block.cut_cylinder(sc.v3(1.0, 2.0, 0.5), axis, 4.0, 200.0, 24)?
+            assert s.audit_consistency().step_ready
+            assert close(exact(s), 24000.0 - 16.0 * std.f64.PI * inside, 1e-12)
+        }
+        // On the slant between two parallel walls the hole is longer by 1 / cos.
+        let slant = block.cut_cylinder(sc.ZERO, sc.v3(0.3, 0.0, 1.0), 4.0, 200.0, 32)?
+        assert close(exact(slant), 24000.0 - 16.0 * std.f64.PI * 20.0 * std.f64.sqrt(1.09), 1e-10)
+        for (axis, r, depth) in [(sc.ZERO, 4.0f64, 10.0f64), (sc.AXIS_Z, 0.0, 10.0), (sc.AXIS_Z, 4.0, std.f64.NAN)] {
+            assert (try block.cut_cylinder(sc.ZERO, axis, r, depth, 24)) is .Err(_)
+        }
+    }
+}
+
+// Its first half, the plate sketch at two widths, is in sketch_tests.
+test "a drilled bracket has its exact volume and saves as STEP, STL and 3MF" {
+    provide { std.tasks.PoolTasks } {
+        let bracket = analytic_box(80.0, 40.0, 8.0)?.cut_cylinder(sc.ZERO, sc.AXIS_Z, 5.0, 12.0, 32)?
+        let a = bracket.audit_consistency()
+        assert a.step_ready
+        assert close(exact(bracket), 25600.0 - std.f64.PI * 25.0 * 8.0, 1e-12)
+        assert bracket.export_step_strict(.Millimeter)?.starts_with("ISO-10303-21;")
+        for ext in ["stl", "3mf"] { assert sc.io.write_mesh(bracket.mesh, ext, sc.io.WriteOptions {})?.len() > 500 }
+    }
+}
+
+priv fn rod(r: f64, height: f64, segs: u64, turn: sc.V3, at: sc.V3) -> sc.Mesh {
+    let m = sc.prim.cylinder(r, height, segs, 1)
+    m.rotate_deg(turn.x, turn.y, turn.z)
+    m.translate(at)
+    m
+}
+
+test "a groove down a stepped shaft, a bent flange and three crossed rods all keep valid STEP files" {
+    provide { std.tasks.PoolTasks } {
+        for x in [-60.5f64, 60.5] {
+            let shaft = sc.bool.op(rod(62.0, 214.0, 32, sc.ZERO, sc.v3(0.0, 0.0, 107.0)), rod(87.5, 25.0, 32, sc.ZERO, sc.v3(0.0, 0.0, 225.5)), .Union)?
+            let grooved = sc.bool.op(shaft, rod(5.0, 230.0, 16, sc.ZERO, sc.v3(x, 0.0, 105.0)), .Difference)?
+            let text = sc.step.write(grooved)?
+            assert text.contains("MANIFOLD_SOLID_BREP") && text.contains("CYLINDRICAL_SURFACE(")
+            let back = sc.cad.step.load(std.bytes.of_str(text))?
+            assert back.parts.len() == 1 && back.parts[0].mesh.is_closed_solid()
+            assert std.f64.abs(back.parts[0].mesh.signed_volume() / grooved.signed_volume() - 1.0) < 0.02
+        }
+        let crossed = sc.bool.op(sc.bool.op(rod(0.5, 4.0, 32, sc.v3(0.0, 90.0, 0.0), sc.ZERO), rod(0.5, 4.0, 32, sc.v3(90.0, 0.0, 0.0), sc.ZERO), .Union)?, rod(0.5, 4.0, 32, sc.ZERO, sc.ZERO), .Union)?
+        let text = sc.step.write(crossed)?
+        assert text.contains("MANIFOLD_SOLID_BREP") && !text.contains("NaN") && !text.contains("nan")
+        let back = sc.cad.step.load(std.bytes.of_str(text))?
+        assert back.parts.len() == 1 && back.parts[0].mesh.is_closed_solid()
+    }
+}

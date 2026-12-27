@@ -1,0 +1,200 @@
+namespace sc.fmt
+
+pub const MAX_BYTES: u64 = 33_554_432
+pub const MAX_FACES: u64 = 200_000
+pub const MAX_VERTS: u64 = 600_000
+/// A closed mesh within the two limits above has at most 1.6 million corners.
+pub const MAX_STEPS: u64 = 4_000_000
+/// Named as the maker in the files we write.
+pub const PRODUCER: str = "sanguine ${sc.export.VERSION}"
+
+/// One named mesh, standing where it belongs. `group` is a path such as `engine/bolts`, or empty.
+@derive(Eq) pub struct Part { pub name: str, pub mesh: sc.Mesh, pub group: str = "" }
+/// The same on loan, for writers.
+@derive(Copy) pub struct PartView { pub name: view str, pub mesh: view sc.Mesh, pub group: view str }
+/// What a file with its own unit and up direction holds. The parts are already turned to Z up; `y_up` says what the file used.
+@derive(Eq) pub struct Scene { pub unit: sc.units.Unit, pub y_up: bool, pub parts: Vec<sc.fmt.Part> }
+
+/// All parts as one mesh.
+pub fn merge(parts: Vec<sc.fmt.Part>) -> sc.Mesh {
+    let all = sc.Mesh.new()
+    for i in 0..parts.len() { if i == 0 { all = parts[0].mesh.clone() } else { all.append(parts[i].mesh) } }
+    all
+}
+
+/// The parts that have something to draw. Fails when none has, or when a point is not a number.
+pub fn drawable(parts: Vec<sc.fmt.PartView>, what: str) -> Vec<u64> fails { sc.Error } {
+    let keep: Vec<u64> = [i for i in 0..parts.len() if !parts[i].mesh.verts.is_empty() && !parts[i].mesh.faces.is_empty()]
+    if keep.is_empty() { fail sc.err("cannot export empty scene to $what") }
+    for i in keep { check_finite(parts[i].mesh, what)? }
+    keep
+}
+pub fn check_finite(mesh: sc.Mesh, what: str) fails { sc.Error } {
+    for p in mesh.verts { if !p.is_finite() { fail sc.err("cannot export a mesh with a non-finite point to $what") } }
+}
+
+/// What reading one file may cost. A small file can name the same piece many times, so repeats are counted too.
+pub struct Budget { what: str, faces: u64 = 0, steps: u64 = 0 }
+pub fn Budget.new(what: str) -> sc.fmt.Budget { sc.fmt.Budget { what: what.clone() } }
+pub fn Budget.step(mut b: sc.fmt.Budget, n: u64) fails { sc.Error } {
+    b.steps += n
+    if b.steps > MAX_STEPS { fail sc.err("${b.what} repeats too much geometry (more than $MAX_STEPS corners)") }
+}
+priv fn Budget.face(mut b: sc.fmt.Budget) fails { sc.Error } {
+    if b.faces >= MAX_FACES { fail sc.err("${b.what} exceeds max face budget ($MAX_FACES)") }
+    b.faces += 1
+}
+
+/// Builds a mesh from loops of points, joining points that sit at exactly the same place.
+pub struct Builder { pub mesh: sc.Mesh, spots: Map<(u64, u64, u64), u64>, imported: sc.Tags }
+pub fn Builder.new() -> sc.fmt.Builder { sc.fmt.Builder { mesh: sc.Mesh.new(), spots: Map.new(), imported: sc.Tags.one("imported") } }
+
+/// The same for `0.0` and `-0.0`.
+priv fn place_bits(x: f64) -> u64 { if x == 0.0 { 0 } else { std.f64.to_bits(x) } }
+/// The id of the point at `p`.
+pub fn Builder.point(mut b: sc.fmt.Builder, p: sc.V3) -> u64 {
+    let key = (place_bits(p.x), place_bits(p.y), place_bits(p.z))
+    if b.spots.get_cloned(key) is .Some(id) { return id }
+    let id = b.mesh.add_vert(p)
+    b.spots.insert(key, id)
+    id
+}
+/// Add a face through points of this builder. Corners that repeat the one before are dropped, and a face left with
+/// fewer than three is not added. `colors` is empty or has one entry per corner; `flip` turns the loop round.
+pub fn Builder.face(mut b: sc.fmt.Builder, mut budget: sc.fmt.Budget, ids: [u64], colors: [[f32; 4]], mat: u16, flip: bool) -> bool fails { sc.Error } {
+    budget.step(ids.len() + 1)?
+    let ring = sc.Ring.new()
+    let kept: Vec<[f32; 4]> = []
+    for i in 0..ids.len() {
+        if i > 0 && ids[i] == ids[i - 1] { continue }
+        ring.push(ids[i])
+        if colors.len() > 0 { kept.push(colors[i]) }
+    }
+    if ring.len() >= 3 && ring.at(ring.len() - 1) == ring.at(0) {
+        ring.truncate(ring.len() - 1)
+        let _ = kept.try_pop()
+    }
+    if ring.len() < 3 { return false }
+    budget.face()?
+    let fi = b.mesh.add_face_with_tags(ring.view(), 0, .None, b.imported)
+    b.mesh.faces[fi].colors = move kept
+    b.mesh.faces[fi].mat_id = mat
+    if flip { b.mesh.faces[fi].reverse() }
+    true
+}
+/// The mesh, right side out when it is closed. `.None` when it has no face.
+pub fn Builder.finish(move b: sc.fmt.Builder, what: str) -> Option<sc.Mesh> fails { sc.Error } {
+    let mesh = move b.mesh
+    if mesh.faces.is_empty() { return .None }
+    for p in mesh.verts { if !p.is_finite() { fail sc.err("$what contains non-finite vertex coordinate") } }
+    turn_outward(mut mesh)
+    .Some(mesh)
+}
+
+/// Turn a mesh without open edges right side out. Fans are enough to tell the side, and stay fast on huge faces.
+pub fn turn_outward(mut m: sc.Mesh) {
+    let edges: Vec<u64> = []
+    let six = 0.0
+    let o = m.verts[0]
+    for f in m.faces {
+        let ids = f.ring.view()
+        let a = m.verts[ids[0]].sub(o)
+        let prev = ids[ids.len() - 1]
+        for i in 0..ids.len() {
+            if ids[i] != prev { edges.push(if ids[i] < prev { ids[i] << 32 | prev } else { prev << 32 | ids[i] }) }
+            if i > 1 { six += a.dot(m.verts[prev].sub(o).cross(m.verts[ids[i]].sub(o))) }
+            prev = ids[i]
+        }
+    }
+    if six >= 0.0 { return }
+    edges.sort()
+    for i in 0..edges.len() {
+        let lone = (i == 0 || edges[i - 1] != edges[i]) && (i + 1 == edges.len() || edges[i + 1] != edges[i])
+        if lone { return }
+    }
+    m.flip_winding()
+}
+
+/// Hands out part names, adding `_2`, `_3` and so on to repeats.
+pub struct Names { used: std.Set<str>, next: Map<str, u64> }
+pub fn Names.new() -> sc.fmt.Names { sc.fmt.Names { used: std.Set.new(), next: Map.new() } }
+pub fn Names.unique(mut n: sc.fmt.Names, wanted: str) -> str {
+    let root = if wanted.trim_view().is_empty() { "part" } else { wanted.trim() }
+    if !n.used.contains(root) {
+        n.used.insert(root.clone())
+        return root
+    }
+    // Remembering where the count stood keeps thousands of equal names fast.
+    let k = n.next.get(root) ?? 2
+    let name = "${root}_$k"
+    while n.used.contains(name) {
+        k += 1
+        name = "${root}_$k"
+    }
+    n.next.insert(root, k + 1)
+    n.used.insert(name.clone())
+    name
+}
+
+/// The first colour a part has, for formats that hold one per object.
+pub fn representative_color(mesh: sc.Mesh) -> [f32; 4] {
+    if mesh.faces.is_empty() { sc.Material.standard().color } else { sc.fmt.corner_color(mesh, mesh.faces[0], 0) }
+}
+/// 0 to 1 as 0 to 255.
+pub fn to_byte(x: f64) -> u8 { std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 255.0).to_u8() }
+
+/// A plain material of one colour.
+pub fn painted(move name: str, color: [f32; 4]) -> sc.Material { sc.Material { name: move name, color } }
+
+/// Give a mesh its materials. Each face's `mat_id` is an index into `looks`; looks no face uses are left out,
+/// and faces whose look is unknown get the standard material when others have one.
+pub fn set_materials(mut mesh: sc.Mesh, looks: Vec<Option<sc.Material>>) {
+    let slots: Vec<Option<u16>> = Vec.filled(looks.len(), .None)
+    let used: Vec<bool> = Vec.filled(looks.len(), false)
+    for f in mesh.faces { used[f.mat_id.to_u64()] = true }
+    let any = false
+    for i in 0..looks.len() { any = any || (used[i] && looks[i].is_some()) }
+    let plain: Option<u16> = .None
+    if any { for i in 0..looks.len() {
+        if !used[i] { continue }
+        if looks[i].is_none() && plain.is_some() {
+            slots[i] = plain
+            continue
+        }
+        slots[i] = .Some(mesh.materials.len().to_u16())
+        if looks[i].is_none() { plain = slots[i] }
+        mesh.materials.push(looks[i].clone() ?? sc.Material.standard())
+    } }
+    for f in mut mesh.faces { f.mat_id = slots[f.mat_id.to_u64()] ?? 0 }
+}
+/// The faces of each material, for formats that list them apart. A mesh without materials has one list, and a number past
+/// the end means the last one, as in GLB files.
+pub fn faces_by_material(mesh: sc.Mesh) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in 0..std.num.max(1, mesh.materials.len())]
+    for i in 0..mesh.faces.len() {
+        let m = mesh.faces[i].mat_id.to_u64()
+        out[std.num.min(m, out.len() - 1)].push(i)
+    }
+    out
+}
+
+/// The unit whose length is closest to `meters`, and what to multiply lengths by to be right in that unit.
+pub fn unit_and_scale(meters: f64) -> (sc.units.Unit, f64) {
+    let unit = unit_from_meters(meters)
+    let scale = meters / unit.meters_per_unit()
+    // Many programs write an inch as 0.02539999969.
+    (unit, if std.f64.abs(scale - 1.0) < 1e-6 { 1.0 } else { scale })
+}
+/// The unit whose length is closest to `meters`.
+pub fn unit_from_meters(meters: f64) -> sc.units.Unit {
+    let best = sc.units.Unit.Meter
+    let best_off = std.f64.INFINITY
+    for u in [sc.units.Unit.Micrometer, .Millimeter, .Centimeter, .Meter, .Inch, .Foot] {
+        let off = std.f64.abs((meters - u.meters_per_unit()) / u.meters_per_unit())
+        if off < best_off {
+            best_off = off
+            best = u
+        }
+    }
+    best
+}

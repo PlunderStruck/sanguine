@@ -1,0 +1,182 @@
+namespace sc.bool
+
+/// Which face of which operand a face of the result comes from.
+@derive(Copy, Eq, Show, Hash) pub enum Source { Base(u64), Tool(u64) }
+
+/// A face of the result over shared points, before it is dressed with its source's attributes:
+/// the outline first, then the holes in it. An `uncut` face without `loops` stays exactly as it is.
+priv struct Draft { face: u64, tool: bool, flip: bool, uncut: bool, piece: u64, loops: Vec<Vec<u64>> }
+
+/// Collect every face of the result, A's first, each solid's in its own order.
+priv fn draft_faces(a: sc.Mesh, b: sc.Mesh, w: Parts, c: Contacts, cuts: Map<u64, Vec<u64>>, near: Near, s: Sheets, fates: [Fate], op: sc.bool.Op) -> Vec<Draft> {
+    let of_piece = collect(w.pieces.len(), [(s.regions[i].piece, i) for i in 0..s.regions.len()])
+    // The fate of each patch that stays in one piece.
+    let whole: Vec<Option<Fate>> = Vec.with_capacity(w.pieces.len())
+    let slits = find_slits(w, s, fates)
+    for p in 0..w.pieces.len() {
+        let rs = items_of(of_piece, p)
+        let fate = if rs.len() > 0 { fates[rs[0]] } else { Fate.Drop }
+        let agree = !slits.pieces[p]
+        for r in rs { if fates[r] != fate { agree = false } }
+        whole.push(if agree { .Some(fate) } else { .None })
+    }
+    let stays = uncut_faces(a, b, w, c, cuts, near, whole)
+    let out: Vec<Draft> = []
+    let slot = s.regions.len()
+    let drawn = Vec.filled(w.pieces.len(), false)
+    for tool in [false, true] {
+        let m = one_of(a, b, tool)
+        let base = if tool { a.verts.len() } else { 0 }
+        let ids = if tool { near.b.view_of() } else { near.a.view_of() }
+        let hot = if tool { near.hot_b.view_of() } else { near.hot_a.view_of() }
+        let first = if tool { near.a.len() } else { 0 }
+        let k: u64 = 0
+        for fi in 0..m.faces.len() {
+            if k >= ids.len() || ids[k] != fi || !hot[k] {
+                let fate = fate_of(op, tool, .Alone, 0)
+                if k < ids.len() && ids[k] == fi {
+                    fate = fates[slot]
+                    slot += 1
+                    k += 1
+                }
+                if fate is .Drop { continue }
+                let d = Draft { face: fi, tool, flip: fate is .KeepFlipped, uncut: true, piece: NONE, loops: [] }
+                if (m.faces[fi].ring.view().any { v => w.rep[v + base] != v + base }) {
+                    let ring = [w.rep[v + base] for v in m.faces[fi].ring.view()]
+                    drop_spikes(mut ring)
+                    if ring.len() < 3 { continue }
+                    d.loops.push(move ring)
+                }
+                out.push(move d)
+                continue
+            }
+            let from = w.of_face[first + k]
+            let to = w.of_face[first + k + 1]
+            k += 1
+            if from == to { continue }
+            if stays[first + k - 1] is .Some(x) {
+                if x.0 != .Drop { out.push(Draft { face: fi, tool, flip: x.0 is .KeepFlipped, uncut: true, piece: w.facets[from].piece, loops: [x.1.clone()] }) }
+                continue
+            }
+            for g in from..to {
+                let p = w.facets[g].piece
+                if drawn[p] { continue }
+                drawn[p] = true
+                let sides: Vec<(u64, u64)> = []
+                let flip = false
+                for r in items_of(of_piece, p) {
+                    if fates[r] is .Drop { continue }
+                    if fates[r] is .KeepFlipped { flip = true }
+                    for x in s.regions[r].sides { sides.push(x) }
+                }
+                for loops in sort_holes(w.pts, w.pieces[p], trace_loops(w.pts, w.pieces[p], slits.edges, move sides)) {
+                    out.push(Draft { face: fi, tool, flip, uncut: false, piece: p, loops: loops.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+/// What becomes of each near face that can stay in one piece, and its outline. `.None` for one that has to be drawn
+/// anew from its patches.
+priv fn uncut_faces(a: sc.Mesh, b: sc.Mesh, w: Parts, c: Contacts, cuts: Map<u64, Vec<u64>>, near: Near, whole: [Option<Fate>]) -> Vec<Option<(Fate, Vec<u64>)>> {
+    let out: Vec<Option<(Fate, Vec<u64>)>> = Vec.with_capacity(w.of_face.len())
+    for i in 0..w.of_face.len() - 1 {
+        let from = w.of_face[i]
+        let to = w.of_face[i + 1]
+        let same: Option<Fate> = if from == to { .None } else { whole[w.facets[from].piece] }
+        for g in from..to { if whole[w.facets[g].piece] != same { same = .None } }
+        let .Some(fate) = same else { out.push(.None); continue }
+        if fate is .Drop { out.push(.Some((fate, []))); continue }
+        let tool = i >= near.a.len()
+        let m = one_of(a, b, tool)
+        let fi = if tool { near.b[i - near.a.len()] } else { near.a[i] }
+        let ring = full_ring(m, w, c, cuts, fi, if tool { a.verts.len() } else { 0 }, from, to)
+        // A bent face with a new corner would fold along other lines, so its triangles go out one by one.
+        let stays = sc.Ring.from(ring).is_simple() && (to - from == 1 || ring.len() == m.faces[fi].ring.len())
+        out.push(if stays { .Some((fate, move ring)) } else { .None })
+    }
+    // A patch can hold triangles of several faces. Drawing it anew draws all of them, so then none of the faces stays.
+    let anew = Vec.filled(w.pieces.len(), false)
+    let more = true
+    while more {
+        more = false
+        for i in 0..out.len() {
+            let hit = out[i] is .None
+            for g in w.of_face[i]..w.of_face[i + 1] { if anew[w.facets[g].piece] { hit = true } }
+            if !hit { continue }
+            out[i] = .None
+            for g in w.of_face[i]..w.of_face[i + 1] {
+                if !anew[w.facets[g].piece] { more = true }
+                anew[w.facets[g].piece] = true
+            }
+        }
+    }
+    out
+}
+/// Seams between kept regions of one patch where other kept faces end too, as when a groove just reaches the
+/// surface from below. The patch stays open there, so that the faces can pair up two by two.
+priv struct Slits { edges: std.Set<(u64, u64)>, pieces: Vec<bool> }
+priv fn find_slits(w: Parts, s: Sheets, fates: [Fate]) -> Slits {
+    let sides: Vec<Side> = []
+    for r in 0..s.regions.len() {
+        if fates[r] is .Drop { continue }
+        for x in s.regions[r].sides { sides.push(Side { from: x.0, to: x.1, owner: s.regions[r].piece }) }
+    }
+    let out = Slits { edges: Set.new(), pieces: Vec.filled(w.pieces.len(), false) }
+    let g = group_edges(w.pts.len(), sides)
+    for r in 0..g.runs.len() - 1 {
+        let run = g.order[g.runs[r]..g.runs[r + 1]]
+        if run.len() < 3 { continue }
+        for i in run {
+            for j in run {
+                if sides[i].owner != sides[j].owner || sides[i].from != sides[j].to { continue }
+                out.pieces[sides[i].owner] = true
+                let _ = out.edges.insert((std.num.min(sides[i].from, sides[i].to), std.num.max(sides[i].from, sides[i].to)))
+            }
+        }
+    }
+    out
+}
+/// The outline of a face with every point found on its edges.
+priv fn full_ring(m: sc.Mesh, w: Parts, c: Contacts, cuts: Map<u64, Vec<u64>>, fi: u64, base: u64, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ring = [w.rep[v + base] for v in m.faces[fi].ring.view()]
+    for i in 0..ring.len() {
+        let u = ring[i]
+        let v = ring[(i + 1) % ring.len()]
+        if u == v { continue }
+        let e = NONE
+        for g in from..to {
+            let f = w.facets[g]
+            for k in 0..f.count { if w.corners[f.first + k] == u && w.corners[f.first + (k + 1) % f.count] == v { e = w.edge_at[f.first + k] } }
+        }
+        if e == NONE || w.edges[e].inner {
+            out.push(u)
+            continue
+        }
+        let full: Vec<u64> = [w.edges[e].a]
+        for x in items_of(c.on, e) { full.push(x) }
+        full.push(w.edges[e].b)
+        if w.edges[e].a != u { full.reverse() }
+        for k in 1..full.len() { split_link(cuts, full[k - 1], full[k]) { x, _ => out.push(x) } }
+    }
+    drop_spikes(mut out)
+    out
+}
+/// Take out repeated points and stretches where the loop runs back over itself.
+priv fn drop_spikes(mut ring: Vec<u64>) {
+    let out: Vec<u64> = Vec.with_capacity(ring.len())
+    for v in ring {
+        let n = out.len()
+        if n > 0 && out[n - 1] == v { continue }
+        if n > 1 && out[n - 2] == v { out.truncate(n - 1) } else { out.push(v) }
+    }
+    // The same where the end meets the start.
+    let from: u64 = 0
+    let to = out.len()
+    while to - from > 2 {
+        if out[to - 1] == out[from] { to -= 1 } else if out[to - 2] == out[from] { to -= 2 } else if out[to - 1] == out[from + 1] { from += 1 } else { break }
+    }
+    ring = out[from..to].to_vec()
+}

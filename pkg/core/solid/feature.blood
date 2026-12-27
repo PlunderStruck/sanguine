@@ -1,0 +1,377 @@
+namespace sc.solid
+
+/// A place on the skin, with its outward direction. `off` is how far from the skin it may still be.
+@derive(Copy) struct Hit { p: sc.V3, n: sc.V3, leaf: u32, off: f64 = 0.0 }
+
+/// A corner of the final triangles. It lies on the true skin, and on the crease or in the corner when there is one:
+/// `n[0..k]` are the directions of the 1, 2 or 3 surfaces that meet there. `free` says that one of them has no name, and
+/// `rim` that it is on the crease of a part thinner than the cubes. `gap` is how far from the skin the crossings around
+/// it stayed: not at all, but where the distance jumps.
+@derive(Copy) struct Knot { p: sc.V3, n: [sc.V3; 3], leaf: [u32; 3], k: u32, free: bool = false, rim: bool = false, gap: f64 = 0.0 }
+
+/// Scratch space for one worker. `way` is the side from which to look for creases, if that matters. `touched` collects the
+/// smallest cubes that may have skin in them. `seen` and `cuts` remember the last distances at corners of cubes and the
+/// last crossings of their edges, which the cubes around them need as well, and `named` the surfaces found at those. `on`
+/// holds the ones at the crossings in `hits`, when it helps to know them. `near` is what the last closer look around a crease
+/// found, for a thin rim only.
+struct Desk { job: u64, st: Slate, pad: Pad, hits: Vec<Hit>, near: Vec<Hit>, groups: Vec<Hit>, faces: Vec<Face>, way: sc.V3, touched: Vec<Spot>, seen: Vec<(Tag, f64)>, cuts: Vec<(Tag, Hit)>, named: Vec<(sc.V3, u64, Option<Sheet>)>, on: Vec<Sheet> }
+fn desk() -> Desk { Desk { job: 0, st: slate(), pad: pad(), hits: [], near: [], groups: [], faces: [], way: sc.ZERO, touched: [], seen: [], cuts: [], named: [], on: [] } }
+/// Something that was found out during a job. What there is at a place can hang by a hair on the cube that asked for it, so
+/// it is not kept for the next job: which one that is differs from one run to the next.
+@derive(Copy, Eq) struct Tag { key: u64, job: u64 }
+const UNTAGGED: Tag = Tag { key: 0, job: 0 }
+/// Desks that nobody works at right now. What was found out about fillets at one helps whoever takes it next.
+linear struct Desks { free: std.sync.Mutex<Vec<Desk>> }
+fn desks() -> Desks { Desks { free: std.sync.Mutex.new([]) } }
+fn Desks.take(all: Desks) -> Desk {
+    let left: Option<Desk> = all.free.with { mut v => v.try_pop() }
+    let d = left ?? desk()
+    d.touched = []
+    d.on = []
+    d.job += 1
+    d
+}
+fn Desks.back(all: Desks, move d: Desk) { all.free.with { mut v => v.push(d) } }
+/// The cubes lie somewhere else from now on.
+fn Desks.moved(all: Desks) {
+    all.free.with { mut v => for d in mut v {
+        d.seen = []
+        d.cuts = []
+    } }
+}
+/// Everything about fillets that was found out at any of them goes to the shape, for all.
+fn Desks.share(all: Desks, mut s: sc.solid.Solid) {
+    let v: Vec<Desk> = all.free.with { mut v => std.mem.take(mut v) }
+    for d in mut v {
+        s.camps.learn_all(d.st.found())
+        s.camps.learn_all(d.pad.st.found())
+    }
+    for d in move v { all.back(d) }
+}
+fn Desks.close(move all: Desks) {
+    let Desks { free } = all
+    let _ = std.sync.Mutex.into_inner(free)
+}
+priv const REMEMBERED_BITS: u32 = 12
+/// Where to remember what belongs to `key`.
+@inline(always) priv fn shelf(key: u64) -> u64 { key.wrapping_mul(0x9E3779B97F4A7C15) >> (64 - REMEMBERED_BITS) }
+/// The number of a cube's corner. Cubes of all sizes have the same one for the same place.
+fn Spot.corner_key(p: Spot, i: u64) -> u64 {
+    let (x, y, z) = ((p.x.to_u64() + (i & 1)) << p.level, (p.y.to_u64() + ((i >> 1) & 1)) << p.level, (p.z.to_u64() + (i >> 2)) << p.level)
+    ((z << 21 | y) << 21 | x) + 1
+}
+/// The distance at a corner of a cube.
+fn Solid.at_corner(s: sc.solid.Solid, g: Grid, steps: [Step], at: Spot, i: u64, mut d: Desk) -> f64 {
+    let key = Tag { key: at.corner_key(i), job: d.job }
+    if d.seen.is_empty() { d.seen = Vec.filled(1u64 << REMEMBERED_BITS, (UNTAGGED, 0.0f64)) }
+    let k = shelf(key.key)
+    if d.seen[k].0 == key { return d.seen[k].1 }
+    // Neighbours share it, so it must not hang on what is known in just one of them.
+    let home = d.st.go_out()
+    let v = s.run(steps, g.corner(at, i), mut d.st).d
+    d.st.home = home
+    d.seen[k] = (key, v)
+    v
+}
+/// Where the skin crosses the edge of a cube from the corner `i` inside to the corner `o` outside.
+fn Solid.at_edge(s: sc.solid.Solid, g: Grid, steps: [Step], at: Spot, i: u64, o: u64, di: f64, dn: f64, mut d: Desk) -> Hit {
+    let home = d.st.go_out()
+    if at.level > 0 {
+        let h = s.crossing(steps, g.corner(at, i), g.corner(at, o), di, dn, mut d.st)
+        d.st.home = home
+        return h
+    }
+    // Three edges start at every corner, two bits tell them apart.
+    let key = Tag { key: at.corner_key(i & o) | (((i ^ o) >> 1) + 1) << 62, job: d.job }
+    if d.cuts.is_empty() { d.cuts = Vec.filled(1u64 << REMEMBERED_BITS, (UNTAGGED, Hit { p: sc.ZERO, n: sc.ZERO, leaf: 0 })) }
+    let k = shelf(key.key)
+    if d.cuts[k].0 == key {
+        d.st.home = home
+        return d.cuts[k].1
+    }
+    let h = s.crossing(steps, g.corner(at, i), g.corner(at, o), di, dn, mut d.st)
+    d.st.home = home
+    d.cuts[k] = (key, h)
+    h
+}
+
+/// The surface that the skin follows at `p`, if it has a name.
+fn Solid.named_at(s: sc.solid.Solid, steps: [Step], p: sc.V3, mut d: Desk) -> Option<Sheet> {
+    if d.named.is_empty() { d.named = Vec.filled(1u64 << REMEMBERED_BITS, (sc.V3.splat(std.f64.INFINITY), 0u64, .None)) }
+    let k = shelf(std.f64.to_bits(p.x) ^ std.f64.to_bits(p.y).rotate_left(21) ^ std.f64.to_bits(p.z).rotate_left(42))
+    if d.named[k].0 == p && d.named[k].1 == d.job { return d.named[k].2 }
+    let x = s.sheet_in(steps, p)
+    d.named[k] = (p, d.job, x)
+    x
+}
+/// The step that leads from a place to the skin. Where a soft blend almost cancels the slope it is kept short.
+fn downhill(r: Probe) -> sc.V3 { r.g.scale(r.d / sc.greater(r.g.len_sq(), 0.02)) }
+/// How many more steps a walk may take there.
+priv const FLAT_TRIES: u64 = 6
+/// Walk from `p` straight to the skin.
+fn Solid.drop_to_skin(s: sc.solid.Solid, steps: [Step], p: sc.V3, mut st: Slate, tries: u64) -> Hit {
+    let at = p
+    let r = s.run(steps, at, mut st)
+    let (n, left) = (0u64, tries)
+    while n < left && std.f64.abs(r.d) >= 1e-13 * (1.0 + at.len()) {
+        n += 1
+        at = at.sub(downhill(r))
+        r = s.run(steps, at, mut st)
+        if r.g.len_sq() < 0.25 { left = tries + FLAT_TRIES }
+    }
+    Hit { p: at, n: r.g.normalized(), leaf: r.leaf, off: std.f64.abs(r.d) }
+}
+
+/// The same as [[drop_to_skin]], sooner where one of the surfaces in `d.on` gives the distance at `p`.
+fn Solid.drop_onto(s: sc.solid.Solid, steps: [Step], p: sc.V3, mut d: Desk, tries: u64) -> Hit {
+    if !d.on.is_empty() {
+        let r = s.run(steps, p, mut d.st)
+        for x in d.on {
+            let far = x.at(p)
+            if std.f64.abs(far - r.d) > hair(p) { continue }
+            let q = p.sub(x.normal(p).scale(far))
+            let off = std.f64.abs(x.at(q))
+            if off <= 1e-12 * (1.0 + q.len()) { return Hit { p: q, n: x.normal(q), leaf: r.leaf, off } }
+        }
+    }
+    s.drop_to_skin(steps, p, mut d.st, tries)
+}
+
+/// Where the skin crosses the line between a point inside (`a`) and one outside (`b`), whose distances are given. Where the
+/// distance jumps there, `off` is the larger of what it is on the two sides.
+fn Solid.crossing(s: sc.solid.Solid, steps: [Step], a: sc.V3, b: sc.V3, da: f64, db: f64, mut st: Slate) -> Hit {
+    let (lo, hi, dl, dh) = (0.0f64, 1.0f64, da, db)
+    let best = Hit { p: a, n: sc.AXIS_Z, leaf: 0 }
+    let eps = 1e-12 * (b.sub(a).len() + 1e-6 * a.len())
+    let last: i64 = 0
+    let (inside, outside) = (-da, db)
+    // Where the slope at the last place leads.
+    let ahead = -1.0
+    for turn in 0..40u64 {
+        // Failing that a straight-line guess, pulled off a side that stays put too long.
+        let t = if turn > 8 { 0.5 * (lo + hi) } else if ahead > lo && ahead < hi { ahead } else { sc.within(lo + (hi - lo) * dl / (dl - dh), lo + 1e-3 * (hi - lo), hi - 1e-3 * (hi - lo)) }
+        let p = a.lerp(b, t)
+        let r = s.run(steps, p, mut st)
+        let slope = r.g.dot(b.sub(a))
+        ahead = if slope > 0.0 { t - r.d / slope } else { -1.0 }
+        best = Hit { p, n: r.g.normalized(), leaf: r.leaf, off: std.f64.abs(r.d) }
+        if std.f64.abs(r.d) <= eps { return best }
+        if hi - lo < 1e-14 { break }
+        if r.d < 0.0 {
+            lo = t
+            dl = r.d
+            inside = -r.d
+            if last < 0 { dh *= 0.5 }
+            last = -1
+        } else {
+            hi = t
+            dh = r.d
+            outside = r.d
+            if last > 0 { dl *= 0.5 }
+            last = 1
+        }
+    }
+    best.off = sc.greater(inside, outside)
+    best
+}
+
+/// Directions to look around a point: spread evenly, and in line with nothing.
+const LOOK: [sc.V3; 10] = [
+    sc.V3 { x: 0.312, y: 0.218, z: 0.925 }, sc.V3 { x: -0.823, y: 0.401, z: 0.402 }, sc.V3 { x: 0.196, y: -0.921, z: 0.337 }, sc.V3 { x: 0.853, y: 0.482, z: -0.198 },
+    sc.V3 { x: -0.287, y: -0.236, z: -0.928 }, sc.V3 { x: -0.541, y: -0.782, z: -0.309 }, sc.V3 { x: 0.601, y: -0.512, z: -0.614 }, sc.V3 { x: -0.402, y: 0.861, z: -0.312 },
+    sc.V3 { x: 0.271, y: 0.853, z: 0.446 }, sc.V3 { x: 0.879, y: -0.331, z: 0.342 },
+]
+
+/// Sort directions into groups that differ by more than the angle whose cosine is `same`. Keeps the first of each.
+priv fn group(hits: [Hit], same: f64, mut out: Vec<Hit>) {
+    out.clear()
+    for h in hits {
+        let known = out.any { o => o.n.dot(h.n) > same }
+        if !known { out.push(h) }
+    }
+}
+/// The point nearest `from` that lies on the planes of these hits (all of them if possible, in the least-squares sense).
+priv fn meet_planes(hits: [Hit], from: sc.V3) -> sc.V3 {
+    if hits.len() == 2 {
+        let c = hits[0].n.dot(hits[1].n)
+        let det = 1.0 - c * c
+        if det < 1e-10 { return from }
+        let a = hits[0].p.sub(from).dot(hits[0].n)
+        let b = hits[1].p.sub(from).dot(hits[1].n)
+        return from.add(hits[0].n.scale((a - c * b) / det)).add(hits[1].n.scale((b - c * a) / det))
+    }
+    let (xx, xy, xz, yy, yz, zz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let rhs = sc.ZERO
+    for h in hits {
+        let n = h.n
+        xx += n.x * n.x
+        xy += n.x * n.y
+        xz += n.x * n.z
+        yy += n.y * n.y
+        yz += n.y * n.z
+        zz += n.z * n.z
+        rhs = rhs.add(n.scale(h.p.sub(from).dot(n)))
+    }
+    let c0 = sc.v3(yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy)
+    let det = xx * c0.x + xy * c0.y + xz * c0.z
+    if det < 1e-7 { return from }
+    let c1 = sc.v3(c0.y, xx * zz - xz * xz, xy * xz - xx * yz)
+    let c2 = sc.v3(c0.z, c1.z, xx * yy - xy * xy)
+    from.add(sc.v3(c0.dot(rhs), c1.dot(rhs), c2.dot(rhs)).scale(1.0 / det))
+}
+@inline(always) fn holds(c: Cell, p: sc.V3, slack: f64) -> bool {
+    let d = p.sub(c.at)
+    let r = c.h * slack
+    std.f64.abs(d.x) <= r && std.f64.abs(d.y) <= r && std.f64.abs(d.z) <= r
+}
+@inline(always) priv fn smooth_knot(h: Hit) -> Knot { Knot { p: h.p, n: [h.n, h.n, h.n], leaf: [h.leaf, h.leaf, h.leaf], k: 1 } }
+
+/// `h` when it is on the skin and in the cube, otherwise `plain`.
+priv fn settled(h: Hit, plain: Hit, c: Cell) -> Hit { if holds(c, h.p, 1.0) && h.off <= 1e-9 * (1.0 + h.p.len()) { h } else { plain } }
+
+/// Where the skin crosses the cube on the straight line through `mid`, taken the way the crossings in `d.hits` face on
+/// average. Failing that, the crossing nearest to `mid`, which lies on the cube's rim, where it can crowd its neighbours.
+priv fn Solid.through(s: sc.solid.Solid, steps: [Step], mid: sc.V3, c: Cell, mut d: Desk) -> Hit {
+    let out = sc.ZERO
+    for h in d.hits { out = out.add(h.n) }
+    out = out.normalized()
+    let off = mid.sub(c.at)
+    // How far the line stays in the cube, each way.
+    let (back, ahead) = (std.f64.INFINITY, std.f64.INFINITY)
+    for x in 0..3u64 {
+        let (o, v) = (along(off, x), along(out, x))
+        if std.f64.abs(v) < 1e-9 { continue }
+        let (p, q) = ((-c.h - o) / v, (c.h - o) / v)
+        ahead = sc.lesser(ahead, sc.greater(p, q))
+        back = sc.lesser(back, -sc.lesser(p, q))
+    }
+    if ahead < 4.0 * c.h && back < 4.0 * c.h && ahead >= 0.0 && back >= 0.0 {
+        let (a, b) = (mid.sub(out.scale(back)), mid.add(out.scale(ahead)))
+        let (da, db) = (s.run(steps, a, mut d.st).d, s.run(steps, b, mut d.st).d)
+        if da < 0.0 && db >= 0.0 {
+            let h = s.crossing(steps, a, b, da, db, mut d.st)
+            if h.off <= 1e-9 * (1.0 + h.p.len()) { return h }
+        }
+    }
+    let best = d.hits[0]
+    for h in d.hits { if h.p.sub(mid).len_sq() < best.p.sub(mid).len_sq() { best = h } }
+    best
+}
+
+/// Whether the skin can run on from one place to the other in one gentle bend.
+priv fn Hit.flows(a: Hit, b: Hit) -> bool {
+    let way = a.p.sub(b.p)
+    let turn = a.n.sub(b.n).len()
+    turn < 0.1 && sc.greater(std.f64.abs(way.dot(a.n)), std.f64.abs(way.dot(b.n))) <= (0.6 * turn + 1e-6) * way.len()
+}
+/// Choose the triangle corner for one piece of skin in a cube, from the places in `d.hits` where it crosses the cube's
+/// edges. `kink` says to look for creases and corners, and `last` that what is too small to show at the edges can stay out.
+fn Solid.settle(s: sc.solid.Solid, steps: [Step], c: Cell, kink: bool, last: bool, mut d: Desk) -> Knot {
+    let mid = sc.ZERO
+    for h in d.hits { mid = mid.add(h.p) }
+    mid = mid.scale(1.0 / d.hits.len().to_f64())
+    // To name a surface takes longer than to ask a simple shape a few times.
+    d.on.clear()
+    let named = kink && !steps[steps.len() - 1].even && s.name_all(steps, mut d)
+    let plain = s.drop_onto(steps, mid, mut d, 5)
+    // Where a fillet stops fitting, the skin ends in a step with no direction of its own. The middle keeps it even.
+    if d.hits.any({ h => h.off > 1e-7 * (1.0 + h.p.len()) }) { return smooth_knot(Hit { p: mid, n: plain.n, leaf: plain.leaf }) }
+    if !holds(c, plain.p, 1.0) || plain.off > 1e-9 * (1.0 + mid.len()) {
+        plain = s.through(steps, mid, c, mut d)
+    }
+    if !kink || last && d.hits.all({ h => h.flows(plain) }) { return smooth_knot(plain) }
+    if named && s.settle_by_name(steps, c, mid, plain, mut d) is .Some(k) { return k }
+
+    // Guess from the crossings, then look again and again from closer by: flat pieces are exact at once, and
+    // curved ones look flatter each time, so the guess lands on the true crease.
+    group(d.hits, 0.995, mut d.groups)
+    let at = plain.p
+    if d.groups.len() > 1 {
+        let p = meet_planes(d.groups, mid)
+        if holds(c, p, 1.0) { at = p }
+    }
+    let r = c.h * 0.7
+    for round in 0..5u64 {
+        d.near.clear()
+        for look in LOOK {
+            let h = s.drop_onto(steps, at.add(look.scale(r)), mut d, 4)
+            if h.p.sub(at).len() < 3.0 * r && h.n.dot(d.way) > -0.1 { d.near.push(h) }
+        }
+        if d.near.is_empty() { return s.settle_late(steps, c, mid, plain, named, mut d) }
+        // Two directions are two surfaces only if they still differ when seen from close by.
+        group(d.near, if round < 2 { 0.98 } else { 0.99996 }, mut d.groups)
+        let before = at
+        if d.groups.len() == 1 {
+            at = s.drop_to_skin(steps, at, mut d.st, 4).p
+            // A crease may still be just out of sight, unless this was already the widest look.
+            if round >= 1 { return smooth_knot(settled(s.drop_to_skin(steps, at, mut d.st, 4), plain, c)) }
+        } else {
+            if d.groups.len() > 3 { d.groups.truncate(8) }
+            at = meet_planes(d.groups, at)
+        }
+        if !holds(c, at, 1.02) { return s.settle_late(steps, c, mid, plain, named, mut d) }
+        r = if round == 0 { c.h * 0.12 } else { sc.greater(r * 0.12, 1e-9 * (1.0 + at.len())) }
+        if round >= 2 && before.sub(at).len() < 1e-12 * (1.0 + at.len()) { break }
+    }
+    // A crease that is not on the skin was only a tight bend. In the middle between two skins nothing points the way
+    // to either, so standing still is not enough.
+    let on = s.drop_to_skin(steps, at, mut d.st, 6)
+    if on.p.sub(at).len() > 1e-9 * (1.0 + at.len()) || on.off > 1e-9 * (1.0 + at.len()) { return smooth_knot(settled(on, plain, c)) }
+    let k = std.num.min(d.groups.len(), 3)
+    let n = [d.groups[0].n, d.groups[if k > 1 { 1 } else { 0 }].n, d.groups[if k > 2 { 2 } else { 0 }].n]
+    let leaf = [d.groups[0].leaf, d.groups[if k > 1 { 1 } else { 0 }].leaf, d.groups[if k > 2 { 2 } else { 0 }].leaf]
+    Knot { p: at, n, leaf, k: k.to_u32() }
+}
+
+/// Find the surfaces that the skin follows at the crossings. Whether all have a name.
+priv fn Solid.name_all(s: sc.solid.Solid, steps: [Step], mut d: Desk) -> bool {
+    for h in d.hits {
+        let .Some(x) = s.named_at(steps, h.p, mut d) else { return false }
+        if !d.on.any({ y => same_sheet(.Some(x), .Some(y), h.p) }) { d.on.push(x) }
+    }
+    true
+}
+/// The last resort where looking closer led out of the cube: ask the surfaces by name, if that was not `tried`.
+priv fn Solid.settle_late(s: sc.solid.Solid, steps: [Step], c: Cell, mid: sc.V3, plain: Hit, tried: bool, mut d: Desk) -> Knot {
+    if !tried && plain.off > 1e-9 * (1.0 + mid.len()) && s.name_all(steps, mut d) && d.on.len() > 1 && s.settle_by_name(steps, c, mid, plain, mut d) is .Some(k) { return k }
+    smooth_knot(plain)
+}
+/// The same where all surfaces that the skin follows at the crossings have names, those in `d.on`: their formulas say at
+/// once where they meet. None where that is not on the skin, or not all there is.
+priv fn Solid.settle_by_name(s: sc.solid.Solid, steps: [Step], c: Cell, mid: sc.V3, plain: Hit, mut d: Desk) -> Option<Knot> {
+    if d.on.len() == 1 { return if d.on[0].holds(plain.p) { .Some(smooth_knot(plain)) } else { .None } }
+    let .Some(p) = meet_sheets(d.on, mid, c.h) else { return .None }
+    d.groups.clear()
+    for x in d.on {
+        let n = x.normal(p)
+        if !d.groups.any({ o => o.n.dot(n) > 0.99996 }) { d.groups.push(Hit { p, n, leaf: plain.leaf }) }
+    }
+    let k = d.groups.len()
+    if k == 1 && d.on.any({ x => x.holds(plain.p) }) { return .Some(smooth_knot(plain)) }
+    if k == 1 || k > 3 || !holds(c, p, 1.0) || std.f64.abs(s.run(steps, p, mut d.st).d) > hair(p) { return .None }
+    // One that shows at no edge may still pass close by.
+    for look in LOOK {
+        let h = s.drop_onto(steps, p.add(look.scale(0.7 * c.h)), mut d, 4)
+        if h.p.sub(p).len() < 2.1 * c.h && h.n.dot(d.way) > -0.1 && !d.on.any({ x => x.holds(h.p) }) { return .None }
+    }
+    for g in mut d.groups { for h in d.hits { if h.n.dot(g.n) > 0.98 { g.leaf = h.leaf } } }
+    let last: u64 = if k > 2 { 2 } else { 0 }
+    let (two, three) = (d.groups[1], d.groups[last])
+    .Some(Knot { p, n: [d.groups[0].n, two.n, three.n], leaf: [d.groups[0].leaf, two.leaf, three.leaf], k: k.to_u32() })
+}
+
+/// Whether the flat pieces around a triangle corner follow the skin at `h` closely enough.
+fn Knot.follows(k: Knot, h: Hit, tol: f64, turn: f64) -> bool {
+    let off = std.f64.INFINITY
+    let lean = -1.0
+    for i in 0..k.k.to_u64() {
+        let o = std.f64.abs(k.n[i].dot(h.p.sub(k.p)))
+        let l = k.n[i].dot(h.n)
+        // Judge by the surface that faces the same way.
+        if l > 0.2 && o < off {
+            off = o
+            lean = l
+        }
+    }
+    off <= tol && (lean >= turn || off <= tol * 0.05)
+}

@@ -1,0 +1,196 @@
+namespace sc.import
+
+/// Whether `b` is `a` as a file can keep it. A picture stays only on faces with texture coordinates.
+priv fn same_look(a: sc.Material, b: sc.Material, laid: bool) -> bool {
+    let near: fn(f32, f32) -> bool = { x, y => std.f32.abs(x - y) <= 1e-4 }
+    let glows = a.has_emissive()
+    for k in 0..4u64 { if !near(a.color[k], b.color[k]) { return false } }
+    for k in 0..3u64 { if !near(if glows { a.emissive[k] } else { 0.0 }, b.emissive[k]) { return false } }
+    a.name == b.name && a.metallic == b.metallic && a.roughness == b.roughness && a.double_sided == b.double_sided
+        && near(if glows { a.emissive_strength } else { 1.0 }, b.emissive_strength) && near(a.transmission, b.transmission) && near(a.ior, b.ior)
+        && b.base_color_tex == (if laid { a.base_color_tex.clone() } else { .None }) && b.emissive_tex == (if laid { a.emissive_tex.clone() } else { .None })
+}
+priv fn same_surface(m: sc.Mesh, f: sc.Face, back: sc.Mesh, g: sc.Face, slack: f64) -> bool {
+    let .Some(r) = f.surface else { return g.surface.is_none() }
+    let .Some(s) = g.surface else { return false }
+    let a = m.surfaces[r.id.to_u64()]
+    let b = back.surfaces[s.id.to_u64()]
+    let close: fn(f64, f64) -> bool = { x, y => std.f64.abs(x - y) <= 1e-9 * std.f64.abs(x) }
+    let shapes = match a.shape {
+        .Plane => b.shape is .Plane
+        .Cylinder(r) => b.shape is .Cylinder(q) && close(r, q)
+        .Sphere(r) => b.shape is .Sphere(q) && close(r, q)
+        .Cone { base_radius, semi_angle } => b.shape is .Cone { base_radius: q, semi_angle: w } && close(base_radius, q) && close(semi_angle, w)
+        .Torus { major, minor } => b.shape is .Torus { major: q, minor: w } && close(major, q) && close(minor, w)
+        // Seen from its own origin, both guides are where they were.
+        .Rolled { radius, .. } => b.shape is .Rolled { radius: q, .. } && close(radius, q) && std.f64.abs(b.signed_distance(a.origin.add_scaled(a.ref_dir, radius))) <= slack
+    }
+    shapes && r.same_sense == s.same_sense && a.origin.sub(b.origin).len() <= slack && a.axis.normalized().dot(b.axis) > 1.0 - 1e-9 && a.ref_dir.normalized().dot(b.ref_dir) > 1.0 - 1e-6
+}
+
+/// What differs first between a mesh and the same mesh read back from a GLB file, or nothing. Faces
+/// come back material by material, and ones with more than four corners as triangles. `now` is `m`
+/// where the file puts it, `mirrored` when it got there through a mirror.
+fn lost(m: sc.Mesh, now: sc.Mesh, mirrored: bool, back: sc.Mesh, slack: f64) -> str {
+    let slots = std.num.max(m.materials.len(), 1)
+    let next: u64 = 0
+    for slot in 0..slots {
+        let mine = [fi for fi in 0..m.faces.len() if std.num.min(m.faces[fi].mat_id.to_u64(), slots - 1) == slot]
+        let laid = mine.any { fi => m.faces[fi].has_uvs() } || m.tangent_mode.is_some()
+        let painted = mine.any { fi => m.faces[fi].has_colors() }
+        for fi in mine {
+            let f = m.faces[fi]
+            let whole = f.ring.len() == 4 && next < back.faces.len() && back.faces[next].ring.len() == 4
+            let rings: Vec<Vec<u64>> = if whole { [[0, 1, 2, 3]] } else { [c.to_vec() for c in m.triangulate_face_corners(fi)] }
+            for ring in mut rings {
+                if mirrored { ring.reverse() }
+                if next >= back.faces.len() { return "faces missing from face $fi on" }
+                let g = back.faces[next]
+                next += 1
+                if g.ring.len() != ring.len() { return "face $fi has ${g.ring.len()} corners" }
+                // Loops may start at another corner; the nearest one is it.
+                let turn: u64 = 0
+                for k in 1..ring.len() { if now.verts[f.ring.at(ring[k])].sub(back.verts[g.ring.at(0)]).len() < now.verts[f.ring.at(ring[turn])].sub(back.verts[g.ring.at(0)]).len() { turn = k } }
+                for k in 0..ring.len() {
+                    let c = ring[(turn + k) % ring.len()]
+                    if now.verts[f.ring.at(c)].sub(back.verts[g.ring.at(k)]).len() > slack { return "place of corner $c of face $fi" }
+                    if g.has_uvs() != laid || g.has_colors() != painted { return "corner data of face $fi" }
+                    if f.has_uvs() && (std.f32.abs(f.uvs[c][0] - g.uvs[k][0]) > 1e-6 || std.f32.abs(f.uvs[c][1] - g.uvs[k][1]) > 1e-6) { return "texture coordinate $c of face $fi" }
+                    if painted {
+                        // What counts is what a corner looks like: in the dark its own colour is less exact than that.
+                        let (want, got) = (sc.fmt.corner_color(m, f, c), sc.fmt.corner_color(back, g, k))
+                        for i in 0..4u64 { if std.f32.abs(want[i] - got[i]) > 1e-3 { return "colour of corner $c of face $fi" } }
+                    }
+                }
+                if m.materials.len() > 0 && !same_look(m.materials[slot], back.materials[g.mat_id.to_u64()], laid) { return "material of face $fi" }
+                if !same_surface(now, f, back, g, slack) { return "surface of face $fi" }
+            }
+        }
+    }
+    if next != back.faces.len() { "${back.faces.len() - next} faces too many" } else if !is_sound(back) { "soundness" } else { "" }
+}
+/// How far a corner may be off: grid steps of the writer (`step`) and the reader, and 32-bit numbers.
+priv fn slack_of(now: sc.Mesh, step: f64) -> f64 {
+    let size = now.aabb().size().len()
+    step + 1e-6 * (size + now.aabb().center().len()) + 1e-5 * std.f64.min(size, 1.0)
+}
+test "a mesh written as glb reads back the same" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 83, trials: 600) { mut t =>
+            let m = sc.export.any_part(mut t)
+            let unit = [sc.units.Unit.Meter, .Millimeter][t.pick(2)]
+            let metres = unit.meters_per_unit()
+            let file = sc.export.glb(m, yup: t.bool(), unit: unit) catch { e => return sc.export.refused(mut t, e) }
+            let back = glb(file, .{}) catch { e => return sc.export.refused(mut t, e) }
+            let now = m.clone()
+            now.scale(sc.v3(metres, metres, metres))
+            let why = lost(sc.export.as_cut(m), now, false, back, slack_of(now, 1e-6 * metres))
+            t.show("lost", why)
+            why == ""
+        }
+    }
+}
+
+/// The first face whose exact surface does not touch it or looks the wrong way, or nothing.
+priv fn wrong_surface(m: sc.Mesh, slack: f64) -> str {
+    for i in 0..m.faces.len() {
+        let .Some(r) = m.faces[i].surface else { continue }
+        let s = m.surfaces[r.id.to_u64()]
+        for v in m.faces[i].ring.view() { if std.f64.abs(s.signed_distance(m.verts[v])) > slack { return "face $i is off its surface" } }
+        if m.face_normal(i).dot(s.oriented_normal(m.face_centroid(i), r.same_sense)) < 0.5 { return "face $i looks the other way than its surface" }
+    }
+    ""
+}
+priv fn bare(m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    for f in mut out.faces { f.surface = .None }
+    out
+}
+/// Parts in groups, some with a place of their own, turned, mirrored and stretched: all come back
+/// where they were, under their names. `add_copies` and `add_node` must mean the same.
+test "scenes read back with every part in place" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 84, trials: 300) { mut t =>
+            let yup = t.bool()
+            let w = sc.export.GlbWriter.new(yup: yup)
+            let groups = ["", "engine", "engine/bolts", " engine / bolts ", "body"]
+            let frame = sc.inst.Trs { scale: sc.v3(1.0, 1.0, 1.0), ..sc.export.any_place(mut t) }
+            let framed = t.bool()
+            if framed { w.set_frame("engine", frame) }
+            let want: Vec<(sc.Mesh, sc.inst.Trs, str)> = []
+            let copied = false
+            for i in 0..1 + t.pick(3) {
+                let m = if t.pick(3) == 0 { sc.export.any_part(mut t) } else { sc.export.with_planes([sc.test_box(sc.ZERO, sc.v3(1.0, 2.0, 3.0)), sc.export.ball(1.0, 8), sc.export.cone(1.0, 2.0, 5)][t.pick(3)]) }
+                let group = groups[t.pick(5)].clone()
+                let id = (w.add_mesh(m, "mesh") catch { e => return sc.export.refused(mut t, e) }) ?? 99
+                let places = [sc.export.any_place(mut t) for _ in 0..1 + t.pick(3)]
+                if t.bool() {
+                    copied = copied || places.len() > 1
+                    w.add_copies(id, "part", places, group)
+                } else { for p in places { w.add_node(id, "part", at: p, group: group.clone()) } }
+                for p in places { want.push((m.clone(), p, std.text.join([s.trim().clone() for s in group.split("/")], "/"))) }
+            }
+            let file = w.finish() catch { e => return sc.export.refused(mut t, e) }
+            let got = glb_parts(file, frames: !copied) catch { e => return sc.export.refused(mut t, e) }
+            // The reader goes through the scene group by group, so parts are matched by where they are.
+            let why = if got.parts.len() == want.len() { "" } else { "${got.parts.len()} parts" }
+            let taken: Vec<bool> = Vec.filled(got.parts.len(), false)
+            for (m, p, group) in want {
+                let at = Affine.of(p)
+                let now = bare(m)
+                for v in mut now.verts { v = at.point(v) }
+                let slack = slack_of(now, 1e-6 * std.f64.max(at.x.len(), std.f64.max(at.y.len(), at.z.len()))) + 1e-6 * (p.translation.len() + frame.translation.len())
+                let best = "nothing in $group"
+                for i in 0..got.parts.len() {
+                    if taken[i] || got.parts[i].group != group { continue }
+                    let here = lost(bare(m), now, at.volume() < 0.0, bare(got.parts[i].mesh), slack)
+                    if here == "" { here = wrong_surface(got.parts[i].mesh, 10.0 * slack) }
+                    best = here.clone()
+                    if here == "" {
+                        taken[i] = true
+                        break
+                    }
+                }
+                if best != "" { why = best }
+            }
+            for (path, at) in got.frames {
+                let f = if framed && path == "engine" { frame } else { sc.inst.Trs {} }
+                let a = Affine.of(at)
+                let b = Affine.of(f)
+                if a.x.sub(b.x).len() + a.y.sub(b.y).len() + a.z.sub(b.z).len() + a.t.sub(b.t).len() > 1e-4 { why = "frame of $path" }
+            }
+            if !copied && framed && (want.any { x => x.2.starts_with("engine") }) && !(got.frames.any { f => f.0 == "engine" }) { why = "frame of engine is missing" }
+            t.show("wrong", why)
+            why == ""
+        }
+    }
+}
+
+test "triangles can be read as they are, corner by corner" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(2.0, 3.0, 5.0))
+        let n = 0.0f32
+        for f in mut m.faces {
+            f.uvs = []
+            for _ in 0..4u64 { n += 1.0; f.uvs.push([n * 0.03, n * 0.02]) }
+        }
+        let file = sc.export.glb(m, .{})?
+        assert glb_parts(file, .{})?.parts[0].mesh.faces.len() == 6
+        let scene = glb_parts(file, quads: false)?
+        let back = scene.parts[0].mesh.clone()
+        let k: u64 = 0
+        for fi in 0..6u64 {
+            for t in m.triangulate_face_corners(fi) {
+                for i in 0..3u64 {
+                    let c = t[i]
+                    assert m.verts[m.faces[fi].ring.view()[c]].sub(back.verts[back.faces[k].ring.view()[i]]).len() < 1e-5
+                    assert std.f32.abs(m.faces[fi].uvs[c][0] - back.faces[k].uvs[i][0]) + std.f32.abs(m.faces[fi].uvs[c][1] - back.faces[k].uvs[i][1]) < 1e-5
+                }
+                assert back.faces[k].ring.len() == 3
+                k += 1
+            }
+        }
+        assert k == 12 && back.faces.len() == 12
+        assert (try { let _ = glb_parts(file[0..12], .{})? }).is_err()
+    }
+}

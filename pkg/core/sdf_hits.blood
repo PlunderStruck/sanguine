@@ -1,0 +1,135 @@
+namespace sc.sdf
+
+/// The corners of a grid near skins that can melt together: `of[corner]` is the place in `list`, or `FAR`.
+priv struct Near { of: Vec<u32>, list: Vec<Depth> }
+priv const FAR: u32 = 0xFFFF_FFFF
+
+/// Where the lines of a grid go through the softened skin.
+fn softened(m: Melt, size: [u64; 3]) -> sc.remesh.Hits needs { std.tasks.Tasks } {
+    let axes = [0u64, 1, 2]
+    let lines = std.tasks.par_map_dynamic(axes, 1) { axis => sc.remesh.rays(m.whole.tris, m.whole.face_of, size, axis) }
+    let plain = sc.remesh.insides(lines, size)
+    let near = near_melting(m, plain, size)
+    let inside = [if near.of[i] == FAR { plain[i] } else { (near.list[near.of[i].to_u64()].g < 0.0) != m.out } for i in 0..plain.len()]
+    let stride = sc.remesh.strides(size)
+    let parts = std.tasks.par_map_dynamic(axes, 1) { axis =>
+        sc.remesh.hits_along(axis, lines[axis], inside, size) { c, steps =>
+            let at = c[0] * stride[0] + c[1] * stride[1] + c[2] * stride[2]
+            let next = at + stride[axis]
+            if near.of[at] == FAR && near.of[next] == FAR { return steps.to_vec() }
+            let k = c[axis].to_f64()
+            let l = Line { from: sc.v3(c[0].to_f64(), c[1].to_f64(), c[2].to_f64()), way: sc.remesh.from_axis(axis, 0.0, 0.0, 1.0), filled: plain[at] != m.out, k, steps: steps.to_vec() }
+            let first = if near.of[at] == FAR { l.depth(m, k) } else { near.list[near.of[at].to_u64()] }
+            let last = if near.of[next] == FAR { l.depth(m, k + 1.0) } else { near.list[near.of[next].to_u64()] }
+            crossings(m, l, first, last)
+        }
+    }
+    sc.remesh.joined(parts, size)
+}
+/// Edge of the blocks of corners that are looked at together.
+priv const BLOCK: u64 = 16
+priv fn near_melting(m: Melt, plain: [bool], size: [u64; 3]) -> Near needs { std.tasks.Tasks } {
+    let out = Near { of: Vec.filled(plain.len(), FAR), list: [] }
+    if m.k <= 0.0 { return out }
+    let blocks: Vec<[u64; 3]> = []
+    for z in 0..size[2] / BLOCK + 1 { for y in 0..size[1] / BLOCK + 1 { for x in 0..size[0] / BLOCK + 1 { blocks.push([x * BLOCK, y * BLOCK, z * BLOCK]) } } }
+    let parts = std.tasks.par_map_dynamic(blocks, 1) { lo => near_in_block(m, plain, size, lo) }
+    for part in parts { for f in part {
+        out.of[f.0] = out.list.len().to_u32()
+        out.list.push(f.1)
+    } }
+    out
+}
+priv fn near_in_block(m: Melt, plain: [bool], size: [u64; 3], corner: [u64; 3]) -> Vec<(u64, Depth)> {
+    let out: Vec<(u64, Depth)> = []
+    let stride = sc.remesh.strides(size)
+    let todo: Vec<([u64; 3], u64)> = [(corner, BLOCK)]
+    while todo.try_pop() is .Some(b) {
+        let (lo, n) = b
+        if lo[0] >= size[0] || lo[1] >= size[1] || lo[2] >= size[2] { continue }
+        // Melting needs one skin within a quarter of `k` and the other within `k`. A line between two corners is
+        // half a cell from the nearer one.
+        let half = 0.5 * (n - 1).to_f64()
+        let slack = half * std.f64.sqrt(3.0) + 0.5
+        let p = sc.v3(lo[0].to_f64() + half, lo[1].to_f64() + half, lo[2].to_f64() + half)
+        let a = m.a.nearest(p, m.k + slack)
+        let .Some(fa) = a else { continue }
+        let b = m.b.nearest(p, m.k + slack)
+        let .Some(fb) = b else { continue }
+        if std.f64.min(fa.d, fb.d) > 0.25 * m.k + slack { continue }
+        if n == 1 {
+            let at = lo[0] * stride[0] + lo[1] * stride[1] + lo[2] * stride[2]
+            out.push((at, m.joined(a, b, plain[at] != m.out)))
+            continue
+        }
+        let s = n / 2
+        for dz in 0..2u64 { for dy in 0..2u64 { for dx in 0..2u64 { todo.push(([lo[0] + s * dx, lo[1] + s * dy, lo[2] + s * dz], s)) } } }
+    }
+    out
+}
+
+/// The line from a corner of the grid to the next one along `way`, where it crosses the plain boolean, measured
+/// from corner 0 of the grid like `k`, and whether its start is filled.
+priv struct Line { from: sc.V3, way: sc.V3, filled: bool, k: f64, steps: Vec<sc.remesh.Step> }
+@inline priv fn Line.at(l: Line, t: f64) -> sc.V3 { l.from.add(l.way.scale(t - l.k)) }
+priv fn Line.depth(l: Line, m: Melt, t: f64) -> Depth {
+    let filled = l.filled
+    for s in l.steps { if s.t < t { filled = s.enters != m.out } }
+    m.depth(l.at(t), filled)
+}
+
+/// Where the softened skin crosses a line, whose ends are as deep as `from` and `to`.
+priv fn crossings(m: Melt, l: Line, from: Depth, to: Depth) -> Vec<sc.remesh.Step> {
+    let plain = l.steps
+    // Most lines cross where nothing melts.
+    if plain.len() > 0 && ((from.g < 0.0) != (to.g < 0.0)) == (plain.len() % 2 == 1) && (plain.all { s => !m.depth(l.at(s.t), false).melts }) { return plain.clone() }
+    let out: Vec<sc.remesh.Step> = []
+    // Pieces of the line still to look at, the first one last.
+    let todo: Vec<((f64, Depth), (f64, Depth))> = [((l.k, from), (l.k + 1.0, to))]
+    while todo.try_pop() is .Some(piece) {
+        let (lo, hi) = piece
+        let long = hi.0 - lo.0
+        if (lo.1.g < 0.0) != (hi.1.g < 0.0) {
+            out.push(crossing(m, l, lo, hi))
+            continue
+        }
+        // The depth hardly changes faster than the distance, so it only reaches 0 in between when both are small.
+        if long < 0.2 || std.f64.abs(lo.1.g) + std.f64.abs(hi.1.g) > long { continue }
+        let t = 0.5 * (lo.0 + hi.0)
+        let middle = (t, l.depth(m, t))
+        todo.push((middle, hi))
+        todo.push((lo, middle))
+    }
+    out
+}
+/// The crossing between two points of a line, one inside and one outside.
+priv fn crossing(m: Melt, l: Line, lo: (f64, Depth), hi: (f64, Depth)) -> sc.remesh.Step {
+    let enters = (hi.1.g < 0.0) != m.out
+    // False position, where an end that stays put counts half each time, and halving now and then.
+    let (a, b) = (lo, hi)
+    let (ga, gb) = (a.1.g, b.1.g)
+    for i in 0..80u64 {
+        if b.0 - a.0 < 1e-10 { break }
+        let t = if i % 4 == 3 { 0.5 * (a.0 + b.0) } else { std.f64.clamp(a.0 + (b.0 - a.0) * ga / (ga - gb), a.0, b.0) }
+        let d = l.depth(m, t)
+        if std.f64.abs(d.g) < 1e-10 {
+            a = (t, d)
+            b = (t, d)
+            break
+        }
+        if (d.g < 0.0) == (a.1.g < 0.0) {
+            a = (t, d)
+            ga = d.g
+            gb = 0.5 * gb
+        } else {
+            b = (t, d)
+            gb = d.g
+            ga = 0.5 * ga
+        }
+    }
+    for s in l.steps { if std.f64.abs(s.t - a.0) < 1e-7 && s.enters == enters { return s } }
+    let d = if a.1.g < 0.0 { b.1 } else { a.1 }
+    // Where the depth jumps, a soft edge ends at the plane of a face.
+    let n = if std.f64.abs(a.1.g - b.1.g) > 1e-4 && d.stop != sc.ZERO { d.stop } else { d.n }
+    sc.remesh.Step { t: a.0, n: (if m.out { n.neg() } else { n }).normalized(), face: d.face, enters }
+}

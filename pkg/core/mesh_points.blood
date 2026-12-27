@@ -1,0 +1,260 @@
+namespace sc
+
+// Read-only helpers that answer new positions or directions for a mesh's vertices.
+// None of them changes the mesh: the caller decides what to do with the answer.
+
+/// Vertex positions resized about `anchor` and then moved. `anchor` is a place in the bounding box
+/// (-0.5 to 0.5 per axis); `shift` counts in box sizes.
+pub fn Mesh.bounds_positions(m: sc.Mesh, anchor: sc.V3, scale: sc.V3, shift: sc.V3) -> Vec<sc.V3> fails { sc.Error } {
+    if m.verts.is_empty() { fail sc.err("bounds_positions: empty mesh") }
+    if !anchor.is_finite() || !scale.is_finite() || !shift.is_finite() {
+        fail sc.err("bounds_positions: anchor, scale, and shift must be finite")
+    }
+    if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 { fail sc.err("bounds_positions: scale components must be positive") }
+    let bb = m.aabb()
+    let pivot = bb.center().add(anchor.mul(bb.size()))
+    let to = pivot.add(shift.mul(bb.size()))
+    [to.add(p.sub(pivot).mul(scale)) for p in m.verts]
+}
+
+/// One unit normal per vertex, each face counting by its area.
+pub fn Mesh.area_weighted_vertex_normals(m: sc.Mesh) -> Vec<sc.V3> fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("area_weighted_vertex_normals: empty mesh") }
+    let sums = Vec.filled(m.verts.len(), sc.ZERO)
+    let areas: Vec<f64> = Vec.filled(m.verts.len(), 0.0)
+    for fi in 0..m.faces.len() {
+        let n = m.face_normal(fi)
+        let area = m.face_area(fi)
+        if n == sc.ZERO || !std.f64.is_finite(area) || area <= 0.0 { continue }
+        let ids = m.faces[fi].ring.view()
+        for i in 0..ids.len() {
+            let seen = false
+            for j in 0..i { seen = seen || ids[j] == ids[i] }
+            if seen { continue }
+            sums[ids[i]] = sums[ids[i]].add(n.scale(area))
+            areas[ids[i]] += area
+        }
+    }
+    for vi in 0..sums.len() {
+        let len = sums[vi].len()
+        // Measured against the faces around the vertex, so tiny models work like big ones.
+        if !std.f64.is_finite(len) || len <= 1e-6 * areas[vi] {
+            fail sc.err("area_weighted_vertex_normals: degenerate or isolated vertex $vi (weight=${sc.num(len)})")
+        }
+        sums[vi] = sums[vi].div(len)
+    }
+    sums
+}
+
+/// One unit normal per vertex, pointing away from `center` as on an egg shape as wide as the mesh's box.
+pub fn Mesh.radial_vertex_normals(m: sc.Mesh, center: sc.V3) -> Vec<sc.V3> fails { sc.Error } {
+    if m.verts.is_empty() { fail sc.err("radial_vertex_normals: empty mesh") }
+    if !center.is_finite() { fail sc.err("radial_vertex_normals: center must be finite") }
+    let ext = m.aabb().size()
+    if !ext.is_finite() || ext.x < 1e-6 || ext.y < 1e-6 || ext.z < 1e-6 {
+        fail sc.err("radial_vertex_normals: degenerate AABB extents (${sc.num(ext.x)}, ${sc.num(ext.y)}, ${sc.num(ext.z)})")
+    }
+    let out: Vec<sc.V3> = Vec.with_capacity(m.verts.len())
+    for vi in 0..m.verts.len() {
+        let d = m.verts[vi].sub(center)
+        let part = sc.v3(d.x / ext.x, d.y / ext.y, d.z / ext.z)
+        // `part` counts in box sizes, so the test means the same for a watch and for a bridge.
+        if !std.f64.is_finite(part.len()) || part.len() < 1e-9 {
+            fail sc.err("radial_vertex_normals: vertex $vi coincides with radial center")
+        }
+        out.push(sc.v3(part.x / ext.x, part.y / ext.y, part.z / ext.z).normalized_any())
+    }
+    out
+}
+/// Unit vector of anything that is not exactly zero, however short.
+priv fn V3.normalized_any(a: sc.V3) -> sc.V3 {
+    let top = std.f64.max(std.f64.max(std.f64.abs(a.x), std.f64.abs(a.y)), std.f64.abs(a.z))
+    if top > 0.0 { a.div(top).normalized() } else { sc.ZERO }
+}
+
+/// Points along the face edge from `edge.0` to `edge.1` for a round skin of the given radius: one step
+/// per full diameter, both ends included.
+pub fn Mesh.skin_link_path(m: sc.Mesh, edge: (u64, u64), radius: f64) -> Vec<sc.V3> fails { sc.Error } {
+    if !std.f64.is_finite(radius) || radius <= 0.0 { fail sc.err("skin_link_path: radius must be finite and positive") }
+    let (a, b) = edge
+    if a >= m.verts.len() || b >= m.verts.len() || a == b {
+        fail sc.err("skin_link_path: invalid edge [$a, $b] for mesh with ${m.verts.len()} vertices")
+    }
+    let found = false
+    for f in m.faces {
+        let ids = f.ring.view()
+        for i in 0..ids.len() {
+            let next = f.ring.after(i)
+            found = found || (ids[i] == a && next == b) || (ids[i] == b && next == a)
+        }
+    }
+    if !found { fail sc.err("skin_link_path: [$a, $b] is not an edge of any face") }
+    let p0 = m.verts[a]
+    let delta = m.verts[b].sub(p0)
+    let len = delta.len()
+    if !std.f64.is_finite(len) || len <= 1e-12 { fail sc.err("skin_link_path: degenerate zero-length edge") }
+    // Counted in single precision: an edge that is a whole number of diameters must not lose a step to rounding.
+    let count = std.f64.floor((len.to_f32() / (2.0f32 * radius.to_f32())).to_f64())
+    let steps = std.f64.clamp(count, 0.0, 128.0).to_u64() + 1
+    let out = [p0.add(delta.scale(i.to_f64() / steps.to_f64())) for i in 0..steps]
+    out.push(m.verts[b])
+    out
+}
+
+/// How to lay a mesh along a level line: stretch X, turn about Z (degrees), then move.
+@derive(Copy, Eq, Show) pub struct SegmentFit { pub scale_x: f64, pub yaw_deg: f64, pub shift: sc.V3 }
+
+/// Fit the mesh's X extent to the level line from `a` to `b`.
+pub fn Mesh.x_segment_transform(m: sc.Mesh, a: sc.V3, b: sc.V3) -> sc.SegmentFit fails { sc.Error } {
+    if m.verts.is_empty() { fail sc.err("x_segment_transform: empty mesh") }
+    if !a.is_finite() || !b.is_finite() { fail sc.err("x_segment_transform: segment endpoints must be finite") }
+    let d = b.sub(a)
+    if std.f64.abs(d.z) > 1e-9 { fail sc.err("x_segment_transform: segment must be horizontal (dz=${sc.num(d.z)})") }
+    let length = std.f64.hypot(d.x, d.y)
+    if !std.f64.is_finite(length) || length <= 1e-12 { fail sc.err("x_segment_transform: zero-length segment") }
+    let bb = m.aabb()
+    let width = bb.max.x - bb.min.x
+    if !std.f64.is_finite(width) || width <= 1e-12 { fail sc.err("x_segment_transform: mesh has zero X extent") }
+    let k = length / width
+    let yaw = std.f64.atan2(d.y, d.x)
+    let start = k * bb.min.x
+    sc.SegmentFit {
+        scale_x: k
+        yaw_deg: sc.degrees(yaw)
+        shift: sc.v3(a.x - start * std.f64.cos(yaw), a.y - start * std.f64.sin(yaw), a.z)
+    }
+}
+
+/// Mark the chosen vertices, refusing a number that is out of range or given twice.
+priv fn mark_once(who: str, m: sc.Mesh, selected: [u64]) -> Vec<bool> fails { sc.Error } {
+    let nv = m.verts.len()
+    let on = Vec.filled(nv, false)
+    for vi in selected {
+        if vi >= nv { fail sc.err("$who: vertex index $vi out of range (verts=$nv)") }
+        if on[vi] { fail sc.err("$who: duplicate vertex index $vi in selection") }
+        on[vi] = true
+    }
+    on
+}
+priv fn need_finite(who: str, m: sc.Mesh) fails { sc.Error } {
+    for vi in 0..m.verts.len() { if !m.verts[vi].is_finite() { fail sc.err("$who: vertex $vi has non-finite position") } }
+}
+
+/// New positions for the chosen vertices, each moved by `factor` towards the middle of its neighbours.
+/// All of them move at once: none sees another's new place.
+pub fn Mesh.smoothed_positions(m: sc.Mesh, selected: [u64], factor: f64) -> Vec<sc.V3> fails { sc.Error } {
+    if !std.f64.is_finite(factor) { fail sc.err("smoothed_positions: factor must be finite") }
+    let on = mark_once("smoothed_positions", m, selected)?
+    need_finite("smoothed_positions", m)?
+    let sums = Vec.filled(m.verts.len(), sc.ZERO)
+    let counts = Vec.filled(m.verts.len(), 0u64)
+    let edges = m.build_adjacency()
+    for e in 0..edges.len() {
+        let (u, v) = edges.key(e)
+        if on[u] {
+            sums[u] = sums[u].add(m.verts[v])
+            counts[u] += 1
+        }
+        if on[v] {
+            sums[v] = sums[v].add(m.verts[u])
+            counts[v] += 1
+        }
+    }
+    [if counts[vi] == 0 { m.verts[vi] } else { m.verts[vi].lerp(sums[vi].div(counts[vi].to_f64()), factor) } for vi in selected]
+}
+
+/// Which side of the mirror `p` is on: its sign is that of the coordinate `flip` turns round.
+priv fn mirror_side(p: sc.V3, flip: sc.V3) -> f64 { p.dot(sc.v3(1.0, 1.0, 1.0).sub(flip)) }
+
+/// Make the chosen vertices mirror each other across the plane where `axis` is zero. Each must have
+/// exactly one partner within `threshold` of its mirror image, also chosen. `factor` 0 keeps the
+/// negative side, 1 the positive side, 0.5 meets in the middle.
+pub fn Mesh.symmetric_positions(m: sc.Mesh, selected: [u64], axis: str, threshold: f64, factor: f64) -> Vec<sc.V3> fails { sc.Error } {
+    let flip = match std.text.ascii_lower_str(axis) {
+        "x" => sc.v3(-1.0, 1.0, 1.0)
+        "y" => sc.v3(1.0, -1.0, 1.0)
+        "z" => sc.v3(1.0, 1.0, -1.0)
+        _ => fail sc.err("symmetric_positions: invalid axis '$axis' (expected X, Y, or Z)")
+    }
+    if !std.f64.is_finite(threshold) || threshold < 0.0 {
+        fail sc.err("symmetric_positions: threshold must be finite and non-negative (got ${sc.num(threshold)})")
+    }
+    if !std.f64.is_finite(factor) { fail sc.err("symmetric_positions: factor must be finite") }
+    need_finite("symmetric_positions", m)?
+    let on = mark_once("symmetric_positions", m, selected)?
+    let tree = sc.bvh.build([sc.Aabb.of([p]) for p in m.verts])
+    // The tree adds the threshold to a coordinate, which may round; look slightly further.
+    let reach = threshold * (1.0 + 1e-9) + 1e-9 * m.aabb().size().len()
+    let partner: Vec<u64> = Vec.filled(m.verts.len(), 0)
+    for vi in selected {
+        let image = m.verts[vi].mul(flip)
+        let found = [vj for vj in tree.near_box(sc.Aabb.of([image]), reach) if vj != vi && m.verts[vj].sub(image).len() <= threshold]
+        if found.is_empty() { fail sc.err("symmetric_positions: vertex $vi has no mirror partner within ${sc.num(threshold)}") }
+        if found.len() > 1 { fail sc.err("symmetric_positions: vertex $vi has ambiguous mirror neighbors within ${sc.num(threshold)}") }
+        let vj = found[0]
+        if !on[vj] { fail sc.err("symmetric_positions: mirror partner $vj of vertex $vi is not selected") }
+        let a = mirror_side(m.verts[vi], flip)
+        let b = mirror_side(m.verts[vj], flip)
+        if !(a < 0.0 && b > 0.0) && !(a > 0.0 && b < 0.0) {
+            fail sc.err("symmetric_positions: paired vertices ($vi, $vj) do not lie on opposite sides of axis '$axis'")
+        }
+        partner[vi] = vj
+    }
+    let out: Vec<sc.V3> = []
+    for vi in selected {
+        let p = m.verts[vi]
+        let q = m.verts[partner[vi]].mul(flip)
+        out.push(if mirror_side(p, flip) > 0.0 { q.lerp(p, factor) } else { p.lerp(q, factor) })
+    }
+    out
+}
+
+/// The corners of a warped face moved towards its own mean plane by `factor`, in loop order.
+/// Corners within 1e-5 of the plane stay where they are.
+pub fn Mesh.planar_face_positions(m: sc.Mesh, fi: u64, factor: f64) -> Vec<sc.V3> fails { sc.Error } {
+    if !std.f64.is_finite(factor) { fail sc.err("planar_face_positions: factor must be finite") }
+    if fi >= m.faces.len() { fail sc.err("planar_face_positions: face index $fi out of range (faces=${m.faces.len()})") }
+    let ids = m.faces[fi].ring.view()
+    let n = ids.len()
+    if n < 4 { fail sc.err("planar_face_positions: face $fi has $n corners (requires >= 4)") }
+    for v in ids {
+        let ok = v < m.verts.len() && m.verts[v].is_finite()
+        if !ok { fail sc.err("planar_face_positions: invalid vertex $v on face $fi") }
+    }
+    let normal = m.face_normal(fi)
+    if !(normal.len() > 1e-12) { fail sc.err("planar_face_positions: face $fi has degenerate normal") }
+    // Each corner counts by the length of the two sides at it, so many corners on one side do not pull the plane there.
+    let sum = sc.ZERO
+    let weight = 0.0
+    for i in 0..n {
+        let p = m.verts[ids[i]]
+        let w = p.sub(m.verts[ids[(i + n - 1) % n]]).len() + m.verts[ids[(i + 1) % n]].sub(p).len()
+        sum = sum.add(p.scale(w))
+        weight += w
+    }
+    if !std.f64.is_finite(weight) || weight <= 1e-12 { fail sc.err("planar_face_positions: face $fi has zero perimeter") }
+    let center = sum.div(weight)
+    let out: Vec<sc.V3> = []
+    for v in ids {
+        let p = m.verts[v]
+        let off = p.sub(center).dot(normal)
+        out.push(if std.f64.abs(off) <= 1e-5 { p } else { p.sub(normal.scale(off * factor)) })
+    }
+    out
+}
+
+/// The axis a turned part spins about, as `(point, unit direction)`: that of its first exact round
+/// surface, else straight up through the middle of its box.
+pub fn Mesh.infer_radial_axis(m: sc.Mesh) -> (sc.V3, sc.V3) {
+    for f in m.faces {
+        let .Some(r) = f.surface else { continue }
+        if r.id.to_u64() >= m.surfaces.len() { continue }
+        let s = m.surfaces[r.id.to_u64()]
+        let turned = match s.shape {
+            .Cylinder(_) | .Cone { .. } | .Torus { .. } => true
+            .Plane | .Sphere(_) | .Rolled { .. } => false
+        }
+        if turned && s.axis.len_sq() > 1e-12 { return (s.origin, s.axis.normalized()) }
+    }
+    (m.aabb().center(), sc.AXIS_Z)
+}

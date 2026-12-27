@@ -1,0 +1,95 @@
+namespace sc.stdio
+
+priv fn session(manner: sc.stdio.Manner, log: Option<str>) -> sc.stdio.Session {
+    sc.stdio.Session.new(sc.stdio.About { name: "t", version: "0.1.0", tools: "[{\"name\":\"echo\"}]", manner, journal_name: "t" }, log)
+}
+/// The answers of a server that echoes what it is given, or paints it, or fails.
+priv fn heard(input: [u8], manner: sc.stdio.Manner, log: Option<str> = .None) -> Vec<str> needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
+    std.sys.Stdio.CaptureControl.feed(input)
+    let s = session(manner, log)
+    while s.next()? is .Some(call) {
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 1, 0]
+        s.answer(call, match call.name {
+            "echo" => .Ok(sc.stdio.Reply { text: call.args.encode() })
+            "paint" => .Ok(sc.stdio.Reply { text: "a\nb", png: move png })
+            _ => .Err(sc.err("unknown tool '${call.name}'"))
+        })?
+    }
+    [l.clone() for l in std.sys.Stdio.CaptureControl.stdout_text()?.trim_end().split("\n")]
+}
+
+test "a session answers like the server it stands for" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let asked = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}\n{\"id\":2,\"method\":\"tools/call\"}\n[]\n{\"method\":\"ping\"}\n{\"id\":null,\"method\":\"ping\"}\n{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"paint\"}}"
+        let json = heard(std.bytes.of_str(asked), .Json)?
+        assert json.len() == 5
+        assert json[0] == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"{\\\"error\\\":\\\"unknown tool 'nope'\\\"}\",\"type\":\"text\"}],\"isError\":true}}"
+        assert json[1].contains("unknown tool ''") && json[2].contains("-32600") && json[3] == "{\"id\":null,\"jsonrpc\":\"2.0\",\"result\":{}}"
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let plain = heard(std.bytes.of_str("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}\n{\"id\":2,\"method\":\"tools/call\"}\n{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\" \"}}\n{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"paint\"}}"), .Plain)?
+        assert plain[0] == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"ERR: unknown tool 'nope'\",\"type\":\"text\"}],\"isError\":true}}"
+        assert plain[1].contains("-32602") && plain[1].contains("invalid params: expected object") && plain[2].contains("invalid params: missing non-empty tool 'name'")
+        assert plain[3] == "{\"id\":4,\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"a\\nb\",\"type\":\"text\"},{\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAMAAAEA\",\"mimeType\":\"image/png\",\"type\":\"image\"}],\"isError\":false}}"
+    }
+}
+
+test "a line that is no text gets an answer and the next one too" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let input: Vec<u8> = [0xff, 0xfe, 10]
+        input.append_copy(std.bytes.of_str("{\"id\":7,\"method\":\"ping\"}\n"))
+        let said = heard(input, .Json)?
+        assert said.len() == 2 && said[0].contains("-32700") && said[1].contains("\"id\":7")
+    }
+}
+
+priv fn field(lines: [std.json.Value], i: u64, k: str) -> str { if lines[i].get_view(k) is .Some(v) { v.encode() } else { "" } }
+test "the journal has a line for every call, and knows second tries" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let _ = heard(std.bytes.of_str("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{\"input\":\"é\"}}}\n{\"id\":2,\"method\":\"ping\"}\n{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"paint\"}}\n{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}"), .Plain, .Some("/a/b/log.jsonl"))?
+        let lines: Vec<std.json.Value> = []
+        for l in std.sys.Fs.read_text("/a/b/log.jsonl")?.trim_end().split("\n") { lines.push(std.json.Value.parse(l)?) }
+        assert lines.len() == 3
+        assert [field(lines, i, "rec") for i in 0..3u64] == ["\"r1\"", "\"r2\"", "\"r3\""]
+        assert [field(lines, i, "ok") for i in 0..3u64] == ["false", "true", "true"]
+        assert field(lines, 1, "images") == "1" && field(lines, 1, "summary") == "\"a\"" && field(lines, 0, "text") == "\"ERR: unknown tool 'nope'\""
+        assert field(lines, 0, "telemetry") == "{\"args_bytes\":14,\"code_bytes\":2,\"image_bytes\":0,\"image_dims\":[],\"is_retry\":false,\"resp_text_bytes\":24}"
+        assert field(lines, 1, "telemetry").contains("\"image_dims\":[[3,256]],\"is_retry\":true") && field(lines, 2, "telemetry").contains("\"is_retry\":false")
+    }
+}
+
+test "a journal that cannot be written is mentioned once" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        let call = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}\n"
+        assert heard(std.bytes.of_str("$call$call"), .Json, .Some("/log"))?.len() == 2
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "WARN: could not write MCP journal '/log': Is a directory (os error 21)\n"
+    }
+}
+
+priv fn taken(args: Vec<str>, env: Option<str>) -> str { match try sc.stdio.take_log(args, env) { .Ok((log, rest)) => "${log ?? "-"} ${std.text.join(rest, ",")}", .Err(e) => e.msg.clone() } }
+test "where the journal goes" {
+    assert taken(["--root", "a", "--log", " x ", "b"], .None) == "x --root,a,b"
+    assert taken(["--log=y"], .Some("z")) == "y " && taken([], .Some(" z ")) == "z " && taken([], .Some(" ")) == "- "
+    assert taken(["--log"], .None) == "--log requires a file path" && taken(["--log="], .None) == "--log= requires a non-empty file path"
+}
+
+test "the words of a command line" {
+    let w = sc.stdio.Words.new(["a", "--size", "3", "--to"])
+    assert w.next() == .Some("a") && w.next() == .Some("--size") && w.value("needs")? == "3" && w.next() == .Some("--to")
+    assert (try w.value("--to needs a word")) is .Err(stop) && stop.code == 2 && stop.say == "--to needs a word"
+    assert w.next() == .None
+    assert sc.stdio.signed(2.0, 1) == "+2.0" && sc.stdio.signed(-2.04, 1) == "-2.0" && sc.stdio.left("é", 3) == "é  " && sc.stdio.right("ab", 1) == "ab"
+}
+
+priv const PIECES: [str; 20] = ["{", "}", "\"id\":1,", "\"method\":", "\"tools/call\"", ",\"params\":{\"name\":\"echo\"", "\"arguments\"", ":", ",", "1", "null", "[", "]", "\n", "\"echo\"", "\\", "é", "\"", " ", "-1e400"]
+priv fn stands(mut t: std.Tape) -> bool needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs } {
+    let bytes: Vec<u8> = []
+    for _ in 0..t.pick(40) { if t.pick(12) == 0 { bytes.push(t.pick(256).to_u8()) } else { bytes.append_copy(std.bytes.of_str(PIECES[t.pick(20)])) } }
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    let said: Option<Vec<str>> = try { heard(bytes, if t.pick(2) == 0 { .Json } else { .Plain })? }
+    said is .Some(lines) && (lines.all { l => l.is_empty() || (try std.json.Value.parse(l)) is .Ok(_) })
+}
+test "any bytes at all leave a session standing" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } { verify.property(seed: 911, trials: 2000) { mut t => stands(mut t) } }
+}

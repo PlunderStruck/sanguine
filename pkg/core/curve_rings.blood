@@ -1,0 +1,183 @@
+namespace sc.curve
+
+/// The cross-sections of a sweep, one ring of points per path point. On a closed path, point `j` of
+/// the last ring joins point `j + shift` of the first.
+pub struct Rings { pub points: Vec<Vec<sc.V3>>, pub shift: u64 }
+
+/// The directions of the drawing's X and Y axes along one straight piece of path.
+@derive(Copy) priv struct Frame { x: sc.V3, y: sc.V3 }
+
+/// How a sweep holds its cross-section. `seed` picks the first frame; `up`, when given, keeps the
+/// section's Y axis upright along the whole path instead of carrying it along without twist.
+/// `repeat` is the angle after which the section looks the same again, or 0. `what` starts error texts.
+@derive(Copy) pub struct Hold { pub closed: bool = false, pub seed: sc.V3 = sc.AXIS_Z, pub up: Option<sc.V3> = .None, pub repeat: f64 = 0.0 }
+
+/// Below this cosine of half a turn the path doubles back on itself and has no miter to speak of.
+priv const MIN_MITER_COS: f64 = 1e-6
+
+/// Place cross-sections along a line of straight pieces. `section(i)` is the outline at path point `i`.
+///
+/// Where the path turns, the ring lies in the plane halfway between both pieces, so each piece keeps its
+/// exact cross-section right up to the joint. A turn straight back, a repeated point and a piece too short
+/// for the joints at its ends are errors, since each would fold the solid.
+pub fn sweep_rings(path: [sc.V3], what: str, hold: sc.curve.Hold, section: (u64) -> Vec<sc.V2>) -> sc.curve.Rings fails { sc.Error } {
+    let n = path.len()
+    let pieces = if hold.closed { n } else { n - 1 }
+    let dirs: Vec<sc.V3> = []
+    for k in 0..pieces {
+        let d = path[(k + 1) % n].sub(path[k]).normalized()
+        if d.len_sq() < 1e-12 { fail sc.err("${what} path contains duplicate adjacent points") }
+        dirs.push(d)
+    }
+    let frames = if hold.up is .Some(up) { upright_frames(path, dirs, up, what)? } else { carried_frames(path, dirs, hold) }
+    // Carried round a loop that is not flat, a frame comes back turned. Spread that turn over the loop.
+    let twist = 0.0
+    let shift: u64 = 0
+    if hold.closed && hold.up.is_none() {
+        let back = carry(frames[n - 1], dirs[n - 1], dirs[0])
+        let gap = std.f64.atan2(back.x.dot(frames[0].y), back.x.dot(frames[0].x))
+        if hold.repeat > 0.0 {
+            let steps = std.f64.round(gap / hold.repeat)
+            gap -= steps * hold.repeat
+            shift = std.f64.rem_euclid(steps, std.f64.round(std.f64.TAU / hold.repeat)).to_u64()
+        }
+        if std.f64.abs(gap) > 1e-9 { twist = -gap }
+    }
+    let total = 0.0
+    for k in 0..pieces { total += path[(k + 1) % n].sub(path[k]).len() }
+
+    let out: Vec<Vec<sc.V3>> = Vec.with_capacity(n)
+    let done = 0.0
+    for i in 0..n {
+        let k = std.num.min(i, pieces - 1)
+        let before: Option<sc.V3> = if hold.closed { .Some(dirs[(i + n - 1) % n]) } else if i > 0 && i + 1 < n { .Some(dirs[i - 1]) } else { .None }
+        let miter: Option<sc.V3> = .None
+        if before is .Some(d) {
+            let half = d.add(dirs[k])
+            if 0.5 * half.len() < MIN_MITER_COS {
+                fail sc.err("${what}: path turns back on itself at ${spot(path[i])}: a 180-degree turn has no miter joint (widen the U-turn with an extra point)")
+            }
+            if d.cross(dirs[k]).len() > 1e-9 { miter = .Some(half.normalized()) }
+        }
+        let shape = section(i)
+        if twist != 0.0 { turn_by(mut shape, twist * done / total) }
+        out.push(if hold.up is .Some(up) && miter is .Some(plane) {
+            let f = upright_joint(path[i], frames[(k + n - 1) % n], frames[k], plane, up, what)?
+            [path[i].add(f.x.scale(p.x)).add(f.y.scale(p.y)) for p in shape]
+        } else { slid(path[i], shape, frames[k], dirs[k], miter) })
+        if i < pieces { done += path[(i + 1) % n].sub(path[i]).len() }
+    }
+    for k in 0..pieces {
+        let a = path[k]
+        let b = path[(k + 1) % n]
+        if runs_back(out[k], out[(k + 1) % n], dirs[k], 1e-9 * b.sub(a).len(), if k + 1 == n { shift } else { 0 }) {
+            fail sc.err("${what}: the segment from ${spot(a)} to ${spot(b)} is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)")
+        }
+    }
+    sc.curve.Rings { points: move out, shift }
+}
+priv fn spot(p: sc.V3) -> str { "(${sc.num(p.x)}, ${sc.num(p.y)}, ${sc.num(p.z)})" }
+
+priv fn turn_by(mut shape: Vec<sc.V2>, angle: f64) {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    for p in mut shape { p = sc.v2(p.x * c - p.y * s, p.x * s + p.y * c) }
+}
+/// The section at `at`, moved along `dir` onto the joint plane when there is one.
+priv fn slid(at: sc.V3, shape: [sc.V2], f: Frame, dir: sc.V3, miter: Option<sc.V3>) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = Vec.with_capacity(shape.len())
+    for p in shape {
+        let o = f.x.scale(p.x).add(f.y.scale(p.y))
+        if miter is .Some(plane) { o = o.sub(dir.scale(o.dot(plane) / dir.dot(plane))) }
+        out.push(at.add(o))
+    }
+    out
+}
+/// Does any point of ring `b` fail to lie ahead of its partner in ring `a`?
+priv fn runs_back(a: [sc.V3], b: [sc.V3], dir: sc.V3, least: f64, shift: u64) -> bool {
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if b[(i + shift) % b.len()].sub(a[i % a.len()]).dot(dir) <= least { return true }
+    }
+    false
+}
+
+/// Turn a frame by the smallest rotation that takes direction `from` to `to`.
+priv fn carry(f: Frame, from: sc.V3, to: sc.V3) -> Frame {
+    let axis = from.cross(to)
+    let s = axis.len()
+    if s <= 1e-9 { return f }
+    let u = axis.div(s)
+    let angle = std.f64.atan2(s, std.f64.clamp(from.dot(to), -1.0, 1.0))
+    let sine = std.f64.sin(angle)
+    let cosine = std.f64.cos(angle)
+    let x = f.x.scale(cosine).add(u.cross(f.x).scale(sine)).add(u.scale(u.dot(f.x) * (1.0 - cosine))).normalized()
+    Frame { x, y: to.cross(x).normalized() }
+}
+priv fn carried_frames(path: [sc.V3], dirs: [sc.V3], hold: sc.curve.Hold) -> Vec<Frame> {
+    let start = dirs[0]
+    // On a loop the first frame suits the direction through point 0, which keeps the roll even round it.
+    if hold.closed {
+        let through = path[1].sub(path[path.len() - 1]).normalized()
+        if through.len_sq() >= 1e-12 { start = through }
+    }
+    let x = start.cross(if std.f64.abs(start.dot(hold.seed)) < 0.9 { hold.seed } else { sc.AXIS_X }).normalized()
+    let first = carry(Frame { x, y: start.cross(x).normalized() }, start, dirs[0])
+    let out: Vec<Frame> = [Frame { x: first.x, y: dirs[0].cross(first.x).normalized() }]
+    for k in 1..dirs.len() { out.push(carry(out[k - 1], dirs[k - 1], dirs[k])) }
+    out
+}
+priv fn upright_frames(path: [sc.V3], dirs: [sc.V3], up: sc.V3, what: str) -> Vec<Frame> fails { sc.Error } {
+    if !up.is_finite() || up.len_sq() <= 1e-12 { fail sc.err("${what}: up vector must be finite and non-zero") }
+    let out: Vec<Frame> = []
+    for k in 0..dirs.len() {
+        let side = dirs[k].cross(up.normalized())
+        if side.len() <= 1e-6 {
+            fail sc.err("${what}: path segment from ${spot(path[k])} to ${spot(path[(k + 1) % path.len()])} is parallel to up=${spot(up)}")
+        }
+        let x = side.normalized()
+        out.push(Frame { x, y: x.cross(dirs[k]).normalized() })
+    }
+    out
+}
+/// The frame of an upright section at a turn, stretched to meet the pieces on both sides.
+priv fn upright_joint(at: sc.V3, a: Frame, b: Frame, plane: sc.V3, up: sc.V3, what: str) -> Frame fails { sc.Error } {
+    let side = plane.cross(up.normalized())
+    if side.len() <= 1e-6 { fail sc.err("${what}: miter tangent at ${spot(at)} is parallel to up=${spot(up)}") }
+    let x = side.normalized()
+    let y = x.cross(plane).normalized()
+    let xa = x.dot(a.x)
+    let xb = x.dot(b.x)
+    let ya = y.dot(a.y)
+    let yb = y.dot(b.y)
+    if xa <= 1e-6 || xb <= 1e-6 || ya <= 1e-6 || yb <= 1e-6 {
+        fail sc.err("${what}: turn at ${spot(at)} flips the upright frame relative to up=${spot(up)}")
+    }
+    Frame { x: x.scale(2.0 / (xa + xb)), y: y.scale(2.0 / (ya + yb)) }
+}
+
+/// Add rings to `m` and the walls between them. Answers the vertex ids of every ring. A ring of one
+/// point is a tip.
+pub fn add_walls(mut m: sc.Mesh, rings: sc.curve.Rings, closed: bool, op_id: u32, tag: str) -> Vec<Vec<u64>> {
+    let ids: Vec<Vec<u64>> = []
+    for r in rings.points {
+        let first = m.verts.len()
+        m.verts.append_copy(r)
+        ids.push([first + i for i in 0..r.len()])
+    }
+    let n = ids.len()
+    for i in 0..if closed { n } else { n - 1 } {
+        let a = ids[i]
+        let b = ids[(i + 1) % n]
+        let shift = if i + 1 == n { rings.shift } else { 0 }
+        let count = std.num.max(a.len(), b.len())
+        for j in 0..count {
+            let k = (j + 1) % count
+            let bj = b[(j + shift) % b.len()]
+            let bk = b[(k + shift) % b.len()]
+            let _ = if a.len() == 1 { m.add_face([a[0], bj, bk], op_id, tag) }
+                else if b.len() == 1 { m.add_face([a[j], bj, a[k]], op_id, tag) }
+                else { m.add_face([a[j], bj, bk, a[k]], op_id, tag) }
+        }
+    }
+    ids
+}

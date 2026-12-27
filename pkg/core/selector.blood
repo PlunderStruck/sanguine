@@ -1,0 +1,343 @@
+namespace sc.sel
+
+// Ways to name faces and edges by what they are (their tag, direction, place or bend) instead of by
+// number, so that a script keeps working when an earlier step changes the numbering.
+
+@derive(Copy, Eq, Show) pub enum Axis { X, Y, Z }
+priv fn Axis.of(a: sc.sel.Axis, p: sc.V3) -> f64 {
+    match a {
+        .X => p.x
+        .Y => p.y
+        .Z => p.z
+    }
+}
+priv fn Axis.letter(a: sc.sel.Axis) -> str {
+    match a {
+        .X => "x"
+        .Y => "y"
+        .Z => "z"
+    }
+}
+
+/// Which faces of a mesh to take.
+@derive(Eq, Show) pub enum Face {
+    All
+    Top
+    Bottom
+    Front
+    Back
+    Left
+    Right
+    /// Faces that stand nearly upright.
+    Sides
+    /// Faces within `tol_deg` of the direction `dir`.
+    Normal { dir: sc.V3, tol_deg: f64 }
+    /// Faces leaning between two angles from straight up: 0 is a roof, 90 a wall, 180 an underside.
+    Slope { min_deg: f64, max_deg: f64 }
+    Tag { name: str }
+    /// Faces made by one operation.
+    Op { id: u32 }
+    /// Faces whose middle lies on one end of the bounding box.
+    Highest { axis: sc.sel.Axis }
+    Lowest { axis: sc.sel.Axis }
+    /// Faces whose middle lies above or below a coordinate.
+    Above { axis: sc.sel.Axis, val: f64 }
+    Below { axis: sc.sel.Axis, val: f64 }
+    And { a: Box<sc.sel.Face>, b: Box<sc.sel.Face> }
+    Or { a: Box<sc.sel.Face>, b: Box<sc.sel.Face> }
+    Not { a: Box<sc.sel.Face> }
+}
+
+/// Which edges of a mesh to take. Edges between two faces that lie flat together are left out,
+/// except by `Boundary` and a small enough `Sharp`.
+@derive(Eq, Show) pub enum Edge {
+    All
+    Vertical
+    Horizontal
+    TopRim
+    BottomRim
+    /// Both rims.
+    OuterRim
+    /// Edges between two faces that bend by at least this angle.
+    Sharp { min_deg: f64 }
+    /// Edges where the faces of the newest operation meet older ones.
+    Seam
+    /// Edges with a face on one side only.
+    Boundary
+    OnFaces { faces: sc.sel.Face }
+    /// Edges with a face of each kind on their two sides.
+    Between { a: sc.sel.Face, b: sc.sel.Face }
+    And { a: Box<sc.sel.Edge>, b: Box<sc.sel.Edge> }
+    Or { a: Box<sc.sel.Edge>, b: Box<sc.sel.Edge> }
+    Not { a: Box<sc.sel.Edge> }
+}
+
+/// The bend below which two faces count as one flat piece.
+priv const FLAT_DEG: f64 = 2.0
+
+/// The rest of `s` after `prefix`, without the last character when `closer` is given and matches it.
+priv fn rest_after(s: str, prefix: str, closer: str) -> Option<str> {
+    if s.starts_with(prefix) && s.ends_with(closer) && s.len() >= prefix.len() + closer.len() {
+        .Some(s[prefix.len()..s.len() - closer.len()].clone())
+    } else { .None }
+}
+priv fn number(s: str) -> f64 fails { sc.Error } {
+    std.num.parse_f64(s) catch { std.Malformed { .. } =>
+        fail sc.err(if s.is_empty() { "cannot parse float from empty string" } else { "invalid float literal" })
+    }
+}
+
+/// Read a face selector such as `top`, `max_z`, `tag:lid`, `z>5` or `slope(40, 90)`.
+/// Any other word is taken as the name of a tag.
+pub fn Face.parse(text: str) -> sc.sel.Face fails { sc.Error } {
+    let s = text.trim()
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "all" | "*" => return .All
+        "top" | "+z" => return .Top
+        "bottom" | "bot" | "-z" => return .Bottom
+        "front" | "-y" => return .Front
+        "back" | "+y" => return .Back
+        "left" | "-x" => return .Left
+        "right" | "+x" => return .Right
+        "sides" | "side" => return .Sides
+        _ => {}
+    }
+    for axis in [sc.sel.Axis.X, sc.sel.Axis.Y, sc.sel.Axis.Z] {
+        let a = axis.letter()
+        if low == "max_$a" { return .Highest { axis } }
+        if low == "min_$a" { return .Lowest { axis } }
+        if rest_after(low, "$a>", "") is .Some(r) { return .Above { axis, val: number(r.trim())? } }
+        if rest_after(low, "$a<", "") is .Some(r) { return .Below { axis, val: number(r.trim())? } }
+    }
+    if rest_after(s, "tag:", "") is .Some(name) { return .Tag { name } }
+    let .Some(inside) = rest_after(low, "slope(", ")") else { return .Tag { name: s.clone() } }
+    let parts = inside.split(",")
+    if parts.len() != 2 { fail sc.err("slope selector expects slope(min_deg, max_deg), got '$s'") }
+    let min_deg = std.num.parse_f64(parts[0].trim()) catch { std.Malformed { .. } => fail sc.err("invalid slope min_deg in '$s'") }
+    let max_deg = std.num.parse_f64(parts[1].trim()) catch { std.Malformed { .. } => fail sc.err("invalid slope max_deg in '$s'") }
+    if !(0.0 <= min_deg && min_deg <= max_deg && max_deg <= 180.0) {
+        fail sc.err("slope(min_deg, max_deg) requires 0 <= min_deg <= max_deg <= 180 (got ${sc.num(min_deg)}, ${sc.num(max_deg)})")
+    }
+    .Slope { min_deg, max_deg }
+}
+
+/// The text that [`Face.parse`] reads back as this selector, when there is one.
+pub fn Face.text(s: sc.sel.Face) -> Option<str> {
+    let out = match s {
+        .All => "all"
+        .Top => "top"
+        .Bottom => "bottom"
+        .Front => "front"
+        .Back => "back"
+        .Left => "left"
+        .Right => "right"
+        .Sides => "sides"
+        .Slope { min_deg, max_deg } => "slope(${sc.num(min_deg)}, ${sc.num(max_deg)})"
+        .Tag { name } => "tag:$name"
+        .Highest { axis } => "max_${axis.letter()}"
+        .Lowest { axis } => "min_${axis.letter()}"
+        .Above { axis, val } => "${axis.letter()}>${sc.num(val)}"
+        .Below { axis, val } => "${axis.letter()}<${sc.num(val)}"
+        .Normal { .. } | .Op { .. } | .And { .. } | .Or { .. } | .Not { .. } => return .None
+    }
+    let back = sc.sel.Face.parse(out) ?? { return .None }
+    if back == s { .Some(out) } else { .None }
+}
+
+/// The numbers of the chosen faces, in order.
+pub fn Face.select(s: sc.sel.Face, m: sc.Mesh) -> Vec<u64> {
+    let bb = m.aabb()
+    [fi for fi in 0..m.faces.len() if s.matches(m, fi, bb)]
+}
+
+/// How close to an end of the box counts as on it. Follows the size of the model, so the same part
+/// in metres and in millimetres gives the same faces.
+priv fn end_tol(bb: sc.Aabb, axis: sc.sel.Axis) -> f64 {
+    let d = bb.max.sub(bb.min)
+    let widest = std.f64.max(std.f64.max(std.f64.abs(d.x), std.f64.abs(d.y)), std.f64.abs(d.z))
+    std.f64.max(std.f64.max(std.f64.abs(axis.of(d)) * 1e-5, widest * 1e-9), 1e-12)
+}
+
+/// Does face `fi` belong to the choice? `bb` is the box of the whole mesh.
+pub fn Face.matches(s: sc.sel.Face, m: sc.Mesh, fi: u64, bb: sc.Aabb) -> bool {
+    match s {
+        .All => true
+        .Top => m.face_normal(fi).z > 0.7
+        .Bottom => m.face_normal(fi).z < -0.7
+        .Front => m.face_normal(fi).y < -0.7
+        .Back => m.face_normal(fi).y > 0.7
+        .Left => m.face_normal(fi).x < -0.7
+        .Right => m.face_normal(fi).x > 0.7
+        .Sides => std.f64.abs(m.face_normal(fi).z) < 0.3
+        .Normal { dir, tol_deg } => m.face_normal(fi).dot(dir.normalized()) >= std.f64.cos(sc.radians(tol_deg))
+        .Slope { min_deg, max_deg } => {
+            let n = m.face_normal(fi)
+            let deg = sc.degrees(std.f64.acos(std.f64.clamp(n.z, -1.0, 1.0)))
+            n != sc.ZERO && deg >= min_deg - 1e-9 && deg <= max_deg + 1e-9
+        }
+        .Tag { name } => m.faces[fi].tags.has(name)
+        .Op { id } => m.faces[fi].op_id == id
+        .Highest { axis } => std.f64.abs(axis.of(m.face_centroid(fi)) - axis.of(bb.max)) < end_tol(bb, axis)
+        .Lowest { axis } => std.f64.abs(axis.of(m.face_centroid(fi)) - axis.of(bb.min)) < end_tol(bb, axis)
+        .Above { axis, val } => axis.of(m.face_centroid(fi)) > val
+        .Below { axis, val } => axis.of(m.face_centroid(fi)) < val
+        .And { a, b } => a.view().matches(m, fi, bb) && b.view().matches(m, fi, bb)
+        .Or { a, b } => a.view().matches(m, fi, bb) || b.view().matches(m, fi, bb)
+        .Not { a } => !a.view().matches(m, fi, bb)
+    }
+}
+
+/// Where to cut `a,b` in two: at the first comma outside brackets, so that a side may be `slope(40, 90)`.
+priv fn cut_pair(s: str) -> Option<(str, str)> {
+    let depth: u64 = 0
+    let first: Option<u64> = .None
+    let at: Option<u64> = .None
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 { depth -= 1 }
+        if c != ',' { continue }
+        if first.is_none() { first = .Some(i) }
+        if depth == 0 && at.is_none() { at = .Some(i) }
+    }
+    // A tag may hold a lone bracket: then the first comma is as good a guess as any.
+    let .Some(i) = (if at.is_some() { at } else { first }) else { return .None }
+    .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+}
+priv fn between(pair: str, whole: str, shape: str) -> sc.sel.Edge fails { sc.Error } {
+    let .Some(p) = cut_pair(pair) else { fail sc.err("between selector requires two face selectors '$shape', got '$whole'") }
+    .Between { a: sc.sel.Face.parse(p.0)?, b: sc.sel.Face.parse(p.1)? }
+}
+
+/// Read an edge selector such as `vertical`, `top_rim`, `sharp:30`, `on:lid` or `between:top,sides`.
+pub fn Edge.parse(text: str) -> sc.sel.Edge fails { sc.Error } {
+    let s = text.trim()
+    match std.text.ascii_lower_str(s) {
+        "all" | "*" => return .All
+        "vertical" | "vert" => return .Vertical
+        "horizontal" | "horiz" => return .Horizontal
+        "top_rim" | "top" | "top_edges" => return .TopRim
+        "bottom_rim" | "bottom" | "bot_rim" => return .BottomRim
+        "outer_rim" | "rim" | "rims" | "top_and_bottom" => return .OuterRim
+        "sharp" => return .Sharp { min_deg: 35.0 }
+        "seam" | "cut_rim" | "boolean_seam" | "last_op" => return .Seam
+        "boundary" => return .Boundary
+        _ => {}
+    }
+    if rest_after(s, "sharp:", "") is .Some(r) { return .Sharp { min_deg: number(r)? } }
+    if rest_after(s, "dihedral>", "") is .Some(r) { return .Sharp { min_deg: number(r)? } }
+    if rest_after(s, "between:", "") is .Some(r) { return between(r, s, "between:a,b")? }
+    if rest_after(s, "between(", ")") is .Some(r) { return between(r, s, "between(a,b)")? }
+    if rest_after(s, "on:", "") is .Some(r) { return .OnFaces { faces: sc.sel.Face.parse(r)? } }
+    if rest_after(s, "on(", ")") is .Some(r) { return .OnFaces { faces: sc.sel.Face.parse(r)? } }
+    fail sc.err("unknown edge selector '$s' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, seam, between:<a>,<b>, on:<face>, boundary)")
+}
+
+/// The text that [`Edge.parse`] reads back as this selector, when there is one.
+pub fn Edge.text(s: sc.sel.Edge) -> Option<str> {
+    let out = match s {
+        .All => "all"
+        .Vertical => "vertical"
+        .Horizontal => "horizontal"
+        .TopRim => "top_rim"
+        .BottomRim => "bottom_rim"
+        .OuterRim => "outer_rim"
+        .Sharp { min_deg } => "sharp:${sc.num(min_deg)}"
+        .Seam => "seam"
+        .Boundary => "boundary"
+        .OnFaces { faces } => {
+            let f = faces.text() ?? { return .None }
+            "on:$f"
+        }
+        .Between { a, b } => {
+            let x = a.text() ?? { return .None }
+            let y = b.text() ?? { return .None }
+            "between:$x,$y"
+        }
+        .And { .. } | .Or { .. } | .Not { .. } => return .None
+    }
+    let back = sc.sel.Edge.parse(out) ?? { return .None }
+    if back == s { .Some(out) } else { .None }
+}
+
+/// What every edge test needs to know about the whole mesh.
+priv struct Look { normals: Vec<sc.V3>, bb: sc.Aabb, tol: f64, newest: Option<u32> }
+
+/// The chosen edges as vertex pairs, lower number first, in ascending order.
+pub fn Edge.select(s: sc.sel.Edge, m: sc.Mesh) -> Vec<(u64, u64)> {
+    if m.verts.is_empty() || m.faces.is_empty() { return [] }
+    let newest = m.faces[0].op_id
+    let mixed = false
+    for f in m.faces {
+        mixed = mixed || f.op_id != newest
+        newest = std.num.max(newest, f.op_id)
+    }
+    let bb = m.aabb()
+    let look = Look {
+        normals: [m.face_normal(fi) for fi in 0..m.faces.len()], bb, tol: end_tol(bb, .Z), newest: if mixed { .Some(newest) } else { .None }
+    }
+    let adj = m.build_adjacency()
+    [adj.key(e) for e in 0..adj.len() if s.matches(m, look, adj.key(e), adj.sides(e))]
+}
+
+priv fn Look.bends(k: Look, sides: [sc.Side], min_deg: f64) -> bool {
+    let cos = k.normals[sides[0].face.to_u64()].dot(k.normals[sides[1].face.to_u64()])
+    sc.degrees(std.f64.acos(std.f64.clamp(cos, -1.0, 1.0))) >= min_deg
+}
+/// An edge that shows: anything but a line inside a flat piece.
+priv fn Look.shows(k: Look, sides: [sc.Side]) -> bool { sides.len() != 2 || k.bends(sides, FLAT_DEG) }
+
+priv fn Edge.matches(s: sc.sel.Edge, m: sc.Mesh, k: Look, edge: (u64, u64), sides: [sc.Side]) -> bool {
+    let p = m.verts[edge.0]
+    let q = m.verts[edge.1]
+    let d = q.sub(p)
+    if d.len_sq() < 1e-24 { return false }
+    let on_top = std.f64.abs(p.z - k.bb.max.z) < k.tol && std.f64.abs(q.z - k.bb.max.z) < k.tol
+    let on_floor = std.f64.abs(p.z - k.bb.min.z) < k.tol && std.f64.abs(q.z - k.bb.min.z) < k.tol
+    match s {
+        .All => k.shows(sides)
+        .Vertical => std.f64.abs(d.z) > 0.7 * d.len() && (sides.len() != 2 || k.bends(sides, 20.0))
+        .Horizontal => std.f64.abs(d.z) < 0.2 * d.len() && k.shows(sides)
+        .TopRim => on_top && k.shows(sides)
+        .BottomRim => on_floor && k.shows(sides)
+        .OuterRim => (on_top || on_floor) && k.shows(sides)
+        .Sharp { min_deg } => sides.len() == 2 && k.bends(sides, min_deg)
+        .Seam => {
+            let .Some(id) = k.newest else { return false }
+            sides.len() == 2 && (m.faces[sides[0].face.to_u64()].op_id == id) != (m.faces[sides[1].face.to_u64()].op_id == id) && k.shows(sides)
+        }
+        .Boundary => sides.len() == 1
+        .OnFaces { faces } => {
+            let hit = false
+            for x in sides { hit = hit || faces.matches(m, x.face.to_u64(), k.bb) }
+            hit && k.shows(sides)
+        }
+        .Between { a, b } => {
+            if sides.len() != 2 || !k.shows(sides) { return false }
+            let f = sides[0].face.to_u64()
+            let g = sides[1].face.to_u64()
+            (a.matches(m, f, k.bb) && b.matches(m, g, k.bb)) || (a.matches(m, g, k.bb) && b.matches(m, f, k.bb))
+        }
+        .And { a, b } => a.view().matches(m, k, edge, sides) && b.view().matches(m, k, edge, sides)
+        .Or { a, b } => a.view().matches(m, k, edge, sides) || b.view().matches(m, k, edge, sides)
+        .Not { a } => !a.view().matches(m, k, edge, sides)
+    }
+}
+
+namespace sc
+
+/// Give the chosen faces a material. When only some faces are chosen in a mesh without materials,
+/// the rest keep the plain one.
+pub fn Mesh.assign_material_selector(mut m: sc.Mesh, move mat: sc.Material, faces: sc.sel.Face) {
+    if faces != sc.sel.Face.All && m.materials.is_empty() { let _ = m.add_material(sc.Material.standard()) }
+    let chosen = faces.select(m)
+    let id = m.add_material(move mat)
+    for fi in chosen { m.faces[fi].mat_id = id }
+}
+/// Give all faces a material, or those a selector text such as `sides` or a tag names.
+pub fn Mesh.assign_material(mut m: sc.Mesh, move mat: sc.Material, filter: Option<str>) {
+    let faces: sc.sel.Face = .All
+    if filter is .Some(f) { faces = sc.sel.Face.parse(f) ?? .Tag { name: f.clone() } }
+    m.assign_material_selector(move mat, faces)
+}

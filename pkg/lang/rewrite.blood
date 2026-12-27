@@ -1,0 +1,178 @@
+namespace sc.lang
+
+/// A changed line, and what to know about the change.
+priv struct Rewritten { line: str, note: Option<str> = .None }
+
+/// Changes a line that failed with `err` by the first rule that fits.
+priv fn rewrite(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    let rules: Vec<fn(str, str) -> Option<sc.lang.Rewritten>> = [
+        drop_import, openscad_segments, method_chain, wrong_keyword, wrong_name, mesh_arithmetic, unwrap_vector, named_color
+        center_flag,
+    ]
+    for rule in rules { if rule(line, err) is .Some(r) && r.line != line { return .Some(.{ line: r.line.clone(), note: r.note.clone() }) } }
+    .None
+}
+
+/// `import cadquery as cq` goes.
+priv fn drop_import(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    let t = trimmed(line)
+    let imports = t.starts_with("import ") || t.starts_with("from ") || t.starts_with("using ") || t.starts_with("include <")
+    if imports && !t.contains("(") && !t.contains("=") { .Some(.{ line: "" }) } else { .None }
+}
+
+/// `$fn=64` becomes `segs=64`. `$fa` and `$fs` have no equal and go.
+priv fn openscad_segments(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    if !err.contains("unexpected character '$$'") { return .None }
+    let out = line.replace("$$fn", "segs")
+    for word in ["$$fa", "$$fs"] {
+        while std.text.find_sub_in(out, 0, out.len(), word) is .Some(i) { out = without_argument(out, i) }
+    }
+    .Some(.{ line: out })
+}
+
+/// `box(1).cut(x)` becomes `box(1) | cut(x)`.
+priv fn method_chain(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    if !err.contains("unexpected character '.'") { return .None }
+    let quoted = in_quotes(line)
+    let out = ""
+    let from: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) != '.' || quoted[i] || !is_method_dot(line, i) { continue }
+        out.push(line[from..i])
+        out.push(" | ")
+        from = i + 1
+    }
+    if from == 0 { return .None }
+    out.push(line[from..])
+    .Some(.{ line: out })
+}
+
+/// Whether the dot at `i` stands between a value and a name, and not in a number.
+priv fn is_method_dot(line: str, i: u64) -> bool {
+    if i == 0 || i + 1 >= line.len() || !starts_word(line.byte(i + 1)) { return false }
+    if line.byte(i - 1) is ')' | ']' { return true }
+    let start = i
+    while start > 0 && is_word_byte(line.byte(start - 1)) { start -= 1 }
+    start < i && starts_word(line.byte(start))
+}
+
+/// A misspelt keyword gets the name the error suggests.
+priv fn wrong_keyword(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    let wrong = quoted_after(err, "unknown keyword argument '")?
+    let right = quoted_after(err, "did you mean '")?
+    let i = find_keyword(line, wrong)?
+    .Some(.{ line: "${line[..i]}$right${line[i + wrong.len()..]}" })
+}
+
+/// An unknown operation gets the name it has here, or the one the error suggests.
+priv fn wrong_name(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    let wrong = if quoted_after(err, "unknown function '") is .Some(w) { w.clone() } else { quoted_after(err, "unknown pipeline op '")? }
+    let lower = std.text.ascii_lower_str(wrong)
+    if lower == "fillet" || lower == "chamfer" { return rounded_edges(line, wrong, lower == "fillet") }
+    let right = match synonym(wrong) {
+        .Some(.Rename(k)) => k.clone()
+        .Some(.Hint(_)) => return .None
+        .None => quoted_after(err, "did you mean '")?
+    }
+    let note: Option<str> = if lower is "cube" | "cuboid" | "block" {
+        .Some("box is centered on the origin; add | align(z, min, 0) to rest it on z=0")
+    } else { .None }
+    let out = line.clone()
+    while find_call(out, wrong) is .Some(c) { out = "${out[..c.name]}$right${out[c.name + wrong.len()..]}" }
+    .Some(.{ line: out, note })
+}
+
+/// `fillet(0.1)` becomes `bevel(all, 0.1, segs=3)`, `chamfer(0.1)` becomes `bevel(all, 0.1)`.
+priv fn rounded_edges(line: str, name: str, round: bool) -> Option<sc.lang.Rewritten> {
+    let c = find_call(line, name)?
+    let inside = line[c.open + 1..c.close].clone()
+    let args = split_arguments(inside)
+    let bevel = if args.len() == 1 && !inside.contains("=") {
+        "bevel(all, ${trimmed(args[0])}${if round { ", segs=3" } else { "" }})"
+    } else { "bevel($inside)" }
+    .Some(.{
+        line: "${line[..c.name]}$bevel${line[c.close + 1..]}"
+        note: .Some("bevel(all, ...) touches every sharp edge; use vertical, top_rim, bottom_rim or outer_rim to limit it")
+    })
+}
+
+/// `p = a - b + c` with meshes becomes `p = a | cut(b) | add(c)`.
+priv fn mesh_arithmetic(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    if !err.contains("arithmetic") { return .None }
+    let eq = top_assign(line)?
+    let terms = split_terms(line[eq + 1..].clone())
+    if terms.len() < 2 { return .None }
+    let out = "${line[..eq + 1]} ${trimmed(terms[0].text)}"
+    for t in terms[1..] { out.push(" | ${if t.minus { "cut" } else { "add" }}(${trimmed(t.text)})") }
+    .Some(.{ line: out })
+}
+
+/// `rotate([0,0,45])` becomes `rotate(0,0,45)`.
+priv fn unwrap_vector(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    if !err.contains("expected number") { return .None }
+    let name = failed_call(err)?
+    if !(name is "move" | "translate" | "rot" | "rotate" | "scale" | "box") { return .None }
+    let c = find_call(line, name)?
+    let args = split_arguments(line[c.open + 1..c.close].clone())
+    if args.len() == 0 { return .None }
+    let first = trimmed(args[0])
+    let list = first.starts_with("[") && first.ends_with("]")
+    let tuple = first.starts_with("(") && first.ends_with(")")
+    if first.contains("=") || first.len() < 2 || !(list || tuple) { return .None }
+    let inner = first[1..first.len() - 1].clone()
+    if !(split_arguments(inner).len() is 2 | 3) { return .None }
+    let all: Vec<str> = [trimmed(inner)]
+    for i in 1..args.len() { all.push(trimmed(args[i])) }
+    .Some(.{ line: "${line[..c.open + 1]}${std.text.join(all, ", ")}${line[c.close..]}" })
+}
+
+/// `color("red")` becomes `color(1, 0, 0)`.
+priv fn named_color(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    if !err.contains("color") && !err.contains("RGB") { return .None }
+    let i: u64 = 0
+    while i < line.len() {
+        let q = line.byte(i)
+        if !(q is '"' | '\'') { i += 1; continue }
+        let .Some(end) = std.text.find_byte_from(line, i + 1, |b| b == q) else { return .None }
+        if color_numbers(line[i + 1..end].clone()) is .Some(rgb) {
+            let before = std.text.trim_end(line[..i])
+            if before.ends_with("color(") { return .Some(.{ line: "${line[..i]}$rgb${line[end + 1..]}" }) }
+            if before.ends_with("color=") { return .Some(.{ line: "${line[..i]}($rgb)${line[end + 1..]}" }) }
+        }
+        i = end + 1
+    }
+    .None
+}
+
+priv fn color_numbers(name: str) -> Option<str> {
+    .Some(match std.text.ascii_lower_str(trimmed(name)) {
+        "red" => "1, 0, 0"
+        "green" => "0, 0.5, 0"
+        "lime" => "0, 1, 0"
+        "blue" => "0, 0, 1"
+        "navy" => "0, 0, 0.5"
+        "white" => "1, 1, 1"
+        "black" => "0, 0, 0"
+        "gray" | "grey" => "0.5, 0.5, 0.5"
+        "silver" => "0.75, 0.75, 0.75"
+        "yellow" => "1, 1, 0"
+        "gold" => "1, 0.84, 0"
+        "orange" => "1, 0.65, 0"
+        "brown" => "0.65, 0.16, 0.16"
+        "purple" => "0.5, 0, 0.5"
+        "pink" => "1, 0.75, 0.8"
+        "cyan" => "0, 1, 1"
+        "magenta" => "1, 0, 1"
+        _ => return .None
+    })
+}
+
+/// `center=true` goes: primitives are centred already.
+priv fn center_flag(line: str, err: str) -> Option<sc.lang.Rewritten> {
+    let i = find_keyword(line, "center")?
+    let eq = std.text.find_byte_from(line, i, |b| b == '=')?
+    let value = std.text.ascii_lower_str(trimmed(line[eq + 1..argument_end(line, i)]))
+    if value == "true" { return .Some(.{ line: without_argument(line, i) }) }
+    if value != "false" { return .None }
+    .Some(.{ line: without_argument(line, i), note: .Some("primitives are centered on the origin; add | align(z, min, 0) to rest one on z=0") })
+}

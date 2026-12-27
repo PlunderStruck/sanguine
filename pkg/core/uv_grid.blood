@@ -1,0 +1,284 @@
+namespace sc.uv
+
+/// Lay out curved sheets of quads as straight grids, but only sheets that span at least `least`
+/// exact surfaces. Marks the faces it used in `taken`.
+priv fn grid_islands(skin: Skin, mut taken: Vec<bool>, angle_deg: f64, least: u64) -> Vec<Island> {
+    let m = skin.mesh
+    let smooth = std.f64.cos(sc.radians(std.f64.clamp(angle_deg, 15.0, 85.0)))
+    let quads: Vec<u64> = []
+    for f in 0..m.faces.len() {
+        if taken[f] || m.faces[f].ring.len() != 4 || !m.faces[f].ring.is_simple() || skin.area[f] <= SLIVER { continue }
+        if m.faces[f].surface is .Some(tag) { if tag.id.to_u64() < m.surfaces.len() && m.surfaces[tag.id.to_u64()].shape is .Plane { continue } }
+        quads.push(f)
+    }
+    let out: Vec<Island> = []
+    let groups = connected(skin, quads) { a, b => as_one(skin, quads[a], quads[b], smooth) }
+    for group in groups {
+        if group.len() < 4 { continue }
+        let faces = [quads[i] for i in group]
+        let kinds: Set<u32> = Set.new()
+        for f in faces { if m.faces[f].surface is .Some(tag) { kinds.insert(tag.id) } }
+        if kinds.len() < least { continue }
+        let sum = sc.ZERO
+        for f in faces { sum = sum.add(skin.normal[f].scale(skin.area[f])) }
+        let front = sum.normalized()
+        // A flat sheet keeps its true outline when it is flattened, so a grid could only spoil it.
+        if facing(skin, faces, front, 0.998) { continue }
+        let .Some(made) = grid_of(skin, faces, taken, smooth) else { continue }
+        if any_bad(made) { continue }
+        for i in made {
+            for f in i.faces { taken[f] = true }
+            out.push(i.clone())
+        }
+    }
+    out
+}
+
+/// May two neighbours lie in one sheet: same material, and no sharp bend between them?
+priv fn as_one(skin: Skin, a: u64, b: u64, smooth: f64) -> bool { skin.mesh.faces[a].mat_id == skin.mesh.faces[b].mat_id && skin.normal[a].dot(skin.normal[b]) >= smooth }
+
+/// Where a quad lies in a grid. `turn` is the corner of the face at the low end of both directions.
+@derive(Copy, Eq) priv struct Cell { x: i64, y: i64, turn: u64 }
+
+/// Number the quads as cells of one grid and lay it out. A grid that closes into a tube is cut open
+/// along its sharpest line, one that closes both ways into quarters. Nothing when the quads form no
+/// grid, or one so uneven that straight lines would stretch it too much.
+priv fn grid_of(skin: Skin, faces: [u64], taken: [bool], smooth: f64) -> Option<Vec<Island>> {
+    let m = skin.mesh
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..faces.len() { place.insert(faces[i], i) }
+    let cells: Vec<Option<Cell>> = Vec.filled(faces.len(), .None)
+    cells[0] = .Some(Cell { x: 0, y: 0, turn: 0 })
+    let queue: Vec<u64> = [0]
+    let loops: Vec<(i64, i64)> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let a = queue[at]
+        at += 1
+        let .Some(here) = cells[a] else { continue }
+        let ring = m.faces[faces[a]].ring.view()
+        for l in skin.near[faces[a]] {
+            let .Some(b) = place.lookup(l.face) else { continue }
+            if !as_one(skin, faces[a], faces[b], smooth) { continue }
+            let other = m.faces[faces[b]].ring.view()
+            for k in 0..4u64 {
+                for j in 0..4u64 {
+                    if ring[k] != other[(j + 1) % 4] || ring[(k + 1) % 4] != other[j] { continue }
+                    let side = (k + 4 - here.turn) % 4
+                    let there = Cell {
+                        x: here.x + if side == 1 { 1 } else if side == 3 { -1 } else { 0 }
+                        y: here.y + if side == 2 { 1 } else if side == 0 { -1 } else { 0 }
+                        turn: (j + 8 - side - 2) % 4
+                    }
+                    if cells[b] is .Some(c) {
+                        if c.turn != there.turn { return .None }
+                        if c != there { loops.push((there.x - c.x, there.y - c.y)) }
+                    } else {
+                        cells[b] = .Some(there)
+                        queue.push(b)
+                    }
+                }
+            }
+        }
+    }
+    let (across, up) = periods(loops)?
+    let grid: Vec<Cell> = []
+    let seen: Map<(i64, i64), u64> = Map.new()
+    for i in 0..cells.len() {
+        let .Some(c) = cells[i] else { return .None }
+        let d = Cell { x: if across > 0 { within(c.x, across) } else { c.x }, y: if up > 0 { within(c.y, up) } else { c.y }, turn: c.turn }
+        if seen.contains((d.x, d.y)) { return .None }
+        seen.insert((d.x, d.y), i)
+        grid.push(d)
+    }
+    if across > 0 && up > 0 {
+        let out: Vec<Island> = []
+        for quarter in 0..4i64 {
+            let some = [i for i in 0..grid.len() if (if 2 * grid[i].x < across { 0i64 } else { 1 }) + (if 2 * grid[i].y < up { 0i64 } else { 2 }) == quarter]
+            out.push(grid_sheet(skin, [faces[i] for i in some], [grid[i] for i in some], taken, smooth)?)
+        }
+        return .Some(out)
+    }
+    if across > 0 {
+        let cut = seam(skin, faces, grid, seen, across, true)
+        for c in mut grid { c = Cell { x: within(c.x - cut, across), ..c } }
+    }
+    if up > 0 {
+        let cut = seam(skin, faces, grid, seen, up, false)
+        for c in mut grid { c = Cell { y: within(c.y - cut, up), ..c } }
+    }
+    .Some([grid_sheet(skin, faces, grid, taken, smooth)?])
+}
+/// The remainder that is never negative.
+priv fn within(x: i64, count: i64) -> i64 { (x % count + count) % count }
+/// After how many cells the grid repeats in each direction, or zero where it does not. Nothing for a
+/// grid that comes back shifted sideways, like a thread.
+priv fn periods(loops: [(i64, i64)]) -> Option<(i64, i64)> {
+    let across: i64 = 0
+    let up: i64 = 0
+    for l in loops {
+        if l.1 == 0 && (across == 0 || l.0.abs() < across) { across = l.0.abs() }
+        if l.0 == 0 && (up == 0 || l.1.abs() < up) { up = l.1.abs() }
+    }
+    for l in loops {
+        if l.0 != 0 && (across == 0 || l.0 % across != 0) { return .None }
+        if l.1 != 0 && (up == 0 || l.1 % up != 0) { return .None }
+    }
+    .Some((across, up))
+}
+/// The line of a closed grid that shows a cut least: the one with the sharpest bend, or the one
+/// lowest in X and nearest to the X axis when all bend alike.
+priv fn seam(skin: Skin, faces: [u64], grid: [Cell], seen: Map<(i64, i64), u64>, count: i64, along_x: bool) -> i64 {
+    let bend = Vec.filled(count.to_u64(), 0.0f64)
+    let many = Vec.filled(count.to_u64(), 0.0f64)
+    let where = Vec.filled(count.to_u64(), sc.ZERO)
+    for i in 0..grid.len() {
+        let c = grid[i]
+        let line = if along_x { c.x } else { c.y }
+        let before = within(line - 1, count)
+        let .Some(j) = seen.lookup(if along_x { (before, c.y) } else { (c.x, before) }) else { continue }
+        let k = line.to_u64()
+        bend[k] += skin.normal[faces[i]].dot(skin.normal[faces[j]])
+        many[k] += 1.0
+        where[k] = where[k].add(skin.centre[faces[i]].add(skin.centre[faces[j]]).scale(0.5))
+    }
+    let best: u64 = 0
+    let least = (std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    for k in 0..count.to_u64() {
+        let n = std.f64.max(many[k], 1.0)
+        let score = (std.f64.round(bend[k] / n * 1e3), std.f64.round(where[k].x / n * 1e6), std.f64.round(std.f64.abs(where[k].y / n) * 1e6))
+        if score.0 < least.0 || (score.0 == least.0 && (score.1 < least.1 || (score.1 == least.1 && score.2 < least.2))) {
+            least = score
+            best = k
+        }
+    }
+    best.to_i64()
+}
+/// Lay cells out with straight lines, every column and row as wide as its cells are on average.
+priv fn grid_sheet(skin: Skin, faces: [u64], grid: [Cell], taken: [bool], smooth: f64) -> Option<Island> {
+    let low = (std.i64.MAX, std.i64.MAX)
+    let high = (std.i64.MIN, std.i64.MIN)
+    for c in grid {
+        low = (std.num.min(low.0, c.x), std.num.min(low.1, c.y))
+        high = (std.num.max(high.0, c.x), std.num.max(high.1, c.y))
+    }
+    let wide = Vec.filled((high.0 - low.0 + 1).to_u64(), (0.0f64, 0.0f64))
+    let tall = Vec.filled((high.1 - low.1 + 1).to_u64(), (0.0f64, 0.0f64))
+    let row_wide = Vec.filled(tall.len(), 0.0f64)
+    let col_tall = Vec.filled(wide.len(), 0.0f64)
+    for i in 0..grid.len() {
+        let c = grid[i]
+        let ids = skin.mesh.faces[faces[i]].ring.view()
+        let p = [skin.pts[ids[(c.turn + k) % 4]] for k in 0..4u64]
+        let w = 0.5 * (p[1].sub(p[0]).len() + p[2].sub(p[3]).len())
+        let h = 0.5 * (p[3].sub(p[0]).len() + p[2].sub(p[1]).len())
+        let x = (c.x - low.0).to_u64()
+        let y = (c.y - low.1).to_u64()
+        wide[x] = (wide[x].0 + w, wide[x].1 + 1.0)
+        tall[y] = (tall[y].0 + h, tall[y].1 + 1.0)
+        row_wide[y] += w
+        col_tall[x] += h
+    }
+    if uneven([row_wide[y] / tall[y].1 for y in 0..tall.len()]) || uneven([col_tall[x] / wide[x].1 for x in 0..wide.len()]) { return .None }
+    let xs = lines(wide)
+    let ys = lines(tall)
+    let sheet = new_sheet()
+    let across = wide.len().to_i64() + 1
+    let gaps = Gaps { xs: xs.clone(), ys: ys.clone(), spot: Map.new(), cells: Map.new() }
+    for i in 0..grid.len() {
+        let c = grid[i]
+        let ids = skin.mesh.faces[faces[i]].ring.view()
+        let at = [0u64; 4]
+        gaps.cells.insert((c.x - low.0, c.y - low.1), FULL)
+        for k in 0..4u64 {
+            let x = c.x - low.0 + if k == 1 || k == 2 { 1 } else { 0 }
+            let y = c.y - low.1 + if k >= 2 { 1 } else { 0 }
+            let v = ids[(c.turn + k) % 4]
+            at[(c.turn + k) % 4] = sheet_point(mut sheet, (v, y * across + x), sc.v2(xs[x.to_u64()], ys[y.to_u64()]))
+            gaps.spot.insert(v, if (gaps.spot.lookup(v) ?? (x, y)) == (x, y) { (x, y) } else { TWICE })
+        }
+        sheet.loops.push(sc.Ring.from(at))
+    }
+    // A crooked cell may come as two triangles. Left out, they would be a piece of their own for every such place.
+    let all = faces.to_vec()
+    let tried: Set<u64> = Set.new()
+    let at: u64 = 0
+    while at < all.len() {
+        for l in skin.near[all[at]] {
+            if taken[l.face] || skin.mesh.faces[l.face].ring.len() != 3 || !as_one(skin, all[at], l.face, smooth) || !tried.insert(l.face) { continue }
+            let ids = skin.mesh.faces[l.face].ring.view()
+            let .Some(p) = gaps.fill(skin, [ids[0], ids[1], ids[2]]) else { continue }
+            let corner = [0u64; 3]
+            for k in 0..3u64 { corner[k] = sheet_point(mut sheet, (ids[k], p[k].1 * across + p[k].0), sc.v2(xs[p[k].0.to_u64()], ys[p[k].1.to_u64()])) }
+            sheet.loops.push(sc.Ring.from(corner))
+            all.push(l.face)
+        }
+        at += 1
+    }
+    .Some(settle(skin, move all, move sheet.loops, move sheet.pts, true))
+}
+priv const FULL: u64 = 4
+/// The place of a corner that lies on both sides of a cut.
+priv const TWICE: (i64, i64) = (-1, -1)
+/// Which places of a grid are still free. `spot` has the place of every corner on the grid. `cells` has
+/// `FULL` for a cell that is taken, or the corner that is still missing where one triangle fills half of it.
+priv struct Gaps { xs: Vec<f64>, ys: Vec<f64>, spot: Map<u64, (i64, i64)>, cells: Map<(i64, i64), u64> }
+/// Take half a free cell for a triangle next to a filled one, and give the places of its corners. Nothing
+/// when it does not lie like that or has another size.
+priv fn Gaps.fill(mut g: Gaps, skin: Skin, ids: [u64; 3]) -> Option<[(i64, i64); 3]> {
+    let p = [TWICE; 3]
+    let new: Option<u64> = .None
+    for k in 0..3u64 {
+        if g.spot.lookup(ids[k]) is .Some(at) {
+            if at == TWICE { return .None }
+            p[k] = at
+        } else {
+            if new is .Some(_) { return .None }
+            new = .Some(k)
+        }
+    }
+    if new is .Some(k) {
+        let (a, b) = (p[(k + 1) % 3], p[(k + 2) % 3])
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        let (to_a, to_b) = (skin.pts[ids[k]].sub(skin.pts[ids[(k + 1) % 3]]).len_sq(), skin.pts[ids[k]].sub(skin.pts[ids[(k + 2) % 3]]).len_sq())
+        // Across a diagonal there is one place. Beyond a side there are two, and the longer way is the diagonal.
+        p[k] = if dx != 0 && dy != 0 { (a.0 + (dx - dy) / 2, a.1 + (dy + dx) / 2) }
+            else if to_a <= to_b { (a.0 - dy, a.1 + dx) }
+            else { (b.0 - dy, b.1 + dx) }
+        if p[k].0 < 0 || p[k].1 < 0 || p[k].0.to_u64() >= g.xs.len() || p[k].1.to_u64() >= g.ys.len() { return .None }
+    }
+    let cell = (std.num.min(p[0].0, std.num.min(p[1].0, p[2].0)), std.num.min(p[0].1, std.num.min(p[1].1, p[2].1)))
+    if (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1) != 1 { return .None }
+    // Corners are numbered round the cell. The three numbers add up to six less the missing one.
+    let missing = 6u64
+    for k in 0..3u64 {
+        let (x, y) = (p[k].0 - cell.0, p[k].1 - cell.1)
+        if x > 1 || y > 1 { return .None }
+        missing -= if y == 0 { x.to_u64() } else { 3 - x.to_u64() }
+        let next = p[(k + 1) % 3]
+        if next.0 != p[k].0 && next.1 != p[k].1 { continue }
+        let side = if next.1 == p[k].1 { g.xs[cell.0.to_u64() + 1] - g.xs[cell.0.to_u64()] } else { g.ys[cell.1.to_u64() + 1] - g.ys[cell.1.to_u64()] }
+        let true_side = skin.pts[ids[k]].sub(skin.pts[ids[(k + 1) % 3]]).len()
+        if true_side > 2.0 * side || side > 2.0 * true_side { return .None }
+    }
+    let had = g.cells.lookup(cell)
+    if had is .Some(other) { if other == FULL || other != (missing + 2) % 4 { return .None } }
+    g.cells.insert(cell, if had is .Some(_) { FULL } else { missing })
+    if new is .Some(k) { g.spot.insert(ids[k], p[k]) }
+    .Some(p)
+}
+/// Straight lines would stretch rows that differ this much in width.
+priv fn uneven(sizes: [f64]) -> bool {
+    let low = std.f64.INFINITY
+    let high = 0.0
+    for s in sizes {
+        low = std.f64.min(low, s)
+        high = std.f64.max(high, s)
+    }
+    !(high <= 3.2 * low)
+}
+priv fn lines(sums: [(f64, f64)]) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    for s in sums { out.push(out[out.len() - 1] + std.f64.max(s.0 / s.1, 1e-6)) }
+    out
+}

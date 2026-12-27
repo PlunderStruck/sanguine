@@ -1,0 +1,556 @@
+namespace sc.solid
+
+/// What a shape's distance can be anywhere in a cube: a straight-line guess `d + g.x` around the middle, at most
+/// `lo` too high and `hi` too low, and hard limits `min` and `max`. `kink` says the skin may have an edge in there.
+/// The way out may differ from `g` by at most `turn` (the length of the difference); 2 or more means any way at all.
+/// `uneven` says that bumps or soft blends may make that direction longer or shorter than 1.
+@derive(Copy, Show) struct Form { d: f64, g: sc.V3, lo: f64, hi: f64, min: f64, max: f64, kink: bool, leaf: u32, turn: f64, uneven: bool = false }
+
+/// A cube given by its middle and half its side.
+@derive(Copy, Show) struct Cell { at: sc.V3, h: f64 }
+priv const DIAG: f64 = 1.7320508075688772
+
+@inline(always) fn spread(g: sc.V3, h: f64) -> f64 { (std.f64.abs(g.x) + std.f64.abs(g.y) + std.f64.abs(g.z)) * h }
+
+/// A form for a true distance, which never changes faster than one moves.
+priv fn form_of(d: f64, g: sc.V3, lo: f64, hi: f64, kink: bool, c: Cell) -> Form {
+    let s = spread(g, c.h)
+    let hd = c.h * DIAG
+    Form { d, g, lo, hi, min: sc.greater(d - s - lo, d - hd), max: sc.lesser(d + s + hi, d + hd), kink, leaf: 0, turn: turn_of(lo + hi, kink, hd) }
+}
+/// How much the direction can change where the skin bends away from flat by `bend` within `hd`.
+priv fn turn_of(bend: f64, kink: bool, hd: f64) -> f64 { if kink { 2.0 } else { sc.lesser(2.0 * bend / hd, 2.0) } }
+/// Distance to a bulging (convex) shape is above its straight-line guess, by an amount set by how curved it is:
+/// `room` is the radius of the tightest curve it follows anywhere in the cube.
+priv fn bulging(d: f64, g: sc.V3, room: f64, c: Cell) -> Form {
+    let hd = c.h * DIAG
+    if room > 0.3 * hd { form_of(d, g, 0.0, hd * hd / (2.0 * room), false, c) } else { form_of(d, g, 0.0, hd + spread(g, c.h), true, c) }
+}
+
+/// The form of one simple shape, and through how many of its faces the cube may reach.
+fn Leaf.form(l: Leaf, flats: [sc.solid.Profile], c: Cell) -> (Form, u32) {
+    let hd = c.h * DIAG
+    let q = l.local(c.at)
+    match l.shape {
+        .Below { .. } => (form_of(q.z, l.z, 0.0, 0.0, false, c), 1)
+        .Ball { r } => {
+            let (d, g) = l.probe(flats, c.at)
+            (bulging(d, g, d + r - hd, c), 1)
+        }
+        .Egg { radii } => {
+            let (d, g) = l.probe(flats, c.at)
+            let least = sc.lesser(radii.x, sc.lesser(radii.y, radii.z))
+            let most = sc.greater(radii.x, sc.greater(radii.y, radii.z))
+            (bulging(d, g, least * least / most + d - hd, c), 1)
+        }
+        .Limb { len, .. } => {
+            let (d, g) = l.probe(flats, c.at)
+            let z = sc.within(q.z, 0.0, len)
+            (bulging(d, g, sc.v3(q.x, q.y, q.z - z).len() - hd, c), 1)
+        }
+        .Box { core, r } => l.box_form(core, r, q, c)
+        .Prism { flat, .. } => {
+            let f = flats[flat.to_u64()].form(q.xy(), spread(l.x, c.h), spread(l.y, c.h))
+            let g = l.outward(f.g.at_z(0.0))
+            let s = spread(g, c.h)
+            (Form { d: f.d, g, lo: f.lo, hi: f.hi, min: sc.greater(f.min, f.d - s - f.lo), max: sc.lesser(f.max, f.d + s + f.hi), kink: f.kink, leaf: 0, turn: turn_of(f.lo + f.hi, f.kink, sc.v2(spread(l.x, c.h), spread(l.y, c.h)).len()) }, f.pieces)
+        }
+        .Lathe { flat } => {
+            let rho = q.xy().len()
+            let rd = sc.lesser(sc.v2(spread(l.x, c.h), spread(l.y, c.h)).len(), hd)
+            let f = flats[flat.to_u64()].form(sc.v2(rho, q.z), rd, spread(l.z, c.h))
+            let out = if rho > 0.0 { q.xy().scale(1.0 / rho) } else { sc.v2(1.0, 0.0) }
+            let g = l.outward(sc.v3(out.x * f.g.x, out.y * f.g.x, f.g.y))
+            // Going round the axis bends the straight-line guess, unless the skin is level there.
+            let (lo, hi, kink) = (f.lo, f.hi, f.kink)
+            let turn = turn_of(f.lo + f.hi, f.kink, sc.v2(rd, spread(l.z, c.h)).len())
+            if std.f64.abs(f.g.x) > 1e-9 {
+                let room = rho - rd
+                let bend = if room > 0.3 * rd { std.f64.abs(f.g.x) * rd * rd / (2.0 * room) } else { std.f64.INFINITY }
+                if bend == std.f64.INFINITY {
+                    kink = true
+                    lo = hd + spread(g, c.h)
+                    hi = lo
+                    turn = 2.0
+                } else if f.g.x > 0.0 { hi += bend } else { lo += bend }
+                if room > 0.0 { turn = sc.lesser(turn + std.f64.abs(f.g.x) * rd / room, 2.0) }
+            }
+            let s = spread(g, c.h)
+            (Form { d: f.d, g, lo, hi, min: sc.greater(f.min, f.d - s - lo), max: sc.lesser(f.max, f.d + s + hi), kink, leaf: 0, turn }, f.pieces)
+        }
+    }
+}
+priv fn Leaf.box_form(l: Leaf, core: sc.V3, r: f64, q: sc.V3, c: Cell) -> (Form, u32) {
+    let hd = c.h * DIAG
+    let e = sc.v3(spread(l.x, c.h), spread(l.y, c.h), spread(l.z, c.h))
+    let a = sc.v3(std.f64.abs(q.x), std.f64.abs(q.y), std.f64.abs(q.z))
+    let w = a.sub(core)
+    let (d, g) = l.probe([], c.at)
+    let f = bulging(d, g, w.max(sc.ZERO).len() - hd, c)
+    // Which faces, rounded edges and corners can the cube reach?
+    let faces: u32 = 0
+    for i in 0..3u64 { if along(w, i) + along(e, i) >= -r && along(w, i) - along(e, i) <= r { faces += 1 } }
+    // One face rules the whole cube when the cube stays over that face and nearer to it than to any other.
+    for i in 0..3u64 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3)
+        let least = along(w, i) - along(e, i)
+        let others = sc.greater(along(w, j) + along(e, j), along(w, k) + along(e, k))
+        if others <= 0.0 && least >= others && along(a, i) > along(e, i) { return (form_of(d, g, 0.0, 0.0, false, c), 1) }
+    }
+    if !f.kink && (r > 0.0 || d > hd) { return (f, faces) }
+    // On one side of all three middle planes the way out stays within a quarter turn.
+    let turn = if along(a, 0) > along(e, 0) && along(a, 1) > along(e, 1) && along(a, 2) > along(e, 2) { 1.415 } else { 2.0 }
+    // Near a sharp edge: a bulging distance is highest at the cube's corners.
+    let top = d
+    let over = 0.0
+    for i in 0..8u64 {
+        let by = sc.v3(if i & 1 == 0 { -c.h } else { c.h }, if i & 2 == 0 { -c.h } else { c.h }, if i & 4 == 0 { -c.h } else { c.h })
+        let (at, _) = l.probe([], c.at.add(by))
+        top = sc.greater(top, at)
+        over = sc.greater(over, at - (d + g.dot(by)))
+    }
+    (Form { d, g, lo: 0.0, hi: over, min: sc.greater(d - spread(g, c.h), d - hd), max: top, kink: true, leaf: 0, turn }, faces)
+}
+@inline(always) priv fn along(p: sc.V3, i: u64) -> f64 { if i == 0 { p.x } else if i == 1 { p.y } else { p.z } }
+
+@inline(always) fn Form.flipped(f: Form) -> Form { Form { d: -f.d, g: f.g.neg(), lo: f.hi, hi: f.lo, min: -f.max, max: -f.min, kink: f.kink, leaf: f.leaf, turn: f.turn, uneven: f.uneven } }
+
+/// Which sides of a join matter in the cube.
+@derive(Copy, Eq) enum Keep { Both, First, Second }
+
+/// The form of two joined shapes, and whether one of them can be forgotten in this cube. `mixed` is what they give in
+/// its middle.
+fn join_forms(with: Edge, a: Form, b: Form, mixed: Probe, c: Cell) -> (Form, Keep) {
+    // How far apart the two distances stay.
+    let s = spread(a.g.sub(b.g), c.h)
+    let gap = a.d - b.d
+    let least = sc.greater(gap - s - a.lo - b.hi, a.min - b.max)
+    let most = sc.lesser(gap + s + a.hi + b.lo, a.max - b.min)
+    let hd = c.h * DIAG
+    let kink = a.kink || b.kink
+    let leaf = std.num.min(a.leaf, b.leaf)
+    match with.kind {
+        .Sharp => crisp(a, b, least, most, c)
+        .Soft { by } => {
+            if least >= by { return (b, .Second) }
+            if most <= -by { return (a, .First) }
+            let t = s + sc.greater(a.hi + b.lo, a.lo + b.hi)
+            let bend = t * t / (2.0 * by)
+            let lo = sc.greater(a.lo, b.lo) + bend
+            let hi = sc.greater(a.hi, b.hi)
+            let sp = spread(mixed.g, c.h)
+            // The mix shifts from one skin to the other at most as fast as their distances part.
+            let turn = sc.lesser(sc.greater(a.turn, b.turn) + a.g.sub(b.g).len() * sc.lesser(t / by, 1.0), 2.0)
+            let min = sc.greater(sc.lesser(a.min, b.min) - by / 6.0, mixed.d - sp - lo)
+            (Form { d: mixed.d, g: mixed.g, lo, hi, min, max: sc.lesser(sc.lesser(a.max, b.max), mixed.d + sp + hi), kink, leaf, turn, uneven: true }, .Both)
+        }
+        .Round { r } => {
+            let cos = if with.square { 0.0 } else { sc.within(cos_between(a.g, b.g), SHARPEST, 1.0) }
+            let (least_cos, most_cos) = if with.square { (0.0f64, 0.0f64) } else { angles(a, b) }
+            // Skins that meet more sharply than a fillet is worked out for leave it with a shorter way out.
+            let uneven = a.uneven || b.uneven || least_cos <= SHARPEST
+            // The fillet reaches deepest for the smallest distances and the sharpest angle.
+            let deep = filled(a.min - r, b.min - r, least_cos)
+            let far = !with.rolls() || sc.greater(a.min, b.min) >= r + with.follows(r)
+            if far && (a.min - r >= most_part(b, r, least_cos, most_cos) || b.min - r >= most_part(a, r, least_cos, most_cos)) { return crisp(a, b, least, most, c) }
+            // A rolling ball gets a form of its own, `Solid.roll_forms`.
+            if with.rolls() { return (a, .Both) }
+            let min = sc.lesser(sc.lesser(a.min, b.min), if deep > 0.0 { r - deep } else { std.f64.INFINITY })
+            let shallow = filled(a.max - r, b.max - r, most_cos)
+            let max = sc.lesser(sc.lesser(a.max, b.max), if shallow > 0.0 { r - shallow } else { std.f64.INFINITY })
+            let turn = between(mixed.g, a, b, least_cos, most_cos)
+            let len = sc.greater(filled(a.d - r, b.d - r, sc.lesser(cos, 0.9999)), 0.0)
+            // Past the ball's middle the two distances meet in a crease again.
+            let past = a.max > r && b.max > r && least < 0.0 && most > 0.0
+            if len > 1.3 * hd && !past && (with.square || !kink) {
+                let w = if with.square { 1.0 } else { 1.0 / sc.greater(1.0 - std.f64.abs(cos), 1e-9) }
+                // The ball's middle moves when the angle does.
+                let shift = sc.greater(cos - least_cos, most_cos - cos)
+                let drift = if shift > 0.0 { 1.5 * len * shift / sc.greater(1.0 - std.f64.abs(cos) - shift, 1e-3) } else { 0.0 }
+                let lo = hd * hd / (2.0 * (len - hd)) + w * (a.lo + b.lo) + drift
+                let hi = w * (a.hi + b.hi) + drift
+                let sp = spread(mixed.g, c.h)
+                turn = sc.lesser(turn, 1.5 * ((hd + drift) / (len - hd) + w * (a.turn + b.turn)))
+                return (Form { d: mixed.d, g: mixed.g, lo, hi, min: sc.greater(min, mixed.d - sp - lo), max: sc.lesser(max, mixed.d + sp + hi), kink, leaf, turn, uneven }, .Both)
+            }
+            (Form { uneven, ..around(mixed, min, max, leaf, turn, c) }, .Both)
+        }
+        .Bevel { by } => {
+            if a.min >= by + sc.greater(std.f64.abs(b.min), std.f64.abs(b.max)) && least >= 0.0 { return (b, .Second) }
+            if b.min >= by + sc.greater(std.f64.abs(a.min), std.f64.abs(a.max)) && most <= 0.0 { return (a, .First) }
+            let (least_cos, most_cos) = if with.square { (0.0f64, 0.0f64) } else { angles(a, b) }
+            if with.leans() {
+                // The edge that the bevel starts from moves along with a place, and turns the bevel a little.
+                let least = sc.lesser(a.min, b.min)
+                let min = sc.lesser(least, sc.greater(least - by, mixed.d - 3.0 * hd))
+                return (Form { uneven: a.uneven || b.uneven || least_cos <= SHARPEST, ..around(mixed, min, sc.lesser(a.max, b.max), leaf, sc.lesser(between(mixed.g, a, b, least_cos, most_cos) + 2.0 * (a.turn + b.turn), 2.0), c) }, .Both)
+            }
+            let sum = a.min + b.min
+            let flat = sum / std.f64.sqrt(2.0 + 2.0 * (if sum > 0.0 { most_cos } else { least_cos })) - by * std.f64.sqrt((1.0 - least_cos) * 0.5)
+            // And it is no higher than this, which shows that nothing is left where the corner was cut away.
+            let (room, narrow, wide) = (a.max + b.max, sc.greater(least_cos, SHARPEST), sc.within(most_cos, SHARPEST, 1.0))
+            let top = if a.uneven || b.uneven { std.f64.INFINITY } else {
+                room / std.f64.sqrt(2.0 + 2.0 * (if room > 0.0 { narrow } else { wide })) - by * std.f64.sqrt((1.0 - wide) * 0.5)
+            }
+            let (min, max) = (sc.lesser(sc.lesser(a.min, b.min), flat), sc.lesser(sc.lesser(a.max, b.max), top))
+            (Form { uneven: a.uneven || b.uneven || least_cos <= SHARPEST, ..around(mixed, min, max, leaf, between(mixed.g, a, b, least_cos, most_cos), c) }, .Both)
+        }
+    }
+}
+priv const CRISP: Edge = Edge { kind: .Sharp, square: false }
+/// The form of a fillet between bent skins, which of them can be forgotten, and whether the fillet changes nothing in the cube.
+priv fn Solid.roll_forms(s: sc.solid.Solid, steps: [Step], at: (u64, u64, u64), id: u32, with: Edge, r: f64, meet: bool, a: Form, b: Form, c: Cell, mut pad: Pad) -> (Form, Keep, bool) {
+    let (pa, pb) = (a.middle(), b.middle())
+    let hd = c.h * DIAG
+    let floor = r - with.follows(r)
+    let flat = blend(with, pa, pb)
+    let past = sc.lesser(a.min, b.min) >= r || sc.lesser(a.max, b.max) < floor || a.min + b.min >= 2.0 * r
+    // A cube larger than the ball says nothing about it yet. Looking closer would only take time, and much of it where
+    // fillets lie on fillets.
+    if !past && c.h > r { return (jumpy(a, b, flat, floor, std.f64.INFINITY, c), .Both, false) }
+    if past || s.rests(steps[at.0..at.1], steps[at.1..at.2], r, meet, a, c, mut pad) || s.rests(steps[at.1..at.2], steps[at.0..at.1], r, meet, b, c, mut pad) {
+        let k = join_forms(CRISP, a, b, flat, c)
+        return (k.0, k.1, true)
+    }
+    let there = s.rolled_by(steps, at, with, meet, std.f64.INFINITY, c.at, pa, pb, id, NOWHERE, mut pad.st)
+    if there.idle && s.is_idle(steps, at, id, r, meet, with.follows(r), c.at, hd, mut pad.st) {
+        let k = join_forms(CRISP, a, b, flat, c)
+        return (k.0, k.1, true)
+    }
+    let mid = there.it
+    // Next to a gap that one of the shapes has by itself a hair decides whether the ball has room, and nothing is certain.
+    let fast = if there.plain { hd } else { std.f64.INFINITY }
+    let .Some(ball) = there.ball else { return (jumpy(a, b, mid, floor, fast, c), .Both, false) }
+    if a.kink || b.kink || a.uneven || b.uneven || !(ball.on is .Seam) || ball.off + 3.0 * hd > DRIFT * r { return (jumpy(a, b, mid, floor, fast, c), .Both, false) }
+    // While both skins are smooth wherever the search goes, the ball rolls on.
+    let near = Cell { at: ball.mid, h: ball.off + 2.0 * hd }
+    let na = s.form_in(steps[at.0..at.1], near, mut pad)
+    let nb = s.form_in(steps[at.1..at.2], near, mut pad)
+    let w = c.at.sub(ball.mid)
+    let cos = ball.a.dot(ball.b)
+    let sin = std.f64.sqrt(1.0 - cos * cos)
+    let turn = na.turn + nb.turn
+    if na.kink || nb.kink || na.uneven || nb.uneven || turn > 0.5 * sin { return (jumpy(a, b, mid, floor, fast, c), .Both, false) }
+    // On the inside of a bend in the ball's way, its middle runs ahead of a place that moves along. The most it can
+    // bend is known; when that is too much, see how it really bends here and on both sides.
+    let bend = turn / (near.h * DIAG * sin)
+    let behind = 1.0 - bend * (w.len() + hd)
+    if behind < 0.3 {
+        bend = 0.0
+        behind = 1.0
+        let along = ball.a.cross(ball.b).scale(4.0 * hd / sin)
+        for mid in [ball.mid, ball.mid.add(along), ball.mid.sub(along)] {
+            let way = s.way(steps, at, r, meet, mid, mut pad.st)
+            bend = sc.greater(bend, way.len())
+            behind = sc.lesser(behind, 1.0 - way.dot(w) - 2.0 * way.len() * hd)
+        }
+        if !(behind >= 0.2) { return (jumpy(a, b, mid, floor, fast, c), .Both, false) }
+    }
+    // So far from the ball nothing looks at the fillet, and its distance stops changing.
+    if w.len() + 2.0 * hd > with.follows(r) { return (around(Probe { d: sc.greater(mid.d, floor), ..mid }, sc.greater(floor, mid.d - hd), sc.lesser(sc.lesser(a.max, b.max), sc.greater(mid.d, floor) + hd), std.num.min(a.leaf, b.leaf), 2.0, c), .Both, false) }
+    (rolling(a, b, mid, r, bend / behind, c), .Both, false)
+}
+/// The least and the most the distance can be within `far` of the middle of a cube, or in the whole cube.
+priv fn Solid.limits(s: sc.solid.Solid, steps: [Step], c: Cell, far: f64, meet: bool, mut pad: Pad) -> (f64, f64) {
+    if steps[steps.len() - 1].even {
+        let r = s.run(steps, c.at, mut pad.st)
+        let d = if meet { -r.d } else { r.d }
+        return (d - far, d + far)
+    }
+    let o = s.form_in(steps, c, mut pad)
+    if meet { (-o.max, -o.min) } else { (o.min, o.max) }
+}
+/// Whether a ball that touches one skin straight above any place in the cube fits there and stays clear of the other shape.
+priv fn Solid.rests(s: sc.solid.Solid, own: [Step], other: [Step], r: f64, meet: bool, f: Form, c: Cell, mut pad: Pad) -> bool {
+    let hd = c.h * DIAG
+    let far = sc.greater(r - f.d, 0.0)
+    let drift = far * f.turn + (if f.uneven { hd * (1.0 + f.g.len() + f.turn) * 1.5 } else { hd })
+    let near = Cell { at: rest(c.at, f.middle(), r), h: drift }
+    if s.limits(other, near, drift, meet, mut pad).0 < r { return false }
+    if s.always_open(own, meet) { return true }
+    // Its own skin must be smooth from here to there, or the ball may touch it somewhere else as well.
+    let mid = s.form_in(own, near, mut pad)
+    !mid.kink && (if meet { -mid.min } else { mid.max }) >= r * FITS
+}
+/// Whether a ball of any size can rest anywhere on this shape, as on the outside of one that bulges everywhere.
+priv fn Solid.always_open(s: sc.solid.Solid, steps: [Step], meet: bool) -> bool {
+    if steps.len() != 1 { return false }
+    let .Leaf { at, inside_out } = steps[0].op else { return false }
+    match s.leaves[at.to_u64()].shape { .Below { .. } => true, .Prism { .. } | .Lathe { .. } => false, _ => inside_out == meet }
+}
+/// A fillet whose ball may stop fitting somewhere in the cube, or that may find another place to sit. It never fills
+/// deeper than `floor`. How far a place is from the nearest ball that fits changes by `fall` at most in the cube. In its
+/// middle the fillet is `mid`.
+priv fn jumpy(a: Form, b: Form, mid: Probe, floor: f64, fall: f64, c: Cell) -> Form {
+    let (least_cos, _) = angles(a, b)
+    let hd = c.h * DIAG
+    // Bumps and soft blends let the two skins themselves come and go faster than one moves.
+    let (down, up) = if a.uneven || b.uneven { (sc.greater(sc.greater(a.d - a.min, b.d - b.min), hd), sc.greater(sc.greater(a.max - a.d, b.max - b.d), hd)) } else { (hd, hd) }
+    let min = sc.greater(sc.lesser(floor, sc.lesser(a.min, b.min)), mid.d - sc.greater(fall, down))
+    let max = sc.lesser(sc.lesser(a.max, b.max), mid.d + fall + down + up)
+    Form { uneven: a.uneven || b.uneven || least_cos <= SHARPEST, ..around(mid, min, max, std.num.min(a.leaf, b.leaf), 2.0, c) }
+}
+/// A ball that rolls on smoothly. The fillet's distance never changes faster than one moves, like that of its two skins.
+/// `bend` is how much it curves along the way of the ball.
+priv fn rolling(a: Form, b: Form, mid: Probe, r: f64, bend: f64, c: Cell) -> Form {
+    let hd = c.h * DIAG
+    let leaf = std.num.min(a.leaf, b.leaf)
+    let (min, max) = (mid.d - hd, sc.lesser(sc.lesser(a.max, b.max), mid.d + hd))
+    // Around the ball the skin is as round as the ball.
+    let len = r - mid.d
+    if len <= 1.3 * hd || a.d > r && b.d > r { return around(mid, min, max, leaf, 2.0, c) }
+    let hi = a.lo + a.hi + b.lo + b.hi + 0.5 * bend * hd * hd
+    let lo = hi + hd * hd / (2.0 * (len - hd))
+    let sp = spread(mid.g, c.h)
+    let turn = 1.5 * hd / (len - hd) + 1.5 * bend * hd + a.turn + b.turn
+    Form { d: mid.d, g: mid.g, lo, hi, min: sc.greater(min, mid.d - sp - lo), max: sc.lesser(max, mid.d + sp + hi), kink: false, leaf, turn: sc.lesser(turn, 2.0) }
+}
+/// A fillet needs each distance (less the radius) to be under the cosine times the other: the most that can be.
+priv fn most_part(f: Form, r: f64, least_cos: f64, most_cos: f64) -> f64 {
+    let (lo, hi) = (f.min - r, f.max - r)
+    sc.greater(sc.greater(least_cos * lo, least_cos * hi), sc.greater(most_cos * lo, most_cos * hi))
+}
+/// The smaller of two, with a crisp crease between them. `least` and `most` limit the first distance minus the second.
+priv fn crisp(a: Form, b: Form, least: f64, most: f64, c: Cell) -> (Form, Keep) {
+    // Two skins lying on each other count as one: the one added first.
+    let tie = 1e-13 * (1.0 + std.f64.abs(a.d) + c.h)
+    if least >= -tie && (most > tie || b.leaf < a.leaf) { return (b, .Second) }
+    if most <= tie { return (a, .First) }
+    let (low, high) = if a.d <= b.d { (a, b) } else { (b, a) }
+    // Never above the lower guess, below it at most as far as the other can dip under it.
+    let dip = sc.greater(low.d - high.d + spread(a.g.sub(b.g), c.h) + high.lo, low.lo)
+    // Between two skins back to back neither is ever higher than halfway, however large the cube.
+    let half = 0.5 * (a.d + b.d + spread(a.g.add(b.g), c.h) + a.hi + b.hi)
+    (Form { d: low.d, g: low.g, lo: dip, hi: low.hi, min: sc.lesser(a.min, b.min), max: sc.lesser(half, sc.lesser(a.max, b.max)), kink: true, leaf: std.num.min(a.leaf, b.leaf), turn: wider(low.g, a, b), uneven: a.uneven || b.uneven }, .Both)
+}
+/// How far a place is from the middle of a fillet's ball, given its two distances less the radius and the cosine of the
+/// angle. Negative where there is no fillet.
+priv fn filled(a: f64, b: f64, cos: f64) -> f64 {
+    if a >= cos * b || b >= cos * a { return -1.0 }
+    std.f64.sqrt(sc.greater(a * a + b * b - 2.0 * cos * a * b, 0.0) / (1.0 - cos * cos))
+}
+/// How far the direction of either skin can be from `g`.
+priv fn wider(g: sc.V3, a: Form, b: Form) -> f64 { sc.lesser(sc.greater(a.g.sub(g).len() + a.turn, b.g.sub(g).len() + b.turn), 2.0) }
+/// How far any direction from the one skin round to the other can be from `g`, for a fillet or bevel between them.
+priv fn between(g: sc.V3, a: Form, b: Form, least_cos: f64, most_cos: f64) -> f64 {
+    let t = 0.0
+    if a.uneven || b.uneven {
+        // The blend weighs the two directions as if both were 1 long. What each is off by grows with the weights, which
+        // are largest between skins that are almost parallel.
+        let flat = sc.greater(least_cos * least_cos, most_cos * most_cos)
+        let off = (a.length_error() + b.length_error()) / std.f64.sqrt(sc.greater(1.0 - flat, 1e-12))
+        t = 3.0 * off + sc.greater(a.g.normalized().sub(g).len() + 2.0 * std.f64.sin(0.5 * a.swing()), b.g.normalized().sub(g).len() + 2.0 * std.f64.sin(0.5 * b.swing()))
+    } else { t = sc.greater(a.g.sub(g).len() + a.turn, b.g.sub(g).len() + b.turn) }
+    // Beyond a quarter turn from both, it may come round the back.
+    if t * t > 1.0 + g.len_sq() { 2.0 } else { t }
+}
+priv fn Form.length_error(f: Form) -> f64 { if f.uneven { std.f64.abs(f.g.len() - 1.0) + f.turn } else { 0.0 } }
+/// The widest angle between the direction in the middle and any other in the cube.
+priv fn Form.swing(f: Form) -> f64 {
+    if !f.uneven { return 2.0 * std.f64.asin(sc.lesser(f.turn * 0.5, 1.0)) }
+    let len = f.g.len()
+    if f.turn >= len { std.f64.PI } else { std.f64.asin(f.turn / len) }
+}
+/// The least and the most the cosine of the angle between two skins can be anywhere in the cube.
+priv fn angles(a: Form, b: Form) -> (f64, f64) {
+    let more = a.swing() + b.swing()
+    let long = std.f64.sqrt(a.g.len_sq() * b.g.len_sq())
+    let cos = if long > 0.0 { sc.within(a.g.dot(b.g) / long, -1.0, 1.0) } else { 0.0 }
+    let (least, most) = (cos, cos)
+    if more > 0.0 {
+        let at = std.f64.acos(cos)
+        // Rounding in `acos` near its ends must not tighten the limits.
+        least = std.f64.cos(sc.lesser(at + more, std.f64.PI)) - 1e-12
+        most = std.f64.cos(sc.greater(at - more, 0.0)) + 1e-12
+    }
+    // Where a direction fades out, so does the cosine.
+    if (a.uneven || b.uneven) && a.shortest() * b.shortest() < FADE {
+        least = sc.lesser(least, 0.0)
+        most = sc.greater(most, 0.0)
+    }
+    (sc.within(least, SHARPEST, 1.0), sc.within(most, SHARPEST, 1.0))
+}
+priv fn Form.shortest(f: Form) -> f64 { if f.uneven { sc.greater(f.g.len() - f.turn, 0.0) } else { 1.0 } }
+/// A form that promises no more than its hard limits.
+priv fn around(p: Probe, min: f64, max: f64, leaf: u32, turn: f64, c: Cell) -> Form {
+    let sp = spread(p.g, c.h)
+    Form { d: p.d, g: p.g, lo: sc.greater(p.d + sp - min, 0.0), hi: sc.greater(max - p.d + sp, 0.0), min, max, kink: true, leaf, turn }
+}
+
+/// The recipe cut down to what matters inside one cube.
+struct Local { form: Form, steps: Vec<Step>, faces: u32, leaves: u32 }
+
+/// `wide` is the form for all the places that fillets further up may look at from the cube.
+@derive(Copy) priv struct Part { form: Form, wide: Form, from: u32, faces: u32, leaves: u32 }
+priv fn Cell.wider(c: Cell, by: f64) -> Cell { Cell { at: c.at, h: c.h + by } }
+
+/// Paper for `Solid.narrow`: lists that wait to be used again, so that the hundreds of small questions about one cube
+/// need no memory of their own.
+struct Pad { free: Vec<Vec<Step>>, st: Slate }
+fn pad() -> Pad { Pad { free: [], st: slate() } }
+priv fn Pad.sheet(mut p: Pad) -> Vec<Step> { p.free.try_pop() ?? [] }
+fn Pad.back(mut p: Pad, move used: Vec<Step>) {
+    used.clear()
+    p.free.push(used)
+}
+
+/// Forget every shape that cannot matter in the cube.
+fn Solid.narrow(s: sc.solid.Solid, steps: [Step], c: Cell, mut pad: Pad) -> Local {
+    let (out, side) = (pad.sheet(), pad.sheet())
+    let top = s.narrow_part(steps, 0, steps.len(), c, 0.0, mut out, mut side, mut pad)
+    pad.back(side)
+    Local { form: top.form, steps: out, faces: top.faces, leaves: top.leaves }
+}
+/// The form alone.
+fn Solid.form_in(s: sc.solid.Solid, steps: [Step], c: Cell, mut pad: Pad) -> Form {
+    let l = s.narrow(steps, c, mut pad)
+    pad.back(l.steps)
+    l.form
+}
+/// The same for the steps `from..to`, which make one shape. What is left of them is put on top of `out`. `reach` is how
+/// far from the cube the steps above may look. `side` is a second pile for steps that have to wait.
+priv fn Solid.narrow_part(s: sc.solid.Solid, steps: [Step], from: u64, to: u64, c: Cell, reach: f64, mut out: Vec<Step>, mut side: Vec<Step>, mut pad: Pad) -> Part {
+    let last = to - 1
+    let step = steps[last]
+    let base = out.len().to_u32()
+    match step.op {
+        .Leaf { at, inside_out } => {
+            let leaf = s.leaves[at.to_u64()]
+            let (f, faces) = leaf.form(s.flats, c)
+            let w = if reach > 0.0 { leaf.form(s.flats, c.wider(reach)).0 } else { f }
+            f.leaf = at
+            w.leaf = at
+            out.push(step)
+            if inside_out { Part { form: f.flipped(), wide: w.flipped(), from: base, faces, leaves: 1 } } else { Part { form: f, wide: w, from: base, faces, leaves: 1 } }
+        }
+        .Join { with } | .Meet { with } => {
+            let meet = step.op is .Meet { .. }
+            let mid = sides_of(steps, last).1
+            // A fillet looks around only near both of its skins. The smaller side is asked first whether it is near.
+            let far = reach
+            if with.rolls() && with.kind is .Round { r } {
+                let small = if last - mid <= mid - from { (mid, last) } else { (from, mid) }
+                let around = c.wider(reach)
+                if s.limits(steps[small.0..small.1], around, around.h * DIAG, meet, mut pad).0 < r + with.follows(r) { far += with.follows(r) + 0.02 * r }
+            }
+            if with.leans() && with.kind is .Bevel { by } { far += 1.02 * EDGE_FAR * by }
+            let a = s.narrow_part(steps, from, mid, c, far, mut out, mut side, mut pad)
+            let b = s.narrow_part(steps, mid, last, c, far, mut out, mut side, mut pad)
+            s.pair_up(a, b, mut out, step, with, meet, c, reach, mut pad)
+        }
+        _ => {
+            let p = s.narrow_part(steps, from, last, c, reach, mut out, mut side, mut pad)
+            p.form = p.form.changed(step.op, c)
+            p.wide = if reach > 0.0 { p.wide.changed(step.op, c.wider(reach)) } else { p.form }
+            let even = step.even || !(step.op is .Rough { .. }) && out[out.len() - 1].even
+            out.push(Step { span: out.len().to_u32() - base + 1, even, ..step })
+            p
+        }
+    }
+}
+/// The form after a step that changes one shape.
+priv fn Form.changed(f: Form, op: Op, c: Cell) -> Form {
+    match op {
+        .Grow { by } => Form { d: f.d - by, min: f.min - by, max: f.max - by, ..f }
+        .Wall { thick, inside_out } => {
+            // Written for the plain wall; the outside of one is the same thing seen from the other side.
+            if inside_out { return f.flipped().changed(.Wall { thick, inside_out: false }, c).flipped() }
+            let h = thick * 0.5
+            if f.min >= -h { return f }
+            if f.max <= -h {
+                let r = f.flipped()
+                return Form { d: r.d - thick, min: r.min - thick, max: r.max - thick, ..r }
+            }
+            let mid = f.d + h
+            let (g, d) = if mid >= 0.0 { (f.g, mid) } else { (f.g.neg(), -mid) }
+            let sp = spread(f.g, c.h) + f.lo + f.hi
+            Form { d: d - h, g, lo: sc.greater(f.lo, f.hi), hi: sc.greater(f.lo, f.hi) + 2.0 * sc.greater(sp - d, 0.0), min: -h, max: sc.greater(f.max, -thick - f.min), kink: true, leaf: f.leaf, turn: 2.0 }
+        }
+        .Rough { amp, size, seed } => {
+            let a = std.f64.abs(amp)
+            let k = c.h * DIAG / size
+            let off = a * sc.lesser(8.0 * k * k, 2.0 + 3.0 * k)
+            let (v, slope) = bumps(c.at.scale(1.0 / size), seed)
+            let d = f.d - amp * v
+            let g = f.g.sub(slope.scale(amp / size))
+            let sp = spread(g, c.h)
+            Form { d, g, lo: f.lo + off, hi: f.hi + off, min: sc.greater(f.min - a, d - sp - f.lo - off), max: sc.lesser(f.max + a, d + sp + f.hi + off), kink: f.kink, leaf: f.leaf, turn: sc.lesser(f.turn + a / size * sc.lesser(24.0 * k, 6.0), 2.0), uneven: true }
+        }
+        _ => f
+    }
+}
+priv fn Form.middle(f: Form) -> Probe { Probe { d: f.d, g: f.g, leaf: f.leaf } }
+/// Whether two smooth skins cross at an angle that stays well away from none.
+priv fn meet_plainly(a: Form, b: Form) -> bool {
+    let cos = a.g.dot(b.g)
+    !a.kink && !b.kink && !a.uneven && !b.uneven && a.turn + b.turn <= 0.5 * std.f64.sqrt(sc.greater(1.0 - cos * cos, 0.0))
+}
+priv fn Solid.pair_up(s: sc.solid.Solid, a: Part, b: Part, mut out: Vec<Step>, step: Step, with: Edge, meet: bool, c: Cell, reach: f64, mut pad: Pad) -> Part {
+    if with.kind is .Sharp {
+        match idle_side(out, (a.from.to_u64(), b.from.to_u64(), out.len()), meet) {
+            .Second => {
+                out.truncate(b.from.to_u64())
+                return a
+            }
+            .First => {
+                drop_first(mut out, a.from.to_u64(), b.from.to_u64())
+                return Part { from: a.from, ..b }
+            }
+            .Neither => {}
+        }
+    }
+    let (fa, fb) = if meet { (a.form.flipped(), b.form.flipped()) } else { (a.form, b.form) }
+    let mixed = if with.leans() { s.leaned(out, (a.from.to_u64(), b.from.to_u64(), out.len()), with, meet, c.at, fa.middle(), fb.middle(), mut pad.st) } else { blend(with, fa.middle(), fb.middle()) }
+    let (f, keep) = join_forms(with, fa, fb, mixed, c)
+    // Where both skins are smooth as far as a bevel looks for its edge, it finds one, and nothing is left in front of it.
+    // What it says is off by three times the way at most, and outside its triangle one of the skins has nothing there either.
+    if with.leans() && f.max >= 0.0 && mixed.d + 3.0 * c.h * DIAG < 0.0 && meet_plainly(a.wide, b.wide) { f.max = -1e-300 }
+    let rolls = with.rolls() && keep is .Both
+    // Where the fillet changes nothing it need not be looked for again.
+    let idle = false
+    if rolls && with.kind is .Round { r } {
+        let (rf, rk, none) = s.roll_forms(out, (a.from.to_u64(), b.from.to_u64(), out.len()), step.id, with, r, meet, fa, fb, c, mut pad)
+        f = rf
+        keep = rk
+        idle = none
+    }
+    let w = f
+    if reach > 0.0 {
+        // What a fillet further up may look at decides what can be forgotten.
+        let (wa, wb) = if meet { (a.wide.flipped(), b.wide.flipped()) } else { (a.wide, b.wide) }
+        let all = join_forms(with, wa, wb, mixed, c.wider(reach))
+        if with.rolls() && all.1 is .Both && with.kind is .Round { r } {
+            let far = c.h + reach
+            // A cube larger than the ball is split, and then there is less to be proven. What could not be said about a cube
+            // twice as large is not worth a try where the place to be proven is hardly smaller.
+            idle = idle && c.h <= r && c.h >= sc.lesser(0.25 * reach, 0.5 * r) && s.is_idle(out, (a.from.to_u64(), b.from.to_u64(), out.len()), step.id, r, meet, with.follows(r), c.at, far * DIAG, mut pad.st)
+            all = if idle { join_forms(CRISP, wa, wb, mixed, c.wider(reach)) } else { (jumpy(wa, wb, mixed, r - with.follows(r), std.f64.INFINITY, c.wider(reach)), .Both) }
+        }
+        w = all.0
+        if keep != all.1 {
+            keep = all.1
+            if keep is .First { f = fa } else if keep is .Second { f = fb }
+        }
+    }
+    if meet {
+        f = f.flipped()
+        w = w.flipped()
+    }
+    match keep {
+        .Both => {
+            if with.kind is .Sharp { drop_idle_parts(mut out, a.from.to_u64(), b.from.to_u64(), meet) }
+            let op: Op = if !idle { step.op } else if meet { .Meet { with: CRISP } } else { .Join { with: CRISP } }
+            let even = step.even || (idle || with.is_even()) && out[b.from.to_u64() - 1].even && out[out.len() - 1].even
+            out.push(Step { op, span: out.len().to_u32() - a.from + 1, even, ..step })
+            Part { form: f, wide: w, from: a.from, faces: a.faces + b.faces, leaves: a.leaves + b.leaves }
+        }
+        .First => {
+            out.truncate(b.from.to_u64())
+            Part { form: f, wide: w, ..a }
+        }
+        .Second => {
+            drop_first(mut out, a.from.to_u64(), b.from.to_u64())
+            Part { form: f, wide: w, from: a.from, ..b }
+        }
+    }
+}

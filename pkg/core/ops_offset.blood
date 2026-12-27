@@ -1,0 +1,294 @@
+namespace sc.ops
+
+/// The true surface of a face, looking outwards.
+@derive(Copy) priv struct Skin {
+    s: sc.Surface
+    same_sense: bool
+    /// Whether the face lies on a surface the part names, and not only on the plane through its own corners.
+    named: bool
+}
+@inline priv fn normal_of(k: Skin, p: sc.V3) -> sc.V3 { k.s.oriented_normal(p, k.same_sense) }
+/// How far outside the surface `p` lies.
+@inline priv fn height_of(k: Skin, p: sc.V3) -> f64 { if k.same_sense { k.s.signed_distance(p) } else { -k.s.signed_distance(p) } }
+/// The surface moved outwards by `by`, if one is left.
+priv fn Skin.moved(k: Skin, by: f64) -> Option<sc.Surface> { k.s.offset(if k.same_sense { by } else { -by }) }
+
+/// Below this cosine between a facet and the round surface at its corners, the facet is flat rather than round.
+priv const COARSE: f64 = 0.9
+
+/// The skin of every face. With `strict`, a round surface cut into a few large facets counts as those facets, because
+/// moving their corners by a distance moves the facets by clearly less.
+priv fn skins_of(m: sc.Mesh, strict: bool = true) -> Vec<Skin> {
+    let near = 2e-2 * m.aabb().size().len()
+    let out = [skin_of(m, fi, near) for fi in 0..m.faces.len()]
+    if !strict { return out }
+    let coarse = Vec.filled(m.surfaces.len(), false)
+    for fi in 0..out.len() {
+        let .Some(r) = m.faces[fi].surface else { continue }
+        if !out[fi].named || coarse[r.id.to_u64()] { continue }
+        let n = m.face_normal(fi)
+        let is_coarse = m.faces[fi].ring.view().any { v => normal_of(out[fi], m.verts[v]).dot(n) < COARSE }
+        if is_coarse { coarse[r.id.to_u64()] = true }
+    }
+    for fi in 0..out.len() {
+        if out[fi].named && m.faces[fi].surface is .Some(r) && coarse[r.id.to_u64()] { out[fi] = flat_skin(m, fi) }
+    }
+    out
+}
+priv fn flat_skin(m: sc.Mesh, fi: u64) -> Skin { Skin { s: sc.Surface.plane(m.face_centroid(fi), m.face_normal(fi)), same_sense: true, named: false } }
+priv fn skin_of(m: sc.Mesh, fi: u64, near: f64) -> Skin {
+    let f = m.faces[fi]
+    let n = m.face_normal(fi)
+    if f.surface is .Some(r) && r.id.to_u64() < m.surfaces.len() {
+        let s = m.surfaces[r.id.to_u64()]
+        let k = Skin { s, same_sense: r.same_sense, named: true }
+        // A round face that was cut has corners inside its surface, on the flat facet that stands for it.
+        let on = f.ring.view().all { v => std.f64.abs(s.signed_distance(m.verts[v])) <= near }
+        if on && s.is_valid() && normal_of(k, m.face_centroid(fi)).dot(n) > 0.5 { return k }
+    }
+    flat_skin(m, fi)
+}
+
+/// A symmetric 3 by 3 matrix built up from directions, and the right side that goes with it.
+@derive(Copy) priv struct Normals3 { xx: f64, xy: f64, xz: f64, yy: f64, yz: f64, zz: f64, b: sc.V3 }
+priv fn normals3() -> Normals3 { Normals3 { xx: 0.0, xy: 0.0, xz: 0.0, yy: 0.0, yz: 0.0, zz: 0.0, b: sc.ZERO } }
+/// Ask for a step whose part along `n` is `gap`, with weight `w`.
+priv fn Normals3.ask(mut a: Normals3, n: sc.V3, gap: f64, w: f64) {
+    a.xx += w * n.x * n.x
+    a.xy += w * n.x * n.y
+    a.xz += w * n.x * n.z
+    a.yy += w * n.y * n.y
+    a.yz += w * n.y * n.z
+    a.zz += w * n.z * n.z
+    a.b = a.b.add(n.scale(w * gap))
+}
+/// Turn the axes `i` and `j` until `m` has nothing off its diagonal for the two.
+@inline(always) priv fn turn(mut m: [[f64; 3]; 3], mut q: [[f64; 3]; 3], i: u64, j: u64) {
+    if m[i][j] == 0.0 { return }
+    let theta = (m[j][j] - m[i][i]) / (2.0 * m[i][j])
+    let t = (if theta < 0.0 { -1.0 } else { 1.0 }) / (std.f64.abs(theta) + std.f64.sqrt(theta * theta + 1.0))
+    let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+    let s = t * c
+    for k in 0..3u64 {
+        let x = m[k][i]
+        let y = m[k][j]
+        m[k][i] = c * x - s * y
+        m[k][j] = s * x + c * y
+    }
+    for k in 0..3u64 {
+        let x = m[i][k]
+        let y = m[j][k]
+        m[i][k] = c * x - s * y
+        m[j][k] = s * x + c * y
+        let u = q[k][i]
+        let v = q[k][j]
+        q[k][i] = c * u - s * v
+        q[k][j] = s * u + c * v
+    }
+}
+
+/// The shortest step that meets the requests best. Directions in which they say less than `cut` of what they say in
+/// the clearest one are left alone, and are returned as the free ones.
+priv fn Normals3.solve(a: Normals3, cut: f64) -> (sc.V3, Vec<sc.V3>) {
+    let m = [[a.xx, a.xy, a.xz], [a.xy, a.yy, a.yz], [a.xz, a.yz, a.zz]]
+    let q = [[1.0f64, 0.0, 0.0], [0.0f64, 1.0, 0.0], [0.0f64, 0.0, 1.0]]
+    // Turn the axes, two at a time, until the matrix is diagonal.
+    for _ in 0..12u64 {
+        let off = std.f64.abs(m[0][1]) + std.f64.abs(m[0][2]) + std.f64.abs(m[1][2])
+        if off <= 1e-300 { break }
+        turn(mut m, mut q, 0, 1)
+        turn(mut m, mut q, 0, 2)
+        turn(mut m, mut q, 1, 2)
+    }
+    let top = std.f64.max(m[0][0], std.f64.max(m[1][1], m[2][2]))
+    let step = sc.ZERO
+    let free: Vec<sc.V3> = []
+    for k in 0..3u64 {
+        let axis = sc.v3(q[0][k], q[1][k], q[2][k])
+        if m[k][k] > cut * top && top > 0.0 { step = step.add(axis.scale(a.b.dot(axis) / m[k][k])) } else { free.push(axis) }
+    }
+    (step, move free)
+}
+
+/// One face at a vertex: its surface, the height over it that the vertex must get, and how much of the turn round the
+/// vertex the face fills.
+@derive(Copy) priv struct Pull { skin: Skin, goal: f64, angle: f64 }
+
+/// Faces that bend by less than this are taken for pieces of one smooth surface.
+priv const SMOOTH_DEG: f64 = 40.0
+/// How much of the offset a piece of a smooth surface without a name may be off.
+priv const SMOOTH_SLACK: f64 = 0.05
+/// How many times the offset such a piece may move where the surface is so rough that no point suits all pieces.
+priv const ROUGH: f64 = 1.6
+
+/// The point near `p0` that lies at the asked height over every face round it. `.None` when there is none.
+priv fn pulled(p0: sc.V3, pulls: [Pull], size: f64) -> Option<sc.V3> {
+    let ways = [x.goal - height_of(x.skin, p0) for x in pulls]
+    let reach = 0.0
+    for w in ways { reach = std.f64.max(reach, std.f64.abs(w)) }
+    if reach == 0.0 { return .Some(p0) }
+    let normals = [normal_of(x.skin, p0) for x in pulls]
+    let cos = std.f64.cos(sc.radians(SMOOTH_DEG))
+    // Facets of a smooth surface without a name share the error of having no exact common point.
+    let soft = [ {
+        let s = false
+        if !pulls[i].skin.named { for j in 0..pulls.len() { if i != j && normals[i].dot(normals[j]) < 1.0 - 1e-12 && normals[i].dot(normals[j]) > cos && std.f64.abs(ways[i] - ways[j]) <= 1e-9 * size { s = true } } }
+        s
+    } for i in 0..pulls.len()]
+    let fine = 1e-9 * size + 1e-7 * reach
+    let exact = meeting_point(p0, pulls, soft, 1e-12, 1e3 * reach + size)
+    if exact is .Some(p) && is_met(p, pulls, soft, fine, fine) && !soft.contains(true) { return exact }
+    let fair = meeting_point(p0, pulls, soft, 1e-2, 1e3 * reach + size)
+    let is_fair = if fair is .Some(p) { is_met(p, pulls, soft, fine, SMOOTH_SLACK * reach) } else { false }
+    if exact is .Some(p) && is_met(p, pulls, soft, fine, fine) {
+        // Nearly parallel faces can meet far to the side of where they are all but reached.
+        if !is_fair || p.sub(p0).len() <= 1.01 * (fair ?? p).sub(p0).len() { return exact }
+    }
+    if is_fair { return fair }
+    if !soft.contains(true) { return .None }
+    // A rough patch has no fair point. Go on until the face that moved least has gone the whole way.
+    let far = pulls.to_vec()
+    for _ in 0..4u64 {
+        let p = meeting_point(p0, far, soft, 1e-2, 1e3 * reach + size)?
+        let least = std.f64.INFINITY
+        let most = 0.0
+        for i in 0..pulls.len() {
+            if !soft[i] { continue }
+            let share = (height_of(pulls[i].skin, p) - height_of(pulls[i].skin, p0)) / ways[i]
+            least = std.f64.min(least, share)
+            most = std.f64.max(most, share)
+        }
+        if !(least > 0.4) { return .None }
+        if least > 1.0 - 1e-6 { return if most <= ROUGH && is_met(p, pulls, soft, fine, ROUGH * reach) { .Some(p) } else { .None } }
+        for i in 0..far.len() { if soft[i] { far[i].goal += (1.0 / least - 1.0) * (far[i].goal - height_of(far[i].skin, p0)) } }
+    }
+    .None
+}
+/// Whether every face has the height it asks for, give or take `hard`, or `loose` for the soft ones.
+priv fn is_met(p: sc.V3, pulls: [Pull], soft: [bool], hard: f64, loose: f64) -> bool {
+    for i in 0..pulls.len() {
+        if !(std.f64.abs(pulls[i].goal - height_of(pulls[i].skin, p)) <= (if soft[i] { loose } else { hard })) { return false }
+    }
+    true
+}
+/// The nearest point that meets the hard requests, and the soft ones as well as it can. Directions in which the soft
+/// ones hardly say anything, by the measure of `cut`, are left alone.
+priv fn meeting_point(p0: sc.V3, pulls: [Pull], soft: [bool], cut: f64, far: f64) -> Option<sc.V3> {
+    let p = p0
+    for _ in 0..30u64 {
+        let hard = normals3()
+        for i in 0..pulls.len() { if !soft[i] { hard.ask(normal_of(pulls[i].skin, p), pulls[i].goal - height_of(pulls[i].skin, p), 1.0) } }
+        let (step, free) = hard.solve(1e-12)
+        if free.len() > 0 {
+            let rest = normals3()
+            for i in 0..pulls.len() {
+                if !soft[i] { continue }
+                let n = normal_of(pulls[i].skin, p)
+                let on = sc.ZERO
+                for d in free { on = on.add(d.scale(n.dot(d))) }
+                rest.ask(on, pulls[i].goal - height_of(pulls[i].skin, p) - n.dot(step), pulls[i].angle)
+            }
+            if rest.xx + rest.yy + rest.zz > 1e-12 { step = step.add(rest.solve(cut).0) }
+        }
+        if !step.is_finite() || p.add(step).sub(p0).len() > far { return .None }
+        let next = p.add(step)
+        // From the same point the next step would be the same again.
+        let is_there = next == p || step.len() <= 1e-16 * far
+        p = next
+        if is_there { break }
+    }
+    .Some(p)
+}
+
+/// Where the vertices go when every face asks for a height over its surface. `goal` gets the face, the vertex and the
+/// height it has now; a face that answers `.None` does not count there. `.None` for a vertex on no counted face, and
+/// as a whole when some vertex has no place to go.
+priv fn pulled_vertices(m: sc.Mesh, skins: [Skin], goal: (u64, u64, f64) -> Option<f64>) -> Option<Vec<Option<sc.V3>>> {
+    let size = m.aabb().size().len()
+    let at: Vec<Vec<Pull>> = [[] for _ in m.verts]
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        let n = ring.len()
+        for i in 0..n {
+            let p = m.verts[ring[i]]
+            let .Some(to) = goal(fi, ring[i], height_of(skins[fi], p)) else { continue }
+            at[ring[i]].push(Pull { skin: skins[fi], goal: to, angle: angle_at(m.verts[ring[(i + n - 1) % n]], p, m.verts[ring[(i + 1) % n]]) })
+        }
+    }
+    let out: Vec<Option<sc.V3>> = Vec.with_capacity(m.verts.len())
+    for v in 0..m.verts.len() {
+        if at[v].is_empty() {
+            out.push(.None)
+            continue
+        }
+        let .Some(p) = pulled(m.verts[v], at[v], size) else { return .None }
+        out.push(.Some(p))
+    }
+    .Some(move out)
+}
+/// The angle at `p`, never quite zero.
+priv fn angle_at(a: sc.V3, p: sc.V3, b: sc.V3) -> f64 {
+    std.f64.acos(std.f64.clamp(a.sub(p).normalized().dot(b.sub(p).normalized()), -1.0, 1.0)) + 1e-6
+}
+
+/// Whether the counted faces kept their shape when their vertices moved: no side turned round or vanished, and no
+/// face turned over.
+priv fn kept_shape(m: sc.Mesh, to: [Option<sc.V3>], counts: (u64) -> bool) -> bool {
+    let near = 1e-9 * m.aabb().size().len()
+    for fi in 0..m.faces.len() {
+        if !counts(fi) { continue }
+        let ring = m.faces[fi].ring.view()
+        let pts: Vec<sc.V3> = []
+        for v in ring { pts.push(to[v] ?? m.verts[v]) }
+        for i in 0..ring.len() {
+            let old = m.verts[m.faces[fi].ring.after(i)].sub(m.verts[ring[i]])
+            let new = pts[(i + 1) % ring.len()].sub(pts[i])
+            if !(new.dot(old) > near * old.len()) { return false }
+        }
+        let turned = sc.loop_normal(pts, [i for i in 0..ring.len()])
+        if !(turned.normalized().dot(m.face_normal(fi)) > 0.5) { return false }
+    }
+    true
+}
+
+/// Copies of exact surfaces moved outwards, each made once.
+priv struct OffsetSurfaces { to: Map<(u32, bool, u64), Option<u32>> }
+priv fn offset_surfaces() -> OffsetSurfaces { OffsetSurfaces { to: Map.new() } }
+/// The surface of face `fi` of `m` moved outwards by `by`, as a surface of `out`.
+priv fn moved_surface(mut o: OffsetSurfaces, m: sc.Mesh, skins: [Skin], fi: u64, by: f64, mut out: sc.Mesh) -> Option<sc.SurfaceRef> {
+    if !skins[fi].named { return .None }
+    let .Some(r) = m.faces[fi].surface else { return .None }
+    let key = (r.id, r.same_sense, by.to_bits())
+    if !o.to.contains(key) {
+        let made: Option<u32> = if skins[fi].moved(by) is .Some(s) { .Some(out.add_surface(s)) } else { .None }
+        o.to.insert(key, made)
+    }
+    let id = o.to.get(key) ?? Option.None
+    if id is .Some(k) { .Some(sc.SurfaceRef { id: k, same_sense: r.same_sense }) } else { .None }
+}
+
+/// Move the whole skin outwards by `distance`, or inwards when it is negative. Every flat or round face ends up
+/// exactly that far from where it was, with sharp corners staying sharp.
+pub fn offset_mesh(m: sc.Mesh, distance: f64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if !std.f64.is_finite(distance) { fail sc.err("offset: distance must be finite (got ${sc.num(distance)})") }
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("offset: empty mesh") }
+    if distance == 0.0 { return m.clone() }
+    for strict in [true, false] {
+        let skins = skins_of(m, strict)
+        let to = pulled_vertices(m, skins, { _, _, h => .Some(h + distance) })
+        let .Some(places) = to else { continue }
+        if !kept_shape(m, places, { _ => true }) { continue }
+        let out = m.clone()
+        out.clear_certs()
+        out.exact = .None
+        out.surfaces.clear()
+        for v in 0..out.verts.len() { out.verts[v] = places[v] ?? m.verts[v] }
+        let made = offset_surfaces()
+        for fi in 0..out.faces.len() {
+            let on = moved_surface(mut made, m, skins, fi, distance, mut out)
+            out.faces[fi].surface = on
+        }
+        if !newly_crossed(mut out, m) { return out }
+    }
+    fail sc.err("offset: distance ${sc.num(distance)} makes parts of the surface fold over or run into each other (use a smaller distance)")
+}

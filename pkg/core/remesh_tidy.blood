@@ -1,0 +1,212 @@
+namespace sc.remesh
+
+// Where an edge or a corner of a part lies right on a line of the grid, the cubes on both sides put their point in the
+// same place, and faces without area come between. They are no hole, but they shade badly and count as slivers.
+// Here such points become one. The skin stays closed and nothing else moves.
+
+/// Points this near to each other, in cells, are in one place, and a point this near to a side lies on it.
+priv const TOUCHING: f64 = 1e-8
+
+/// The faces of a skin and which of them meet at each point.
+priv struct Tidy { verts: Vec<sc.V3>, rings: Vec<sc.Ring>, at: Vec<Vec<u64>> }
+
+fn tidy(mut w: Woven) needs { std.tasks.Tasks } {
+    let both = std.tasks.par_map_dynamic([true, false], 1) { first => if first { without_room(w.mesh) } else { [has_no_area(w.mesh.verts, f.ring) for f in w.mesh.faces] } }
+    let (hollow, is_flat) = (both[0].view_of(), both[1].view_of())
+    if !(hollow.any { x => x }) && !(is_flat.any { x => x }) { return }
+    let t = Tidy { verts: w.mesh.verts.clone(), rings: [f.ring.clone() for f in w.mesh.faces], at: [[] for _ in w.mesh.verts] }
+    for f in 0..t.rings.len() { if hollow[f] { t.rings[f] = sc.Ring.new() } }
+    for f in 0..t.rings.len() { for v in t.rings[f].view() { t.at[v].push(f) } }
+    // One change can make room for another. Each takes away a point or a face, so this ends.
+    let flat = [f for f in 0..t.rings.len() if is_flat[f]]
+    let done = true
+    while done {
+        done = false
+        for f in flat { if !t.rings[f].is_empty() && has_no_area(t.verts, t.rings[f]) { done = t.pass_by(f) || t.cut_fin(f) || t.shorten(f) || t.absorb(f) || done } }
+    }
+    let faces = std.mem.take(mut w.mesh.faces)
+    let hits = std.mem.take(mut w.hit_of)
+    for f in 0..faces.len() { if !t.rings[f].is_empty() {
+        w.mesh.faces.push(faces[f].with_ring(t.rings[f].clone()))
+        w.hit_of.push(hits[f])
+    } }
+}
+/// Which faces belong to a piece that holds nothing: two sheets on each other, as where two parts only touch.
+priv fn without_room(m: sc.Mesh) -> Vec<bool> {
+    let sets = sc.Groups.new(m.verts.len())
+    for f in m.faces { for k in 1..f.ring.len() { sets.join(f.ring.at(0), f.ring.at(k)) } }
+    let volume: Vec<f64> = Vec.filled(m.verts.len(), 0.0)
+    let area: Vec<f64> = Vec.filled(m.verts.len(), 0.0)
+    for f in m.faces {
+        let piece = sets.find(f.ring.at(0))
+        let from = m.verts[f.ring.at(0)]
+        for k in 1..f.ring.len() - 1 {
+            let (b, c) = (m.verts[f.ring.at(k)], m.verts[f.ring.at(k + 1)])
+            volume[piece] += from.dot(b.cross(c)) / 6.0
+            area[piece] += b.sub(from).cross(c.sub(from)).len() / 2.0
+        }
+    }
+    [{ let piece = sets.find(f.ring.at(0)); std.f64.abs(volume[piece]) <= TOUCHING * area[piece] } for f in m.faces]
+}
+/// Whether all corners of a face lie on one line, or some two in one place.
+priv fn has_no_area(verts: [sc.V3], r: sc.Ring) -> bool {
+    let n = r.len()
+    let (longest, from, way) = (0.0f64, sc.ZERO, sc.ZERO)
+    for i in 0..n {
+        let side = verts[r.after(i)].sub(verts[r.at(i)])
+        let long = side.len()
+        if long <= TOUCHING { return true }
+        if long > longest {
+            longest = long
+            from = verts[r.at(i)]
+            way = side.div(long)
+        }
+    }
+    for v in r.view() { if verts[v].sub(from).cross(way).len() > TOUCHING { return false } }
+    true
+}
+
+/// Make two corners of the face that lie in one place into one point. False when there are none, or when the skin would
+/// no longer be one sheet there.
+priv fn Tidy.shorten(mut t: Tidy, f: u64) -> bool {
+    let r = t.rings[f].clone()
+    for i in 0..r.len() {
+        let (u, v) = (r.at(i), r.after(i))
+        if t.verts[u].sub(t.verts[v]).len() > TOUCHING || !t.can_join(u, v) { continue }
+        for g in t.at[v].clone() {
+            let next = if t.rings[g].contains(u) { [x for x in t.rings[g].view() if x != v] } else { [if x == v { u } else { x } for x in t.rings[g].view()] }
+            t.redraw(g, next)
+        }
+        return true
+    }
+    false
+}
+/// Two neighbours can become one point if only the two faces beside their edge go, or lose a corner, by it.
+priv fn Tidy.can_join(t: Tidy, u: u64, v: u64) -> bool {
+    let shared = [f for f in t.at[u] if t.rings[f].contains(v)]
+    if shared.len() != 2 { return false }
+    let tips: Vec<u64> = []
+    for f in shared {
+        let r = t.rings[f]
+        let beside = false
+        for i in 0..r.len() { beside = beside || (r.at(i) == u && r.after(i) == v) || (r.at(i) == v && r.after(i) == u) }
+        if !beside { return false }
+        if r.len() == 3 { for x in r.view() { if x != u && x != v { tips.push(x) } } }
+    }
+    for k in 0..tips.len() { if !t.can_lose(tips[k], shared[k]) { return false } }
+    let round = t.next_to(v)
+    t.next_to(u).all { x => !round.contains(x) || tips.contains(x) } && t.at[u].len() + t.at[v].len() >= 5 + tips.len()
+}
+/// Whether the skin is still a sheet round `v` without the face `f`: two triangles alone would lie on each other.
+priv fn Tidy.can_lose(t: Tidy, v: u64, f: u64) -> bool {
+    let corners = 0u64
+    for g in t.at[v] { if g != f { corners += t.rings[g].len() } }
+    t.at[v].len() > 3 || (t.at[v].len() == 3 && corners > 6)
+}
+/// The points that share a side with `v`.
+priv fn Tidy.next_to(t: Tidy, v: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in t.at[v] {
+        let r = t.rings[f]
+        for i in 0..r.len() { if r.at(i) == v { out.push(r.after(i)) } else if r.after(i) == v { out.push(r.at(i)) } }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+/// Give a face other corners. With fewer than three it is gone.
+priv fn Tidy.redraw(mut t: Tidy, f: u64, ids: [u64]) {
+    for v in t.rings[f].view() { t.at[v].retain { g => g != f } }
+    if ids.len() < 3 { t.rings[f] = sc.Ring.new(); return }
+    t.rings[f].set_all(ids)
+    for v in ids { t.at[v].push(f) }
+}
+
+/// Corners of the faces round `f` that only two faces meet at are not needed when they lie on a side: it goes past them.
+priv fn Tidy.pass_by(mut t: Tidy, f: u64) -> bool {
+    for corner in t.rings[f].view().to_vec() { for g in t.at[corner].clone() { for v in t.rings[g].view().to_vec() {
+        if t.at[v].len() != 2 { continue }
+        let (h, k) = (t.at[v][0], t.at[v][1])
+        let (few, many) = (std.num.min(t.rings[h].len(), t.rings[k].len()), std.num.max(t.rings[h].len(), t.rings[k].len()))
+        let ends = t.next_to(v)
+        if many == 3 || ends.len() != 2 || (few > 3 && t.next_to(ends[0]).contains(ends[1])) { continue }
+        let on_side = sc.closest_on_segment(t.verts[v], t.verts[ends[0]], t.verts[ends[1]]).sub(t.verts[v]).len() <= TOUCHING
+        if !on_side && !has_no_area(t.verts, t.rings[h]) && !has_no_area(t.verts, t.rings[k]) { continue }
+        for x in [h, k] { t.redraw(x, [c for c in t.rings[x].view() if c != v]) }
+        return true
+    } } }
+    false
+}
+
+/// A face whose corners all lie on one line goes. Those of one side of it become corners of the faces along the other.
+priv fn Tidy.absorb(mut t: Tidy, f: u64) -> bool {
+    let r = t.rings[f].clone()
+    let n = r.len()
+    // How far along the line each corner is, from the first to the last.
+    let (first, last) = (0u64, 0u64)
+    let far = -1.0
+    for i in 0..n { for j in 0..n {
+        let d = t.verts[r.at(i)].sub(t.verts[r.at(j)]).len()
+        if d > far { far = d; first = i; last = j }
+    } }
+    if !t.can_lose(r.at(first), f) || !t.can_lose(r.at(last), f) { return false }
+    let way = t.verts[r.at(last)].sub(t.verts[r.at(first)]).normalized()
+    let along: Vec<f64> = [t.verts[v].sub(t.verts[r.at(first)]).dot(way) for v in r.view()]
+    // Corners of the two sides can be in one place, so each gets a turn of its own.
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { a, b => along[a].cmp(along[b]).then(a.cmp(b)) }
+    let turn: Vec<u64> = Vec.filled(n, 0)
+    for k in 0..n { turn[order[k]] = k }
+    for k in 1..n {
+        let (i, j) = (order[k - 1], order[k])
+        if (i + 1) % n != j && (j + 1) % n != i && t.next_to(r.at(i)).contains(r.at(j)) { return false }
+    }
+    let changes: Vec<(u64, Vec<u64>)> = []
+    for i in 0..n {
+        let j = (i + 1) % n
+        // The corners go up from the first to the last on one side, and down on the other.
+        let up = (i + n - first) % n < (last + n - first) % n
+        if (along[j] - along[i] > TOUCHING) != up || (along[i] - along[j] > TOUCHING) == up { return false }
+        let more = [r.at(order[k]) for k in std.num.min(turn[i], turn[j]) + 1..std.num.max(turn[i], turn[j])]
+        if more.is_empty() { continue }
+        // The face beyond runs along this side the other way.
+        if up { more.reverse() }
+        let .Some(g) = t.beyond(f, r.at(i), r.at(j)) else { return false }
+        if (changes.any { c => c.0 == g }) || (more.any { v => t.rings[g].contains(v) }) { return false }
+        let ids: Vec<u64> = []
+        for v in t.rings[g].view() {
+            ids.push(v)
+            if v == r.at(j) { for x in more { ids.push(x) } }
+        }
+        changes.push((g, ids))
+    }
+    t.redraw(f, [])
+    for (g, ids) in changes { t.redraw(g, ids) }
+    true
+}
+/// The face on the other side of the edge of `f` from `a` to `b`.
+priv fn Tidy.beyond(t: Tidy, f: u64, a: u64, b: u64) -> Option<u64> {
+    for g in t.at[a] { if g != f {
+        let r = t.rings[g]
+        for i in 0..r.len() { if r.at(i) == b && r.after(i) == a { return .Some(g) } }
+    } }
+    .None
+}
+
+/// A corner with three triangles round it, one of them without area, is the tip of a fin without thickness: one triangle
+/// takes the place of all three.
+priv fn Tidy.cut_fin(mut t: Tidy, f: u64) -> bool {
+    for v in t.rings[f].view().to_vec() {
+        if t.at[v].len() != 3 || !(t.at[v].all { g => t.rings[g].len() == 3 }) { continue }
+        let round = [x for x in t.rings[f].view() if x != v]
+        let .Some(tip) = t.next_to(v).find({ x => !round.contains(x) }) else { continue }
+        // The other side of a piece that has only four faces.
+        if t.at[tip].any({ g => !t.at[v].contains(g) && t.rings[g].len() == 3 && t.rings[g].contains(round[0]) && t.rings[g].contains(round[1]) }) { continue }
+        // In the order they have in the flat triangle, which the new one takes over with `tip` for `v`.
+        let ids = [if x == v { tip } else { x } for x in t.rings[f].view()]
+        for g in t.at[v].clone() { if g != f { t.redraw(g, []) } }
+        t.redraw(f, ids)
+        return true
+    }
+    false
+}

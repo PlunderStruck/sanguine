@@ -1,0 +1,137 @@
+namespace sc
+
+/// Builds the key of a modelling step from everything its result depends on, so that a repeated step
+/// can be answered from memory. Operation numbers keep growing between runs of one script and are only
+/// labels, so the key holds their order of appearance instead of their values.
+pub struct KeyBuilder {
+    priv a: u64 = 0x243F6A8885A308D3
+    priv b: u64 = 0x13198A2E03707344
+    priv ids: Vec<u32> = []
+    priv ok: bool = true
+}
+/// A finished key and the operation numbers behind it, in order of appearance.
+@derive(Eq, Show) pub struct ContentKey { pub print: sc.Print, pub ids: Vec<u32>, pub base: u32 }
+
+/// Steps that mix more operations than this are not worth a key.
+priv const MAX_IDS: u64 = 512
+
+pub fn KeyBuilder.new() -> sc.KeyBuilder { sc.KeyBuilder {} }
+@inline pub fn KeyBuilder.word(mut k: sc.KeyBuilder, x: u64) {
+    k.a = (k.a.rotate_left(23) ^ x).wrapping_mul(0x9E3779B97F4A7C15)
+    k.b = (k.b.rotate_left(41) ^ x ^ k.a).wrapping_mul(0xC2B2AE3D27D4EB4F)
+}
+@inline pub fn KeyBuilder.number(mut k: sc.KeyBuilder, x: f64) { k.word(x.to_bits()) }
+pub fn KeyBuilder.text(mut k: sc.KeyBuilder, s: str) {
+    k.word(s.len())
+    let part: u64 = 0
+    let held: u64 = 0
+    for i in 0..s.len() {
+        part = part | (s.byte(i).to_u64() << (8 * held))
+        held += 1
+        if held == 8 {
+            k.word(part)
+            part = 0
+            held = 0
+        }
+    }
+    if held > 0 { k.word(part) }
+}
+/// The place of an operation number among those seen so far.
+priv fn KeyBuilder.op_place(mut k: sc.KeyBuilder, id: u32) -> u64 {
+    // Faces next to each other mostly come from one operation: look from the latest number back.
+    for back in 0..k.ids.len() {
+        let i = k.ids.len() - 1 - back
+        if k.ids[i] == id { return i }
+    }
+    if k.ids.len() == MAX_IDS {
+        k.ok = false
+        return 0
+    }
+    k.ids.push(id)
+    k.ids.len() - 1
+}
+priv fn KeyBuilder.point(mut k: sc.KeyBuilder, p: sc.V3) {
+    k.number(p.x)
+    k.number(p.y)
+    k.number(p.z)
+}
+priv fn KeyBuilder.smooth(mut k: sc.KeyBuilder, s: sc.Smooth) {
+    k.word(if s.weighted { 1 } else { 0 })
+    k.word(if s.angle_deg is .Some(d) { d.to_bits() } else { 0xFFFFFFFFFFFFFFFF })
+}
+/// Take in every field of a mesh. A mesh that holds images is not worth a key and spoils it.
+pub fn KeyBuilder.mesh(mut k: sc.KeyBuilder, m: sc.Mesh) {
+    k.word(m.verts.len())
+    for v in m.verts { k.point(v) }
+    k.word(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        k.word(f.ring.len())
+        for v in f.ring.view() { k.word(v) }
+        k.word(f.lineage)
+        let same_tags = fi > 0 && m.faces[fi - 1].tags == f.tags
+        let op = k.op_place(f.op_id)
+        k.word(op | (f.mat_id.to_u64() << 32) | ((if same_tags { 1u64 } else { 0u64 }) << 63))
+        if !same_tags {
+            k.word(f.tags.len())
+            for i in 0..f.tags.len() { k.text(f.tags.at(i)) }
+        }
+        k.word(f.uvs.len() | (f.colors.len() << 32))
+        for uv in f.uvs { for x in uv { k.word(x.to_bits().to_u64()) } }
+        for c in f.colors { for x in c { k.word(x.to_bits().to_u64()) } }
+        k.word(if f.surface is .Some(r) { (r.id.to_u64() << 1) | (if r.same_sense { 1 } else { 0 }) } else { 0xFFFFFFFFFFFFFFFF })
+    }
+    k.smooth(m.smooth)
+    k.word(m.smooth_spans.len())
+    for s in m.smooth_spans {
+        k.word(s.face_end)
+        k.smooth(s.smooth)
+    }
+    k.text(std.text.show(m.pivot))
+    k.text(std.text.show(m.tangent_mode))
+    k.word(m.decals.len())
+    for d in m.decals { k.text(std.text.show(d)) }
+    k.word(m.surfaces.len())
+    for s in m.surfaces {
+        k.point(s.origin)
+        k.point(s.axis)
+        k.point(s.ref_dir)
+        k.text(std.text.show(s.shape))
+    }
+    k.word(m.placement_count)
+    k.word(m.intents.len())
+    for i in m.intents { k.text(i) }
+    k.word(m.next_lineage)
+    k.text(std.text.show(m.si_cert))
+    k.text(std.text.show(m.manifold_cert))
+    if m.exact is .Some(e) {
+        k.text(std.text.show(e.of))
+        k.word(e.normals.len())
+        for n in e.normals { k.point(n) }
+    } else { k.word(0) }
+    k.word(m.materials.len())
+    for mat in m.materials {
+        if mat.base_color_tex.is_some() || mat.emissive_tex.is_some() {
+            k.ok = false
+        } else {
+            k.text(std.text.show(mat))
+        }
+    }
+}
+/// The words taken in so far as one number.
+pub fn KeyBuilder.print(k: sc.KeyBuilder) -> sc.Print {
+    sc.Print { hi: scramble(k.a ^ k.b.rotate_left(17)), lo: scramble(k.b ^ k.a.rotate_left(41)) }
+}
+/// The finished key. `base` is the scene's operation counter: newer numbers count from it.
+/// `.None` when something was taken in that a key does not cover.
+pub fn KeyBuilder.finish(move k: sc.KeyBuilder, base: u32) -> Option<sc.ContentKey> {
+    let order = [i for i in 0..k.ids.len()]
+    order.sort_by { a, b => k.ids[a].cmp(k.ids[b]) }
+    for i in order {
+        let id = k.ids[i]
+        k.word((i << 1) | (if id == 0 { 1 } else { 0 }))
+        k.word(if id > base { (id - base).to_u64() } else { 0 })
+    }
+    if !k.ok { return .None }
+    .Some(sc.ContentKey { print: k.print(), ids: std.mem.take(mut k.ids), base })
+}

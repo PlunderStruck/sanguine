@@ -1,0 +1,296 @@
+namespace sc.bevel
+
+// The shape of a bevel, measured against formulas that know nothing of how it was made.
+
+priv fn prism(pts: [sc.V2], h: f64) -> sc.Mesh fails { sc.Error } { sc.curve.extrude_2d_with_holes(pts, [], 0.0, h, 1)? }
+/// Outlines with outer and inner corners.
+priv fn letter(which: u64) -> Vec<sc.V2> {
+    let l = [sc.v2(0.0, 0.0), sc.v2(4.0, 0.0), sc.v2(4.0, 1.5), sc.v2(1.5, 1.5), sc.v2(1.5, 4.0), sc.v2(0.0, 4.0)].to_vec()
+    let t = [sc.v2(-0.75, 0.0), sc.v2(0.75, 0.0), sc.v2(0.75, 2.5), sc.v2(2.5, 2.5), sc.v2(2.5, 4.0), sc.v2(-2.5, 4.0), sc.v2(-2.5, 2.5), sc.v2(-0.75, 2.5)].to_vec()
+    let u = [sc.v2(0.0, 0.0), sc.v2(5.0, 0.0), sc.v2(5.0, 4.0), sc.v2(3.5, 4.0), sc.v2(3.5, 1.5), sc.v2(1.5, 1.5), sc.v2(1.5, 4.0), sc.v2(0.0, 4.0)].to_vec()
+    if which == 0 { l } else if which == 1 { t } else { u }
+}
+/// The bend of an outline at point `i`: positive at an outer corner.
+priv fn bend_at(pts: [sc.V2], i: u64) -> f64 {
+    let n = pts.len()
+    let a = pts[i].sub(pts[(i + n - 1) % n])
+    let b = pts[(i + 1) % n].sub(pts[i])
+    std.f64.atan2(a.cross(b), a.dot(b))
+}
+/// The area between a sharp corner and `n` equal chords of the arc of radius `r` that rounds it.
+priv fn corner_area(bend: f64, r: f64, n: u64) -> f64 {
+    let b = std.f64.abs(bend)
+    let gone = r * r * std.f64.tan(b / 2.0) - 0.5 * n.to_f64() * r * r * std.f64.sin(b / n.to_f64())
+    if bend > 0.0 { gone } else { -gone }
+}
+/// The most any corner of an outline may be cut back before two of them meet, for a cut as long as `k(bend)`.
+priv fn most_along(pts: [sc.V2], k: (f64) -> f64) -> f64 {
+    let n = pts.len()
+    let most = std.f64.INFINITY
+    for i in 0..n {
+        let j = (i + 1) % n
+        most = std.f64.min(most, pts[j].sub(pts[i]).len() / (k(std.f64.abs(bend_at(pts, i))) + k(std.f64.abs(bend_at(pts, j)))))
+    }
+    most
+}
+
+test "rounding the upright edges of any prism removes exactly the area outside the arcs" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 41, trials: 150) { mut t =>
+            let pts = if t.pick(3) == 0 { letter(t.pick(3)) } else { star(mut t) }
+            // The selector leaves out bends of less than 20 degrees.
+            for i in 0..pts.len() { if std.f64.abs(bend_at(pts, i)) < 0.36 { return true } }
+            let h = real(mut t, 0.2, 5.0)
+            let m = prism(pts, h) catch { sc.Error { .. } => return true }
+            let n = 1 + t.pick(16)
+            if n == 1 {
+                let w = most_along(pts, { _ => 1.0 }) * real(mut t, 0.001, 0.85)
+                let (b, note) = sc.bevel.chamfer(m, .Vertical, w)?
+                let gone: f64 = 0.0
+                for i in 0..pts.len() { gone += 0.5 * w * w * std.f64.sin(bend_at(pts, i)) }
+                return note.is_none() && whole_solid(b) && close(b.signed_volume(), m.signed_volume() - gone * h, 1e-9 * m.signed_volume())
+            }
+            let r = most_along(pts, { b => std.f64.tan(b / 2.0) }) * real(mut t, 0.001, 0.85)
+            let (b, note) = sc.bevel.fillet(m, .Vertical, r, n)?
+            let gone: f64 = 0.0
+            for i in 0..pts.len() { gone += corner_area(bend_at(pts, i), r, n) }
+            note.is_none() && whole_solid(b) && close(b.signed_volume(), m.signed_volume() - gone * h, 1e-9 * m.signed_volume())
+        }
+    }
+}
+
+test "a fillet between two flat faces is a true arc of the asked radius and touches both faces" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 42, trials: 150) { mut t =>
+            let m = part(mut t) catch { sc.Error { .. } => return true }
+            m.clear_surfaces()
+            let adj = m.build_adjacency()
+            let all = sc.sel.Edge.All.select(m)
+            let e = all[t.pick(all.len())]
+            let sides = adj.sides(adj.find(e.0, e.1) ?? 0)
+            let n0 = m.face_normal(sides[0].face.to_u64())
+            let n1 = m.face_normal(sides[1].face.to_u64())
+            let r = std.f64.pow(10.0, real(mut t, -3.0, -0.5))
+            let n = 2 + t.pick(15)
+            let (b, note) = cut_edges(m, adj, [e], r, Form { segments: n, shape: ROUND, by_radius: true }, 7)?
+            if note.is_some() { return true }
+            // Which way the edge bends: from the edge, the second face runs below the first one's plane, or above it.
+            let a = m.verts[e.0]
+            let into = n1.cross(m.verts[e.1].sub(a)).scale(if sides[1].forward { 1.0 } else { -1.0 })
+            let inward = if into.dot(n0) < 0.0 { -r } else { r }
+            // The middle of the arc is `r` away from both planes.
+            let along = m.verts[e.1].sub(a).normalized()
+            let bend = std.f64.atan2(n0.cross(n1).len(), n0.dot(n1))
+            let middle = a.add_scaled(n0.add(n1).normalized(), inward / std.f64.cos(bend / 2.0))
+            let tol = 1e-9 * m.aabb().size().len()
+            let seen: u64 = 0
+            for f in b.faces {
+                if !f.tags.has("bevel") { continue }
+                seen += 1
+                // Each flat piece hangs between two lines on the arc. Where it ends on several walls, it also has corners
+                // between those lines.
+                let on: u64 = 0
+                for v in f.ring.view() {
+                    let d = b.verts[v].sub(middle).cross(along).len()
+                    if d > r + tol || d < r * std.f64.cos(bend / 2.0 / n.to_f64()) - tol { return false }
+                    if close(d, r, tol) { on += 1 }
+                }
+                if on < 3 { return false }
+            }
+            // The arc starts and ends on the two faces, right where they are nearest to its middle.
+            let foot0 = middle.add_scaled(n0, -inward)
+            let foot1 = middle.add_scaled(n1, -inward)
+            seen == n && close(foot0.sub(a).dot(n0), 0.0, tol) && close(foot1.sub(a).dot(n1), 0.0, tol) &&
+                b.verts.any({ q => q.sub(foot0).cross(along).len() <= tol }) && b.verts.any({ q => q.sub(foot1).cross(along).len() <= tol })
+        }
+    }
+}
+
+test "every point of a box rounded on all edges is one radius away from the box inside it" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 43, trials: 60) { mut t =>
+            let s = sc.v3(real(mut t, 0.5, 5.0), real(mut t, 0.5, 5.0), real(mut t, 0.5, 5.0))
+            let r = std.f64.min(s.x, std.f64.min(s.y, s.z)) * real(mut t, 0.001, 0.44)
+            let n = 2 + t.pick(11)
+            let (b, note) = sc.bevel.fillet(sc.prim.box(s.x, s.y, s.z, 1), .All, r, n)?
+            let core = s.scale(0.5).sub(sc.V3.splat(r))
+            for p in b.verts {
+                let d = sc.v3(std.f64.max(std.f64.abs(p.x) - core.x, 0.0), std.f64.max(std.f64.abs(p.y) - core.y, 0.0), std.f64.max(std.f64.abs(p.z) - core.z, 0.0))
+                if !close(d.len(), r, 1e-9 * s.len()) { return false }
+            }
+            note.is_none() && whole_solid(b)
+        }
+    }
+}
+
+test "chamfering all edges of a box removes exactly the wedges and the corners" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 44, trials: 40) { mut t =>
+            let s = sc.v3(real(mut t, 0.5, 5.0), real(mut t, 0.5, 5.0), real(mut t, 0.5, 5.0))
+            let w = std.f64.min(s.x, std.f64.min(s.y, s.z)) * real(mut t, 0.001, 0.44)
+            let (b, note) = sc.bevel.chamfer(sc.prim.box(s.x, s.y, s.z, 1), .All, w)?
+            let want = s.x * s.y * s.z - 2.0 * w * w * (s.x + s.y + s.z) + 16.0 / 3.0 * w * w * w
+            note.is_none() && whole_solid(b) && b.faces.len() == 26 && close(b.signed_volume(), want, 1e-9 * s.x * s.y * s.z)
+        }
+    }
+}
+
+/// An upright slot whose round ends know that they are cylinders.
+priv fn slot(n: u64, l: f64, r: f64, h: f64) -> sc.Mesh fails { sc.Error } {
+    let pts: Vec<sc.V2> = []
+    arc(mut pts, n, l, 0.0, r, -std.f64.PI / 2.0, std.f64.PI / 2.0)
+    arc(mut pts, n, -l, 0.0, r, std.f64.PI / 2.0, 1.5 * std.f64.PI)
+    let m = prism(pts, h)?
+    let ends = [m.add_surface(sc.Surface { origin: sc.v3(x, 0.0, 0.0), axis: sc.AXIS_Z, ref_dir: sc.AXIS_X, shape: .Cylinder { radius: r } }) for x in [l, -l]]
+    for f in 0..m.faces.len() {
+        let c = m.face_centroid(f)
+        if std.f64.abs(m.face_normal(f).z) < 0.5 && std.f64.abs(c.x) > l + 1e-9 { m.faces[f].surface = .Some(sc.SurfaceRef { id: ends[if c.x > 0.0 { 0u64 } else { 1 }], same_sense: true }) }
+    }
+    m
+}
+test "the rounded rim of a slot is half rings and rods of the asked radius" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 45, trials: 60) { mut t =>
+            let n = 8 + 2 * t.pick(13)
+            let r = real(mut t, 0.4, 2.0)
+            let l = real(mut t, 0.1, 3.0)
+            let h = real(mut t, 1.0, 4.0)
+            let q = std.f64.min(r, h) * real(mut t, 0.01, 0.8)
+            let k = 3 + t.pick(6)
+            let (b, note) = sc.bevel.fillet(slot(n, l, r, h)?, .TopRim, q, k)?
+            for p in b.verts {
+                // How far out from the spine of the rounding, which runs `q` inside the wall and below the top.
+                let out = std.f64.hypot(std.f64.max(std.f64.abs(p.x) - l, 0.0), p.y) - (r - q)
+                if p.z > h - q + 1e-9 && !close(std.f64.hypot(out, p.z - (h - q)), q, 1e-9 * (l + r + h)) { return false }
+            }
+            let rings: u64 = 0
+            let rods: u64 = 0
+            let bare: u64 = 0
+            for fi in 0..b.faces.len() {
+                if !b.faces[fi].tags.has("bevel") { continue }
+                let .Some(s) = b.faces[fi].surface else { bare += 1; continue }
+                match b.surfaces[s.id.to_u64()].shape {
+                    .Torus { major, minor } => if close(major, r - q, 1e-9) && close(minor, q, 1e-9) { rings += 1 }
+                    .Cylinder { radius } => if close(radius, q, 1e-9) { rods += 1 }
+                    _ => return false
+                }
+            }
+            note.is_none() && whole_solid(b) && rods == 2 * k && rings == 2 * n * k && bare == 0
+        }
+    }
+}
+
+test "exact surfaces of new faces hold every corner and point outwards" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 46, trials: 90) { mut t =>
+            let m = part(mut t) catch { sc.Error { .. } => return true }
+            let n = 1 + t.pick(8)
+            let form = Form { segments: n, shape: ROUND, by_radius: t.pick(2) == 0 }
+            let edges = [e for e in sc.sel.Edge.All.select(m) if t.pick(2) == 0]
+            if edges.is_empty() { return true }
+            let (b, _) = cut_edges(m, m.build_adjacency(), edges, std.f64.pow(10.0, real(mut t, -2.0, -0.7)), form, 9)?
+            let tol = 1e-7 * m.aabb().size().len()
+            for fi in 0..b.faces.len() {
+                if b.faces[fi].op_id != 9 { continue }
+                let .Some(r) = b.faces[fi].surface else { continue }
+                let s = b.surfaces[r.id.to_u64()]
+                for v in b.faces[fi].ring.view() { if !close(s.signed_distance(b.verts[v]), 0.0, tol) { return false } }
+                // On a coarse ring the middle of a face can lie far inside the surface, so look from the corners.
+                let out: f64 = 0.0
+                for v in b.faces[fi].ring.view() { out += s.oriented_normal(b.verts[v], r.same_sense).dot(b.face_normal(fi)) }
+                if out <= 0.0 { return false }
+            }
+            true
+        }
+    }
+}
+
+test "faces away from the bevel stay as they were, in their old order" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 47, trials: 80) { mut t =>
+            let m = part(mut t) catch { sc.Error { .. } => return true }
+            for fi in 0..m.faces.len() { m.faces[fi].lineage = fi }
+            let all = sc.sel.Edge.All.select(m)
+            let edges = [e for e in all if t.pick(6) == 0]
+            if edges.is_empty() { return true }
+            let (b, _) = cut_edges(m, m.build_adjacency(), edges, 0.02, Form { segments: 1 + t.pick(4), shape: ROUND, by_radius: false }, 9)?
+            let touched = [fi for fi in 0..m.faces.len() if m.faces[fi].ring.view().any({ v => edges.any { e => e.0 == v || e.1 == v } })]
+            let next: u64 = 0
+            for fi in 0..m.faces.len() {
+                let f = m.faces[fi]
+                // Faces that lie flat beside a changed one are cut anew together with it.
+                let up = m.face_normal(fi)
+                let height = up.dot(m.verts[f.ring.at(0)])
+                if touched.any({ x => x == fi || (m.face_normal(x).dot(up) > 1.0 - 1e-9 && close(m.verts[m.faces[x].ring.at(0)].dot(up), height, 1e-9)) }) { continue }
+                // The next face with the same lineage has to be the same polygon with the same looks.
+                while next < b.faces.len() && b.faces[next].lineage != f.lineage { next += 1 }
+                if next == b.faces.len() { return false }
+                let g = b.faces[next]
+                if g.tags != f.tags || g.surface != f.surface || g.ring.len() != f.ring.len() || g.op_id != f.op_id { return false }
+                for i in 0..f.ring.len() { if b.verts[g.ring.at(i)] != m.verts[f.ring.at(i)] { return false } }
+            }
+            true
+        }
+    }
+}
+
+priv fn moved(mut m: sc.Mesh, k: f64, turn: sc.V3, shift: sc.V3) {
+    m.scale(sc.V3.splat(k))
+    m.rotate_deg(turn.x, turn.y, turn.z)
+    m.translate(shift)
+}
+test "a bevel is the same at every size, in every direction and place" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 48, trials: 80) { mut t =>
+            let m = part(mut t) catch { sc.Error { .. } => return true }
+            let edges = [e for e in sc.sel.Edge.All.select(m) if t.pick(3) == 0]
+            if edges.is_empty() { return true }
+            let w = std.f64.pow(10.0, real(mut t, -2.0, 0.3))
+            let form = Form { segments: 1 + t.pick(6), shape: ROUND, by_radius: t.pick(2) == 0 }
+            let k = std.f64.pow(10.0, real(mut t, -4.0, 4.0))
+            let turn = sc.v3(real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0))
+            let shift = sc.v3(real(mut t, -5.0, 5.0), real(mut t, -5.0, 5.0), real(mut t, -5.0, 5.0)).scale(k)
+            let (a, _) = cut_edges(m, m.build_adjacency(), edges, w, form, 9)?
+            moved(mut a, k, turn, shift)
+            let far = m.clone()
+            moved(mut far, k, turn, shift)
+            let (b, _) = cut_edges(far, far.build_adjacency(), edges, w * k, form, 9)?
+            if a.verts.len() != b.verts.len() || a.faces.len() != b.faces.len() { return false }
+            let tol = 1e-7 * far.aabb().size().len()
+            for v in 0..a.verts.len() { if a.verts[v].sub(b.verts[v]).len() > tol { return false } }
+            // A flat face with holes can be cut into simple pieces in more than one way.
+            let size = std.f64.pow(tol * 1e7, 3.0)
+            close(a.signed_volume(), b.signed_volume(), 1e-9 * size) && [f.ring.len() for f in a.faces].fold(0) { x, y => x + y } == [f.ring.len() for f in b.faces].fold(0) { x, y => x + y }
+        }
+    }
+}
+
+test "with all edges bevelled, every border on the top runs along its edge at exactly the asked distance" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 49, trials: 100) { mut t =>
+            let pts = if t.pick(3) == 0 { letter(t.pick(3)) } else { star(mut t) }
+            for i in 0..pts.len() { if std.f64.abs(bend_at(pts, i)) < 0.36 { return true } }
+            let h = real(mut t, 0.5, 4.0)
+            let m = prism(pts, h) catch { sc.Error { .. } => return true }
+            let w = std.f64.pow(10.0, real(mut t, -3.0, -0.5))
+            let (b, note) = sc.bevel.edges_with_warning(m, .All, w, segments: 1 + t.pick(5))?
+            if note.is_some() { return true }
+            let tops = [f.clone() for f in b.faces if f.ring.view().all({ v => close(b.verts[v].z, h, 1e-9) })]
+            for i in 0..pts.len() {
+                let p = pts[i]
+                let along = pts[(i + 1) % pts.len()].sub(p)
+                let d = along.scale(1.0 / along.len())
+                // The outline runs counter-clockwise, so its inside is on the left.
+                let found = tops.any { f =>
+                    every(f.ring.len()).any { c =>
+                        let x = b.verts[f.ring.at(c)].xy()
+                        let y = b.verts[f.ring.after(c)].xy()
+                        close(d.cross(x.sub(p)), w, 1e-9) && close(d.cross(y.sub(p)), w, 1e-9) && y.sub(x).dot(d) > 0.0
+                    }
+                }
+                if !found { return false }
+            }
+            true
+        }
+    }
+}

@@ -1,0 +1,132 @@
+/// The sheet metal program: `blood run sc.sheet.cli.main -- unfold bracket.json bracket.dxf`.
+namespace sc.sheet.cli
+
+priv const VERSION: str = "0.1.0"
+priv const BEND: str = "sanguine-sheet bend <thickness> <inside_radius> <angle_deg> [k_factor]"
+priv const UNFOLD: str = "sanguine-sheet unfold <spec.json> [out.dxf]"
+priv const FOLD: str = "sanguine-sheet fold <spec.json> [out.step|out.glb]"
+priv const HELP: str = """
+sanguine-sheet $VERSION — bends, flat patterns and folded solids of sheet metal
+
+USAGE:
+$BEND
+sanguine-sheet materials
+$UNFOLD
+$FOLD
+sanguine-sheet mcp [--root DIR]...
+sanguine-sheet --version
+sanguine-sheet --help
+
+Sizes are millimetres. A spec is JSON such as
+{"name":"bracket","width":60,"depth":30,"thickness":2,"bend_radius":2,"material":"alu5052","flanges":[{"edge":"east","length":20}],"holes":[{"x":0,"y":0,"diameter":5}]}
+`mcp` serves the same over standard input, and with --root only reads and writes inside that folder.
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    provide { std.tasks.PoolTasks } { sc.sheet.cli.run(std.os.args()) }
+}
+/// The program without its surroundings: do what `args` ask and answer the exit code.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } { sc.stdio.exit_code(try command(args)) }
+
+priv fn command(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    match if args.len == 0 { "help" } else { args[0] } {
+        "bend" => bend(args)?
+        "materials" => sc.stdio.print(pretty(std.json.encode(sc.sheet.materials())))?
+        "unfold" => {
+            if args.len < 2 { fail sc.stdio.usage(UNFOLD) }
+            let part = read_part(args[1])?
+            let flat = sc.sheet.unfold(part) catch { e => fail sc.stdio.stop("unfold failed: ${e.msg}") }
+            if args.len > 2 { save(args[2], std.bytes.of_str(flat.to_r12_dxf()))? }
+            sc.stdio.print(pretty(std.json.encode(flat)))?
+        }
+        "fold" => {
+            if args.len < 2 { fail sc.stdio.usage(FOLD) }
+            let part = read_part(args[1])?
+            let folded = sc.sheet.fold(part) catch { e => fail sc.stdio.stop("fold failed: ${e.msg}") }
+            if args.len > 2 { save(args[2], folded.to_file(sc.stdio.extension(args[2], "step")) catch { e => fail sc.stdio.stop("export failed: ${e.msg}") })? }
+            sc.stdio.print(std.json.encode(facts(folded)))?
+        }
+        "mcp" => {
+            let roots = roots_of(args[1..])?
+            serve(roots) catch {
+                std.sys.IoError { kind, .. } => sc.stdio.hung_up(kind, "mcp error")?
+                _ => fail sc.stdio.stop("mcp error: a request is longer than ${sc.stdio.MAX_LINE} bytes")
+            }
+        }
+        "-V" | "--version" | "version" => sc.stdio.print("sanguine-sheet $VERSION")?
+        "-h" | "--help" | "help" => sc.stdio.print(HELP)?
+        _ => fail sc.stdio.misuse("unknown command '${args[0]}' (run `sanguine-sheet --help`)")
+    }
+}
+priv fn pretty(json: str) -> str { std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() } }
+
+priv fn bend(args: [str]) needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    if args.len < 4 { fail sc.stdio.usage(BEND) }
+    let thickness = sc.stdio.number("thickness", args[1])?
+    let radius = sc.stdio.number("inside_radius", args[2])?
+    let angle = sc.stdio.number("angle_deg", args[3])?
+    let k = if args.len > 4 { sc.stdio.number("k_factor", args[4])? } else { 0.42 }
+    let calc = sc.sheet.compute_bend(thickness, radius, angle, k) catch { e => fail sc.stdio.stop("error: ${e.msg}") }
+    sc.stdio.print(pretty(std.json.encode(calc)))?
+}
+
+/// Read a part, and say on standard error what a shop would object to.
+priv fn read_part(path: str) -> sc.sheet.Part needs { std.sys.Fs, std.sys.Stdio } fails { sc.stdio.Stop } {
+    let text = sc.stdio.read_script(path) catch { e => fail sc.stdio.stop("error reading $path: ${sc.stdio.read_error(e)}") }
+    let part = sc.sheet.Part.parse(text) catch { e => fail sc.stdio.stop(e.msg) }
+    for w in part.warnings() ?? [] { std.sys.Stdio.eprintln("warning: $w") }
+    part
+}
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { sc.stdio.Stop } {
+    sc.io.write_file(path, bytes) catch { e => fail sc.stdio.stop("write failed: ${sc.stdio.io_text(e.kind)}") }
+}
+
+@derive(Copy, std.Json) priv struct Facts { analytic_cylinders: u64, analytic_planes: u64, volume_mm3: f64, watertight: bool }
+priv fn facts(f: sc.sheet.Folded) -> Facts {
+    Facts { analytic_cylinders: f.analytic_cylinders, analytic_planes: f.analytic_planes, volume_mm3: f.volume_mm3, watertight: f.watertight }
+}
+
+priv const TOOLS: str = """
+[
+ {"name": "sheet_bend_calc", "description": "Compute bend allowance (BA), outside setback (OSSB), and bend deduction (BD).", "inputSchema": {"type": "object", "properties": {"thickness": {"type": "number"}, "inside_radius": {"type": "number"}, "angle_deg": {"type": "number"}, "k_factor": {"type": "number"}}, "required": ["thickness", "inside_radius", "angle_deg"]}},
+ {"name": "sheet_unfold", "description": "Unfold a SheetPart JSON spec into a flat pattern and R12 DXF (CUT/HOLE/BEND_UP/BEND_DOWN layers).", "inputSchema": {"type": "object", "properties": {"part": {"type": "object"}}, "required": ["part"]}},
+ {"name": "sheet_fold", "description": "Fold a SheetPart JSON spec into an analytic watertight 3D solid (optionally exporting STEP/GLB).", "inputSchema": {"type": "object", "properties": {"part": {"type": "object"}, "out": {"type": "string"}}, "required": ["part"]}}
+]
+"""
+@derive(Copy, std.Json) priv struct BendArgs { thickness: f64, inside_radius: f64, angle_deg: f64, k_factor: f64 = 0.42 }
+@derive(std.Json) priv struct PartArgs { part: sc.sheet.Part, out: Option<str> = .None }
+@derive(std.Json) priv struct Unfolded { dxf: str, pattern: sc.sheet.FlatPattern }
+
+/// The folders the server keeps to, from the words after `mcp` and from the surroundings.
+priv fn roots_of(args: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { sc.stdio.Stop } {
+    sc.roots.parse_mcp_root_args([a.clone() for a in args], std.sys.Env.var(sc.roots.ROOT_ENV), "mcp") catch { e => fail sc.stdio.misuse(e.msg) }
+}
+priv fn serve(roots: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.io.TooLong } {
+    let server = sc.stdio.Server.new("sanguine-sheet", VERSION, TOOLS)
+    while server.next()? is .Some(call) { call.answer(try use_tool(call, roots))? }
+}
+priv fn use_tool(call: sc.stdio.Call, roots: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    match call.name {
+        "sheet_bend_calc" => {
+            let a: BendArgs = call.read()?
+            std.json.encode(sc.sheet.compute_bend(a.thickness, a.inside_radius, a.angle_deg, a.k_factor)?)
+        }
+        "sheet_unfold" => {
+            let a: PartArgs = call.read()?
+            let pattern = sc.sheet.unfold(a.part)?
+            std.json.encode(Unfolded { dxf: pattern.to_r12_dxf(), pattern: move pattern })
+        }
+        "sheet_fold" => {
+            let a: PartArgs = call.read()?
+            if a.out is .Some(path) { sc.roots.check_inside_roots(roots, path, "output path")? }
+            let folded = sc.sheet.fold(a.part)?
+            if a.out is .Some(path) {
+                let bytes = folded.to_file(sc.stdio.extension(path, "step"))?
+                sc.io.write_file(path, bytes) catch { e => fail sc.err("write failed: ${sc.stdio.io_text(e.kind)}") }
+            }
+            std.json.encode(facts(folded))
+        }
+        _ => fail sc.err("unknown tool '${call.name}'")
+    }
+}

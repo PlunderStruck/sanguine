@@ -1,0 +1,150 @@
+namespace sc.bevel
+
+/// The new faces that replace a vertex: the first one, and for each the old face it looks like.
+@derive(Eq) pub struct VertexPatch { pub first_face: u64, pub donors: Vec<u64> }
+/// The part with its corners cut off, and one patch for each vertex asked for.
+pub struct VertexResult { pub mesh: sc.Mesh, pub amounts: sc.bevel.Amounts, pub patches: Vec<sc.bevel.VertexPatch> }
+
+/// Where the edges round a vertex are cut: sectors go counter-clockwise from outside, and edge `i` comes before face `i`.
+priv struct Cut { v: u64, faces: Vec<u64>, ends: Vec<u64>, shifts: Vec<sc.V3>, main: u64 }
+
+/// Cut the listed vertices off: flat with one segment, else with a net of faces whose rim follows the given curve on
+/// each old face. The old faces come first and in order, then the patches in the order of the list.
+pub fn vertices(m: sc.Mesh, verts: [u64], amount: f64, o: sc.bevel.PairOptions) -> sc.bevel.VertexResult needs { std.tasks.Tasks } fails { sc.Error } {
+    let who = "bevel_vertices_profile"
+    check_amount(who, amount, o)?
+    if !(o.shape >= 0.0 && o.shape < 1.0) { fail sc.err("$who: shape must be in [0, 1) (outward square shape=1 retraces cut edges)") }
+    if verts.is_empty() { fail sc.err("$who: empty vertex list") }
+    if !sc.check.compute(m).is_valid_solid() { fail sc.err("$who: input mesh must be a closed valid solid") }
+    let slot = Vec.filled(m.verts.len(), NONE)
+    for i in 0..verts.len() {
+        if verts[i] >= m.verts.len() { fail sc.err("$who: vertex ${verts[i]} out of range") }
+        if slot[verts[i]] != NONE { fail sc.err("$who: duplicate vertex ${verts[i]}") }
+        slot[verts[i]] = i
+    }
+    let c = sc.bevel.Charts.of(m)?
+    let fans = m.fans()
+    let cuts: Vec<Cut> = []
+    for v in verts { cuts.push(cut_at(m, c, fan_at(m, v, fans.of(v))?, amount, o.measure)?) }
+    // Two cuts meet when together they use up the edge between them.
+    let contact: Option<f64> = .None
+    for x in cuts {
+        for i in 0..x.ends.len() {
+            let used = x.shifts[i].len()
+            if slot[x.ends[i]] != NONE {
+                let y = cuts[slot[x.ends[i]]]
+                used += y.shifts[place_in(y.ends, x.v)].len()
+            }
+            let most = amount * m.verts[x.ends[i]].sub(m.verts[x.v]).len() / used
+            contact = .Some(std.f64.min(contact ?? most, most))
+        }
+    }
+    let size = used_amount(who, amount, contact, o.clamp_margin)?
+    let t = size.applied / amount
+    let curve = sc.bevel.profile(o.segments, o.shape)
+    let out = m.without_geometry()
+    let kept: Vec<u64> = []
+    for v in 0..m.verts.len() {
+        kept.push(out.verts.len())
+        if slot[v] == NONE { out.verts.push(m.verts[v]) }
+    }
+    // Side `i` of a cut runs over face `i` from edge `i` to the next one.
+    let sides: Vec<Vec<Vec<u64>>> = []
+    for x in cuts {
+        let n = x.faces.len()
+        let p = m.verts[x.v]
+        let tips = [out.add_vert(p.add_scaled(d, t)) for d in x.shifts]
+        let own: Vec<Vec<u64>> = []
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let side: Vec<u64> = [tips[i]]
+            for k in 1..o.segments { side.push(out.add_vert(p.add_scaled(x.shifts[i], t * (1.0 - curve[k].y)).add_scaled(x.shifts[j], t * (1.0 - curve[k].x)))) }
+            side.push(tips[j])
+            own.push(move side)
+        }
+        sides.push(move own)
+    }
+    let spans: Vec<sc.SmoothSpan> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let ring: Vec<u64> = []
+        for v in f.ring.view() {
+            if slot[v] == NONE {
+                ring.push(kept[v])
+                continue
+            }
+            // The face comes in along the later edge and leaves along the earlier one.
+            ring.append_copy(turned(sides[slot[v]][place_in(cuts[slot[v]].faces, fi)]))
+        }
+        let whole = ring.len() == f.ring.len() && f.ring.view().all { v => slot[v] == NONE }
+        let g = if whole { f.clone() } else { f.with_ring(sc.Ring.from(ring)) }
+        if whole { g.ring = sc.Ring.from(ring) } else { look_like(c, fi, out.verts, mut g) }
+        out.faces.push(move g)
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+    }
+    let patches: Vec<sc.bevel.VertexPatch> = []
+    for i in 0..cuts.len() {
+        let x = cuts[i]
+        let p = m.verts[x.v]
+        let n = x.faces.len()
+        // The net goes round counter-clockwise here, so its faces have to be turned over.
+        let rim: Vec<u64> = []
+        for side in sides[i] { for id in side[0..o.segments] { rim.push(id) } }
+        let net = Net { nodes: [out.verts[id].sub(p) for id in rim], rim: rim.len(), links: [[] for _ in rim], faces: [] }
+        if o.segments == 1 { put_face(mut net, every(n), x.main) } else {
+            square_net(mut net, [[place_in(rim, id) for id in side] for side in sides[i]], x.faces, x.faces, x.main)
+            for f in mut net.faces { f.0.reverse() }
+        }
+        settle(mut net, .None)
+        let ids = [if k < net.rim { rim[k] } else { out.add_vert(p.add(net.nodes[k])) } for k in 0..net.nodes.len()]
+        let first = out.faces.len()
+        for f in net.faces {
+            let fi = out.add_face([ids[k] for k in f.0.view()], o.op_id, "bevel_corner")
+            out.faces[fi].mat_id = m.faces[f.1].mat_id
+            let g = out.faces[fi].clone()
+            look_like(c, f.1, out.verts, mut g)
+            out.faces[fi] = move g
+            sc.push_span(mut spans, out.faces.len(), m.face_smooth(f.1))
+        }
+        patches.push(sc.bevel.VertexPatch { first_face: first, donors: [f.1 for f in net.faces] })
+    }
+    if spans.len() > 1 { out.smooth_spans = move spans }
+    let first = patches[0].first_face
+    let shelf = Shelf { tol: 1e-9 * m.aabb().size().len(), at: Map.new() }
+    for fi in first..out.faces.len() { tag_plane(mut out, mut shelf, fi) }
+    if !sc.check.compute(out).is_valid_solid() { fail sc.err("$who: resulting mesh failed solid invariants") }
+    if sc.check.has_self_intersections(out) && !sc.check.has_self_intersections(m) { fail sc.err("$who: self-intersection detected") }
+    sc.bevel.VertexResult { mesh: move out, amounts: size, patches: move patches }
+}
+priv fn look_like(c: sc.bevel.Charts, donor: u64, verts: [sc.V3], mut f: sc.Face) {
+    let s = sample(c, donor, [verts[v] for v in f.ring.view()])
+    f.uvs = s.uvs.clone()
+    f.colors = s.colors.clone()
+}
+/// How far each edge at a vertex is cut back.
+priv fn cut_at(m: sc.Mesh, c: sc.bevel.Charts, fan: Fan, amount: f64, measure: sc.bevel.Measure) -> Cut fails { sc.Error } {
+    if fan.at.len() < 3 { fail sc.err("bevel: vertex ${fan.v} has fewer than 3 incident faces") }
+    let n = fan.at.len()
+    let faces = [x.face.to_u64() for x in fan.at]
+    let lowest = faces.fold(NONE) { a, b => std.num.min(a, b) }
+    let main = speaker(c, fan.v, faces, lowest)
+    let lead = place_in(faces, main)
+    let up = faces.fold(sc.ZERO) { a, f => a.add(m.face_normal(f)) }.normalized()
+    let out = Cut { v: fan.v, faces: [], ends: [], shifts: [], main }
+    for k in 0..n {
+        let i = (lead + k) % n
+        let far = far_end(fan, m, i)
+        let along = m.verts[far].sub(m.verts[fan.v])
+        let u = along.normalized()
+        out.faces.push(faces[i])
+        out.ends.push(far)
+        out.shifts.push(match measure {
+            .Offset => u.scale(amount)
+            .Percent => along.scale(0.01 * amount)
+            // As wide as asked between two edges at a right angle.
+            .Width => u.scale(amount / std.f64.sqrt(2.0))
+            .Depth => u.scale(amount / std.f64.max(-up.dot(u), 0.25))
+        })
+    }
+    out
+}

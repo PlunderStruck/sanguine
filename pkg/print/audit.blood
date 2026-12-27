@@ -1,0 +1,117 @@
+namespace sc.print
+
+/// What this audit holds the part to, worked out from the options, the printer and the material.
+@derive(Copy) struct Rules {
+    tech: sc.print.Tech
+    kinematics: sc.print.Kinematics
+    layer_mm: f64
+    nozzle_mm: f64
+    overhang_deg: f64
+    max_bridge_mm: f64
+    min_wall_mm: f64
+    min_clearance_mm: f64
+    max_slenderness: f64
+}
+priv fn rules_for(printer: sc.print.Printer, material: sc.print.Material, o: sc.print.AuditOptions) -> Rules {
+    Rules {
+        tech: printer.tech, kinematics: printer.kinematics
+        layer_mm: std.f64.max(o.layer_height_mm ?? printer.default_layer_height_mm, 0.01)
+        nozzle_mm: std.f64.max(o.nozzle_mm ?? printer.default_nozzle_mm, 0.01)
+        overhang_deg: o.overhang_deg ?? std.f64.min(printer.default_overhang_deg, material.max_overhang_deg)
+        max_bridge_mm: o.max_bridge_mm ?? std.f64.min(printer.max_bridge_mm, material.max_bridge_mm)
+        min_wall_mm: o.min_wall_mm ?? std.f64.max(printer.min_wall_mm, material.min_wall_mm)
+        min_clearance_mm: o.min_clearance_mm ?? std.f64.max(printer.min_clearance_mm, material.min_clearance_mm)
+        max_slenderness: if printer.kinematics == .Bedslinger { 3.0 } else { 4.0 }
+    }
+}
+
+/// Does an overhang need props at all? Powder holds the part up by itself.
+fn Rules.needs_props(r: Rules) -> bool { r.tech != .Sls && r.overhang_deg < 89.9 }
+/// How far down a face may look: the sine of the limit angle. A face at exactly the limit must not fail on the last digit.
+fn Rules.steepest(r: Rules) -> f64 { std.f64.sin(sc.radians(r.overhang_deg)) + 1e-6 }
+/// Past this an overhang droops even with luck.
+fn Rules.hopeless(r: Rules) -> f64 { std.f64.sin(sc.radians(std.f64.min(r.overhang_deg + 15.0, 85.0))) + 1e-6 }
+/// Overhangs smaller than this all together are not worth a word.
+fn Rules.crumb(r: Rules) -> f64 { std.f64.min(r.layer_mm * r.nozzle_mm, 1.0) }
+
+/// Check a part given in mm. Faces keep their numbers, so `face_severities[i]` belongs to face `i`.
+pub fn audit(m: sc.Mesh, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> sc.print.Report needs { std.tasks.Tasks } {
+    if !is_readable(m) {
+        return unreadable(m.faces.len(), printer, material, options, "mesh is empty, contains non-finite vertex coordinates, or has out-of-bounds vertex indices")
+    }
+    audit_skin(m, skin_of(m), printer, material, options).0
+}
+/// The same for a mesh that has been measured already. Also answers how much space props would fill, in mm3.
+priv fn audit_skin(m: sc.Mesh, s: Skin, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> (sc.print.Report, f64) needs { std.tasks.Tasks } {
+    let rules = rules_for(printer, material, options)
+    let r = start_report(s, printer, material, options)
+    check_skin(s, mut r)
+    check_volume(m, s, printer, mut r)
+    let (on_bed, is_ceiling) = check_footing(m, s, options, rules, mut r)
+    let props = check_bridges(m, s, is_ceiling, rules, mut r)
+    props.append_copy(check_overhangs(s, on_bed, is_ceiling, rules, mut r))
+    check_islands(m, s, bed_height(s, options), rules, mut r)
+    if !options.skip_wall_thickness { check_walls(m, s, rules, mut r) }
+    r.checks.clearance = .Pass
+    check_material(m, s, printer, material, options, rules, mut r)
+    r.settle()
+    (move r, prop_volume(m, s, props))
+}
+/// A report with the part's sizes and no check done yet.
+priv fn start_report(s: Skin, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> sc.print.Report {
+    let volume = std.f64.abs(s.signed_volume)
+    sc.print.Report {
+        printable: true, printer_id: printer.id.clone(), material_id: material.id.clone()
+        checked_pose: sc.print.pose_for(s.bounds, printer, options)
+        face_severities: Vec.filled(s.normals.len(), sc.print.Severity.Ok)
+        stats: sc.print.Stats {
+            volume_mm3: volume, volume_cm3: volume * 1e-3, surface_area_mm2: s.area
+            bbox_min_mm: numbers(s.bounds.min), bbox_max_mm: numbers(s.bounds.max), size_mm: numbers(s.bounds.size())
+        }
+    }
+}
+/// Check how the part stands. Answers which faces lie on the bed, and which are ceilings.
+priv fn check_footing(m: sc.Mesh, s: Skin, options: sc.print.AuditOptions, rules: Rules, mut r: sc.print.Report) -> (Vec<bool>, Vec<bool>) {
+    let bed_z = bed_height(s, options)
+    let stance = stance_of(m, s, bed_z, rules.layer_mm)
+    r.mark_all(stance.faces, .BedContact)
+    r.stats.com_mm = numbers(stance.center)
+    r.stats.bed_contact_area_mm2 = stance.area
+    r.stats.height_to_width_ratio = stance.slenderness
+    r.checks.bed_adhesion = .Pass
+    if rules.tech == .Fdm { check_bed(stance, rules, bed_z, .None, mut r) }
+    let on_bed = Vec.filled(m.faces.len(), false)
+    for f in stance.faces { on_bed[f] = true }
+    let is_ceiling = ceiling_faces(s, on_bed, bed_z, rules)
+    (move on_bed, move is_ceiling)
+}
+/// The plate lies under the part, unless the part must be judged where it is.
+priv fn bed_height(s: Skin, options: sc.print.AuditOptions) -> f64 { if options.placement == .Fixed { 0.0 } else { s.bounds.min.z } }
+
+priv fn unreadable(faces: u64, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions, why: str) -> sc.print.Report {
+    sc.print.Report {
+        printable: false, printer_id: printer.id.clone(), material_id: material.id.clone()
+        checked_pose: sc.print.Pose { mode: options.placement }, checks: sc.print.Checks { watertight: .Fail }
+        issues: [sc.print.Issue { check: "watertight", severity: .Critical, message: why.clone(), count: std.num.max(faces, 1) }]
+        face_severities: Vec.filled(faces, sc.print.Severity.Critical)
+    }
+}
+
+/// Is the mesh a closed solid with an inside and an outside?
+priv fn check_skin(s: Skin, mut r: sc.print.Report) {
+    r.checks.watertight = .Pass
+    if s.is_solid() { return }
+    let bad = Vec.filled(s.normals.len(), false)
+    for i in 0..s.edges.len() {
+        if s.edges[i].faces != 2 || s.edges[i].ahead != 1 { for f in s.faces_of(i) { bad[f] = true } }
+    }
+    let faces = [f for f in 0..bad.len() if bad[f]]
+    if faces.is_empty() && s.is_hollow() { faces = [f for f in 0..bad.len()] }
+    r.mark_all(faces, .Critical)
+    r.checks.watertight = .Fail
+    r.issues.push(sc.print.Issue {
+        check: "watertight", severity: .Critical, count: std.num.max(faces.len(), 1), affected_faces: move faces
+        message: "mesh is not a valid watertight solid (B=${s.open_edges}, NM=${s.crowded_edges}, consistent_winding=${s.consistent}, nan_verts=0, signed_vol=${sc.fixed(s.signed_volume, 3)} mm^3)"
+        measured_value: .Some(s.signed_volume)
+    })
+}

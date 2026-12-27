@@ -1,0 +1,158 @@
+namespace sc.print
+
+/// Something to print: its parts where they stand, and what the file says about them.
+pub struct Model {
+    /// The name of the file without its ending, or where the model came from.
+    pub label: str
+    pub parts: Vec<sc.print.Part>
+    /// The unit the numbers are in. Files that name none leave it open.
+    pub unit: Option<sc.print.SourceUnit> = .None
+    /// What was lost on the way in.
+    pub warnings: Vec<str> = []
+}
+priv fn bad_mesh(why: str) -> sc.Error { sc.err("invalid or empty mesh: $why") }
+
+/// Read a script. Files it loads must be under `roots`, when there are any.
+pub fn read_script(script: str, label: str, roots: Vec<str> = []) -> sc.print.Model needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let scene = sc.cad.eval_scene(script, .Pipe, roots)?
+    if scene.node_names().is_empty() { fail bad_mesh("sanguine script produced no parts") }
+    of_scene(scene, label)?
+}
+priv fn of_scene(scene: sc.scene.Scene, label: str) -> sc.print.Model fails { sc.Error } {
+    let copies = sc.cad.copies_of(scene)?
+    sc.print.Model {
+        label: label.clone(), unit: .Some(source_unit(scene.now.unit))
+        parts: [sc.print.Part { name: v.name.clone(), mesh: v.mesh.to_owned() } for v in sc.cad.views(scene, copies)]
+    }
+}
+priv fn source_unit(u: sc.units.Unit) -> sc.print.SourceUnit { sc.print.SourceUnit { symbol: u.symbol(), meters: u.meters_per_unit() } }
+
+/// Read a model file from its bytes: `stl`, `obj`, `glb`, `step` or `stp`. All that an STL, OBJ or GLB file holds counts as one part.
+pub fn read_model(bytes: [u8], extension: str, label: str) -> sc.print.Model needs { std.tasks.Tasks } fails { sc.Error } {
+    let ext = sc.export.extension_key(extension)
+    if ext == "step" || ext == "stp" {
+        let read = sc.cad.step.load(bytes)?
+        let model = of_scene(read.take_scene()?, label)?
+        if read.defect_summary() is .Some(lost) { model.warnings.push("incomplete STEP import: $lost") }
+        if model.parts.is_empty() { fail bad_mesh("STEP file has no parts that could be read") }
+        return move model
+    }
+    let .Some(format) = sc.io.Format.of(ext) else { fail bad_mesh("unsupported mesh format '.$ext'") }
+    let file = sc.io.read_parts(bytes, format, sc.import.Options {}, true) catch { e => fail bad_mesh(e.msg) }
+    let unit: Option<sc.print.SourceUnit> = if file.unit is .Some(u) { .Some(source_unit(u)) } else { .None }
+    let mesh = sc.Mesh.new()
+    for p in file.parts { mesh.append(p.mesh) }
+    sc.print.Model { label: label.clone(), parts: [sc.print.Part { name: label.clone(), mesh: move mesh }], unit: move unit }
+}
+
+/// Read a model from a file, which must be under `roots`, when there are any. `-` is standard input, where the content tells what it is.
+pub fn read_model_file(path: str, roots: Vec<str> = []) -> sc.print.Model needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { sc.Error } {
+    if path == "-" { return read_piped(roots)? }
+    sc.roots.check_inside_roots(roots, path, "input path") catch { e => fail sc.err("I/O error: ${e.msg}") }
+    let ext = (std.path.extension(path) ?? "").lower()
+    let label = label_of(path)
+    match ext {
+        "sang" | "sculta" => sc.print.read_script(sc.stdio.read_script(path)?, label, roots)?
+        "stl" | "obj" | "glb" => {
+            let most = (sc.import.Options {}).max_bytes
+            sc.print.read_model(sc.stdio.read_file(path, most, bad_mesh("'$path' is longer than $most bytes"))?, ext, label)?
+        }
+        "step" | "stp" => sc.print.read_model(sc.cad.step.read_file(path)?, ext, label)?
+        _ => {
+            let _ = std.sys.Fs.stat(path) catch { e => fail sc.stdio.io_error(e.kind) }
+            fail sc.err("export error: unsupported input format '$path' (supported: .sang, .stl, .obj, .glb, .step)")
+        }
+    }
+}
+/// The name of a file without its folder and ending.
+priv fn label_of(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let ending = std.path.extension(path) ?? ""
+    if !ending.is_empty() { name = name[..name.len() - ending.len() - 1].clone() }
+    if name.is_empty() { "sanguine_part" } else { name }
+}
+priv fn read_piped(roots: Vec<str>) -> sc.print.Model needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { sc.Error } {
+    let most = (sc.import.Options {}).max_bytes
+    let bytes = std.sys.Stdio.read_all_bytes(most) catch { e => {
+        if e.kind is .Invalid { fail bad_mesh("stdin input is longer than $most bytes") }
+        fail sc.stdio.io_error(e.kind)
+    } }
+    if bytes.is_empty() { fail bad_mesh("stdin input is empty") }
+    match sc.print.kind_of(bytes) {
+        .Glb => sc.print.read_model(bytes, "glb", "stdin")?
+        .Stl => sc.print.read_model(bytes, "stl", "stdin")?
+        .Obj => sc.print.read_model(bytes, "obj", "stdin")?
+        .Step => sc.print.read_model(bytes, "step", "stdin")?
+        .Script => sc.print.read_script(sc.stdio.script_of(bytes)?, "stdin", roots)?
+    }
+}
+/// Read a model from a file, or from a script or STEP text given in place of a file name.
+pub fn read_model_or_text(input: str, roots: Vec<str> = []) -> sc.print.Model needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { sc.Error } {
+    if input == "-" { fail bad_mesh("stdin '-' is not supported in MCP mode") }
+    if input.trim().is_empty() { fail bad_mesh("empty input") }
+    let info: Option<std.sys.Stat> = if input.contains("\n") { .None } else { try std.sys.Fs.stat(input) }
+    if info is .Some(i) { if i.kind is .File { return sc.print.read_model_file(input, roots)? } }
+    if input.trim_start().starts_with("ISO-10303-21;") { return sc.print.read_model(std.bytes.of_str(input), "step", "inline")? }
+    if sc.print.names_a_file(input) { return sc.print.read_model_file(input, roots)? }
+    sc.print.read_script(input, "inline", roots)?
+}
+
+/// How to turn the model's numbers into mm. `times` is a factor on top of the unit.
+pub fn Model.units(m: sc.print.Model, mode: sc.print.UnitMode, times: Option<f64> = .None) -> sc.print.UnitScale fails { sc.Error } {
+    let out = sc.print.resolve_units_times(mode, times, m.unit, sc.print.bounds_of(m.parts))?
+    for w in m.warnings { out.warnings.push(w.clone()) }
+    out
+}
+/// The model in mm.
+pub fn Model.in_mm(m: sc.print.Model, scale_to_mm: f64) -> sc.print.Model fails { sc.Error } {
+    sc.print.Model { label: m.label.clone(), parts: sc.print.parts_in_mm(m.parts, scale_to_mm)?, unit: .Some(source_unit(.Millimeter)) }
+}
+
+/// The holes of a mesh with their walls. The list of features holds only the 32 widest, so a longer one is made from the exact walls.
+pub fn find_bores(m: sc.Mesh) -> Vec<sc.print.Bore> needs { std.tasks.Tasks } {
+    if !is_readable(m) { return [] }
+    let seen: Vec<sc.print.Bore> = [sc.print.Bore { axis: c.axis.v3(), center: c.center.v3(), radius: c.radius, height: c.height, arc_deg: c.arc_deg } for c in sc.feat.extract(m).cylinders if c.kind == .Bore]
+    let exact: Vec<sc.print.Bore> = [sc.print.Bore { axis: w.axis, center: w.origin.add(w.axis.scale(0.5 * (w.lo + w.hi))), radius: w.radius, height: w.hi - w.lo, arc_deg: w.arc_deg } for w in sc.feat.round_walls(m, m.aabb().size().len()) if w.bore]
+    if seen.len() >= 32 && exact.len() > seen.len() { exact } else { seen }
+}
+
+/// A picture of the part painted by severity, as a PNG file: front, right, top and a slanted view. `size` is its width and height.
+pub fn heatmap_png(m: sc.Mesh, severities: [sc.print.Severity], size: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if size == 0 { fail sc.err("render error: heatmap PNG size must be > 0") }
+    drawn(sc.print.heatmap_mesh(m, severities)?, size)?
+}
+priv fn drawn(m: sc.Mesh, size: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let p = sc.render.picture([m], "quad", sc.render.Options { size }) catch { e => fail sc.err("render error: ${e.msg}") }
+    p.png()
+}
+
+priv fn unwritten(e: sc.scene.Error) -> sc.Error { sc.err("export error: ${if e is .OpFailed(why) { why.clone() } else { e.text() }}") }
+priv const WRITTEN: str = "(supported: .3mf, .step, .stl, .obj, .glb)"
+/// A model in mm as a file: `3mf`, `step`, `stp`, `stl`, `obj` or `glb`. The options are for 3MF, which gets a small picture
+/// of the plate when `thumbnail` says so.
+pub fn Model.to_file(m: sc.print.Model, extension: str, printer: sc.print.Printer, material: sc.print.Material, move options: sc.print.Save3mf, thumbnail: bool = true) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let ext = sc.export.extension_key(extension)
+    if ext.is_empty() { fail sc.err("export error: unsupported output format '<none>' $WRITTEN") }
+    if !(["3mf", "step", "stp", "stl", "obj", "glb"].any { e => e == ext }) { fail sc.err("export error: unsupported output format '.$ext' $WRITTEN") }
+    if ext == "3mf" {
+        let o = move options
+        if thumbnail && o.thumbnail.is_none() {
+            let all = sc.print.merged(m.parts)
+            // A plate that cannot be drawn cannot be written either, and the writer says why.
+            if all.faces.len() > 0 && all.verts.all({ v => v.is_finite() }) { o.thumbnail = .Some(drawn(all, 256)?) }
+        }
+        return sc.print.to_3mf(m.parts, printer, material, o)?
+    }
+    if m.parts.all({ p => p.mesh.faces.is_empty() }) { fail bad_mesh("there are no faces to write") }
+    let scene = sc.scene.Scene.new()
+    scene.strict_manifold = false
+    scene.max_faces_per_part = 0
+    scene.set_unit(.Millimeter)
+    let names = sc.fmt.Names.new()
+    for p in m.parts {
+        if p.mesh.faces.is_empty() { continue }
+        check_numbers(p.mesh)?
+        let _ = scene.set_part(names.unique(if p.name.trim().is_empty() { "sanguine_part" } else { p.name }), p.mesh.clone()) catch { e => fail unwritten(e) }
+    }
+    scene.export_scene(ext, sc.io.WriteOptions { unit: .Millimeter }) catch { e => fail unwritten(e) }
+}

@@ -1,0 +1,137 @@
+namespace sc.curve
+
+/// How an open sweep ends: flat, with a dome on both ends, or with a dome on the far end only.
+@derive(Copy, Eq, Show, Default) pub enum SweepCap { @std.Default(default) Flat, Round, RoundTip }
+
+/// What a sweep does besides following its path. `scales` gives the size along the path and wins over
+/// `scale_end`, the size at the far end of an even taper. A size of 0 at an open end makes a tip.
+pub struct SweepOptions {
+    pub scale_end: f64 = 1.0
+    pub scales: Vec<f64> = []
+    pub twist_deg: f64 = 0.0
+    pub closed: bool = false
+    pub up: Option<sc.V3> = .None
+    pub cap: sc.curve.SweepCap = .Flat
+}
+
+/// Pull an outline along a path, tapering, twisting and rounding its ends as asked.
+pub fn sweep_advanced(profile: [sc.V2], path: [sc.V3], op_id: u32, move how: sc.curve.SweepOptions) -> sc.Mesh fails { sc.Error } {
+    if profile.len() < 3 { fail sc.err("sweep requires >= 3 profile points") }
+    if path.len() < 2 { fail sc.err("sweep requires >= 2 path points") }
+    if path.len() > 256 { fail sc.err("sweep path exceeds 256 points") }
+    swept(sc.curve.sweep_profile(profile, path)?, path, op_id, how, 0.0)?
+}
+
+/// The outline of a sweep running counter-clockwise, once it and the path are fit to use.
+pub fn sweep_profile(profile: [sc.V2], path: [sc.V3]) -> Vec<sc.V2> fails { sc.Error } {
+    for p in profile { if !sc.sketch.is_finite(p) { fail sc.err("sweep profile contains non-finite coordinates") } }
+    for p in path { if !p.is_finite() { fail sc.err("sweep path contains non-finite coordinates") } }
+    let area = sc.sketch.signed_area(profile)
+    if !std.f64.is_finite(area) || std.f64.abs(area) <= 5e-13 { fail sc.err("sweep requires a non-degenerate 2D profile with non-zero area") }
+    wound(profile, true)
+}
+
+/// `repeat` is the angle after which the outline looks the same again, or 0.
+priv fn swept(profile: [sc.V2], path: [sc.V3], op_id: u32, how: sc.curve.SweepOptions, repeat: f64) -> sc.Mesh fails { sc.Error } {
+    let n = path.len()
+    let sizes = sizes_along(n, how)?
+    let tip_start = !how.closed && sizes[0] <= 1e-6
+    let tip_end = !how.closed && sizes[n - 1] <= 1e-6
+    if tip_start && tip_end && n < 3 { fail sc.err("sweep cannot taper both endpoints to 0 on a 2-point path") }
+    // Whole turns meet themselves again at the start of a loop, so there they spread over every piece.
+    let whole = how.closed && std.f64.rem_euclid(how.twist_deg, 360.0) == 0.0
+    let steps = if whole { n } else { n - 1 }.to_f64()
+    let rings = sc.curve.sweep_rings(path, "sweep", sc.curve.Hold { closed: how.closed, up: how.up, repeat }) { i =>
+        let tip = (i == 0 && tip_start) || (i + 1 == n && tip_end)
+        let shape = if tip { [sc.v2(0.0, 0.0)] } else { [p.scale(sizes[i]) for p in profile] }
+        if how.twist_deg != 0.0 { turn_by(mut shape, sc.radians(how.twist_deg) * i.to_f64() / steps) }
+        shape
+    }?
+    let m = sc.Mesh.new()
+    let ids = sc.curve.add_walls(mut m, rings, how.closed, op_id, "sweep")
+    if !how.closed {
+        if !tip_start {
+            if how.cap == .Round { add_dome(mut m, ids[0], path[0], path[0].sub(path[1]).normalized(), true, op_id) } else { let _ = m.add_face(ids[0], op_id, "cap_start") }
+        }
+        if !tip_end {
+            if how.cap != .Flat { add_dome(mut m, ids[n - 1], path[n - 1], path[n - 1].sub(path[n - 2]).normalized(), false, op_id) } else { add_end_cap(mut m, ids[n - 1], op_id) }
+        }
+    }
+    m.ensure_outward_winding()
+    if sc.curve.crosses_itself(m) {
+        fail sc.err("sweep: the result runs through itself (the path crosses or passes too close to itself, or the cross-section twists too far between two points); widen the path, twist less or shrink the cross-section")
+    }
+    sc.curve.tag_flat_walls(mut m)
+    m
+}
+/// The end face of a sweep, looking the other way from its start face.
+pub fn add_end_cap(mut m: sc.Mesh, ring: [u64], op_id: u32) {
+    let ids = ring.to_vec()
+    ids.reverse()
+    let _ = m.add_face(ids, op_id, "cap_end")
+}
+
+priv fn sizes_along(n: u64, how: sc.curve.SweepOptions) -> Vec<f64> fails { sc.Error } {
+    if how.scales.len() > 0 { return sc.curve.eval_pchip_scales(how.scales, n, how.closed, "sweep")? }
+    if !std.f64.is_finite(how.scale_end) || how.scale_end < 0.0 { fail sc.err("sweep scale_end must be finite and >= 0 (got ${sc.num(how.scale_end)})") }
+    let end = std.f64.min(how.scale_end, 100.0)
+    if how.closed && end <= 1e-6 { fail sc.err("sweep: closed loop requires scale_end > 0") }
+    [1.0 + (end - 1.0) * i.to_f64() / (n - 1).to_f64() for i in 0..n]
+}
+
+priv const DOME_STEPS: u64 = 4
+/// Close an open end with a dome as high as the section is wide on average.
+priv fn add_dome(mut m: sc.Mesh, ring: [u64], center: sc.V3, out: sc.V3, start: bool, op_id: u32) {
+    let tag = if start { "cap_start" } else { "cap_end" }
+    let spokes = [m.verts[v].sub(center) for v in ring]
+    let r = 0.0
+    for s in spokes { r += s.len() / ring.len().to_f64() }
+    let n = ring.len()
+    let last = ring.to_vec()
+    for step in 1..DOME_STEPS {
+        let a = std.f64.HALF_PI * step.to_f64() / DOME_STEPS.to_f64()
+        let next = [m.add_vert(center.add(s.scale(std.f64.cos(a))).add(out.scale(r * std.f64.sin(a)))) for s in spokes]
+        for j in 0..n {
+            let k = (j + 1) % n
+            let _ = m.add_face(if start { [next[j], last[j], last[k], next[k]] } else { [last[j], next[j], next[k], last[k]] }, op_id, tag)
+        }
+        last = move next
+    }
+    let pole = m.add_vert(center.add(out.scale(r)))
+    for j in 0..n {
+        let k = (j + 1) % n
+        let _ = m.add_face(if start { [pole, last[j], last[k]] } else { [last[j], pole, last[k]] }, op_id, tag)
+    }
+}
+
+/// The points of a tube's path without repeats, and whether it is a loop. A path that returns to its
+/// first point is one.
+pub fn tube_path(points: [sc.V3], radius: f64, closed: bool) -> (Vec<sc.V3>, bool) fails { sc.Error } {
+    if !std.f64.is_finite(radius) || radius <= 1e-9 { fail sc.err("tube requires radius > 0 (got ${sc.num(radius)})") }
+    if points.len() < 2 { fail sc.err("tube requires at least 2 path points") }
+    if points.len() > 256 { fail sc.err("tube path exceeds maximum of 256 points") }
+    for i in 0..points.len() { if !points[i].is_finite() { fail sc.err("tube: path point ${i} is not finite") } }
+    let near = radius * 1e-6
+    let path: Vec<sc.V3> = []
+    for p in points { if path.is_empty() || p.sub(path[path.len() - 1]).len() > near { path.push(p) } }
+    let loops = closed
+    if path.len() >= 3 && path[0].sub(path[path.len() - 1]).len() <= near {
+        let _ = path.try_pop()
+        loops = true
+    }
+    if path.len() < 2 || (loops && path.len() < 3) {
+        fail sc.err("tube: path has only ${path.len()} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)")
+    }
+    (move path, loops)
+}
+pub fn tube_section(radius: f64, sides: u64) -> Vec<sc.V2> {
+    [sc.v2(radius * std.f64.cos(a), radius * std.f64.sin(a)) for a in [std.f64.TAU * j.to_f64() / sides.to_f64() for j in 0..sides]]
+}
+
+/// A round tube along a path that can change size on the way and end in a tip or a dome.
+pub fn tube_tapered(points: [sc.V3], radius: f64, ring_segs: u64, op_id: u32, move how: sc.curve.SweepOptions) -> sc.Mesh fails { sc.Error } {
+    let (path, closed) = sc.curve.tube_path(points, radius, how.closed)?
+    let sides = std.num.clamp(ring_segs, 6, 64)
+    how.closed = closed
+    swept(sc.curve.tube_section(radius, sides), path, op_id, how, std.f64.TAU / sides.to_f64())?
+}

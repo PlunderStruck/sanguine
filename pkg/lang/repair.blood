@@ -1,0 +1,121 @@
+namespace sc.lang
+
+/// Corrected lines offered for one failed script.
+priv const MAX_FIXES: u64 = 5
+/// Changes made to one line until it works.
+priv const MAX_FIX_ROUNDS: u64 = 4
+/// Times one failed script is run again to try corrections.
+priv const MAX_FIX_TRIES: u64 = 12
+/// Longer scripts keep their plain error.
+priv const MAX_FIX_BYTES: u64 = 65536
+
+/// A line that works, and the first error after it.
+priv struct Fix { line: str, notes: Vec<str>, next: Option<str> }
+
+/// The error of a failed script with corrected lines, so that a habit from another modelling program
+/// teaches this language. A correction is shown only if the script with it gets past that line on a
+/// copy of the scene. Without one the error stays as it is, or gets a short hint. No more is tried once
+/// `late` says so.
+priv fn annotate(table: sc.lang.Table, src: str, err: str, late: || -> bool) -> str needs { sc.lang.Host } {
+    if src.len() > MAX_FIX_BYTES { return err.clone() }
+    let tries: u64 = 0
+    let lines = [without_returns(l) for l in src.split("\n")]
+    let fixes: Vec<(u64, str)> = []
+    let notes: Vec<str> = []
+    let cur = err.clone()
+    let next: Option<str> = .None
+    while fixes.len() < MAX_FIXES {
+        let .Some(n) = error_line(cur) else { break }
+        if n == 0 || n > lines.len() || (fixes.len() > 0 && fixes[fixes.len() - 1].0 >= n) { break }
+        let .Some(fix) = find_fix(table, mut tries, lines, n, cur, late) else {
+            if fixes.len() > 0 { break }
+            let hint = line_hint(lines[n - 1])
+            if hint is .None { hint = slash_hint(lines, n, cur) }
+            if hint is .Some(h) && !err.contains(h) { return "$err; hint: $h" }
+            break
+        }
+        for note in fix.notes { if !notes.contains(note) { notes.push(note.clone()) } }
+        lines[n - 1] = fix.line.clone()
+        fixes.push((n, trimmed(fix.line)))
+        next = fix.next.clone()
+        let .Some(e) = fix.next else { break }
+        cur = e.clone()
+    }
+    if fixes.len() == 0 { return err.clone() }
+    let out = without_accepted(err)
+    for note in notes { out.push("; note: $note") }
+    for (n, line) in fixes {
+        let label = if fixes.len() == 1 { "fix" } else { "fix line $n" }
+        out.push(if line.is_empty() { "; $label: delete line $n (not Sanguine-Pipe)" } else { "; $label: $line" })
+    }
+    // Showing the next error as well saves a round trip.
+    if next is .Some(e) { out.push("; next: ${without_accepted(e)}") }
+    out
+}
+
+priv fn without_returns(line: str) -> str {
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+    line[..end].clone()
+}
+
+/// Changes line `n` until the script gets past it.
+priv fn find_fix(table: sc.lang.Table, mut tries: u64, lines: Vec<str>, n: u64, err: str, late: || -> bool,
+) -> Option<sc.lang.Fix> needs { sc.lang.Host } {
+    let patched = lines.clone()
+    let cur = err.clone()
+    let notes: Vec<str> = []
+    for _ in 0..MAX_FIX_ROUNDS {
+        let changed = slash_comment(table, mut tries, patched, n, cur, late)
+        if changed is .None { changed = rewrite(patched[n - 1], cur) }
+        let .Some(r) = changed else { return .None }
+        if r.note is .Some(note) && !notes.contains(note) { notes.push(note.clone()) }
+        // A deleted line stays as an empty one, so the lines below keep their numbers.
+        patched[n - 1] = r.line.clone()
+        let .Some(e) = try_script(table, mut tries, std.text.join(patched, "\n"), late) else {
+            return .Some(.{ line: r.line.clone(), notes: move notes, next: .None })
+        }
+        let .Some(m) = error_line(e) else { return .None }
+        if m > n { return .Some(.{ line: r.line.clone(), notes: move notes, next: .Some(e) }) }
+        if m < n || e == cur { return .None }
+        cur = e
+    }
+    .None
+}
+
+/// Runs a script on a copy of the scene, for its error.
+priv fn try_script(table: sc.lang.Table, mut tries: u64, src: str, late: || -> bool) -> Option<str> needs { sc.lang.Host } {
+    tries += 1
+    if tries > MAX_FIX_TRIES || late() { return .Some("repair budget spent") }
+    sc.lang.Host.start_trial()
+    defer sc.lang.Host.end_trial()
+    run_whole(table, .Pipe, src) catch { e => return .Some(e.text()) }
+    .None
+}
+
+/// The number in `line 12: ...`.
+priv fn error_line(err: str) -> Option<u64> {
+    if !err.starts_with("line ") { return .None }
+    let end = std.text.find_from(err, ":", 5) catch { std.NotFound => return .None }
+    let n = std.num.parse_u64(err[5..end].trim()) catch { std.Malformed | std.Overflow => return .None }
+    .Some(n)
+}
+
+/// The error without its long list of names, which a correction makes needless.
+priv fn without_accepted(err: str) -> str {
+    let start = err.find("; accepted: ") catch { std.NotFound => return err.clone() }
+    let usage = std.text.find_from(err, " (usage:", start) catch { std.NotFound => return err[..start].clone() }
+    "${err[..start]}${err[usage..]}"
+}
+
+/// Advice for what no change of one line can fix.
+priv fn line_hint(line: str) -> Option<str> {
+    let t = trimmed(line)
+    if t.ends_with(":") {
+        if t.starts_with("for ") { return .Some("no for-blocks: build a list [expr for i in range(n)] and add/cut it, or use array(n, step) / radial(n, r=)") }
+        if t.starts_with("with ") { return .Some("no context managers: name = prim(...) | op(...)") }
+        if t.starts_with("def ") { return .Some("macros are one line: def name(a, b=1) = expr") }
+    }
+    if t.starts_with("module ") || t.contains("{") { return .Some("no { } blocks: name = box(...) | cut(cyl(...)) | move(x, y, z)") }
+    .None
+}

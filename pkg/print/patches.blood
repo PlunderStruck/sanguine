@@ -1,0 +1,116 @@
+namespace sc.print
+
+/// One side of a patch's outline, with the patch on its left. `face` and `patch` lie across it,
+/// where the skin goes on cleanly.
+@derive(Copy) struct RimSide { u: u64, v: u64, a: sc.V2, b: sc.V2, face: Option<u64>, patch: Option<u64> }
+
+/// Faces that together make one flat area, laid out in the plane they share.
+struct Patch {
+    faces: Vec<u64>
+    normal: sc.V3
+    u: sc.V3
+    v: sc.V3
+    origin: sc.V3
+    area: f64
+    low: sc.V2
+    high: sc.V2
+    rim: Vec<RimSide>
+}
+fn Patch.lay(p: Patch, q: sc.V3) -> sc.V2 {
+    let d = q.sub(p.origin)
+    sc.v2(d.dot(p.u), d.dot(p.v))
+}
+
+/// Two directions square to `n` and to each other.
+priv fn square_to(n: sc.V3) -> (sc.V3, sc.V3) {
+    let u = n.cross(if std.f64.abs(n.x) < 0.9 { sc.AXIS_X } else { sc.AXIS_Y }).normalized()
+    (u, n.cross(u).normalized())
+}
+
+/// Cut the skin into flat patches. Answers them and the patch of every face, `NO_EDGE` for a face without area.
+priv fn patches_of(m: sc.Mesh, s: Skin) -> (Vec<Patch>, Vec<u64>) {
+    let n = m.faces.len()
+    let patch_of = Vec.filled(n, NO_EDGE)
+    let out: Vec<Patch> = []
+    for seed in 0..n {
+        if patch_of[seed] != NO_EDGE || !has_area(s, seed) { continue }
+        let id = out.len()
+        let normal = s.normals[seed]
+        let origin = m.verts[m.faces[seed].ring.at(0)]
+        let faces: Vec<u64> = []
+        let stack: Vec<u64> = [seed]
+        patch_of[seed] = id
+        while stack.try_pop() is .Some(f) {
+            faces.push(f)
+            for side in s.first_side[f]..s.first_side[f + 1] {
+                if s.across(f, side) is .Some(g) {
+                    let joins = patch_of[g] == NO_EDGE && has_area(s, g) && normal.dot(s.normals[g]) >= 0.999
+                    if joins && m.faces[g].ring.view().all({ v => std.f64.abs(m.verts[v].sub(origin).dot(normal)) <= 1e-3 }) {
+                        patch_of[g] = id
+                        stack.push(g)
+                    }
+                }
+            }
+        }
+        faces.sort_unstable()
+        let (u, v) = square_to(normal)
+        let inf = std.f64.INFINITY
+        let p = Patch { faces: move faces, normal, u, v, origin, area: 0.0, low: sc.v2(inf, inf), high: sc.v2(-inf, -inf), rim: [] }
+        for f in p.faces { p.area += s.areas[f] }
+        out.push(move p)
+    }
+    for id in 0..out.len() {
+        let rim: Vec<RimSide> = []
+        for f in out[id].faces {
+            let ring = m.faces[f].ring
+            for i in 0..ring.len() {
+                let a = out[id].lay(m.verts[ring.at(i)])
+                out[id].low = sc.v2(std.f64.min(out[id].low.x, a.x), std.f64.min(out[id].low.y, a.y))
+                out[id].high = sc.v2(std.f64.max(out[id].high.x, a.x), std.f64.max(out[id].high.y, a.y))
+                let face = s.across(f, s.first_side[f] + i)
+                let patch = if face is .Some(g) { patch_of[g] } else { NO_EDGE }
+                if patch == id { continue }
+                rim.push(RimSide { u: ring.at(i), v: ring.after(i), a, b: out[id].lay(m.verts[ring.after(i)]), face, patch: if patch == NO_EDGE { .None } else { .Some(patch) } })
+            }
+        }
+        out[id].rim = move rim
+    }
+    (move out, move patch_of)
+}
+priv fn has_area(s: Skin, f: u64) -> bool { s.areas[f] >= 1e-6 && s.normals[f].len_sq() >= 0.5 }
+
+/// A triangle of a patch, in space and in the patch's plane.
+@derive(Copy) struct FlatTri { face: u64, a: sc.V3, b: sc.V3, c: sc.V3, pa: sc.V2, pb: sc.V2, pc: sc.V2 }
+priv fn flat_tris(m: sc.Mesh, s: Skin, p: Patch) -> Vec<FlatTri> {
+    let out: Vec<FlatTri> = []
+    for f in p.faces {
+        for t in s.tris_of(f) {
+            let a = m.verts[t[0]]
+            let b = m.verts[t[1]]
+            let c = m.verts[t[2]]
+            let flat = FlatTri { face: f, a, b, c, pa: p.lay(a), pb: p.lay(b), pc: p.lay(c) }
+            if std.f64.abs(turn(flat.pa, flat.pb, flat.pc)) >= 1e-12 { out.push(flat) }
+        }
+    }
+    out
+}
+
+/// A place on the skin to measure from, and the face it lies on.
+/// `cornered` marks one so near a corner that its number means nothing unless the part is thin there.
+@derive(Copy) struct Spot { at: sc.V3, face: u64, cornered: bool = false }
+/// The spot at `q` in the patch's plane, if the patch reaches that far.
+priv fn spot_at(tris: [FlatTri], q: sc.V2) -> Option<Spot> {
+    for t in tris {
+        let whole = turn(t.pa, t.pb, t.pc)
+        let wa = turn(q, t.pb, t.pc) / whole
+        let wb = turn(t.pa, q, t.pc) / whole
+        let wc = 1.0 - wa - wb
+        if wa >= -1e-9 && wb >= -1e-9 && wc >= -1e-9 { return .Some(Spot { at: t.a.scale(wa).add(t.b.scale(wb)).add(t.c.scale(wc)), face: t.face }) }
+    }
+    .None
+}
+priv fn to_rim(p: Patch, q: sc.V2) -> f64 {
+    let d = std.f64.INFINITY
+    for r in p.rim { d = std.f64.min(d, to_segment(q, r.a, r.b)) }
+    d
+}

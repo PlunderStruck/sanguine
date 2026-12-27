@@ -1,0 +1,311 @@
+namespace sc.bool
+
+/// One way the two solids meet.
+@derive(Copy) priv enum Touch {
+    /// A corner of one lies on an edge of the other.
+    OnEdge { v: u64, edge: u64 }
+    /// A corner of one lies inside a patch of the other.
+    OnPiece { v: u64, piece: u64 }
+    /// Two edges cross.
+    Cross { e: u64, g: u64, at: sc.V3 }
+    /// An edge of one goes through a patch of the other.
+    Pierce { e: u64, piece: u64, at: sc.V3 }
+}
+
+/// Which points lie on which edges and patches, once everything within reach is joined up.
+priv struct Contacts {
+    /// Points along each edge between its ends, in order from `a` to `b`.
+    on: Lists
+    /// Edges each point lies on, its own included.
+    edges_at: Lists
+    /// Patches each point lies in the middle of.
+    within: Lists
+}
+
+priv fn find_touches(w: Parts, near: Near) -> Vec<Touch> needs { std.tasks.Tasks } {
+    // A corner is tested once, by the first facet that has it.
+    let speaker: Vec<u64> = Vec.filled(w.pts.len(), NONE)
+    let speaker_b: Vec<u64> = Vec.filled(w.pts.len(), NONE)
+    for fi in 0..w.facets.len() {
+        let f = w.facets[fi]
+        for v in loop_of(w, f) {
+            if f.tool { if speaker_b[v] == NONE { speaker_b[v] = fi } } else if speaker[v] == NONE { speaker[v] = fi }
+        }
+    }
+    let base = near.a.len()
+    let chunks = [i for i in 0..(near.pairs.len() + PAIRS_AT_ONCE - 1) / PAIRS_AT_ONCE]
+    let found = std.tasks.par_map_dynamic(chunks, 1) { c =>
+        let out: Vec<Touch> = []
+        for k in c * PAIRS_AT_ONCE..std.num.min((c + 1) * PAIRS_AT_ONCE, near.pairs.len()) {
+            let (i, j) = near.pairs[k]
+            for fi in w.of_face[i]..w.of_face[i + 1] {
+                for gi in w.of_face[base + j]..w.of_face[base + j + 1] { meet(w, fi, gi, speaker, speaker_b, mut out) }
+            }
+        }
+        out
+    }
+    let all: Vec<Touch> = []
+    for part in move found { all.append_copy(part) }
+    all
+}
+priv const PAIRS_AT_ONCE: u64 = 512
+
+/// Test one facet of A against one of B.
+priv fn meet(w: Parts, fi: u64, gi: u64, speaker: [u64], speaker_b: [u64], mut out: Vec<Touch>) {
+    let f = w.facets[fi]
+    let g = w.facets[gi]
+    if clear_of(w, f, g) || clear_of(w, g, f) { return }
+    corners_on(w, fi, gi, speaker, mut out)
+    corners_on(w, gi, fi, speaker_b, mut out)
+    let room = room_of(w, g)
+    for p in f.first..f.first + f.count {
+        let e = w.edge_at[p]
+        if w.edges[e].facet != fi || w.edges[e].inner || !sc.Aabb.of([w.pts[w.edges[e].a], w.pts[w.edges[e].b]]).overlaps(room, 0.0) { continue }
+        for q in g.first..g.first + g.count {
+            let h = w.edge_at[q]
+            if w.edges[h].facet != gi || w.edges[h].inner { continue }
+            if crossing(w, w.edges[e], w.edges[h]) is .Some(at) { out.push(.Cross { e, g: h, at }) }
+        }
+        if piercing(w, w.edges[e], g) is .Some(at) { out.push(.Pierce { e, piece: g.piece, at }) }
+    }
+    for q in g.first..g.first + g.count {
+        let h = w.edge_at[q]
+        if w.edges[h].facet != gi || w.edges[h].inner { continue }
+        if piercing(w, w.edges[h], f) is .Some(at) { out.push(.Pierce { e: h, piece: f.piece, at }) }
+    }
+}
+/// The box round a facet and everything within reach of it.
+priv fn room_of(w: Parts, f: Facet) -> sc.Aabb {
+    let bb = sc.Aabb.empty()
+    for v in loop_of(w, f) { bb.include(w.pts[v]) }
+    bb.grown(2.0 * w.eps)
+}
+/// True when all of `f` lies on one side of the plane of `g`, out of reach.
+priv fn clear_of(w: Parts, f: Facet, g: Facet) -> bool {
+    let plane = w.pieces[g.piece]
+    if plane.thin { return false }
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for v in loop_of(w, f) {
+        let h = height(w.pts[v], plane)
+        lo = lesser(lo, h)
+        hi = larger(hi, h)
+    }
+    lo > 2.0 * w.eps || hi < -2.0 * w.eps
+}
+@inline priv fn gap_sq(p: sc.V3, a: sc.V3, b: sc.V3) -> f64 { p.sub(sc.closest_on_segment(p, a, b)).len_sq() }
+
+/// Corners of facet `fi` that lie on an edge or in the middle of facet `gi`.
+priv fn corners_on(w: Parts, fi: u64, gi: u64, speaker: [u64], mut out: Vec<Touch>) {
+    let g = w.facets[gi]
+    let plane = w.pieces[g.piece]
+    let ring = loop_of(w, g)
+    for v in loop_of(w, w.facets[fi]) {
+        if speaker[v] != fi { continue }
+        let p = w.pts[v]
+        if !plane.thin && std.f64.abs(height(p, plane)) > w.touch { continue }
+        let own = false
+        for c in ring { if c == v { own = true } }
+        if own { continue }
+        let near = false
+        for i in 0..g.count {
+            let e = w.edge_at[g.first + i]
+            let edge = w.edges[e]
+            if gap_sq(p, w.pts[edge.a], w.pts[edge.b]) > w.touch * w.touch { continue }
+            near = true
+            if edge.facet != gi { continue }
+            if edge.inner { out.push(.OnPiece { v, piece: g.piece }) } else { out.push(.OnEdge { v, edge: e }) }
+        }
+        if !near && !plane.thin && loop_winding(w.pts, plane, ring, flat(p, plane)) != 0 { out.push(.OnPiece { v, piece: g.piece }) }
+    }
+}
+/// Where two edges pass within reach of each other away from their ends.
+priv fn crossing(w: Parts, e: Edge, g: Edge) -> Option<sc.V3> {
+    if e.a == g.a || e.a == g.b || e.b == g.a || e.b == g.b { return .None }
+    let a = w.pts[e.a]
+    let b = w.pts[e.b]
+    let c = w.pts[g.a]
+    let d = w.pts[g.b]
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let r = c.sub(a)
+    let n = u.cross(v)
+    let nn = n.len_sq()
+    // Over the whole shorter edge the lines part by less than the reach: then its ends tell, and where such lines cross is
+    // only rounding. Two edges in one line with a gap between them would get a point in that gap.
+    if nn <= w.touch * w.touch * std.f64.max(u.len_sq(), v.len_sq()) { return .None }
+    let gap = r.dot(n)
+    if gap * gap > w.touch * w.touch * nn { return .None }
+    let s = r.cross(v).dot(n) / nn
+    let t = r.cross(u).dot(n) / nn
+    if s <= 0.0 || s >= 1.0 || t <= 0.0 || t >= 1.0 { return .None }
+    let reach = w.touch * w.touch
+    if gap_sq(a, c, d) <= reach || gap_sq(b, c, d) <= reach || gap_sq(c, a, b) <= reach || gap_sq(d, a, b) <= reach { return .None }
+    // Keep every coordinate that one of the edges holds constant.
+    let p = a.add_scaled(u, s)
+    let q = c.add_scaled(v, t)
+    .Some(sc.v3(
+        if a.x == b.x { a.x } else if c.x == d.x { c.x } else { 0.5 * (p.x + q.x) },
+        if a.y == b.y { a.y } else if c.y == d.y { c.y } else { 0.5 * (p.y + q.y) },
+        if a.z == b.z { a.z } else if c.z == d.z { c.z } else { 0.5 * (p.z + q.z) },
+    ))
+}
+
+/// Where an edge goes through the middle of a facet.
+priv fn piercing(w: Parts, e: Edge, g: Facet) -> Option<sc.V3> {
+    let plane = w.pieces[g.piece]
+    if plane.thin { return .None }
+    let a = w.pts[e.a]
+    let b = w.pts[e.b]
+    let ha = height(a, plane)
+    let hb = height(b, plane)
+    if !((ha < 0.0 && hb > 0.0) || (ha > 0.0 && hb < 0.0)) { return .None }
+    // An edge that lies in the plane from end to end goes through nothing: only rounding puts its ends on two sides.
+    if std.f64.abs(ha) <= w.touch && std.f64.abs(hb) <= w.touch { return .None }
+    // Look along the edge: the facet's outline must run round it. Seen this way the distance to an outline
+    // edge is the true distance between the lines, however flat the edge meets the facet.
+    let d = b.sub(a)
+    let ax = std.f64.abs(d.x)
+    let ay = std.f64.abs(d.y)
+    let az = std.f64.abs(d.z)
+    let u = d.cross(if ax <= ay && ax <= az { sc.AXIS_X } else if ay <= az { sc.AXIS_Y } else { sc.AXIS_Z }).normalized()
+    let v = d.normalized().cross(u)
+    let turns: i64 = 0
+    let ring = loop_of(w, g)
+    let last = w.pts[ring[ring.len() - 1]].sub(a)
+    let p = sc.v2(last.dot(u), last.dot(v))
+    for c in ring {
+        let r = w.pts[c].sub(a)
+        let q = sc.v2(r.dot(u), r.dot(v))
+        if (p.y > 0.0) != (q.y > 0.0) {
+            let side = p.x * q.y - p.y * q.x
+            if q.y > p.y { if side > 0.0 { turns += 1 } } else if side < 0.0 { turns -= 1 }
+        }
+        p = q
+    }
+    if turns == 0 { return .None }
+    let at = a.add_scaled(d, ha / (ha - hb))
+    let n = plane.normal
+    let o = plane.origin
+    .Some(sc.v3(
+        if a.x == b.x { a.x } else if n.y == 0.0 && n.z == 0.0 { o.x } else { at.x },
+        if a.y == b.y { a.y } else if n.x == 0.0 && n.z == 0.0 { o.y } else { at.y },
+        if a.z == b.z { a.z } else if n.x == 0.0 && n.y == 0.0 { o.z } else { at.z },
+    ))
+}
+
+/// Settle all touches into points on edges and patches, adding the new points to `w`.
+priv fn settle(mut w: Parts, touches: [Touch]) -> Contacts {
+    let known = w.pts.len()
+    let on: Vec<(u64, u64)> = []
+    let within: Vec<(u64, u64)> = []
+    let add: fn(mut Parts, sc.V3) -> u64 = { mut w, p =>
+        w.pts.push(p)
+        w.rep.push(w.pts.len() - 1)
+        w.pts.len() - 1
+    }
+    for t in touches {
+        match t {
+            .OnEdge { v, edge } => on.push((edge, v))
+            .OnPiece { v, piece } => within.push((piece, v))
+            .Cross { e, g, at } => {
+                let x = add(mut w, at)
+                on.push((e, x))
+                on.push((g, x))
+            }
+            .Pierce { .. } => {}
+        }
+    }
+    drop_false_piercings(mut w, touches, mut on, mut within)
+    // Points of one solid that touches itself can be found twice.
+    let ids = [i for i in known..w.pts.len()]
+    for p in on { ids.push(p.1) }
+    for p in within { ids.push(p.1) }
+    tidy_set(mut ids)
+    let rep = std.mem.take(mut w.rep)
+    merge_points(w.pts, ids, w.eps, known, mut rep)
+    w.rep = move rep
+
+    let along = sort_along(w, on)
+    let at: Vec<(u64, u64)> = []
+    for e in 0..w.edges.len() {
+        at.push((w.edges[e].a, e))
+        at.push((w.edges[e].b, e))
+        for v in items_of(along, e) { at.push((v, e)) }
+    }
+    let edges_at = collect(w.pts.len(), at)
+    let middle: Vec<(u64, u64)> = []
+    for p in within {
+        let v = w.rep[p.1]
+        let rim = false
+        for e in items_of(edges_at, v) { if on_rim(w, e, p.0) { rim = true } }
+        if !rim { middle.push((v, p.0)) }
+    }
+    // So does a corner inside a patch of several facets, where only edges inside the patch meet.
+    for e in 0..w.edges.len() {
+        if !w.edges[e].inner { continue }
+        let piece = items_of(w.uses, e)[0]
+        for v in [w.edges[e].a, w.edges[e].b] { if !(items_of(edges_at, v).any { g => on_rim(w, g, piece) }) { middle.push((v, piece)) } }
+    }
+    middle.sort_unstable()
+    middle.dedup()
+    Contacts { on: move along, edges_at: move edges_at, within: collect(w.pts.len(), middle) }
+}
+/// Does edge `e` bound patch `piece`?
+@inline priv fn on_rim(w: Parts, e: u64, piece: u64) -> bool {
+    if w.edges[e].inner { return false }
+    for p in items_of(w.uses, e) { if p == piece { return true } }
+    false
+}
+/// An edge meets a flat patch once. When a point of it already lies on the patch, a second meeting is
+/// the same one seen again through rounding.
+priv fn drop_false_piercings(mut w: Parts, touches: [Touch], mut on: Vec<(u64, u64)>, mut within: Vec<(u64, u64)>) {
+    let any = false
+    for t in touches { if t is .Pierce { .. } { any = true } }
+    if !any { return }
+    let on_edge = collect(w.edges.len(), on)
+    let corner: Vec<(u64, u64)> = Vec.with_capacity(w.corners.len())
+    for f in w.facets { for v in loop_of(w, f) { corner.push((v, f.piece)) } }
+    let corner_of = collect(w.pts.len(), corner)
+    let extra: std.Set<u64> = Set.new()
+    for p in within { let _ = extra.insert(pack(p.1, p.0)) }
+    for p in on { for piece in items_of(w.uses, p.0) { let _ = extra.insert(pack(p.1, piece)) } }
+    for t in touches {
+        let .Pierce { e, piece, at } = t else { continue }
+        let touches_it = false
+        let look: Vec<u64> = [w.edges[e].a, w.edges[e].b]
+        for v in items_of(on_edge, e) { look.push(v) }
+        for v in look {
+            if extra.contains(pack(v, piece)) { touches_it = true }
+            for p in items_of(corner_of, v) { if p == piece { touches_it = true } }
+        }
+        if touches_it { continue }
+        w.pts.push(at)
+        w.rep.push(w.pts.len() - 1)
+        on.push((e, w.pts.len() - 1))
+        within.push((piece, w.pts.len() - 1))
+    }
+}
+/// The points on each edge in order from its first end, without repeats and without the ends themselves.
+priv fn sort_along(w: Parts, on: [(u64, u64)]) -> Lists {
+    let raw = collect(w.edges.len(), on)
+    let out: Vec<(u64, u64)> = Vec.with_capacity(on.len())
+    let row: Vec<(f64, u64)> = []
+    for e in 0..w.edges.len() {
+        let vs = items_of(raw, e)
+        if vs.len() == 0 { continue }
+        let a = w.pts[w.edges[e].a]
+        let d = w.pts[w.edges[e].b].sub(a)
+        row.clear()
+        for x in vs {
+            let v = w.rep[x]
+            if v == w.edges[e].a || v == w.edges[e].b { continue }
+            let known = false
+            for r in row { if r.1 == v { known = true } }
+            if !known { row.push((w.pts[v].sub(a).dot(d), v)) }
+        }
+        row.sort_unstable_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { x.1.cmp(y.1) } }
+        for r in row { out.push((e, r.1)) }
+    }
+    collect(w.edges.len(), out)
+}

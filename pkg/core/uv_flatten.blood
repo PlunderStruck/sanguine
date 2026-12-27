@@ -1,0 +1,182 @@
+namespace sc.uv
+
+/// Lay `faces`, which hang together, flat with as little stretch as possible. `bad` in the result
+/// tells whether that worked without folds and overlaps.
+priv fn flatten(skin: Skin, move faces: Vec<u64>) -> Island {
+    if faces.len() == 1 && skin.mesh.faces[faces[0]].ring.len() == 4 { return hinged(skin, faces[0]) }
+    let mean = sc.ZERO
+    for f in faces { mean = mean.add(skin.normal[f].scale(skin.area[f])) }
+    let n = if mean.len() > 1e-9 * SLIVER { mean.normalized() } else { sc.AXIS_Z }
+    let x = (if std.f64.abs(n.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_X }).cross(n).normalized()
+    let y = n.cross(x)
+    let sheet = new_sheet()
+    for f in faces {
+        let ring = sc.Ring.new()
+        for v in skin.mesh.faces[f].ring.view() { ring.push(sheet_point(mut sheet, (v, 0), sc.v2(skin.pts[v].dot(x), skin.pts[v].dot(y)))) }
+        sheet.loops.push(move ring)
+    }
+    let level = facing(skin, faces, n, 0.99985)
+    let best = settle(skin, move faces, move sheet.loops, move sheet.pts, false)
+    if !level && best.pts.len() > 3 {
+        let even = settle(skin, best.faces.clone(), best.loops.clone(), evened(pulls_of(skin, best), best.pts), false)
+        if even.bad <= best.bad { best = move even }
+    }
+    checked(skin, move best)
+}
+/// Count an island whose parts lie on each other as a bad one.
+priv fn checked(skin: Skin, move i: Island) -> Island {
+    if i.bad == 0 && i.faces.len() > 1 && overlaps(skin, i) { i.bad = 1 }
+    i
+}
+
+/// Fold a quad open along its diagonal. That bends nothing, however crooked the quad is.
+priv fn hinged(skin: Skin, f: u64) -> Island {
+    let ids = skin.mesh.faces[f].ring.view()
+    let t = skin.tris[skin.first[f]]
+    let rest = 6 - t[0] - t[1] - t[2]
+    let from = skin.pts[ids[t[0]]]
+    let line = skin.pts[ids[t[2]]].sub(from)
+    let len = line.len()
+    let pts = Vec.filled(4, sc.v2(0.0, 0.0))
+    if len > 0.0 {
+        let along = line.scale(1.0 / len)
+        pts[t[2]] = sc.v2(len, 0.0)
+        for (k, side) in [(t[1], -1.0f64), (rest, 1.0)] {
+            let d = skin.pts[ids[k]].sub(from)
+            pts[k] = sc.v2(d.dot(along), side * d.cross(along).len())
+        }
+    }
+    let ring = sc.Ring.new()
+    for k in 0..4u64 { ring.push(k) }
+    settle(skin, [f], [ring], move pts, false)
+}
+
+/// How one triangle pulls at its corners. Flat points are read as complex numbers `z = x + iy`. With
+/// `turn` the sum of `corner * conj(grad)` and `skew` the sum of `corner * grad`, the triangle is
+/// turned and scaled by `turn` and bent out of shape by `skew`. Both carry the square root of its area.
+@derive(Copy) priv struct Pull { at: [u64; 3], grad: [sc.V2; 3], size: f64 }
+
+@inline priv fn times(a: sc.V2, b: sc.V2) -> sc.V2 { sc.v2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x) }
+@inline priv fn times_conj(a: sc.V2, b: sc.V2) -> sc.V2 { sc.v2(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y) }
+
+priv fn pulls_of(skin: Skin, i: Island) -> Vec<Pull> {
+    let out: Vec<Pull> = []
+    for k in 0..i.faces.len() {
+        let f = i.faces[k]
+        let ids = skin.mesh.faces[f].ring.view()
+        let at = i.loops[k].view()
+        for t in skin.first[f]..skin.first[f + 1] {
+            let c = skin.tris[t]
+            let area = skin.tri_area[t]
+            let side = skin.pts[ids[c[1]]].sub(skin.pts[ids[c[0]]])
+            let other = skin.pts[ids[c[2]]].sub(skin.pts[ids[c[0]]])
+            let len = side.len()
+            if area <= SLIVER || len <= 1e-12 { continue }
+            let b = sc.v2(len, 0.0)
+            let d = sc.v2(side.dot(other) / len, 2.0 * area / len)
+            let w = 0.25 / std.f64.sqrt(area)
+            out.push(Pull {
+                at: [at[c[0]], at[c[1]], at[c[2]]]
+                grad: [sc.v2(b.y - d.y, d.x - b.x).scale(w), sc.v2(d.y, -d.x).scale(w), sc.v2(-b.y, b.x).scale(w)]
+                size: std.f64.sqrt(area)
+            })
+        }
+    }
+    out
+}
+priv fn turn_of(p: Pull, pts: [sc.V2]) -> sc.V2 {
+    times_conj(pts[p.at[0]], p.grad[0]).add(times_conj(pts[p.at[1]], p.grad[1])).add(times_conj(pts[p.at[2]], p.grad[2]))
+}
+priv fn skew_of(p: Pull, pts: [sc.V2]) -> sc.V2 {
+    times(pts[p.at[0]], p.grad[0]).add(times(pts[p.at[1]], p.grad[1])).add(times(pts[p.at[2]], p.grad[2]))
+}
+
+/// The layout nearest to keeping every length, starting from `start`. Each round turns the triangles
+/// to fit the layout so far, and then finds the layout that suits the turned triangles best.
+priv fn evened(pulls: [Pull], start: [sc.V2]) -> Vec<sc.V2> {
+    let pts = start.to_vec()
+    for _ in 0..3u64 {
+        let goal: Vec<sc.V2> = Vec.with_capacity(pulls.len())
+        for p in pulls {
+            let t = turn_of(p, pts)
+            let len = t.len()
+            goal.push(if len > 0.0 { t.scale(p.size / len) } else { sc.v2(p.size, 0.0) })
+        }
+        relax(pulls, goal, mut pts)
+    }
+    pts
+}
+/// Least squares by conjugate gradients: bring every `turn` to its goal and every `skew` to zero.
+priv fn relax(pulls: [Pull], goal: [sc.V2], mut pts: Vec<sc.V2>) {
+    let n = pts.len()
+    let turn = [goal[i].sub(turn_of(pulls[i], pts)) for i in 0..pulls.len()]
+    let skew = [skew_of(p, pts).scale(-1.0) for p in pulls]
+    let ease = Vec.filled(n, 0.0f64)
+    for p in pulls { for k in 0..3u64 { ease[p.at[k]] += 2.0 * p.grad[k].len_sq() } }
+    for e in mut ease { e = if e > 0.0 { 1.0 / e } else { 0.0 } }
+    let force = Vec.filled(n, sc.v2(0.0, 0.0))
+    let step = Vec.filled(n, sc.v2(0.0, 0.0))
+    let energy = 0.0
+    // Moving everything together changes nothing. Below this only rounding is left, and following that
+    // would send the layout off to infinity.
+    let enough = 0.0
+    for p in pulls { enough += 1e-18 * p.size * p.size }
+    for round in 0..500u64 {
+        for f in mut force { f = sc.v2(0.0, 0.0) }
+        for i in 0..pulls.len() {
+            let p = pulls[i]
+            for k in 0..3u64 { force[p.at[k]] = force[p.at[k]].add(times(turn[i], p.grad[k])).add(times_conj(skew[i], p.grad[k])) }
+        }
+        let now = 0.0
+        for i in 0..n { now += force[i].len_sq() * ease[i] }
+        if round == 0 { enough = std.f64.max(enough, 1e-8 * now) }
+        if !(now > enough) { return }
+        let keep = if round == 0 { 0.0 } else { now / energy }
+        energy = now
+        let stiff = 0.0
+        for i in 0..n { step[i] = force[i].scale(ease[i]).add(step[i].scale(keep)) }
+        for p in pulls { stiff += turn_of(p, step).len_sq() + skew_of(p, step).len_sq() }
+        if !(stiff > 0.0) { return }
+        let go = energy / stiff
+        for i in 0..n { pts[i] = pts[i].add(step[i].scale(go)) }
+        for i in 0..pulls.len() {
+            turn[i] = turn[i].sub(turn_of(pulls[i], step).scale(go))
+            skew[i] = skew[i].sub(skew_of(pulls[i], step).scale(go))
+        }
+    }
+}
+
+@derive(Copy) priv struct Flat { a: sc.V2, b: sc.V2, c: sc.V2, left: f64, right: f64, low: f64, high: f64 }
+/// Does any part of the layout lie on another? Triangles that only touch do not count.
+priv fn overlaps(skin: Skin, i: Island) -> bool {
+    let all: Vec<Flat> = []
+    for k in 0..i.faces.len() {
+        let ids = i.loops[k].view()
+        for t in skin.first[i.faces[k]]..skin.first[i.faces[k] + 1] {
+            let a = i.pts[ids[skin.tris[t][0]]]
+            let b = i.pts[ids[skin.tris[t][1]]]
+            let c = i.pts[ids[skin.tris[t][2]]]
+            all.push(Flat {
+                a, b, c
+                left: std.f64.min(a.x, std.f64.min(b.x, c.x)), right: std.f64.max(a.x, std.f64.max(b.x, c.x))
+                low: std.f64.min(a.y, std.f64.min(b.y, c.y)), high: std.f64.max(a.y, std.f64.max(b.y, c.y))
+            })
+        }
+    }
+    all.sort_by_key { t => t.left }
+    let open: Vec<Flat> = []
+    for t in all {
+        open.retain { o => o.right > t.left }
+        for o in open { if o.low < t.high && t.low < o.high && !apart(o, t) && !apart(t, o) { return true } }
+        open.push(t)
+    }
+    false
+}
+/// Does one side of `t` have all of `o` on its outside?
+priv fn apart(t: Flat, o: Flat) -> bool {
+    for (p, q) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        let slack = 1e-9 * q.sub(p).len()
+        if twice(p, q, o.a) <= slack && twice(p, q, o.b) <= slack && twice(p, q, o.c) <= slack { return true }
+    }
+    false
+}

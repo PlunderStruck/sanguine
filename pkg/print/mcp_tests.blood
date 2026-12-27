@@ -1,0 +1,167 @@
+namespace sc.print.cli
+
+/// What the MCP server answers to calls of tools: for each its text, and whether it failed.
+priv fn told(flags: Vec<str>, calls: Vec<(str, str)>) -> Vec<(str, bool)> needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    [(at(a, "result.content.0.text").as_str() ?? a.encode(), at(a, "result.isError") != .Bool(false)) for a in answers(flags, calls)?]
+}
+priv fn answers(flags: Vec<str>, calls: Vec<(str, str)>) -> Vec<std.json.Value> needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let input = ""
+    for (tool, args) in calls { input.push("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}\n") }
+    std.sys.Stdio.CaptureControl.feed_text(input)
+    let all: Vec<str> = ["--mcp"]
+    for f in flags { all.push(f.clone()) }
+    let (code, out, err) = ran(all)?
+    assert code == 0 && err == ""
+    let said: Vec<std.json.Value> = []
+    for line in out.trim_end().split("\n") { said.push(std.json.Value.parse(line)?) }
+    assert said.len() == calls.len()
+    said
+}
+/// The answer to one call that must work.
+priv fn answer(tool: str, args: str) -> std.json.Value needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let (text, bad) = told([], [(tool.clone(), args.clone())])?[0]
+    assert !bad && !text.contains("\n")
+    std.json.Value.parse(text)?
+}
+
+test "the server checks, turns, writes and lists" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        std.sys.Stdio.CaptureControl.feed_text("{\"id\":1,\"method\":\"initialize\"}\n{\"method\":\"notifications/initialized\"}\n{\"id\":2,\"method\":\"tools/list\"}\n[1,2,3]\n{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"\"}}\n")
+        let said: Vec<std.json.Value> = []
+        for line in ran(["--mcp"])?.1.trim_end().split("\n") { said.push(std.json.Value.parse(line)?) }
+        assert said.len() == 4 && at(said[0], "result.serverInfo.name") == .Str("sanguine-print-mcp")
+        assert at(said[2], "error.code").as_i64() == .Some(-32600) && at(said[3], "error.code").as_i64() == .Some(-32602)
+        let tools = at(said[1], "result.tools")
+        assert [at(tools, "$i.name") for i in 0..tools.len()] == [.Str("print_check"), .Str("print_prep"), .Str("print_export"), .Str("print_profiles")]
+
+        put("/table.sang", TABLE)?
+        put("/two.sang", "base = box(0.04, 0.04, 0.01, at=(-0.03, 0, 0), z0=0) | mat(\"a\", color=(0.2,0.4,0.9))\nlid = box(0.04, 0.04, 0.01, at=(0.03, 0, 0), z0=0) | mat(\"b\", color=(0.9,0.5,0.1))")?
+        let r = answer("print_check", "{\"input\":\"$BOX\",\"printer\":\"bambu_x1c\",\"material\":null}")?
+        assert at(r, "printable") == .Bool(true) && at(r, "printer_id") == .Str("bambu_x1c") && at(r, "face_severities").is_null()
+        for (args, tool) in [("{\"input\":\"/table.sang\",\"heatmap_out\":\"/heat.png\"}", "print_check"), ("{\"input\":\"/table.sang\",\"out\":\"/turned.3mf\",\"heatmap_out\":\"/heat.png\"}", "print_prep")] {
+            let a = answers([], [(tool.clone(), args.clone())])?[0]
+            let png = std.sys.Fs.read("/heat.png")?
+            assert at(a, "result.content").len() == 2 && at(a, "result.content.1.type") == .Str("image") && at(a, "result.content.1.mimeType") == .Str("image/png")
+            assert is_png(png) && at(a, "result.content.1.data") == .Str(sc.codec.base64_encode(png))
+            let r = std.json.Value.parse(at(a, "result.content.0.text").as_str() ?? "")?
+            if tool == "print_check" { assert at(r, "printable") == .Bool(false); continue }
+            assert at(r, "rotated_from_input") == .Bool(true) && at(r, "report.printable") == .Bool(true) && files_in("/turned.3mf")?.len() == 8
+            let others = at(r, "top_candidates")
+            assert others.len() > 0 && others.len() <= 3 && [at(others, "$i.index") for i in 0..others.len()].all({ i => i != at(r, "best.index") })
+        }
+        assert at(answer("print_export", "{\"input\":\"/two.sang\",\"out\":\"/two.3mf\",\"orient\":true}")?, "parts").as_u64() == .Some(2) && files_in("/two.3mf")?.len() == 8
+        assert at(answer("print_export", "{\"input\":\"/two.sang\",\"out\":\"/two.step\"}")?, "format") == .Str("step") && std.sys.Fs.read_text("/two.step")?.contains("SI_UNIT(.MILLI.,.METRE.)")
+
+        // A short list by default, and everything about one printer.
+        let short = answer("print_profiles", "{\"tech\":\"sla\"}")?
+        assert at(short, "printers").len() == 3 && at(short, "printers.0.exclusion_zones").is_null()
+        let full = answer("print_profiles", "{\"printer\":\"bambu_x1c\"}")?
+        assert at(full, "printer.id") == .Str("bambu_x1c") && !at(full, "printer.exclusion_zones").is_null()
+    }
+}
+
+test "a call that makes no sense is refused with its reason" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let bad: Vec<(str, str, str)> = [
+            ("bogus", "{}", "unknown tool 'bogus'"), ("print_check", "{}", "missing 'input' string"), ("print_check", "[1]", "'arguments' must be an object"), ("print_check", "{\"input\":5}", "'input' must be a string")
+            ("print_check", "{\"input\":\"x = box(0.02,0.02,0.02)\",\"scale\":\"bad\"}", "'scale' must be a positive finite number"), ("print_check", "{\"input\":\"x = box(1,1,1)\",\"scale\":-1}", "'scale' must be finite and > 0, got -1")
+            ("print_check", "{\"input\":\"box(1,1,1).stl\"}", "I/O error"), ("print_check", "{\"input\":\"/nonexistent/part=1.stl\"}", "I/O error"), ("print_check", "{\"input\":\"x = box(1,1,1)\",\"printer\":\"\"}", "unknown printer profile ''")
+            ("print_check", "{\"input\":\"x = box(1,1,1)\",\"material\":\"\"}", "unknown material profile ''"), ("print_check", "{\"input\":\"x = box(1,1,1)\",\"spec\":5}", "'spec' must be a JSON object or file path string")
+            ("print_check", "{\"input\":\"x = box(1,1,1)\",\"heatmap_out\":\" \"}", "'heatmap_out' must not be empty"), ("print_export", "{\"input\":\"x = box(1,1,1)\"}", "missing 'out' path")
+            ("print_export", "{\"input\":\"x = box(1,1,1)\",\"out\":\"/a.stl\",\"orient\":1}", "'orient' must be a boolean"), ("print_export", "{\"input\":\"x = box(1,1,1)\",\"out\":\"/no/such/a.stl\"}", "failed writing '/no/such/a.stl'")
+            ("print_profiles", "{\"detail\":\"x\"}", "'detail' must be 'summary' or 'full', got 'x'"), ("print_profiles", "{\"fit\":{}}", "'fit.nominal_shaft_diameter_mm' (or 'shaft_mm') is required")
+        ]
+        let said = told([], [(tool.clone(), args.clone()) for (tool, args, _) in bad])?
+        for i in 0..bad.len() {
+            std.test.assert_eq(bad[i].1, said[i].0.starts_with("ERR: "), true)
+            assert said[i].1 && said[i].0.contains(bad[i].2)
+        }
+        assert at(answer("print_check", "{\"input\":\"box(0.02, 0.02, 0.02, z0=0) # save as part.stl\"}")?, "printable") == .Bool(true)
+    }
+}
+
+test "a server with a root reads and writes nothing outside it" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.make_dir_all("/outside")?
+        put("/root/cube.obj", CUBE_OBJ)?
+        put("/outside/cube.obj", CUBE_OBJ)?
+        put("/outside/spec.json", "{}")?
+        std.sys.Fs.symlink("/outside", "/root/escape")?
+        std.sys.Fs.symlink("/outside/missing.stl", "/root/dangling.stl")?
+        let bad: Vec<(str, str)> = [
+            ("print_export", "{\"input\":\"$BOX\",\"out\":\"/outside/a.stl\"}")
+            ("print_prep", "{\"input\":\"$BOX\",\"out\":\"/root/b.stl\",\"heatmap_out\":\"/outside/b.png\"}")
+            ("print_check", "{\"input\":\"$BOX\",\"heatmap_out\":\"/outside/c.png\"}")
+            ("print_export", "{\"input\":\"/outside/cube.obj\",\"out\":\"/root/d.stl\"}")
+            ("print_export", "{\"input\":\"p = load(\\\"/outside/cube.obj\\\")\",\"out\":\"/root/e.stl\"}")
+            ("print_export", "{\"input\":\"$BOX\",\"out\":\"/root/../outside/f.stl\"}")
+            ("print_check", "{\"input\":\"$BOX\",\"spec\":\"/outside/spec.json\"}")
+            ("print_check", "{\"input\":\"$BOX\",\"calibration\":\"/outside/spec.json\"}")
+            ("print_export", "{\"input\":\"$BOX\",\"out\":\"/root/escape/i.stl\"}")
+            ("print_export", "{\"input\":\"$BOX\",\"out\":\"/root/dangling.stl\"}")
+        ]
+        for (text, refused) in told(["--root", "/root"], bad)? { assert refused && text.contains("outside the allowed --root") }
+        assert std.sys.Fs.list("/root")?.len() == 3 && std.sys.Fs.list("/outside")?.len() == 2
+
+        let good: Vec<(str, str)> = [("print_export", "{\"input\":\"p = load(\\\"/root/cube.obj\\\")\",\"out\":\"/root/g.stl\"}"), ("print_prep", "{\"input\":\"/root/cube.obj\",\"out\":\"/root/h.3mf\",\"heatmap_out\":\"/root/h.png\"}")]
+        for (_, refused) in told(["--root=/root"], good)? { assert !refused }
+        for name in ["g.stl", "h.3mf", "h.png"] { assert std.sys.Fs.exists("/root/$name")? }
+        assert !told([], [("print_export", "{\"input\":\"$BOX\",\"out\":\"/outside/j.stl\"}")])?[0].1 && std.sys.Fs.exists("/outside/j.stl")?
+    }
+}
+
+test "placement, a spec and a shop's own numbers work in both programs" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let r = answer("print_check", "{\"input\":\"units(\\\"mm\\\")\\npart = box(20,20,5,at=(10,100,2.5))\",\"printer\":\"bambu_x2d_dual\",\"placement\":\"fixed\"}")?
+        assert at(r, "printable") == .Bool(false) && at(r, "checked_pose.mode") == .Str("fixed")
+
+        let spec = "{\"units\":\"mm\",\"bores\":[{\"id\":\"m1\",\"axis\":\"z\",\"center_mm\":[5.0,4.0],\"diameter_mm\":6.0,\"kind\":\"through\"}]}"
+        let script = "units(\"mm\")\npart = box(40,30,6,z0=0) | cut(cyl(3,10,at=(7,4,3)))"
+        let r = answer("print_check", "{\"input\":${std.json.encode(script)},\"printer\":\"bambu_x2d\",\"spec\":$spec}")?
+        assert at(r, "printable") == .Bool(false) && at(r, "spec_report.passed") == .Bool(false) && at(r, "spec_report.features.0.id") == .Str("m1")
+        put("/part.sang", script)?
+        put("/wrong.json", spec)?
+        put("/right.json", spec.replace("5.0", "7.0"))?
+        assert ran(words("check /part.sang --spec /right.json"))?.0 == 0
+        let (code, out, _) = ran(words("check /part.sang --spec /wrong.json"))?
+        assert code == 3 && out.contains("  spec: fail (passed=0, failed=1, unchecked=0)\n    [Fail] m1: ")
+
+        let shop = "{\"units\":\"mm\",\"entries\":[{\"printer\":\"bambu_p1s\",\"nozzle_mm\":0.4,\"material\":\"PLA\",\"orientation\":\"vertical\",\"bore_undersize_diameter_mm\":0.20}]}"
+        let fit = answer("print_profiles", "{\"printer\":\"bambu_p1s\",\"material\":\"PLA\",\"nozzle\":0.4,\"calibration\":$shop,\"fit\":{\"nominal_shaft_diameter_mm\":10.0,\"radial_clearance_mm\":0.15,\"orientation\":\"vertical\"}}")?
+        assert at(fit, "calibration_status") == .Str("calibrated") && at(fit, "target_finished_bore_diameter_mm").as_f64() == .Some(10.3) && at(fit, "compensated_cutter_diameter_mm").as_f64() == .Some(10.5)
+        put("/shop.json", shop)?
+        assert std.json.Value.parse(ran(words("fit --shaft 10 --clearance 0.15 --calibration /shop.json --json"))?.1)? == fit
+        let lying = std.json.Value.parse(ran(words("fit --shaft 10.0 --clearance 0.15 --orientation horizontal --json"))?.1)?
+        assert at(lying, "calibration_status") == .Str("missing") && at(lying, "compensated_cutter_diameter_mm").as_f64() == .Some(10.3)
+    }
+}
+
+test "damaged calls get an answer" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let good: Vec<str> = [
+            "{\"input\":\"$BOX\",\"scale\":2,\"nozzle\":0.6,\"placement\":\"fixed\",\"spec\":{\"bbox_mm\":{\"size_mm\":[40,30,20]}},\"heatmap_out\":\"/h.png\"}"
+            "{\"input\":\"$BOX\",\"out\":\"/a.3mf\",\"unit\":\"mm\",\"orient\":true,\"material\":\"PETG\"}"
+            "{\"fit\":{\"shaft_mm\":5,\"clearance_mm\":0.1},\"detail\":\"full\",\"tech\":\"sla\"}"
+        ]
+        verify.property(seed: 11, trials: 60) { mut t =>
+            let text = good[t.pick(3)].clone()
+            for _ in 0..1 + t.pick(3) {
+                let b = std.bytes.of_str(text)
+                let at = t.pick(b.len())
+                match t.pick(4) {
+                    0 => b[at] = [48u8, 45, 57, 120, 34, 123, 125, 91, 93, 44, 58, 46, 101][t.pick(13)]
+                    1 => { let _ = try b.remove(at) }
+                    2 => b.truncate(at + 1)
+                    _ => for v in b[at..std.num.min(b.len(), at + 9)].to_vec() { b.push(v) }
+                }
+                text = std.text.from_utf8(b) ?? "{}"
+            }
+            let tool = ["print_check", "print_export", "print_prep", "print_profiles"][t.pick(4)]
+            // One line in, one answer out, whatever the line says.
+            std.sys.Stdio.CaptureControl.feed_text("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$text}}\n{\"id\":2,\"method\":\"ping\"}\n")
+            let (code, out, _) = ran(["--mcp"]) ?? { return false }
+            code == 0 && out.trim_end().split("\n").len() == 2 && out.ends_with("{\"id\":2,\"jsonrpc\":\"2.0\",\"result\":{}}\n")
+        }
+    }
+}

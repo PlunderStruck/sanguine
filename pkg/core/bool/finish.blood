@@ -1,0 +1,157 @@
+namespace sc.bool
+
+/// The result of a boolean.
+priv struct Built {
+    mesh: sc.Mesh
+    /// The face each of its faces comes from, and whether that one came near the other solid.
+    from: Vec<Source>
+    near: Vec<bool> = []
+    /// Merging close points swallowed whole faces.
+    blurred: bool = false
+}
+
+/// How the faces of the second solid are marked in the result. Without an `op_id` they keep their own.
+priv struct Naming { op_id: Option<u32>, tag: str }
+
+/// Leave out points that were only needed while cutting: those in the middle of a straight edge where nothing
+/// else ends, unless the source face already had a corner there.
+priv fn drop_straight(a: sc.Mesh, b: sc.Mesh, w: Parts, mut drafts: Vec<Draft>) {
+    let pinned = Vec.filled(w.pts.len(), false)
+    let stamp: Vec<u64> = Vec.filled(w.pts.len(), NONE)
+    for i in 0..drafts.len() {
+        let d = drafts[i]
+        if d.uncut {
+            let base = if d.tool { a.verts.len() } else { 0 }
+            for v in one_of(a, b, d.tool).faces[d.face].ring.view() { pinned[w.rep[v + base]] = true }
+            continue
+        }
+        for g in items_of(w.members, d.piece) { for v in loop_of(w, w.facets[g]) { stamp[v] = i } }
+        for l in d.loops { for v in l { if stamp[v] == i { pinned[v] = true } } }
+    }
+    // Up to two neighbours of each other point; a third one pins it.
+    let one: Vec<u64> = Vec.filled(w.pts.len(), NONE)
+    let two: Vec<u64> = Vec.filled(w.pts.len(), NONE)
+    for d in drafts {
+        for l in d.loops {
+            for i in 0..l.len() {
+                let v = l[i]
+                if pinned[v] { continue }
+                for n in [l[if i == 0 { l.len() - 1 } else { i - 1 }], l[if i + 1 == l.len() { 0 } else { i + 1 }]] {
+                    if one[v] == NONE || one[v] == n { one[v] = n } else if two[v] == NONE || two[v] == n { two[v] = n } else { pinned[v] = true }
+                }
+            }
+        }
+    }
+    let spare = Vec.filled(w.pts.len(), false)
+    let any = false
+    for v in 0..w.pts.len() {
+        if pinned[v] || two[v] == NONE { continue }
+        let x = w.pts[one[v]].sub(w.pts[v])
+        let y = w.pts[two[v]].sub(w.pts[v])
+        // Distance of the point from the straight line between its neighbours.
+        if x.dot(y) < 0.0 && x.cross(y).len() <= 4.0 * w.eps * x.sub(y).len() {
+            spare[v] = true
+            any = true
+        }
+    }
+    if !any { return }
+    for d in mut drafts {
+        for l in mut d.loops { l.retain { v => !spare[v] } }
+        d.loops.retain { l => l.len() > 2 }
+    }
+}
+
+/// Make the final mesh. `.None` when an outline cannot be made into faces.
+priv fn dress(a: sc.Mesh, b: sc.Mesh, w: Parts, move drafts: Vec<Draft>, name: Naming) -> Option<Built> {
+    // A tool that leaves no face leaves nothing else either.
+    let joined = drafts.any { d => d.tool }
+    let out = Built { mesh: frame_of(a, b, joined), from: Vec.with_capacity(drafts.len()), near: Vec.with_capacity(drafts.len()), blurred: w.blurred }
+    let slots = if joined { join_materials(a, b, mut out.mesh) } else { [] }
+    let facing: Vec<sc.V3> = Vec.with_capacity(drafts.len())
+    out.mesh.faces.reserve(drafts.len())
+    for d in move drafts {
+        let m = one_of(a, b, d.tool)
+        let normal = if d.piece == NONE { sc.ZERO } else { w.pieces[d.piece].normal }
+        if d.loops.is_empty() {
+            if !d.uncut { continue }
+            if !d.tool && !d.flip && a.smooth_spans.is_empty() {
+                // Most faces of a large part stay as they are.
+                out.mesh.faces.push(m.faces[d.face].clone())
+                out.from.push(.Base(d.face))
+                out.near.push(d.piece != NONE)
+                facing.push(normal)
+                continue
+            }
+            let g = m.faces[d.face].clone()
+            if d.tool { for i in 0..g.ring.len() { g.ring.set(i, g.ring.at(i) + a.verts.len()) } }
+            add_face(mut out, a, d, name, slots, move g)
+            facing.push(if d.flip { normal.neg() } else { normal })
+            continue
+        }
+        let polygons = std.mem.take(mut d.loops)
+        if !d.uncut {
+            let .Some(ps) = polygons_of(w.pts, w.pieces[d.piece], move polygons) else { return .None }
+            polygons = move ps
+        }
+        for ring in polygons {
+            let f = view_of_face(m, d.face)
+            let g = sc.Face { ring: sc.Ring.from(ring), lineage: f.lineage, op_id: f.op_id, mat_id: f.mat_id, tags: f.tags.clone(), surface: f.surface }
+            if f.has_uvs() || f.has_colors() { copy_corner_data(m, d.face, w.pts, ring, d.uncut && ring.len() == f.ring.len(), mut g) }
+            add_face(mut out, a, d, name, slots, move g)
+            facing.push(if d.flip { normal.neg() } else { normal })
+        }
+    }
+    out.mesh.verts = w.pts.clone()
+    split_fans(mut out.mesh, out.near, facing)
+    out.mesh.compact_unused_verts()
+    .Some(move out)
+}
+@inline priv fn view_of_face(m: sc.Mesh, fi: u64) -> view sc.Face { m.faces[fi] }
+/// Put a face into the result, with the marks of the solid it comes from.
+priv fn add_face(mut out: Built, a: sc.Mesh, d: Draft, name: Naming, slots: [u16], move g: sc.Face) {
+    if d.tool {
+        if name.op_id is .Some(id) { g.op_id = id }
+        g.tags.add(name.tag)
+        g.mat_id = if g.mat_id.to_u64() < slots.len() { slots[g.mat_id.to_u64()] } else { 0 }
+        if g.surface is .Some(r) { g.surface = .Some(sc.SurfaceRef { id: r.id + a.surfaces.len().to_u32(), same_sense: r.same_sense }) }
+    }
+    if d.flip {
+        g.reverse()
+        if g.surface is .Some(r) { g.surface = .Some(r.flipped()) }
+    }
+    out.mesh.faces.push(move g)
+    out.from.push(if d.tool { .Tool(d.face) } else { .Base(d.face) })
+    out.near.push(d.piece != NONE)
+    if a.smooth_spans.len() > 0 { sc.push_span(mut out.mesh.smooth_spans, out.mesh.faces.len(), if d.tool { a.smooth } else { a.face_smooth(d.face) }) }
+}
+/// The result without its points and faces: settings come from A, and B adds what A does not say.
+priv fn frame_of(a: sc.Mesh, b: sc.Mesh, joined: bool) -> sc.Mesh {
+    let m = sc.Mesh {
+        materials: a.materials.clone(), smooth: a.smooth, pivot: a.pivot, tangent_mode: if a.tangent_mode is .None { b.tangent_mode } else { a.tangent_mode }
+        decals: a.decals.clone(), surfaces: a.surfaces.clone(), intents: a.intents.clone(), next_lineage: std.num.max(a.next_lineage, b.next_lineage)
+    }
+    if !joined { return m }
+    m.surfaces.append_copy(b.surfaces)
+    for d in b.decals { m.add_decal(d.clone()) }
+    m
+}
+/// Add B's materials and answer where each of its slots went.
+priv fn join_materials(a: sc.Mesh, b: sc.Mesh, mut m: sc.Mesh) -> Vec<u16> {
+    if b.materials.is_empty() { return [] }
+    if a.materials.is_empty() && a.faces.len() > 0 { m.materials.push(sc.Material.standard()) }
+    [m.add_material(mat.clone()) for mat in b.materials]
+}
+priv fn copy_corner_data(m: sc.Mesh, fi: u64, pts: [sc.V3], ring: [u64], same: bool, mut g: sc.Face) {
+    let f = m.faces[fi]
+    if same {
+        g.uvs = f.uvs.clone()
+        g.colors = f.colors.clone()
+        return
+    }
+    let tris = m.triangulate_face_corners(fi)
+    for v in ring {
+        let s = sample_corner(m, fi, tris, pts[v])
+        if f.has_uvs() { g.uvs.push(s.interpolate_uv(f.uvs) ?? [0.0, 0.0]) }
+        if f.has_colors() { g.colors.push(s.interpolate_color(f.colors) ?? [0.0, 0.0, 0.0, 0.0]) }
+    }
+}

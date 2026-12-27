@@ -1,0 +1,214 @@
+namespace sc.step
+
+/// Give every run its edge, numbered like the runs, and the vertices they use. `at` holds the
+/// final place of every corner. Collects patches whose edges cannot be exact.
+fn draw(s: Skin, lay: Layout, runs: [Run], sides: [u64], at: [sc.V3], rings: [Option<(sc.V3, sc.step.Curve)>], size: f64, mut stuck: Vec<Snag>) -> sc.step.Shell {
+    let out = sc.step.Shell {}
+    let number: Vec<u64> = Vec.filled(s.verts.len(), NONE)
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let v = out.verts.len()
+        if r.at.closed {
+            if rings[i] is .Some(ring) {
+                out.verts.push(ring.0)
+                out.edges.push(sc.step.Edge { from: v, to: v, curve: ring.1.clone() })
+            } else {
+                for w in s.path(sides[r.at.first..r.at.first + r.at.count], true) { stuck.push(Snag { patch: weaker(lay, r.at), at: w }) }
+                out.verts.push(sc.ZERO)
+                out.edges.push(sc.step.Edge { from: v, to: v, curve: .Line })
+            }
+            continue
+        }
+        let ends = [s.from[sides[r.at.first]], s.to(sides[r.at.first + r.at.count - 1])]
+        for v in ends {
+            if number[v] == NONE {
+                number[v] = out.verts.len()
+                out.verts.push(at[v])
+            }
+        }
+        let edge = sc.step.Edge { from: number[ends[0]], to: number[ends[1]], curve: .Line }
+        let plain = !lay.patches[r.at.left].is_exact() && (r.at.right == NONE || !lay.patches[r.at.right].is_exact())
+        if plain && at[ends[1]].sub(at[ends[0]]).len() > 1e-12 * size {
+            // Between flat facets every edge is straight.
+            out.edges.push(move edge)
+            continue
+        }
+        let path = s.path(sides[r.at.first..r.at.first + r.at.count], false)
+        let points = [at[v] for v in path]
+        let a = lay.patches[r.at.left].surface
+        let b = if r.at.right == NONE { a } else { lay.patches[r.at.right].surface }
+        let ahead = s.verts[ends[1]].sub(s.verts[ends[0]])
+        let curve: Option<sc.step.Curve> = .None
+        let loose = false
+        if r.way is .Bridge && r.at.right != NONE && lay.patches[r.at.left].is_exact() != lay.patches[r.at.right].is_exact() {
+            let (p, q) = (points[0], points[points.len() - 1])
+            let on = if lay.patches[r.at.left].is_exact() { a } else { b }
+            // The edge is where the facet's plane cuts the surface. A facet that lies almost flat on it would give a wide bow
+            // across its neighbours that way, or none at all. Then the edge goes straight down, and the facet is bent to it.
+            curve = bridge(a, b, p, q, sc.within(3.0 * std.f64.abs(on.signed_distance(p.lerp(q, 0.5))) / q.sub(p).len(), 0.02, 0.5), size)
+            if curve.is_none() {
+                curve = bow(on, p, q, size)
+                loose = curve is .Some(.Spline(_))
+            }
+        }
+        if curve.is_none() { curve = span_curve(a, b, r.way, points, ends[0] == ends[1], ahead, size) }
+        if curve.is_none() { for v in path { stuck.push(Snag { patch: weaker(lay, r.at), at: v }) } }
+        edge.curve = curve ?? .Line
+        edge.loose = loose
+        out.edges.push(move edge)
+    }
+    out
+}
+
+/// Part of an oval along a rough path from its first point to its last: the oval turned so that it
+/// runs the same way. `.None` when the ends do not fit the path, as when two corners changed places.
+priv fn arc_along(o: sc.step.Oval, path: [sc.V3], whole: bool) -> Option<sc.step.Oval> {
+    let total = 0.0
+    let last = o.angle_of(path[0])
+    for i in 1..path.len() {
+        let t = o.angle_of(path[i])
+        total += std.f64.rem_euclid(t - last + std.f64.PI, std.f64.TAU) - std.f64.PI
+        last = t
+    }
+    let way = if total < 0.0 { sc.step.Oval { axis: o.axis.neg(), ..o } } else { o }
+    let sweep = if whole { std.f64.TAU } else { turn_between(way.angle_of(path[0]), way.angle_of(path[path.len() - 1])) }
+    if std.f64.abs(sweep - std.f64.abs(total)) > 1.0 { return .None }
+    if !o.is_circle() { return .Some(way) }
+    // A circle may start anywhere, so let it start where the edge does.
+    .Some(sc.step.Oval { long: sc.ortho_ref_dir(o.axis, .Some(path[0].sub(o.center))), ..way })
+}
+/// Whether an oval lies on both surfaces all along the way from `p` to `q`.
+priv fn arc_holds(o: sc.step.Oval, a: sc.Surface, b: sc.Surface, p: sc.V3, q: sc.V3, whole: bool, size: f64) -> bool {
+    let from = o.angle_of(p)
+    let sweep = if whole { std.f64.TAU } else { turn_between(from, o.angle_of(q)) }
+    let points = [o.at(from + sweep * i.to_f64() / 12.0) for i in 0..13u64]
+    let near = 1e-7 * size
+    holds(.Round(o), a, b, points, size) && o.at(from).sub(p).len() <= near && o.at(from + sweep).sub(q).len() <= near
+}
+
+/// Start point and curve of an edge that closes on itself. `start` is the plane its start lies
+/// in, on the side its `ref_dir` points to.
+fn ring_edge(a: sc.Surface, b: sc.Surface, way: Way, path: [sc.V3], start: Option<sc.Surface>, size: f64) -> Option<(sc.V3, sc.step.Curve)> {
+    let turned = path.to_vec()
+    let planes: Vec<sc.Surface> = []
+    if start is .Some(plane) {
+        planes.push(plane)
+        turned = from_plane(path, plane)
+    }
+    match way {
+        .Follow(.Round(o)) => {
+            let seed = if planes.is_empty() && o.is_circle() { o.center.add_scaled(zero_dir(o.axis), o.a) } else { turned[0] }
+            let p = settle_point(seed, [.Round(o)], planes, size).0
+            turned.push(turned[0])
+            let .Some(found) = arc_along(o, turned, true) else { return .None }
+            let oval = if o.is_circle() { sc.step.Oval { long: sc.ortho_ref_dir(o.axis, .Some(p.sub(o.center))), ..found } } else { found }
+            if arc_holds(oval, a, b, p, p, true, size) { .Some((p, .Arc(oval))) } else { .None }
+        }
+        .Trace => {
+            planes.push(a)
+            planes.push(b)
+            let (p, off) = settle_point(turned[0], [], planes, size)
+            // A start beside the plane costs a reading program some work, but the ring stays exact.
+            turned[0] = if off <= FINE * size { p } else { settle_point(turned[0], [], [a, b], size).0 }
+            let .Some(c) = trace(a, b, turned, true, size) else { return .None }
+            .Some((c.points[0], .Spline(c)))
+        }
+        _ => .None
+    }
+}
+/// A closed path, turned to start where it crosses a plane the farthest out along its `ref_dir`.
+priv fn from_plane(path: [sc.V3], plane: sc.Surface) -> Vec<sc.V3> {
+    let n = path.len()
+    let best = -std.f64.INFINITY
+    let first: u64 = 0
+    let start = path[0]
+    for i in 0..n {
+        let p = path[i]
+        let q = path[(i + 1) % n]
+        let dp = plane.signed_distance(p)
+        let dq = plane.signed_distance(q)
+        if (dp <= 0.0) == (dq <= 0.0) { continue }
+        let x = p.lerp(q, dp / (dp - dq))
+        let far = x.sub(plane.origin).dot(plane.ref_dir)
+        if far > best {
+            best = far
+            first = i + 1
+            start = x
+        }
+    }
+    let out = [start]
+    for i in 0..n { out.push(path[(first + i) % n]) }
+    out
+}
+
+/// The curve of an edge between two corners. `ahead` points roughly from one to the other.
+priv fn span_curve(a: sc.Surface, b: sc.Surface, way: Way, path: [sc.V3], whole: bool, ahead: sc.V3, size: f64) -> Option<sc.step.Curve> {
+    let p = path[0]
+    let q = path[path.len() - 1]
+    let near = 1e-7 * size
+    match way {
+        .Follow(.Straight { at, dir }) => {
+            let line: Track = .Straight { at, dir }
+            let ok = line.gap(p) <= near && line.gap(q) <= near && q.sub(p).dot(ahead) > 0.0 && holds(line, a, b, [p, q], size)
+            if ok { .Some(.Line) } else { .None }
+        }
+        .Follow(.Round(o)) => {
+            let .Some(found) = arc_along(o, path, whole) else { return .None }
+            if arc_holds(found, a, b, p, q, whole, size) { .Some(.Arc(found)) } else { .None }
+        }
+        .Trace => {
+            let .Some(c) = trace(a, b, path, false, size) else { return .None }
+            .Some(.Spline(c))
+        }
+        .Rail(left) => {
+            let .Some(c) = rail(if left { a } else { b }, if left { b } else { a }, path, size) else { return .None }
+            .Some(.Spline(c))
+        }
+        .Bridge => bridge(a, b, p, q, 0.5, size)
+    }
+}
+
+/// The edge between two corners where a facet cuts a surface, or where a border crosses a single
+/// round surface: there the cut is made straight down, along the surface's normal. None when it
+/// strays from the straight line by more than `most` of its length.
+priv fn bridge(a: sc.Surface, b: sc.Surface, p: sc.V3, q: sc.V3, most: f64, size: f64) -> Option<sc.step.Curve> {
+    let chord = q.sub(p)
+    if chord.len() <= 1e-12 * size { return .None }
+    if a.shape is .Plane && b.shape is .Plane { return .Some(.Line) }
+    let on = if a.shape is .Plane { b } else { a }
+    let mid = p.lerp(q, 0.5)
+    let cut = if a.shape is .Plane { a } else if b.shape is .Plane { b } else {
+        sc.Surface.plane(p, chord.cross(on.unit_normal(mid)))
+    }
+    for t in tracks(cut, on, mid, size) {
+        if t.gap(p) > FINE * size || t.gap(q) > FINE * size { continue }
+        match t {
+            .Straight { .. } => if std.f64.abs(on.signed_distance(mid)) <= FINE * size { return .Some(.Line) }
+            .Round(o) => {
+                let .Some(found) = arc_along(o, [p, q], false) else { continue }
+                let from = found.angle_of(p)
+                let top = found.at(from + 0.5 * turn_between(from, found.angle_of(q)))
+                // A cut that nearly grazes the surface runs far away before it comes back.
+                if top.sub(mid).len() <= most * chord.len() && arc_holds(found, cut, on, p, q, false, size) { return .Some(.Arc(found)) }
+            }
+        }
+    }
+    let .Some(c) = trace(cut, on, [p, q], false, size) else { return .None }
+    let last = c.knots.len() - 1
+    for i in 1..8u64 { if c.at(c.knots[last] * i.to_f64() / 8.0).sub(mid).len() > (0.5 + most) * chord.len() { return .None } }
+    if c.at(c.knots[last] * 0.5).sub(mid).len() > most * chord.len() { return .None }
+    .Some(.Spline(c))
+}
+
+/// The edge of a round face along a facet, cut straight down through the surface. It strays from the facet no more than
+/// the facet strays from the shape that it stands for.
+priv fn bow(on: sc.Surface, p: sc.V3, q: sc.V3, size: f64) -> Option<sc.step.Curve> {
+    let (chord, mid) = (q.sub(p), p.lerp(q, 0.5))
+    if chord.len() <= 1e-12 * size { return .None }
+    let cut = sc.Surface.plane(p, chord.cross(on.unit_normal(mid)))
+    let straight = [0.25f64, 0.5, 0.75].all({ t => std.f64.abs(on.signed_distance(p.lerp(q, t))) <= FINE * size })
+    if straight { return .Some(.Line) }
+    let .Some(c) = trace(cut, on, [p, q], false, size) else { return .None }
+    for i in 1..8u64 { if c.at(c.knots[c.knots.len() - 1] * i.to_f64() / 8.0).sub(mid).len() > chord.len() { return .None } }
+    .Some(.Spline(c))
+}

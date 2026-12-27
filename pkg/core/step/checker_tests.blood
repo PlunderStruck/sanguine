@@ -1,0 +1,402 @@
+namespace sc.step
+
+// Rebuilds the solids of a STEP file and checks that every face is sound: edges shared by two
+// faces, curves on their surfaces, loops the right way round. Volumes come from line integrals
+// along the edges, so they are as exact as the edges are.
+
+/// What a file holds, and everything that is wrong with it.
+struct Report {
+    problems: Vec<str> = []
+    /// Name, volume and area of every solid.
+    solids: Vec<(str, f64, f64)> = []
+    faces: u64 = 0
+    planes: u64 = 0
+    /// Radius of every cylinder face, and whether it bulges outward. Likewise for the others.
+    cylinders: Vec<(f64, bool)> = []
+    /// Base radius, half angle, bulges outward.
+    cones: Vec<(f64, f64, bool)> = []
+    spheres: Vec<(f64, bool)> = []
+    /// Both radii, bulges outward.
+    tori: Vec<(f64, f64, bool)> = []
+    /// Radius of every face that is a spline surface with round sections, bulges outward.
+    fillets: Vec<(f64, bool)> = []
+    /// Facets that are bent to a round face beside them.
+    bent: u64 = 0
+    lines: u64 = 0
+    circles: Vec<f64> = []
+    /// Long and short radius.
+    ellipses: Vec<(f64, f64)> = []
+    splines: u64 = 0
+    /// Cone tips inside a face.
+    tips: u64 = 0
+    /// How far edges may leave a flat face.
+    may_miss: f64 = 0.0
+    /// Two corners of one face this close are one place for many a program.
+    close: f64 = 0.0
+    /// How far edges leave a flat face at most.
+    off_flat: f64 = 0.0
+    corners: Vec<sc.V3> = []
+}
+fn Report.volume(r: Report) -> f64 {
+    let sum = 0.0
+    for s in r.solids { sum += s.1 }
+    sum
+}
+fn Report.area(r: Report) -> f64 {
+    let sum = 0.0
+    for s in r.solids { sum += s.2 }
+    sum
+}
+
+/// Eight point Gauss rule on 0 to 1.
+priv const NODES: [(f64, f64); 8] = [
+    (0.019855071751231856, 0.050614268145188130), (0.10166676129318664, 0.11119051722668724)
+    (0.23723379504183550, 0.15685332293894363), (0.40828267875217510, 0.18134189168918100)
+    (0.59171732124782490, 0.18134189168918100), (0.76276620495816450, 0.15685332293894363)
+    (0.89833323870681340, 0.11119051722668724), (0.98014492824876810, 0.050614268145188130)
+]
+
+/// Numbers between which the curve of an edge is smooth, and turns no more than `turn`.
+fn Joint.pieces(j: Joint, turn: f64) -> Vec<f64> {
+    if j.wire is .Poles { knots, .. } {
+        let out: Vec<f64> = []
+        for k in knots { if out.is_empty() || k > out[out.len() - 1] { out.push(k) } }
+        if j.t1 < j.t0 { out.reverse() }
+        // Knots stand about 0.3 radians apart where a curve bends.
+        let parts = std.f64.ceil(0.4 / turn).to_u64()
+        return [out[i / parts] + (out[std.num.min(i / parts + 1, out.len() - 1)] - out[i / parts]) * (i % parts).to_f64() / parts.to_f64() for i in 0..(out.len() - 1) * parts + 1]
+    }
+    let n = if j.wire is .Oval { .. } { std.f64.ceil(std.f64.abs(j.t1 - j.t0) / turn).to_u64() } else { 1 }
+    [j.t0 + (j.t1 - j.t0) * i.to_f64() / n.to_f64() for i in 0..n + 1]
+}
+
+/// Sums along the loops of one face, about the origin of its surface.
+struct Sums {
+    /// Half the sum of point times step: the area vector.
+    vector: sc.V3 = sc.ZERO
+    /// Turns around the axis and around the tube, in radians.
+    around: f64 = 0.0
+    over: f64 = 0.0
+    area: f64 = 0.0
+    /// Sum over the face of point times normal.
+    reach: f64 = 0.0
+    /// Whether a loop goes all the way around the axis or the tube of a torus, though it may come back.
+    wide: bool = false
+    /// How near to a pole of a sphere the loop comes, against its radius.
+    pole: f64 = 1.0
+}
+/// The way that an edge leaves its end `t` on the axis of a ring. A tube that only just reaches the axis runs along it
+/// there, and the way off it shows a little farther on.
+priv fn way_off(j: Joint, t: f64, axis: sc.V3) -> sc.V3 {
+    let on = if t == j.t0 { j.t1 - j.t0 } else { j.t0 - j.t1 }
+    let (p, speed) = j.wire.at(t)
+    let way = speed.scale(on)
+    if way.cross(axis).len() > 1e-3 * way.len() { way } else { j.wire.at(t + 1e-3 * on).0.sub(p) }
+}
+/// Add one loop. On round surfaces the area is a line integral of the area between the loop and a
+/// fixed line around the axis; loops around the tube of a torus sum between them and a fixed section.
+priv fn sum_loop(s: sc.Surface, joints: [Joint], ways: [bool], outward: bool) -> Sums {
+    let out = Sums {}
+    let x = s.ref_dir
+    let y = s.axis.cross(x)
+    // Twice the same sums for a torus: against the angle around the axis, and against the tube's.
+    let (area_u, reach_u, area_v, reach_v) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let u: Option<f64> = .None
+    let v = 0.0
+    let far = sc.Aabb.empty()
+    for i in 0..joints.len() {
+        let j = joints[i]
+        // Close to a pole of a sphere the angle around it changes fast.
+        let cuts = j.pieces(if s.shape is .Sphere(_) { 0.05 } else { 0.4 })
+        if !ways[i] { cuts.reverse() }
+        if s.shape is .Torus { major, minor } {
+            // Where a ring's tube reaches the axis, a corner on it turns the way on without going anywhere.
+            let h = (i + joints.len() - 1) % joints.len()
+            let r = j.wire.at(cuts[0]).0.sub(s.origin)
+            if tip_of(major, minor) is .Some(far) && r.cross(s.axis).len() < 1e-6 * minor {
+                let e = joints[h]
+                let out_way = way_off(j, if ways[i] { j.t0 } else { j.t1 }, s.axis)
+                let in_way = way_off(e, if ways[h] { e.t1 } else { e.t0 }, s.axis)
+                let (from, to) = (std.f64.atan2(in_way.dot(y), in_way.dot(x)), std.f64.atan2(out_way.dot(y), out_way.dot(x)))
+                let low = r.dot(s.axis) < 0.0
+                let du = std.f64.rem_euclid(to - from, std.f64.TAU)
+                if outward != low && du > 0.0 { du -= std.f64.TAU }
+                let (a, b) = ring_sums(major, minor, if low { -far } else { far })
+                area_u -= a * du
+                reach_u -= b * du
+                out.around += du
+                if u is .Some(old) { u = .Some(old + du) }
+            }
+        }
+        for k in 1..cuts.len() {
+            let span = cuts[k] - cuts[k - 1]
+            for (node, weight) in NODES {
+                let (p, speed) = j.wire.at(cuts[k - 1] + span * node)
+                let r = p.sub(s.origin)
+                let d = speed.scale(span * weight)
+                out.vector = out.vector.add(r.cross(d).scale(0.5))
+                if s.shape is .Plane { continue }
+                let a = r.dot(x)
+                let b = r.dot(y)
+                let z = r.dot(s.axis)
+                let rho = std.f64.hypot(a, b)
+                let du = (a * d.dot(y) - b * d.dot(x)) / (rho * rho)
+                out.around += du
+                match s.shape {
+                    .Cylinder(q) => { out.area -= q * z * du }
+                    .Sphere(q) => {
+                        out.area -= q * z * du
+                        out.pole = std.f64.min(out.pole, rho / q)
+                    }
+                    .Cone { semi_angle, .. } => { out.area -= rho * rho / (2.0 * std.f64.sin(semi_angle)) * du }
+                    .Torus { major, minor } => {
+                        let now_u = std.f64.atan2(b, a)
+                        let now_v = std.f64.atan2(z, rho - major)
+                        if u is .Some(old) {
+                            now_u = old + std.f64.rem_euclid(now_u - old + std.f64.PI, std.f64.TAU) - std.f64.PI
+                            now_v = v + std.f64.rem_euclid(now_v - v + std.f64.PI, std.f64.TAU) - std.f64.PI
+                        }
+                        u = .Some(now_u)
+                        v = now_v
+                        far.include(sc.v3(now_u, now_v, 0.0))
+                        let dv = ((rho - major) * d.dot(s.axis) - z * (a * d.dot(x) + b * d.dot(y)) / rho) / (minor * minor)
+                        out.over += dv
+                        let (sum_a, sum_b) = ring_sums(major, minor, v)
+                        area_u -= sum_a * du
+                        reach_u -= sum_b * du
+                        area_v += now_u * minor * rho * dv
+                        reach_v += now_u * minor * rho * (minor + major * std.f64.cos(v)) * dv
+                    }
+                    .Plane | .Rolled { .. } => {}
+                }
+            }
+        }
+    }
+    if s.shape is .Torus { .. } {
+        out.wide = !joints.is_empty() && std.f64.max(far.size().x, far.size().y) > 6.0
+        out.area = if std.f64.abs(out.over) > 3.0 { area_v } else { area_u }
+        out.reach = if std.f64.abs(out.over) > 3.0 { reach_v } else { reach_u }
+    }
+    out
+}
+
+/// Area of a ring, and the sum over it of point times normal, from the widest place up to the tube's angle `v`, for each
+/// radian around the axis.
+priv fn ring_sums(major: f64, minor: f64, v: f64) -> (f64, f64) {
+    let (sin, cos) = (std.f64.sin(v), std.f64.cos(v))
+    (minor * (major * v + minor * sin), minor * (major * minor * (1.5 * v + 0.5 * sin * cos) + (major * major + minor * minor) * sin))
+}
+/// The tube's angle where it reaches the axis, if it does.
+priv fn tip_of(major: f64, minor: f64) -> Option<f64> { if major <= minor * (1.0 + 1e-9) { .Some(std.f64.acos(sc.within(-major / minor, -1.0, 1.0))) } else { .None } }
+
+/// Check one face. Returns its area and its share of three times the volume.
+priv fn face_sums(f: Records, id: u64, joints: Map<u64, Joint>, slack: f64, mut out: Report) -> (f64, f64) {
+    let e = f.named(id, "ADVANCED_FACE")
+    if f.sheet(e[2].id()) is .Some(sheet) { return sheet_sums(f, id, sheet, joints, slack, mut out) }
+    let .Some(s) = f.surface(e[2].id()) else {
+        out.problems.push("face #$id has no surface")
+        return (0.0, 0.0)
+    }
+    let outward = e[3].said() == "T"
+    let sign = if outward { 1.0 } else { -1.0 }
+    out.faces += 1
+    match s.shape {
+        .Plane => { out.planes += 1 }
+        .Cylinder(r) => out.cylinders.push((r, outward))
+        .Cone { base_radius, semi_angle } => out.cones.push((base_radius, semi_angle, outward))
+        .Sphere(r) => out.spheres.push((r, outward))
+        .Torus { major, minor } => out.tori.push((major, minor, outward))
+        .Rolled { .. } => {}
+    }
+    if !s.is_valid() || std.f64.abs(s.axis.dot(s.ref_dir)) > 1e-12 { out.problems.push("face #$id has a skewed surface") }
+    let total = Sums {}
+    let border = Border {}
+    let outer: u64 = 0
+    let tip = false
+    // A cone's tip can also be a corner of a loop, which then goes only part of the way round.
+    let corner = false
+    let stands: Vec<sc.V3> = []
+    let from = match s.shape {
+        .Cone { base_radius, semi_angle } => s.origin.add_scaled(s.axis, -base_radius / std.f64.tan(semi_angle))
+        _ => s.origin
+    }
+    // A ring that reaches its axis has one above and one below.
+    let away = if s.shape is .Torus { major, minor } && major <= minor { std.f64.sqrt(minor * minor - major * major) } else { 0.0 }
+    for b in e[1].ids() {
+        let bound = f.all[b]
+        if bound.name == "FACE_OUTER_BOUND" { outer += 1 }
+        if bound.items[2].said() != "T" { out.problems.push("bound #$b is reversed") }
+        let way = f.all[bound.items[1].id()]
+        if way.name == "VERTEX_LOOP" {
+            tip = true
+            out.tips += 1
+            let place = f.vertex(way.items[1].id())
+            if std.f64.min(place.sub(from.add_scaled(s.axis, away)).len(), place.sub(from.add_scaled(s.axis, -away)).len()) > slack { out.problems.push("loop #$b is not a tip") }
+            continue
+        }
+        let edges: Vec<Joint> = []
+        let ways: Vec<bool> = []
+        for o in way.items[1].ids() {
+            let use_ = f.named(o, "ORIENTED_EDGE")
+            let .Some(j) = joints.lookup(use_[3].id()) else {
+                out.problems.push("#$o uses no edge")
+                return (0.0, 0.0)
+            }
+            edges.push(j)
+            ways.push(use_[4].said() == "T")
+        }
+        for i in 0..edges.len() {
+            let n = (i + 1) % edges.len()
+            let end = if ways[i] { edges[i].to } else { edges[i].from }
+            let start = if ways[n] { edges[n].from } else { edges[n].to }
+            stands.push(f.vertex(start))
+            if end != start { out.problems.push("loop #$b breaks after edge $i") }
+            if s.shape is .Cone { .. } && f.vertex(start).sub(from).len() <= slack { corner = true }
+            let cuts = edges[i].pieces(0.4)
+            for k in 1..cuts.len() {
+                for t in [0.0f64, 0.29, 0.5, 0.83, 1.0] {
+                    let off = s.signed_distance(edges[i].wire.at(cuts[k - 1] + t * (cuts[k] - cuts[k - 1])).0)
+                    if s.shape is .Plane { out.off_flat = std.f64.max(out.off_flat, std.f64.abs(off)) }
+                    if !(std.f64.abs(off) <= (if s.shape is .Plane { std.f64.max(out.may_miss, slack) } else { slack })) { out.problems.push("edge $i of loop #$b is ${sc.num(off)} off face #$id") }
+                }
+            }
+        }
+        border.add(s, edges, ways)
+        let sums = sum_loop(s, edges, ways, outward)
+        if s.shape is .Plane && (sums.vector.dot(s.axis) * sign > 0.0) != (bound.name == "FACE_OUTER_BOUND") {
+            out.problems.push("loop #$b of flat face #$id runs the wrong way")
+        }
+        total.vector = total.vector.add(sums.vector)
+        total.around += sums.around
+        total.over += sums.over
+        total.area += sums.area
+        total.reach += sums.reach
+        total.wide = total.wide || sums.wide
+        // The map of a ball is torn there, so not every program can tell what is on which side.
+        if sums.pole < 1e-3 { out.problems.push("the border of face #$id runs through a pole of its ball") }
+    }
+    for i in 0..stands.len() {
+        for j in 0..i { if stands[i].sub(stands[j]).len() <= out.close { out.problems.push("face #$id has two corners at one place, ${stands[i]}") } }
+    }
+    if border.is_tangled(s, if is_round(s) { 1e-3 } else { 1e6 * slack }) { out.problems.push("the border of face #$id crosses itself") }
+    let area = sign * total.area
+    let reach = 0.0
+    let around = std.f64.round(sign * total.around / std.f64.TAU)
+    if !corner && std.f64.abs(total.around / std.f64.TAU * sign - around) > 1e-6 { out.problems.push("the loops of face #$id do not close around its axis") }
+    let full = std.f64.INFINITY
+    match s.shape {
+        .Rolled { .. } => {}
+        .Plane => { area = sign * total.vector.dot(s.axis) }
+        .Cylinder(r) => {
+            if around != 0.0 { out.problems.push("cylinder #$id is open at one end") }
+            reach = r * area
+        }
+        .Cone { .. } => {
+            if !corner && (around != 0.0) != tip { out.problems.push("cone #$id is open or has a stray tip") }
+        }
+        .Sphere(r) => {
+            full = 2.0 * std.f64.TAU * r * r
+            // Round the pole inside the face, or both of them.
+            if around != 0.0 { area += 0.5 * full } else if area < 0.0 { area += full }
+            reach = r * area
+        }
+        .Torus { major, minor } => {
+            if tip_of(major, minor) is .Some(far) {
+                // Like a ball: a pole or both of them may be inside the face.
+                let (half_a, half_b) = ring_sums(major, minor, far)
+                full = 2.0 * std.f64.TAU * half_a
+                let halves = if around != 0.0 { 1.0 } else if area < 0.0 { 2.0 } else { 0.0 }
+                area += halves * std.f64.TAU * half_a
+                reach = sign * total.reach + halves * std.f64.TAU * half_b
+            } else {
+                full = std.f64.TAU * std.f64.TAU * major * minor
+                // A border that goes around and comes back leaves nothing out.
+                let turns = std.f64.ceil(-area / full + if total.wide { 1e-9 } else { 0.0 })
+                area += turns * full
+                reach = sign * total.reach + turns * 1.5 * minor * full
+            }
+        }
+    }
+    if outer > 1 || outer == 0 && s.shape is .Plane { out.problems.push("face #$id has $outer outer bounds") }
+    if !(area > 0.0 && area < full) { out.problems.push("face #$id has the area ${sc.num(area)}") }
+    (area, from.dot(total.vector) + sign * reach)
+}
+
+/// Read a STEP file and check everything about its solids. Lengths may be off by `share` of the
+/// size of the whole.
+fn examine_to(text: str, share: f64) -> Report { examine_all(text, share, 0.0) }
+priv fn examine_all(text: str, share: f64, may_miss: f64) -> Report {
+    let f = records(text)
+    let out = Report { problems: f.problems.clone(), may_miss }
+    let joints: Map<u64, Joint> = Map.new()
+    let bounds = sc.Aabb.empty()
+    for i in 1..f.all.len() { if f.all[i].name == "VERTEX_POINT" { out.corners.push(f.vertex(i)) } }
+    for q in out.corners { bounds.include(q) }
+    for i in 1..f.all.len() {
+        if f.all[i].name != "EDGE_CURVE" { continue }
+        if f.joint(i) is .Some(j) {
+            for t in j.pieces(0.4) { bounds.include(j.wire.at(t).0) }
+            joints.insert(i, j)
+        } else { out.problems.push("edge #$i has no curve") }
+    }
+    let slack = share * bounds.size().len()
+    out.close = 1e-7 * bounds.size().len()
+    joints.for_each { id, j =>
+        if j.from == j.to && j.wire is .Straight { .. } { out.problems.push("edge #$id has no length") }
+        for (t, v) in [(j.t0, j.from), (j.t1, j.to)] {
+            let off = j.wire.at(t).0.sub(f.vertex(v)).len()
+            if !(off <= slack) { out.problems.push("the end of edge #$id is ${sc.num(off)} off its curve") }
+        }
+        match j.wire {
+            .Straight { .. } => { out.lines += 1 }
+            .Oval { x, y, .. } => if std.f64.abs(x.len() - y.len()) <= 1e-12 * x.len() { out.circles.push(x.len()) } else { out.ellipses.push((x.len(), y.len())) }
+            .Poles { degree, points, knots } => {
+                out.splines += 1
+                let sorted = true
+                for i in 1..knots.len() { if knots[i] < knots[i - 1] { sorted = false } }
+                if !sorted || knots.len() != points.len() + degree + 1 { out.problems.push("edge #$id has bad knots") }
+            }
+        }
+    }
+    for i in 1..f.all.len() {
+        let r = f.all[i]
+        if r.name != "MANIFOLD_SOLID_BREP" && r.name != "BREP_WITH_VOIDS" { continue }
+        let volume = 0.0
+        let area = 0.0
+        let shells: Vec<(u64, f64)> = [(r.items[1].id(), 1.0)]
+        if r.name == "BREP_WITH_VOIDS" {
+            for v in r.items[2].ids() {
+                let o = f.named(v, "ORIENTED_CLOSED_SHELL")
+                if o[3].said() != "F" { out.problems.push("hollow #$v is not turned inward") }
+                shells.push((o[2].id(), -1.0))
+            }
+        }
+        for (shell, sign) in shells {
+            let ways: Map<u64, (u64, u64)> = Map.new()
+            let sum = 0.0
+            for face in f.named(shell, "CLOSED_SHELL")[1].ids() {
+                let (a, v) = face_sums(f, face, joints, slack, mut out)
+                area += a
+                sum += v / 3.0
+                for b in f.all[face].items[1].ids() {
+                    let l = f.all[f.all[b].items[1].id()]
+                    if l.name != "EDGE_LOOP" { continue }
+                    for o in l.items[1].ids() {
+                        let u = f.all[o].items
+                        let n = ways.lookup(u[3].id()) ?? (0, 0)
+                        ways.insert(u[3].id(), if u[4].said() == "T" { (n.0 + 1, n.1) } else { (n.0, n.1 + 1) })
+                    }
+                }
+            }
+            ways.for_each { e, n => if n != (1, 1) { out.problems.push("edge #$e is used ${n.0} times one way and ${n.1} times the other") } }
+            if !(sum > 0.0) { out.problems.push("shell #$shell is inside out") }
+            volume += sign * sum
+        }
+        out.solids.push((r.items[0].said(), volume, area))
+    }
+    if out.solids.is_empty() { out.problems.push("the file holds no solid") }
+    out
+}
+fn examine(text: str) -> Report { examine_to(text, 1e-9) }
+/// As `examine`, but edges may leave a flat face by up to `may_miss`.
+fn examine_loosely(text: str, may_miss: f64) -> Report { examine_all(text, 1e-8, may_miss) }

@@ -1,0 +1,217 @@
+namespace sc.script
+
+/// Runs a script of either dialect: `ok`, or the text of its error.
+fn said_in(mut st: Stage, dialect: sc.lang.Dialect, text: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    match try st.eval(sc.lang.Table.new(), dialect, text) { .Ok(_) => "ok", .Err(e) => e.text() }
+}
+/// The same on a scene of its own.
+fn alone(text: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let st = stage()
+    outcome(mut st, text)
+}
+/// The warnings of a script on a scene of its own.
+fn warned(text: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { sc.lang.Error } {
+    let st = stage()
+    st.eval(sc.lang.Table.new(), .Pipe, text)?.warnings
+}
+/// A stage after a script that must run.
+fn staged(text: str) -> Stage needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    let st = stage(true)
+    let said = outcome(mut st, text)
+    std.test.assert_eq("$text\n  $said", said, "ok")
+    st
+}
+fn volume_of(st: Stage, part: str) -> f64 { match try st.scene.get_invariants(part) { .Ok(i) => i.volume, .Err(_) => -1.0 } }
+/// The JSON of a scene file, and the line for the node of that name.
+fn file_of(st: Stage) -> std.json.Value needs { std.tasks.Tasks } fails { sc.scene.Error, std.Malformed, std.json.Bad } { sc.export.doc_of(st.scene.glb()?)? }
+fn node_of(v: std.json.Value, name: str) -> std.json.Value {
+    let i = 0u64
+    while sc.export.has(v, "nodes.$i") {
+        if sc.export.text_at(v, "nodes.$i.name") == name { return sc.export.find(v, "nodes.$i") }
+        i += 1
+    }
+    .Null
+}
+fn place_of(node: std.json.Value) -> sc.V3 {
+    let at = [sc.export.find(node, "translation.$i").as_f64() ?? 0.0 for i in 0u64..3]
+    sc.v3(at[0], at[1], at[2])
+}
+fn near3(a: sc.V3, b: sc.V3, off: f64 = 1e-6) -> bool { a.sub(b).len() < off }
+
+test "a script sets the unit of the scene and its files" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (dialect, script) in [
+            (sc.lang.Dialect.Pipe, "units(\"mm\")\ncase = box(100, 50, 20)"), (.Pipe, "case = box(100, 50, 20)\nunits(unit=\"MM\")")
+            (.Compact, "units mm\nnew case box 100 50 20")
+        ] {
+            let st = stage(true)
+            let seen = st.eval(sc.lang.Table.new(), dialect, script)?
+            assert st.scene.now.unit == .Millimeter && seen.text.contains("unit=mm")
+            assert std.text.from_utf8(st.scene.export_part(.Some("case"), "step")?)?.contains("SI_UNIT(.MILLI.,.METRE.)")
+        }
+    }
+}
+test "a failed script leaves the unit alone, and a late unit is warned about" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage()
+        assert !st.eval(sc.lang.Table.new(), .Pipe, "p = box(1, 1, 1)")?.text.contains("unit=")
+        assert outcome(mut st, "units(\"parsec\")").contains("unknown unit 'parsec'") && outcome(mut st, "units()") != "ok" && said_in(mut st, .Compact, "units") != "ok"
+        assert outcome(mut st, "units(\"in\")\nq = box(1, 1, nope=2)") != "ok" && st.scene.now.unit == .Meter
+        let late = "units(\"in\"): unit metadata changed after parts were created; existing geometry is not rescaled"
+        std.test.assert_eq("late", st.eval(sc.lang.Table.new(), .Pipe, "units(\"in\")")?.warnings, [late.clone()])
+        std.test.assert_eq("again", st.eval(sc.lang.Table.new(), .Pipe, "units(\"in\")")?.warnings, [])
+        std.test.assert_eq("copies count", warned("inst(box(1, 1, 1), at=(0, 0, 0), name=\"k\")\nunits(\"in\")")?, [late])
+        std.test.assert_eq("nothing yet", warned("units(\"in\")\na = box(1, 1, 1)")?, [])
+    }
+}
+
+test "a script is all or nothing, whatever it rolls back on the way" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("a = box(1, 1, 1)\ncheckpoint(\"v1\")")
+        assert outcome(mut st, "a = box(5, 5, 5)\ncheckpoint(\"leaked\")\nsection(a, 0.0)\nrollback(\"v1\")\nb = box(-1, 1, 1)") != "ok"
+        assert std.f64.abs(volume_of(st, "a") - 1.0) < 1e-6 && (try st.scene.rollback("leaked")).is_err() && st.scene.take_notes().is_empty()
+
+        assert outcome(mut st, "a = box(2, 2, 2)") == "ok" && outcome(mut st, "undo()") == "ok" && std.f64.abs(volume_of(st, "a") - 1.0) < 1e-6
+        // An undo in a script that fails takes nothing back.
+        assert outcome(mut st, "a = box(3, 3, 3)") == "ok" && outcome(mut st, "undo()\nb = box(-1, 1, 1)") != "ok"
+        assert std.f64.abs(volume_of(st, "a") - 27.0) < 1e-6
+
+        // Names go back to the parts of the checkpoint, plain numbers do as well.
+        let two = staged("x = 2\na = box(1, 1, 1)\ncheckpoint(\"c1\")\nx = 9\na = box(5, 5, 5)\nrollback(\"c1\")\nb = a\nc = box(x, 1, 1)")
+        assert std.f64.abs(volume_of(two, "b") - 1.0) < 1e-6 && std.f64.abs(volume_of(two, "c") - 2.0) < 1e-6
+        assert alone("a = box(1, 1, 1)\ndel(\"a\")\nb = a") != "ok"
+    }
+}
+test "the last part is the newest that is left" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("z = box(1,1,1)\na = box(2,2,2)\ntmp = box(3,3,3)")
+        st.scene.checkpoint("before")
+        assert outcome(mut st, "del(\"tmp\")") == "ok" && st.scene.last_part_name() == .Some("a")
+        assert outcome(mut st, "z = box(4,4,4)") == "ok" && st.scene.last_part_name() == .Some("z")
+        st.scene.undo()?
+        assert st.scene.last_part_name() == .Some("a")
+        st.scene.rollback("before")?
+        assert st.scene.last_part_name() == .Some("tmp")
+        for (name, left) in [("tmp", Option.Some("a")), ("a", .Some("z")), ("z", .None)] {
+            st.scene.remove_part(name)?
+            assert st.scene.last_part_name() == left
+        }
+        // A side that is not flat still has a direction in a STEP file.
+        let bent = sc.prim.box(2.0, 2.0, 2.0, 1)
+        bent.verts[0].z += 0.4
+        let _ = st.scene.set_part("bent", move bent)?
+        let step = std.text.from_utf8(st.scene.export_part(.Some("bent"), "step")?)?
+        assert step.contains("CLOSED_SHELL") && !step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))")
+    }
+}
+test "a script is one step for undo, however often it rolls back" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (dialect, back) in [(sc.lang.Dialect.Pipe, "rollback(\"empty\")\nrollback(\"empty\")"), (.Compact, "rb empty\nrb empty")] {
+            let st = stage()
+            st.scene.checkpoint("empty")
+            for i in 1..=64u64 { assert outcome(mut st, "p = box($i,1,1)") == "ok" }
+            assert said_in(mut st, dialect, back) == "ok" && st.scene.part_names().is_empty()
+            for i in 1..=64u64 {
+                st.scene.undo()?
+                assert std.f64.abs(volume_of(st, "p") - (65 - i).to_f64()) < 1e-9
+            }
+            assert (try st.scene.undo()).is_err()
+        }
+    }
+}
+test "errors of undo and rollback name the way back" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("a = box(1, 1, 1)\ncheckpoint(\"beta\")\ncheckpoint(\"alpha\")")
+        std.test.assert_eq("rollback", outcome(mut st, "rollback(\"nope\")"), "line 1: rollback(): unknown checkpoint 'nope' (existing checkpoints: alpha, beta)")
+        assert alone("rollback(\"nope\")").contains("unknown checkpoint 'nope'") && !alone("rollback(\"nope\")").contains("existing")
+        for (dialect, script, ways) in [
+            (sc.lang.Dialect.Pipe, "a = box(1, 1, 1)\na = box(2, 2, 2)\nundo()", ["checkpoint(", "rollback("]), (.Compact, "new a box 1 1 1\nnew a box 2 2 2\nundo", ["ckpt ", "rb "])
+        ] {
+            let fresh = stage()
+            let e = said_in(mut fresh, dialect, script)
+            assert fresh.scene.part_names().is_empty() && e.contains("nothing to undo") && e.contains("eval") && ways.all { w => e.contains(w) }
+        }
+        for (dialect, script) in [(sc.lang.Dialect.Pipe, "a = box(1, 1, 1)\ncheckpoint(\"x\")\na = box(2, 2, 2)\nrollback(\"x\")"), (.Compact, "new a box 1 1 1\nckpt x\nnew a box 2 2 2\nrb x")] {
+            let fresh = stage()
+            assert said_in(mut fresh, dialect, script) == "ok" && std.f64.abs(volume_of(fresh, "a") - 1.0) < 1e-9
+        }
+    }
+}
+test "undo goes back script by script, and questions are no edits" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("a = box(2,2,2)")
+        assert outcome(mut st, "undo()\nc = box(1,1,5)") == "ok" && st.scene.part_names() == ["c"]
+        st.scene.undo()?
+        assert st.scene.part_names() == ["a"]
+        st.scene.undo()?
+        assert st.scene.part_names().is_empty() && (try st.scene.undo()).is_err()
+
+        let asked = staged("a = box(2,2,2)")
+        let revision = asked.scene.revision()
+        assert asked.eval(sc.lang.Table.new(), .Pipe, "section(a,0)")?.text.contains("query: section(a") && !asked.scene.observe(0.0).text.contains("query:")
+        assert said_in(mut asked, .Compact, "ckpt saved") == "ok" && asked.scene.revision() == revision
+        asked.scene.undo()?
+        assert asked.scene.part_names().is_empty()
+        asked.scene.rollback("saved")?
+        assert asked.scene.part_names() == ["a"]
+    }
+}
+test "numbers, units and origins are edits like any other" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("w = 2")
+        assert outcome(mut st, "units(\"mm\")") == "ok" && outcome(mut st, "w = 3") == "ok" && said_in(mut st, .Compact, "undo\nundo") == "ok"
+        assert st.scene.get_scalar("w") == .Some(2.0) && st.scene.now.unit == .Meter
+        st.scene.undo()?
+        assert st.scene.get_scalar("w").is_none()
+        for edit in ["w = 2", "units(\"mm\")", "pivot(\"base\")", "smooth(20)", "camera()", "sun()", "chord_tol(0.01)"] {
+            let s = staged("a = box(2,2,2)")
+            assert outcome(mut s, "undo()\n$edit") == "ok" && s.scene.part_names().is_empty()
+            s.scene.undo()?
+            std.test.assert_eq(edit, s.scene.part_names(), ["a"])
+            assert s.scene.get_scalar("w").is_none() && s.scene.now.unit == .Meter && s.scene.now.settings == sc.export.Settings {}
+            assert s.scene.now.cameras.is_empty() && s.scene.now.lights.is_empty()
+        }
+    }
+}
+
+test "pivot moves the origin of a part in a file and not the part" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let crate = "crate = box(2, 1, 0.5) | move(3, 4, 5)"
+        let plain = node_of(file_of(staged(crate))?, "crate")
+        assert sc.export.has(plain, "mesh") && !sc.export.has(plain, "translation")
+        for (mode, at) in [("base", sc.v3(3.0, 4.75, -4.0)), ("center", sc.v3(3.0, 5.0, -4.0)), ("origin", sc.ZERO)] {
+            let st = staged("pivot(\"$mode\")\n$crate")
+            assert near3(place_of(node_of(file_of(st)?, "crate")), at)
+            let whole = sc.import.glb(st.scene.glb()?, .{})?.aabb()
+            assert near3(whole.min, sc.v3(2.0, 3.5, 4.75)) && near3(whole.max, sc.v3(4.0, 4.5, 5.25))
+        }
+        let st = staged("a = box(1, 1, 1)")
+        st.scene.checkpoint("before")
+        assert outcome(mut st, "pivot(\"base\")\nsmooth(30)") == "ok" && st.scene.now.settings == sc.export.Settings { pivot: .Base, smooth_deg: .Some(30.0) }
+        assert outcome(mut st, "flat()") == "ok" && st.scene.now.settings.smooth_deg == .Some(0.0)
+        st.scene.rollback("before")?
+        assert st.scene.now.settings == sc.export.Settings {}
+    }
+}
+test "cameras and lights are written as a script asks" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged(r##"units("m")
+a = box(1, 1, 1)
+camera(eye=(4, -5, 3), target=(0, 0, 0.5), fov=35, name="hero_cam")
+sun(at=(5, -5, 8), target=(0, 0, 0), color=(1.0, 0.95, 0.85), intensity=3.0, name="key_sun")
+light("point", at=(-2, 2, 3), color=(0.4, 0.6, 1.0), intensity=15.0, name="fill_pt")"##)
+        let v = file_of(st)?
+        assert sc.export.text_at(v, "cameras.0.name") == "hero_cam" && sc.export.text_at(v, "cameras.0.type") == "perspective" && !sc.export.has(v, "cameras.1")
+        let lights = "extensions.KHR_lights_punctual.lights"
+        assert sc.export.text_at(v, "$lights.0.type") == "directional" && sc.export.text_at(v, "$lights.1.type") == "point" && !sc.export.has(v, "$lights.2")
+        assert std.json.encode(sc.export.find(v, "extensionsUsed")).contains("KHR_lights_punctual")
+
+        let plain = staged("camera()\ncamera(name=\"top\", eye=(0, 0, 9), up=(0, 1, 0), znear=1, zfar=50)\nlight()\nlight(\"omni\")\nlight(\"spot\", at=(1, 2, 3), inner_cone=5, outer_cone=20)\nsun()")
+        let first = sc.export.Camera { name: "camera_0", eye: sc.v3(3.0, -4.0, 2.5), target: sc.ZERO, up: sc.v3(0.0, 0.0, 1.0), fov_deg: 35.0, znear: 0.01, zfar: .None }
+        assert plain.scene.now.cameras == [first.clone(), sc.export.Camera { name: "top", eye: sc.v3(0.0, 0.0, 9.0), up: sc.v3(0.0, 1.0, 0.0), znear: 1.0, zfar: .Some(50.0), ..first }]
+        let made = plain.scene.now.lights.clone()
+        std.test.assert_eq("names", [l.name.clone() for l in made], ["directional_0", "point_1", "spot_2", "directional_3"])
+        assert made[2].kind == .Spot && made[2].pos == sc.v3(1.0, 2.0, 3.0) && made[2].inner_cone_deg == 5.0 && made[2].outer_cone_deg == 20.0
+        assert made[0] == sc.export.Light { name: "directional_0", ..made[3] } && made[0].color == [1.0, 1.0, 1.0] && made[0].intensity == 1.0
+    }
+}

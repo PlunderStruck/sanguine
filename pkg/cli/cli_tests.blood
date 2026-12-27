@@ -1,0 +1,276 @@
+namespace sc.cli
+
+/// A computer of its own for one test: files in memory, no environment, and no other programs.
+layer Desk = { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks }
+
+/// What the program answers to a command line.
+@derive(Show) struct Ran { line: str, code: u8, out: str, err: str }
+fn Ran.same(a: Ran, b: Ran) -> bool { a.code == b.code && a.out == b.out && a.err == b.err }
+/// Run a command line with `input` to read.
+fn sanguine(args: [str], input: str = "") -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    let _ = std.sys.Stdio.read_all_bytes(MAX_TEXT)?
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    std.sys.Stdio.CaptureControl.feed_text(input)
+    let code = run(args)
+    Ran { line: std.text.join(args.to_vec(), " "), code, out: std.sys.Stdio.CaptureControl.stdout_text()?, err: std.sys.Stdio.CaptureControl.stderr_text()? }
+}
+/// The words of a command line without quotes.
+fn split(line: str) -> Vec<str> { std.text.split(line, " ") }
+/// The value at a path such as `parts.0.name`, or null.
+fn find(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for step in std.text.split(path, ".") {
+        let found = if whole(step) is .Some(i) && at.is_array() { at.at_view(i) } else { at.get_view(step) }
+        let next: std.json.Value = if found is .Some(x) { x.to_owned() } else { .Null }
+        at = move next
+    }
+    at
+}
+/// The same as JSON text.
+fn shown(json: str, path: str) -> str fails { std.json.Bad } { find(std.json.Value.parse(json)?, path).encode() }
+fn says(json: str, path: str) -> str fails { std.json.Bad } { find(std.json.Value.parse(json)?, path).as_str() ?? "" }
+fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read(path)?.to_str()? }
+/// The description in a GLB file.
+fn glb_of(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read(path)?
+    let n = bytes[12].to_u64() | (bytes[13].to_u64() << 8) | (bytes[14].to_u64() << 16)
+    std.json.Value.parse_bytes(bytes[20..20 + n])?
+}
+/// The width a PNG file says it has.
+fn width_of(png: [u8]) -> u64 { (png[18].to_u64() << 8) | png[19].to_u64() }
+fn height_of(png: [u8]) -> u64 { (png[22].to_u64() << 8) | png[23].to_u64() }
+fn begins(path: str, with: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)?.view_of().starts_with(with) }
+const PNG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+const TWO: str = "a = box(1,2,3)\nb = box(1,1,1) | move(3,0,0)\n"
+
+test "a strict run that makes an unsound solid ends with 3, a wrong script with 1, wrong words with 2" {
+    provide { Desk } {
+        let bow = "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n"
+        let r = sanguine(split("eval --strict -"), bow)?
+        assert r.code == 3 && r.err.contains("invariant violation")
+        assert sanguine(split("eval --strict -"), "a = box(1, 1, 1) | array(2, step=(0.5, 0, 0), union=false)\n")?.code == 3
+        let j = sanguine(split("eval --strict --json -"), bow)?
+        assert j.code == 3 && j.out.contains("\"ok\":false") && j.err == ""
+        assert sanguine(split("eval --strict -"), "a = box(1,\n")?.code == 1
+        assert sanguine(split("eval --bogus-flag"), "a = box(1,1,1)\n")?.code == 2
+        let ok = sanguine(split("eval --strict -"), "a = box(1,1,1)\n")?
+        assert ok.code == 0 && ok.out.contains("WT=ok")
+    }
+}
+
+/// Two boxes whose sides miss each other by a hair. Even that has an exact answer.
+const CORNER: str = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
+test "sides that miss each other by a hair are joined exactly, strict or not" {
+    provide { Desk } {
+        for line in ["eval --strict --json --out /p.stl -", "eval --no-strict --json --out /p.stl -", "lint --no-strict --json --out /p.stl -"] {
+            let r = sanguine(split(line), CORNER)?
+            assert r.code == 0 && shown(r.out, "boolean_approximate")? == "false" && !r.out.contains("SANGUINE_BOOLEAN_APPROXIMATE")
+            assert exists("/p.stl")
+            std.sys.Fs.remove("/p.stl")?
+        }
+        assert sanguine(split("eval --dialect compact --strict --json -"), "new a box 2 2 2\nadd a box 1 1 1 rot 0 0 0.0000001 @ 1.499999 1 1.5")?.code == 0
+    }
+}
+test "a strict run that fails writes nothing" {
+    provide { Desk } {
+        let bow = "ok = box(1,1,1)\na = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n"
+        for more in ["", "--json ", "--scene "] {
+            assert sanguine(split("eval --strict $more--out /out/a.stl,/out/b.png --render /out/c.png --draw /out/d.svg -"), bow)?.code == 3
+            assert !exists("/out")
+        }
+    }
+}
+test "an exact Boolean is not reported as approximate" {
+    provide { Desk } {
+        let r = sanguine(split("eval --strict --json -"), "p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))")?
+        assert r.code == 0 && shown(r.out, "ok")? == "true" && shown(r.out, "boolean_approximate")? == "false"
+        let volume = find(std.json.Value.parse(r.out)?, "parts.p.volume").as_f64() ?? 0.0
+        assert std.f64.abs(volume - 12.0) < 1e-9
+    }
+}
+
+test "nobody reading the answer is no error" {
+    let many = std.text.join(["p$i = box(1, 1, 1, at=(${i * 3}, 0, 0))" for i in 0..80u64], "\n")
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Stdio.BrokenPipe } {
+        std.sys.Fs.write("/many.sang", std.bytes.of_str(many))?
+        for line in ["spec --gbnf", "help", "eval --strict --json /many.sang", "eval /many.sang", "lint /many.sang", "doctor --json"] { assert "$line ${run(split(line))}" == "$line 0" }
+    }
+    // A full disk is one.
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Stdio.Full } { assert run(["spec"]) == 1 }
+}
+
+test "a script that is not there is an error in the form asked for" {
+    provide { Desk } {
+        for verb in ["eval", "lint"] {
+            let r = sanguine([verb.clone(), "--json", "/none.sang"])?
+            assert r.code == 1 && r.err == "" && shown(r.out, "ok")? == "false" && says(r.out, "error")?.contains("cannot read")
+        }
+        let r = sanguine(["eval", "/none.sang"])?
+        assert r.code == 1 && r.out == "" && r.err.starts_with("ERR: cannot read ")
+    }
+}
+
+/// What a text says about an option, in one line: from its name to the next one.
+priv fn about(text: str, from: str, to: str) -> str {
+    let a = text.find(from) ?? { return "" }
+    let rest = text[a..]
+    std.text.join(std.text.split_whitespace(rest[..rest.find(to) ?? rest.len()]), " ")
+}
+test "help names the contact tolerance of each lint profile" {
+    provide { Desk } {
+        let r = sanguine(["--help"])?
+        let line = about(r.out, "--contact-tolerance L ", "--report-disjoint")
+        let ratio: fn(sc.check.LintProfile) -> f64 = { p => sc.check.lint_options(p).grazing_ratio }
+        assert r.code == 0 && ratio(.Mechanical) == ratio(.Print)
+        assert ratio(.General) == 3e-4 && line.contains("default: 3e-4 *")
+        assert ratio(.Mechanical) == 5e-4 && line.contains("5e-4 with --profile mechanical|print")
+        assert line.contains("pair") && !line.contains("scene diagonal")
+    }
+}
+
+test "help on a command comes first, whatever else is on the line" {
+    provide { Desk } {
+        let all = sanguine(["help"])?
+        assert all.code == 0 && all.out.starts_with("sanguine ")
+        for args in [["--help"].to_vec(), ["help", "help"], [], ["-h"], ["help", "--help"]] { assert all.same(sanguine(args)?) }
+        let cases: Vec<(str, str, str)> = [
+            ("eval --help", "eval", "--no-fs"), ("lint -h", "lint", "--contact-tolerance"), ("render --help", "render", "--camera FILE"), ("draw --help", "draw", "--out")
+            ("inspect missing.glb --help", "inspect", "--no-yup"), ("spec --help", "spec", "--gbnf"), ("version --help", "version", "-V"), ("help eval", "eval", "--no-fs")
+        ]
+        for (line, cmd, what) in cases {
+            let r = sanguine(split(line))?
+            assert r.code == 0 && r.err == "" && r.out.starts_with("USAGE:\n  sanguine $cmd ") && r.out.contains(what)
+            assert !r.out.contains("--camera-path") && r.out.contains("--camera ") == (cmd == "render")
+        }
+    }
+}
+test "a camera of the script takes the picture, wide or tall, drawn or as a photo" {
+    provide { Desk } {
+        let code = "a = box(2,2,2) | mat(\"red\", (0.8,0.05,0.05))\ncamera((6,-7,5), (0,0,0), name=\"near\")\ncamera((60,-70,50), (0,0,0), name=\"far\")\n"
+        let pictures: Vec<Vec<u8>> = []
+        for more in ["--view camera:near", "--view camera:far", "--view camera", "--view camera:near --mode photo --paths 4", "--view iso --mode photo --paths 4"] {
+            let r = sanguine(split("render --scene --size 200x130 $more --out p.png -"), code)?
+            assert r.code == 0
+            let png = std.sys.Fs.read("p.png")?
+            assert width_of(png) == 200 && height_of(png) == 130
+            pictures.push(png)
+        }
+        // Plain `camera` is the newest one.
+        assert pictures[1] == pictures[2]
+        for i in [0u64, 3, 4] { assert pictures[i] != pictures[1] }
+        let r = sanguine(split("render --scene --view camera:hero --out p.png -"), code)?
+        assert r.code != 0 && r.err.contains("no camera is called 'hero' (cameras: near, far)")
+        let r = sanguine(split("render --scene --view camera --out p.png -"), "a = box(1,1,1)\n")?
+        assert r.code != 0 && r.err.contains("the scene has no camera")
+        for (bad, says) in [("--size 0x9", "--size"), ("--size 9x", "--size"), ("--paths 0", "--paths"), ("--paths 99999999", "--paths must be at most"), ("--mode foto", "unknown render mode")] {
+            let r = sanguine(split("render --scene $bad --out p.png -"), code)?
+            assert r.code == 2 && r.err.contains(says)
+        }
+    }
+}
+test "help on something that is no command says where to look" {
+    provide { Desk } {
+        let r = sanguine(["help", "bogus"])?
+        assert r.code == 2 && r.out == "" && r.err == "ERR: unknown subcommand 'bogus'. Run `sanguine --help`.\n"
+        for args in [["docs"].to_vec(), ["help", "docs"].to_vec()] {
+            let r = sanguine(args)?
+            assert r.code == 2 && r.out == "" && r.err.contains("sanguine spec") && r.err.contains("sanguine --help")
+        }
+    }
+}
+test "after -- even --help is a file name" {
+    provide { Desk } {
+        for cmd in ["eval", "render"] {
+            for line in ["$cmd missing.sang --help", "$cmd missing.sang -h", "help $cmd"] {
+                let r = sanguine(split(line), "invalid(")?
+                assert r.code == 0 && r.err == "" && r.out.starts_with("USAGE:\n  sanguine $cmd ") && r.out.contains("--camera ") == (cmd == "render")
+            }
+        }
+        std.sys.Fs.write("--help", std.bytes.of_str("part = box(1,1,1)\n"))?
+        let r = sanguine(["eval", "--", "--help"], "invalid(")?
+        assert r.code == 0 && r.err == "" && r.out.contains("part:")
+    }
+}
+
+test "an option without its value is named, and after -- a file may begin with a dash" {
+    provide { Desk } {
+        for (args, name) in [(["eval", "--out", "--json"], "--out requires"), (["eval", "--view", "-o"], "--view"), (["eval", "--size", "4294967296"], "--size")] {
+            let r = sanguine(args)?
+            assert r.code == 2 && r.err.contains(name) && !exists("--json")
+        }
+        std.sys.Fs.write("-part.sang", std.bytes.of_str(TWO))?
+        let j = sanguine(split("eval --json -- -part.sang"), "invalid(")?
+        assert j.code == 0 && shown(j.out, "ok")? == "true"
+        for scene in ["", "--scene "] {
+            let r = sanguine(split("eval ${scene}--size 192 --view top --out direct.PNG --render reference.png -- -part.sang"))?
+            assert r.code == 0
+            let direct = std.sys.Fs.read("direct.PNG")?
+            assert width_of(direct) == 192 && direct == std.sys.Fs.read("reference.png")?
+        }
+    }
+}
+test "an empty value or file name stops before anything is written" {
+    provide { Desk } {
+        for verb in ["eval", "lint"] {
+            for more in [["--render", ""].to_vec(), ["--draw", ""], [""], ["--", ""], ["--view", " "], ["--pivot", ""], ["--out", " "], ["--camera", ""]] {
+                let args: Vec<str> = [verb.clone(), "-o", "/out/part.stl"]
+                args.append_move(more.clone())
+                let r = sanguine(args, "p = box(1,2,3)\n")?
+                assert r.code == 2 && (r.err.contains("requires") || r.err.contains("empty input path") || r.err.contains("unknown flag"))
+                assert !exists("/out")
+            }
+        }
+    }
+}
+
+test "doctor reports what is there and checks the folder of the MCP server" {
+    provide { Desk } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Env.TestControl.set("SANGUINE_MCP_ROOT", "/root")
+        let r = sanguine(["doctor"])?
+        assert r.code == 0 && r.out.contains("sanguine doctor") && r.out.contains("mcp_root: ok")
+        let j = sanguine(["doctor", "--json"])?
+        assert j.code == 0 && shown(j.out, "ok")? == "true" && says(j.out, "mcp_root.status")? == "ok" && says(j.out, "cli.version")? == sc.export.VERSION
+        // Programs that are not there are no error.
+        std.sys.Env.TestControl.unset("SANGUINE_MCP_ROOT")
+        std.sys.Env.TestControl.set("PATH", "")
+        let bare = sanguine(["doctor", "--json"])?
+        assert bare.code == 0 && shown(bare.out, "ok")? == "true" && shown(bare.out, "node.present")? == "false"
+        // A folder that is not there is one.
+        std.sys.Env.TestControl.set("SANGUINE_MCP_ROOT", "/root/none")
+        let bad = sanguine(["doctor", "--json"])?
+        assert bad.code == 1 && shown(bad.out, "ok")? == "false" && says(bad.out, "mcp_root.status")? == "error"
+        assert sanguine(["doctor", "--bogus"])?.code == 2
+    }
+}
+
+test "the hint about overlapping shells names options that exist" {
+    provide { Desk } {
+        // Only mirror, array and radial take `union=`. `add` refuses it.
+        let hint = "Split the shells into separate parts or use union=true with mirror, array or radial."
+        let chain = "r = box(1,1,1) | array(3, step=(0.5,0,0), union=false)\n"
+        assert sanguine(split("eval --strict -"), chain)?.err.contains("(3 components overlap). $hint")
+        assert sanguine(split("eval --no-strict -"), chain)?.out.contains("WARN: part 'r' has overlapping/self-intersecting shells (3 components). $hint")
+        // A ball loose in a box touches nothing.
+        let rattle = sanguine(split("eval --strict -"), "r = box(4,4,4) | cut(box(3,3,3)) | add(sphere(0.5))\n")?
+        assert rattle.code == 0 && rattle.err == "" && rattle.out.contains("WT=ok")
+    }
+}
+test "the language page and its topic name the limits" {
+    provide { Desk } {
+        let page = sanguine(["spec"])?
+        assert page.code == 0 && page.out.contains("Limits:") && page.out.contains("limits") && page.out.contains("200k faces/part")
+        for line in ["spec --topic limits", "spec limits"] {
+            let r = sanguine(split(line))?
+            assert r.code == 0 && r.out.contains("4,096") && r.out.contains("512") && r.out.contains("256")
+        }
+        let forms = sanguine(split("spec forms"))?
+        assert forms.code == 0 && forms.out.contains("form_box(") && page.out.contains("forms(")
+        // The first screen says that there are forms, and where to read on.
+        let help = sanguine(["help"])?.out
+        assert help.contains("form_box") && help.contains("`sanguine spec forms`") && help.contains("examples/")
+    }
+}

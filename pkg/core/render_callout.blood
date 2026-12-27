@@ -1,0 +1,163 @@
+namespace sc.render
+
+/// A round hole a drawing points out in the views that look along it.
+@derive(Copy) pub struct Bore { pub axis: sc.V3, pub center: sc.V3, pub radius: f64 }
+
+/// A fit such as `H7` for the holes about `nominal` wide, or without one for the widest hole that stands alone.
+@derive(Eq, Show) pub struct FitCallout { pub nominal: Option<f64>, pub designation: str }
+
+/// Reads `H7`, `20=H7`, `20:H7` or `Ø20=H7`.
+pub fn FitCallout.parse(spec: str) -> sc.render.FitCallout fails { sc.Error } {
+    let s = spec.trim()
+    if s.is_empty() { fail sc.err("fit callout specification must not be empty") }
+    let at = s.find("=") ?? { s.find(":") ?? s.len() }
+    if at == s.len() { return sc.render.FitCallout { nominal: .None, designation: move s } }
+    let width = s[..at].trim()
+    while width.starts_with("Ø") || width.starts_with("ø") { width = width["Ø".len()..].trim() }
+    let designation = s[at + 1..].trim()
+    if designation.is_empty() { fail sc.err("missing fit designation in '$spec'") }
+    let nominal = std.num.parse_f64(width) ?? 0.0
+    if !nominal.is_finite() || nominal <= 0.0 { fail sc.err("invalid nominal bore diameter '$width' in fit spec '$spec'") }
+    sc.render.FitCallout { nominal: .Some(nominal), designation: move designation }
+}
+
+/// Holes this close in width count as the same size.
+priv fn width_slack(d: f64) -> f64 { std.f64.max(0.01 * d, 0.05) }
+
+/// A hole as one view shows it: middle and width.
+@derive(Copy) priv struct Round { u: f64, v: f64, d: f64 }
+@derive(Copy) priv struct Ring { u: f64, v: f64, r: f64 }
+
+/// Holes of one size in one view, on a common circle if they form one.
+priv struct Group { holes: Vec<Round>, d: f64, circle: Option<Ring> }
+
+priv fn groups(bores: [sc.render.Bore], a: Axes) -> Vec<Group> {
+    let seen: Vec<Round> = []
+    for b in bores {
+        let r = Round { u: b.center.dot(a.right), v: b.center.dot(a.up), d: 2.0 * b.radius }
+        if std.f64.abs(b.axis.dot(a.fwd)) >= 0.996 && (r.u + r.v + r.d).is_finite() { seen.push(r) }
+    }
+    seen.sort_by { x, y =>
+        if x.d != y.d { if x.d > y.d { .Less } else { .Greater } }
+        else if x.u != y.u { if x.u < y.u { .Less } else { .Greater } }
+        else if x.v != y.v { if x.v < y.v { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    let out: Vec<Group> = []
+    let i: u64 = 0
+    while i < seen.len() {
+        let widest = seen[i].d
+        let holes: Vec<Round> = []
+        let sum = 0.0
+        while i < seen.len() && widest - seen[i].d <= width_slack(seen[i].d) {
+            holes.push(seen[i])
+            sum += seen[i].d
+            i += 1
+        }
+        let d = sum / holes.len().to_f64()
+        let circle = bolt_circle(holes, d)
+        out.push(Group { holes: move holes, d, circle })
+    }
+    out
+}
+/// The circle that three or more holes lie on.
+priv fn bolt_circle(holes: [Round], d: f64) -> Option<Ring> {
+    let n = holes.len()
+    if n < 3 { return .None }
+    let u = 0.0
+    let v = 0.0
+    for h in holes {
+        u += h.u
+        v += h.v
+    }
+    if circle_about(holes, d, u / n.to_f64(), v / n.to_f64()) is .Some(c) { return .Some(c) }
+    // Holes along part of a circle: its middle follows from any three of them.
+    let a = holes[0]
+    let b = holes[n / 2]
+    let c = holes[n - 1]
+    let (bu, bv, cu, cv) = (b.u - a.u, b.v - a.v, c.u - a.u, c.v - a.v)
+    let det = 2.0 * (bu * cv - bv * cu)
+    if std.f64.abs(det) < 1e-12 { return .None }
+    let b2 = bu * bu + bv * bv
+    let c2 = cu * cu + cv * cv
+    circle_about(holes, d, a.u + (b2 * cv - c2 * bv) / det, a.v + (c2 * bu - b2 * cu) / det)
+}
+priv fn circle_about(holes: [Round], d: f64, u: f64, v: f64) -> Option<Ring> {
+    let sum = 0.0
+    for h in holes { sum += std.f64.hypot(h.u - u, h.v - v) }
+    let r = sum / holes.len().to_f64()
+    if !(r > 0.5 * d) || !r.is_finite() { return .None }
+    let wide = 0.0
+    for h in holes { wide = std.f64.max(wide, std.f64.hypot(h.u - holes[0].u, h.v - holes[0].v)) }
+    let slack = std.f64.max(0.02 * std.f64.min(r, wide), 1e-3)
+    // Nearly straight rows lie on some huge circle too.
+    if wide * wide / (8.0 * r) <= slack { return .None }
+    if holes.all({ h => std.f64.abs(std.f64.hypot(h.u - u, h.v - v) - r) <= slack }) { .Some(Ring { u, v, r }) } else { .None }
+}
+
+/// The fit that applies to holes of width `d`, with a space before it.
+priv fn fit_for(d: f64, stands_alone: bool, fits: [sc.render.FitCallout]) -> str {
+    for f in fits { if f.nominal is .Some(n) { if std.f64.abs(n - d) <= width_slack(d) { return " ${f.designation}" } } }
+    if stands_alone { for f in fits { if f.nominal.is_none() { return " ${f.designation}" } } }
+    ""
+}
+/// Up to three decimals, without closing zeros.
+priv fn short(x: f64) -> str {
+    let s = sc.fixed(x, 3)
+    while s.ends_with("0") { s = s[..s.len() - 1].clone() }
+    if s.ends_with(".") { s[..s.len() - 1].clone() } else { s }
+}
+
+/// A label and the point its arrow touches.
+priv struct Note { x: f64, y: f64, text: str }
+
+/// Add the circles, crosses and labels of the holes a view looks along.
+priv fn push_callouts(mut out: str, p: Place, a: Axes, o: sc.render.BlueprintOptions) {
+    let found = groups(o.bores, a)
+    if found.is_empty() { return }
+    let main = found.len()
+    for i in 0..found.len() { if main == found.len() && found[i].circle.is_none() { main = i } }
+
+    out.push("<g class=\"feature-callouts\" stroke=\"#0369a1\" stroke-width=\"1.0\" fill=\"#0369a1\" font-family=\"$MONO\" font-size=\"11\">\n")
+    for g in found {
+        let .Some(c) = g.circle else { continue }
+        let (x, y) = spot(p, c.u, c.v)
+        out.push("<circle cx=\"${f2(x)}\" cy=\"${f2(y)}\" r=\"${f2(c.r * p.scale)}\" fill=\"none\" stroke-dasharray=\"6,3,1.5,3\" stroke-opacity=\"0.65\"/>\n")
+    }
+    for g in found {
+        for h in g.holes {
+            let (x, y) = spot(p, h.u, h.v)
+            let arm = std.f64.clamp(0.45 * std.f64.clamp(0.5 * h.d * p.scale, 4.0, 14.0), 3.0, 8.0)
+            out.push("<line x1=\"${f2(x - arm)}\" y1=\"${f2(y)}\" x2=\"${f2(x + arm)}\" y2=\"${f2(y)}\" stroke-opacity=\"0.45\"/>\n")
+            out.push("<line x1=\"${f2(x)}\" y1=\"${f2(y - arm)}\" x2=\"${f2(x)}\" y2=\"${f2(y + arm)}\" stroke-opacity=\"0.45\"/>\n")
+        }
+    }
+    for i in 0..found.len() {
+        let n = note(found[i], i == main, p, o.fits)
+        // Labels stack down from the view's title, right and left in turn.
+        let y = p.y + 46.0 + i.to_f64() * 18.0
+        let right = i % 2 == 0
+        let (elbow, text, anchor) = if right { (p.x + p.w - 22.0, p.x + p.w - 18.0, "end") } else { (p.x + 22.0, p.x + 18.0, "start") }
+        let shoulder = if right { std.f64.min(n.x + 28.0, elbow - 16.0) } else { std.f64.max(n.x - 28.0, elbow + 16.0) }
+        out.push("<polyline points=\"${f1(n.x)},${f1(n.y)} ${f1(shoulder)},${f1(y)} ${f1(elbow)},${f1(y)}\" fill=\"none\" marker-start=\"url(#arr)\"/>\n")
+        out.push("<text x=\"${f1(text)}\" y=\"${f1(y - 3.0)}\" text-anchor=\"$anchor\" stroke=\"none\">${escaped(n.text)}</text>\n")
+    }
+    out.push("</g>\n")
+}
+priv fn note(g: Group, stands_alone: bool, p: Place, fits: [sc.render.FitCallout]) -> Note {
+    let size = "Ø${short(g.d)}${fit_for(g.d, stands_alone, fits)}"
+    let count = if g.holes.len() > 1 { "${g.holes.len()} × " } else { "" }
+    let .Some(c) = g.circle else {
+        // The arrow meets the rim at the upper right.
+        let (x, y) = spot(p, g.holes[0].u, g.holes[0].v)
+        let r = 0.5 * g.holes[0].d * p.scale * std.f64.sqrt(0.5)
+        return Note { x: x + r, y: y - r, text: "$count$size" }
+    }
+    // Point at the hole nearest the view's upper left corner.
+    let best = spot(p, g.holes[0].u, g.holes[0].v)
+    for h in g.holes {
+        let at = spot(p, h.u, h.v)
+        if at.0 + at.1 < best.0 + best.1 { best = at }
+    }
+    Note { x: best.0, y: best.1, text: "$count$size on Ø${short(2.0 * c.r)} bolt circle" }
+}

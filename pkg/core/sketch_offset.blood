@@ -1,0 +1,124 @@
+namespace sc.sketch
+
+/// How an offset outline turns a corner: sharp, or round with the offset distance as radius.
+@derive(Copy, Eq, Show, Default) pub enum Join { @std.Default(default) Miter, Round }
+
+pub fn Join.parse(name: str) -> sc.sketch.Join fails { sc.Error } {
+    let s = std.text.ascii_lower_str(name.trim())
+    if s == "miter" || s == "sharp" { return .Miter }
+    if s == "round" || s == "arc" { return .Round }
+    fail sc.err("offset2d: unknown join '${s}' (expected \"miter\" or \"round\")")
+}
+
+/// Grow a closed outline by `delta`, or shrink it when `delta` is negative. The result can fall into
+/// several outlines, and growing can close off holes.
+pub fn offset(poly: [sc.V2], delta: f64, join: sc.sketch.Join = .Miter, segs: u64 = 8) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    if !std.f64.is_finite(delta) { fail sc.err("offset2d: delta must be finite (got ${sc.num(delta)})") }
+    let clean = sc.sketch.clean_loop(poly)
+    let area = sc.sketch.signed_area(clean)
+    if clean.len() < 3 || std.f64.abs(area) <= 1e-12 { fail sc.err("offset2d: polygon is degenerate") }
+    if std.f64.abs(delta) <= 1e-9 { return [clean] }
+    if area < 0.0 { clean.reverse() }
+    let lines: Vec<Line> = []
+    let known: Vec<sc.V2> = []
+    for l in untangled([clean]) { push_lines(mut lines, offset_path(l, delta, join, std.num.clamp(segs, 2, 32), mut known), 0) }
+    let out = arrange(lines, known) { w, _ => w > 0 }
+    if out.is_empty() { fail sc.err("offset2d: offset collapsed polygon to empty") }
+    if area < 0.0 { for l in mut out { l.reverse() } }
+    out
+}
+
+/// Grow a region of outlines and holes by `delta`, or shrink it when `delta` is negative. Holes get smaller where the
+/// region grows, and one that closes is gone. Pieces that grow into each other become one.
+pub fn offset_region(outlines: [Vec<sc.V2>], delta: f64, join: sc.sketch.Join = .Miter, segs: u64 = 8) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    if outlines.is_empty() { return [] }
+    if outlines.len() == 1 { return sc.sketch.offset(outlines[0], delta, join, segs)? }
+    let clean = [sc.sketch.clean_loop(l) for l in outlines]
+    for l in clean { if l.len() < 3 || std.f64.abs(sc.sketch.signed_area(l)) <= 1e-12 { fail sc.err("offset2d: polygon is degenerate") } }
+    let whole = untangled(move clean)
+    let nest = nest_of(whole)
+    let out: Vec<Vec<sc.V2>> = []
+    // The same outlines, each with the region on its left.
+    let turned: Vec<Vec<sc.V2>> = []
+    for i in 0..whole.len() {
+        let hole = nest[i].depth % 2 != 0
+        let flip = (sc.sketch.signed_area(whole[i]) < 0.0) != hole
+        let moved = sc.sketch.offset(whole[i], if hole { -delta } else { delta }, join, segs) catch { e => { if hole && delta > 0.0 { continue } else { fail e } } }
+        for l in moved {
+            let t = l.clone()
+            if flip { t.reverse() }
+            turned.push(move t)
+            out.push(l.clone())
+        }
+    }
+    let now = nest_of(turned)
+    let tidy = meetings(turned) == 0
+    for i in 0..turned.len() { if (now[i].depth % 2 == 0) != (sc.sketch.signed_area(turned[i]) > 0.0) { tidy = false } }
+    if tidy { return out }
+    let lines: Vec<Line> = []
+    for l in turned { push_lines(mut lines, l, 0) }
+    let joined = arrange(lines, []) { w, _ => w > 0 }
+    if joined.is_empty() { fail sc.err("offset2d: offset collapsed polygon to empty") }
+    joined
+}
+
+/// The path of a side moved `delta` to its right, walked once round the outline. It may cross itself;
+/// the grown region is exactly where it winds round a positive number of times.
+///
+/// That holds because the path is the edge of a sum: the outline, a rectangle swept by each side and a
+/// wedge at each corner that opens. A corner that closes goes back through the old corner. Cutting that
+/// detour short takes away only what two neighbouring rectangles share, which is harmless as long as one
+/// corner of the outline keeps it.
+priv fn offset_path(poly: [sc.V2], delta: f64, join: sc.sketch.Join, segs: u64, mut known: Vec<sc.V2>) -> Vec<sc.V2> {
+    let n = poly.len()
+    let turns = [turn_at(poly, i, delta) for i in 0..n]
+    let detour = turns.any { t => t.opens || !t.fits }
+    let out: Vec<sc.V2> = []
+    for i in 0..n {
+        let t = turns[i]
+        let from = poly[i].add(t.n1.scale(delta))
+        let to = poly[i].add(t.n2.scale(delta))
+        let cos1 = 1.0 + t.n1.dot(t.n2)
+        if t.opens && join == .Round && (t.sine > 1e-5 || cos1 < 1.0) {
+            let sweep = std.f64.atan2(t.n1.cross(t.n2), t.n1.dot(t.n2))
+            // A full reversal can turn either way; it must go round the outside.
+            if cos1 < 1.0 && (sweep > 0.0) != (delta > 0.0) { sweep = -sweep }
+            let steps = std.f64.clamp(std.f64.ceil(std.f64.abs(sweep) / std.f64.HALF_PI * segs.to_f64()), 1.0, segs.to_f64()).to_u64()
+            let start = std.f64.atan2(from.y - poly[i].y, from.x - poly[i].x)
+            let r = std.f64.abs(delta)
+            out.push(from)
+            for k in 1..steps { out.push(arc_point(poly[i], r, r, start + sweep * k.to_f64() / steps.to_f64())) }
+            out.push(to)
+            continue
+        }
+        // Where the two moved sides meet. A point more than 4 times the offset away is cut off.
+        let meet = poly[i].add(t.n1.add(t.n2).scale(delta / cos1))
+        if t.opens {
+            if cos1 >= 0.125 { out.push(meet) } else { out.append_copy([from, to]) }
+        } else if t.fits && detour {
+            out.push(meet)
+        } else {
+            detour = true
+            if t.fits { known.push(meet) }
+            out.append_copy([from, poly[i], to])
+        }
+    }
+    sc.sketch.clean_loop(out)
+}
+/// One corner of an outline being moved: the outward normals of its sides, whether moving pulls the
+/// sides apart, and, if not, whether both are long enough to still meet.
+@derive(Copy) priv struct Turn { n1: sc.V2, n2: sc.V2, sine: f64, opens: bool, fits: bool }
+
+priv fn turn_at(poly: [sc.V2], i: u64, delta: f64) -> Turn {
+    let n = poly.len()
+    let a = poly[i].sub(poly[(i + n - 1) % n])
+    let b = poly[(i + 1) % n].sub(poly[i])
+    let n1 = sc.v2(a.y / a.len(), -a.x / a.len())
+    let n2 = sc.v2(b.y / b.len(), -b.x / b.len())
+    let sine = n1.cross(n2) * std.f64.signum(delta)
+    let cos1 = 1.0 + n1.dot(n2)
+    Turn {
+        n1, n2, sine: std.f64.abs(sine), opens: sine > 0.0 || cos1 < 1e-12
+        fits: cos1 > 1e-12 && std.f64.abs(delta * sine) <= cos1 * std.f64.min(a.len(), b.len())
+    }
+}

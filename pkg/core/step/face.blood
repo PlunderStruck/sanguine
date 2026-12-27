@@ -1,0 +1,289 @@
+namespace sc.step
+
+/// Make the face of every patch from its loops. The edges of `out` are numbered like the runs.
+/// Collects patches whose loops do not enclose a proper piece of their surface.
+fn fill_faces(s: Skin, lay: Layout, loops: [Vec<Vec<sc.step.Use>>], zero: [Option<sc.V3>], size: f64, mut out: sc.step.Shell, mut stuck: Vec<Snag>) {
+    let area: Vec<f64> = Vec.filled(lay.patches.len(), 0.0)
+    for f in 0..lay.of.len() { area[lay.of[f]] += 0.5 * sc.loop_normal(s.verts, s.loop_of(f)).len() }
+    // Programs tell the inside of a solid from one point of its first face. They get it wrong when that is a crumb on a
+    // sharp edge, or when the point lies where the solid ends in one: a wide face with few edges has no such places.
+    let (widest, best) = (0u64, 0.0f64)
+    for i in 0..area.len() {
+        let edges: u64 = 1
+        for l in loops[i] { edges += l.len() }
+        let plain = area[i] / edges.to_f64()
+        if plain > best {
+            widest = i
+            best = plain
+        }
+    }
+    for n in 0..lay.patches.len() {
+        let i = if n == 0 { widest } else if n <= widest { n - 1 } else { n }
+        let p = lay.patches[i]
+        if loops[i].is_empty() {
+            // A crumb can lie on one ball or ring all around, too.
+            if area[i] < 0.3 * (whole_area(p.surface) ?? std.f64.INFINITY) || !whole_surface(p, mut out) { stuck.push(Snag { patch: i, at: NONE }) }
+            continue
+        }
+        if !p.is_exact() && loops[i].any({ l => l.any({ u => out.edges[u.edge].loose }) }) {
+            if loops[i].len() != 1 || !fill_bent(p, loops[i][0], size, mut out) { stuck.push(Snag { patch: i, at: NONE }) }
+            continue
+        }
+        if loops[i].len() == 1 && straight_area(p.surface, loops[i][0], out) is .Some(area) {
+            if (if p.same_sense { area } else { -area }) > 0.0 {
+                let bounds: Vec<sc.step.Bound> = [.Loop { uses: loops[i][0].clone(), outer: true }]
+                out.faces.push(sc.step.Face { surface: p.surface, same_sense: p.same_sense, bounds: move bounds, mat: p.mat })
+            } else { stuck.push(Snag { patch: i, at: NONE }) }
+            continue
+        }
+        if p.surface.shape is .Rolled { .. } {
+            if !fill_rolled(p, loops[i], size, mut out) { stuck.push(Snag { patch: i, at: NONE }) }
+            continue
+        }
+        let walks: Vec<Vec<sc.V3>> = []
+        for l in loops[i] {
+            let w: Vec<sc.V3> = []
+            for u in l { w.append_move(out.along(u)) }
+            walks.push(move w)
+        }
+        let surface = sc.Surface { ref_dir: zero[i] ?? p.surface.ref_dir, ..p.surface }
+        let outer: Option<u64> = .None
+        let largest = 0.0
+        let positive: u64 = 0
+        let round = false
+        let cut_tip: Option<sc.V3> = .None
+        let sum: (i64, i64) = (0, 0)
+        let (inside, around) = (0.0f64, 0.0f64)
+        for k in 0..walks.len() {
+            let flat = flatten(surface, walks[k], p.same_sense, size)
+            let t = turns(flat, surface)
+            sum = (sum.0 + t.0, sum.1 + t.1)
+            if t != (0, 0) {
+                round = true
+                around += if p.same_sense { skin_area(flat, surface) } else { -skin_area(flat, surface) }
+                if tip_on(surface, walks[k], size) is .Some(tip) { cut_tip = .Some(tip) }
+                continue
+            }
+            let turned = if p.same_sense { flat_area(flat) } else { -flat_area(flat) }
+            if turned > 0.0 { positive += 1 }
+            inside += if p.same_sense { skin_area(flat, surface) } else { -skin_area(flat, surface) }
+            if turned > largest {
+                largest = turned
+                outer = .Some(k)
+            }
+        }
+        // A border that runs through a tip and still goes round it, with more borders beyond. Programs that read the file
+        // lose track of which side is meant.
+        if cut_tip is .Some(tip) {
+            stuck.push(Snag { patch: i, at: s.corner_near(lay, i, tip) })
+            continue
+        }
+        // A ball or ring has skin on both sides of a loop. That of a scrap can come out running the wrong way, and would
+        // then stand for all the rest.
+        if !round && whole_area(surface) is .Some(whole) {
+            let left = if positive == 0 { whole + inside } else { inside }
+            if std.f64.abs(left - area[i]) > 0.25 * whole {
+                stuck.push(Snag { patch: i, at: NONE })
+                continue
+            }
+        }
+        // Near a tip the mesh can cut across from one half to the other, with a border that runs the wrong way for the rest.
+        if round && positive == 0 && sum.0.abs() <= 1 && spindle(surface) is .Some(tip) {
+            let whole = 2.0 * std.f64.TAU * skin_below(surface, tip)
+            let left = inside + around + (if sum.0 != 0 { 0.5 * whole } else if around < 0.0 { whole } else { 0.0 })
+            if std.f64.abs(left - area[i]) > 0.25 * whole {
+                let .Torus { minor, .. } = surface.shape else { continue }
+                stuck.push(Snag { patch: i, at: s.corner_near(lay, i, surface.origin.add_scaled(surface.axis, std.f64.copysign(minor * std.f64.sin(tip), if (sum.0 > 0) == p.same_sense { 1.0 } else { -1.0 }))) })
+                continue
+            }
+        }
+        if positive == 0 && halve_torus(p, surface, loops[i], walks, mut out) { continue }
+        if positive == 0 && round && split_at_tips(p, surface, loops[i], walks, mut out) { continue }
+        let bounds: Vec<sc.step.Bound> = []
+        let ok = match surface.shape {
+            .Plane => positive == 1
+            .Cylinder(_) => sum.0 == 0 && positive == (if round { 0 } else { 1 })
+            .Cone { .. } => (sum.0 == 0 && positive == (if round { 0 } else { 1 })) || (round && positive == 0 && sum.0.abs() == 1)
+            .Sphere(_) => positive <= 1 && sum.0.abs() <= 1
+            .Torus { .. } if spindle(surface) is .Some(_) => positive == (if round { 0 } else { 1 }) && sum.0.abs() <= 1 && sum.1 == 0
+            .Torus { .. } => sum == (0, 0) && positive <= (if round { 0 } else { 1 })
+            .Rolled { .. } => false
+        }
+        if !ok {
+            stuck.push(Snag { patch: i, at: NONE })
+            continue
+        }
+        if outer is .Some(k) { bounds.push(.Loop { uses: loops[i][k].clone(), outer: true }) }
+        for k in 0..walks.len() { if outer != .Some(k) { bounds.push(.Loop { uses: loops[i][k].clone(), outer: false }) } }
+        if surface.shape is .Cone { .. } && sum.0 != 0 {
+            out.verts.push(cone_tip(surface))
+            bounds.push(.Tip { vertex: out.verts.len() - 1, high: false })
+        }
+        if spindle(surface) is .Some(tip) && sum.0 != 0 { bounds.push(ring_tip(surface, if (sum.0 > 0) == p.same_sense { tip } else { -tip }, mut out)) }
+        out.faces.push(sc.step.Face { surface, same_sense: p.same_sense, bounds: move bounds, mat: p.mat })
+    }
+}
+
+/// The tip of a cone, or of a ring that reaches its axis, that a walk passes through.
+priv fn tip_on(on: sc.Surface, walk: [sc.V3], size: f64) -> Option<sc.V3> {
+    if !(on.shape is .Cone { .. }) && spindle(on).is_none() { return .None }
+    for p in walk { if p.sub(on.origin).cross(on.axis).len() <= 1e-9 * size { return .Some(p) } }
+    .None
+}
+/// The corner of a patch's polygons that is closest to a place.
+priv fn Skin.corner_near(s: Skin, lay: Layout, patch: u64, p: sc.V3) -> u64 {
+    let best = NONE
+    for f in 0..lay.of.len() { if lay.of[f] == patch { for v in s.loop_of(f) {
+        if best == NONE || s.verts[v].sub(p).len_sq() < s.verts[best].sub(p).len_sq() { best = v }
+    } } }
+    best
+}
+/// The end of a ring that reaches its axis there, as a border of its own.
+fn ring_tip(s: sc.Surface, tip: f64, mut out: sc.step.Shell) -> sc.step.Bound {
+    if s.shape is .Torus { minor, .. } { out.verts.push(s.origin.add_scaled(s.axis, minor * std.f64.sin(tip))) }
+    .Tip { vertex: out.verts.len() - 1, high: tip > 0.0 }
+}
+
+/// A facet with edges that lie on the round faces beside it and not in its own plane. It is bent to them: straight lines
+/// run from such an edge to the corner across from it, or to a new one in the middle.
+priv fn fill_bent(p: Patch, uses: [sc.step.Use], size: f64, mut out: sc.step.Shell) -> bool {
+    let n = uses.len()
+    let corners = [if u.forward { out.edges[u.edge].from } else { out.edges[u.edge].to } for u in uses]
+    let bent = [i for i in 0..n if !(out.edges[uses[i].edge].curve is .Line)]
+    if n == 3 && bent.len() == 1 {
+        let k = bent[0]
+        out.faces.push(out.bent_face(p, [uses[k], uses[(k + 1) % 3], uses[(k + 2) % 3]], corners[(k + 2) % 3]))
+        return true
+    }
+    let drawn: Vec<sc.V3> = []
+    for u in uses { drawn.append_move(out.along(u)) }
+    // The corner in the middle needs room beside every edge, however far that one bows.
+    let (mid, room) = roomiest(drawn, p.surface.axis)
+    let plain = roomiest([out.verts[v] for v in corners], p.surface.axis).1
+    if !(room > std.f64.max(1e-6 * size, 0.2 * plain)) { return false }
+    let (c, first) = (out.verts.len(), out.edges.len())
+    out.verts.push(mid)
+    for v in corners { out.edges.push(sc.step.Edge { from: c, to: v, curve: .Line }) }
+    for i in 0..n { out.faces.push(out.bent_face(p, [uses[i], sc.step.Use { edge: first + (i + 1) % n, forward: false }, sc.step.Use { edge: first + i, forward: true }], c)) }
+    true
+}
+/// The point farthest inside a loop, or nearly so, and how far it is from the nearest side. The loop goes round `axis`, and the
+/// point is in a plane across that with the loop's first corner.
+fn roomiest(rim: [sc.V3], axis: sc.V3) -> (sc.V3, f64) {
+    let n = rim.len()
+    let at = sc.ZERO
+    for q in rim { at = at.add(q.sub(rim[0])) }
+    // Sides may bow out of the plane that the corners are in.
+    at = rim[0].add(at.sub(axis.scale(at.dot(axis))).scale(1.0 / n.to_f64()))
+    let step = 0.25 * sc.Aabb.of(rim).size().len()
+    let best = (at, -std.f64.INFINITY)
+    // Away from the nearest side again and again, by less each time.
+    for _ in 0..80 {
+        let (room, away) = (std.f64.INFINITY, sc.ZERO)
+        for i in 0..n {
+            let inward = axis.cross(rim[(i + 1) % n].sub(rim[i])).normalized()
+            let d = at.sub(rim[i]).dot(inward)
+            if d < room && inward.len_sq() > 0.5 {
+                room = d
+                away = inward
+            }
+        }
+        if room > best.1 { best = (at, room) }
+        at = at.add(away.scale(step))
+        step *= 0.92
+    }
+    best
+}
+/// The triangle between an edge and a corner across from it, the first of these sides being that edge.
+priv fn Shell.bent_face(s: sc.step.Shell, p: Patch, uses: [sc.step.Use], tip: u64) -> sc.step.Face {
+    let bounds: Vec<sc.step.Bound> = [.Loop { uses: uses.to_vec(), outer: true }]
+    let e = s.edges[uses[0].edge]
+    if !e.loose { return sc.step.Face { surface: p.surface, same_sense: p.same_sense, bounds, mat: p.mat } }
+    let along: Vec<sc.V3> = if e.curve is .Spline(c) { c.points.clone() } else { [] }
+    let knots: Vec<f64> = if e.curve is .Spline(c) { c.knots.clone() } else { [] }
+    let end = s.verts[tip]
+    let net = sc.step.Net { rows: [along.clone(), [q.lerp(end, 0.5) for q in along], [end for _ in along]], weights: [1.0, 1.0, 1.0], along: knots, across: [0.0, 1.0] }
+    sc.step.Face { surface: p.surface, same_sense: uses[0].forward, bounds, mat: p.mat, net: .Some(net) }
+}
+
+/// Area inside a loop of straight edges on a plane. `.None` for a round surface or a bent edge.
+priv fn straight_area(on: sc.Surface, uses: [sc.step.Use], s: sc.step.Shell) -> Option<f64> {
+    if !(on.shape is .Plane) { return .None }
+    let y = on.axis.cross(on.ref_dir)
+    let first = sc.v2(0.0, 0.0)
+    let last = first
+    let sum = 0.0
+    for k in 0..uses.len() + 1 {
+        let u = uses[k % uses.len()]
+        let e = s.edges[u.edge]
+        if !(e.curve is .Line) { return .None }
+        let d = s.verts[if u.forward { e.from } else { e.to }].sub(on.origin)
+        let p = sc.v2(d.dot(on.ref_dir), d.dot(y))
+        if k == 0 { first = p }
+        let from_first = p.sub(first)
+        sum += last.cross(from_first)
+        last = from_first
+    }
+    .Some(0.5 * sum)
+}
+
+/// A whole sphere or torus has no border to follow, but a face needs one: a sphere is halved, a
+/// torus cut into four. False for any other surface, which cannot close on itself.
+priv fn whole_surface(p: Patch, mut out: sc.step.Shell) -> bool {
+    let c = p.surface.origin
+    let z = p.surface.axis
+    let x = p.surface.ref_dir
+    let y = z.cross(x)
+    let base = out.edges.len()
+    let first = out.verts.len()
+    // Half circles from vertex to vertex: (from, to, centre, axis, direction of the start, radius).
+    let halves: Vec<(u64, u64, sc.V3, sc.V3, sc.V3, f64)> = []
+    let loops: Vec<Vec<(u64, bool)>> = []
+    // Around a ball or a ring without a hole one circle is enough.
+    let belt = match p.surface.shape {
+        .Sphere(r) => r
+        .Torus { major, minor } if spindle(p.surface).is_some() => major + minor
+        _ => 0.0
+    }
+    match p.surface.shape {
+        _ if belt > 0.0 => {
+            out.verts.push(c.add_scaled(x, belt))
+            out.verts.push(c.add_scaled(x, -belt))
+            halves.push((0, 1, c, z, x, belt))
+            halves.push((1, 0, c, z, x.neg(), belt))
+            loops.push([(0, true), (1, true)])
+            loops.push([(1, false), (0, false)])
+        }
+        .Torus { major, minor } => {
+            for d in [major + minor, -major - minor, major - minor, minor - major] { out.verts.push(c.add_scaled(x, d)) }
+            for r in [major + minor, major - minor] {
+                let v: u64 = if r > major { 0 } else { 2 }
+                halves.push((v, v + 1, c, z, x, r))
+                halves.push((v + 1, v, c, z, x.neg(), r))
+            }
+            for side in [1.0f64, -1.0] {
+                let v: u64 = if side > 0.0 { 0 } else { 1 }
+                let tube = c.add_scaled(x, side * major)
+                halves.push((v, v + 2, tube, y.scale(-side), x.scale(side), minor))
+                halves.push((v + 2, v, tube, y.scale(-side), x.scale(-side), minor))
+            }
+            loops.push([(0, true), (6, true), (2, false), (4, false)])
+            loops.push([(1, true), (4, true), (3, false), (6, false)])
+            loops.push([(2, true), (7, true), (0, false), (5, false)])
+            loops.push([(3, true), (5, true), (1, false), (7, false)])
+        }
+        _ => { return false }
+    }
+    for (from, to, center, axis, long, r) in halves {
+        out.edges.push(sc.step.Edge { from: first + from, to: first + to, curve: .Arc(sc.step.Oval { center, axis, long, a: r, b: r }) })
+    }
+    for i in 0..loops.len() {
+        let uses = [sc.step.Use { edge: base + e.0, forward: e.1 == p.same_sense } for e in loops[i]]
+        if !p.same_sense { uses.reverse() }
+        let bounds: Vec<sc.step.Bound> = [.Loop { uses: move uses, outer: true }]
+        // The half above the belt comes first.
+        if spindle(p.surface) is .Some(tip) { bounds.push(ring_tip(p.surface, if i == 0 { tip } else { -tip }, mut out)) }
+        out.faces.push(sc.step.Face { surface: p.surface, same_sense: p.same_sense, bounds: move bounds, mat: p.mat })
+    }
+    true
+}

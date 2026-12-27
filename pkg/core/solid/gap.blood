@@ -1,0 +1,236 @@
+namespace sc.solid
+
+/// How closely two shapes sit together: the gap at the tightest place, or minus the depth when they run into each
+/// other, and where that is.
+@derive(Copy, Show) pub struct Fit { pub gap: f64, pub at: sc.V3 }
+@derive(Copy) pub struct Closeness {
+    /// The answer is right to about this much, and an overlap to 2% of its depth when that is more.
+    pub tol: f64 = 1e-3
+    /// Stop looking once the gap is known to be at least this. The answer is then this number.
+    pub enough: f64 = 1e300
+    /// Give up with an error after looking into this many cubes.
+    pub max_cubes: u64 = 4_000_000
+}
+
+/// A cube, what is left of both recipes in it, and the least that the larger of the two distances can be there.
+priv struct Pinch { cell: Cell, a: Vec<Step>, b: Vec<Step>, least: f64 }
+
+/// The gap between two shapes, found by looking for the place where the larger of the two distances is smallest:
+/// halfway across the gap, or in the middle of the overlap. No sampling: every place is ruled out or looked at.
+///
+/// Distances around a rounded or cut shape can be a little short near its outer corners, so the true gap there may be larger
+/// than the answer, never smaller.
+pub fn Solid.gap_to(a: sc.solid.Solid, b: sc.solid.Solid, how: sc.solid.Closeness) -> sc.solid.Fit fails { sc.Error } {
+    let (ba, bb) = (a.bounds(), b.bounds())
+    if !ba.is_valid() || !bb.is_valid() { fail sc.err("an empty shape has no gap to anything") }
+    let whole = ba.join(bb)
+    let size = whole.size()
+    let long = sc.greater(size.x, sc.greater(size.y, size.z))
+    if !std.f64.is_finite(long) { fail sc.err("this shape never ends: cut it to a finite size first") }
+    if !(how.tol > 0.0) { fail sc.err("the tolerance must be above 0") }
+    let goal = 0.5 * how.enough
+    let (kin_a, kin_b) = kinship(a, b)
+    // Finer than this the numbers themselves are not exact.
+    let tol = sc.greater(0.5 * how.tol, 1e-12 * (1.0 + long + whole.center().len()))
+    let best = Fit { gap: std.f64.INFINITY, at: whole.center() }
+    let (st, pad) = (slate(), pad())
+    // The boxes alone already say roughly how far apart they are and where to look first.
+    let start = ba.center().max(bb.min).min(bb.max).max(ba.min).min(ba.max)
+    pinch_at(a, b, start, mut best, mut st)
+    let todo: Vec<Pinch> = [Pinch { cell: Cell { at: whole.center(), h: 0.5 * long * (1.0 + 1e-9) + tol }, a: a.steps.clone(), b: b.steps.clone(), least: -std.f64.INFINITY }]
+    let opened: u64 = 0
+    while todo.try_pop() is .Some(p) {
+        if p.least >= sc.lesser(best.gap - sc.greater(tol, -0.02 * best.gap), goal) { continue }
+        opened += 1
+        if opened * 8 > how.max_cubes { fail sc.err("these shapes are too intricate to settle their gap to ${2.0 * tol}; allow a larger tolerance or more cubes") }
+        let kids: Vec<Pinch> = []
+        let h = p.cell.h * 0.5
+        for k in 0..8u64 {
+            let c = Cell { at: p.cell.at.add(sc.v3(if k & 1 == 0 { -h } else { h }, if k & 2 == 0 { -h } else { h }, if k & 4 == 0 { -h } else { h })), h }
+            let (la, lb) = (a.narrow(p.a, c, mut pad), b.narrow(p.b, c, mut pad))
+            // The forms hold the exact distances in the middle.
+            if sc.greater(la.form.d, lb.form.d) < best.gap { pinch_at(a, b, c.at, mut best, mut st) }
+            // So small that the middle stands for all of it. Needed where a fillet jumps.
+            if h * DIAG <= 0.5 * tol { continue }
+            let least = sc.greater(sc.greater(la.form.min, lb.form.min), least_of_larger(a.lows(la, c, kin_a), b.lows(lb, c, kin_b), h))
+            if least >= sc.lesser(best.gap - sc.greater(tol, -0.02 * best.gap), goal) { continue }
+            kids.push(Pinch { cell: c, a: la.steps.clone(), b: lb.steps.clone(), least })
+        }
+        // The most promising one is looked at first.
+        kids.sort_by { x, y => y.least.cmp(x.least) }
+        for k in kids { todo.push(Pinch { cell: k.cell, a: k.a.clone(), b: k.b.clone(), least: k.least }) }
+    }
+    if best.gap >= goal { return Fit { gap: how.enough, at: best.at } }
+    Fit { gap: 2.0 * best.gap, at: best.at }
+}
+
+/// Look at one place, then step a few times to halfway between the two skins as seen from there. That may lead out of
+/// the cube, so it takes the full recipes.
+priv fn pinch_at(a: sc.solid.Solid, b: sc.solid.Solid, from: sc.V3, mut best: Fit, mut st: Slate) {
+    let p = from
+    for _ in 0..4u64 {
+        let ra = a.run(a.steps, p, mut st)
+        let rb = b.run(b.steps, p, mut st)
+        let d = sc.greater(ra.d, rb.d)
+        if d < best.gap { best = Fit { gap: d, at: p } }
+        p = p.sub(ra.g.scale(0.5 * ra.d)).sub(rb.g.scale(0.5 * rb.d))
+    }
+}
+
+/// A distance that is at least `d + g.x - lo` in the cube. `kin` numbers the simple shape it comes from, the same in both
+/// recipes, and is negative for the outside of one; 0 when unknown.
+@derive(Copy) struct Slope { d: f64, g: sc.V3, lo: f64, kin: i64 = 0 }
+/// What is known from below about one recipe in one cube. Everywhere in it, all slopes of at least one group hold.
+///
+/// A single slope says little at a sharp edge, where two faces take turns, so every face is kept apart there. Fillets fill
+/// inside corners, so those keep the slope of the whole.
+fn Solid.lows(s: sc.solid.Solid, l: Local, c: Cell, kin: [i64]) -> Vec<Vec<Slope>> {
+    if l.steps.len() > 15 || (!l.form.kink && l.steps.len() > 1) { return whole_of(l) }
+    let st: Vec<Vec<Vec<Slope>>> = []
+    for step in l.steps {
+        match step.op {
+            .Leaf { at, inside_out } => {
+                let leaf = s.leaves[at.to_u64()]
+                let f = leaf.form(s.flats, c).0
+                let all: Vec<Slope> = [Slope { kin: if inside_out { -kin[at.to_u64()] } else { kin[at.to_u64()] }, ..slope_of(if inside_out { f.flipped() } else { f }) }]
+                if f.kink {
+                    // Outside a bulging shape, one is at least as far from it as from any of its faces' planes.
+                    if !inside_out { for face in leaf.faces(s.flats) { all.push(slope_of(face.form(s.flats, c).0)) } }
+                    for side in leaf.corner_sides(s.flats, c, inside_out) { all.push(side) }
+                }
+                st.push([all])
+            }
+            .Meet { .. } => {
+                let (b, a) = (st.pop() ?? whole_of(l), st.pop() ?? whole_of(l))
+                if a.len() * b.len() > 24 { return whole_of(l) }
+                let out: Vec<Vec<Slope>> = []
+                for x in a { for y in b {
+                    let both = x.clone()
+                    both.append_copy(y)
+                    out.push(both)
+                } }
+                st.push(out)
+            }
+            .Join { with } => {
+                if with.kind is .Round { .. } | .Bevel { .. } | .Soft { .. } { return whole_of(l) }
+                let (b, a) = (st.pop() ?? whole_of(l), st.pop() ?? whole_of(l))
+                for x in b { a.push(x.clone()) }
+                st.push(a)
+            }
+            _ => { return whole_of(l) }
+        }
+    }
+    st.pop() ?? whole_of(l)
+}
+priv fn whole_of(l: Local) -> Vec<Vec<Slope>> { [[slope_of(l.form)]] }
+priv fn slope_of(f: Form) -> Slope { Slope { d: f.d, g: f.g, lo: f.lo } }
+
+/// A limit below the larger of two distances anywhere in a cube.
+priv fn least_of_larger(a: [Vec<Slope>], b: [Vec<Slope>], h: f64) -> f64 {
+    let least = std.f64.INFINITY
+    for x in a { for y in b {
+        // Two faces of one shape can keep a place away from it too, so every pair counts, whichever shape they are from.
+        let all = x.clone()
+        all.append_copy(y)
+        let best = if all.len() == 1 { least_of_two(all[0], all[0], h) } else { -std.f64.INFINITY }
+        for i in 0..all.len() { for j in i + 1..all.len() { best = sc.greater(best, least_of_two(all[i], all[j], h)) } }
+        least = sc.lesser(least, best)
+    } }
+    least
+}
+/// Any mix of two slopes is a limit too, and where the shapes face each other the right mix barely changes across the cube.
+priv fn least_of_two(a: Slope, b: Slope, h: f64) -> f64 {
+    // The inside and the outside of one shape: one of the two distances is never below 0.
+    let least = if a.kin != 0 && a.kin == -b.kin { 0.0 } else { -std.f64.INFINITY }
+    let apart = a.g.sub(b.g)
+    let flat = if apart.len_sq() > 1e-12 { sc.within(b.g.neg().dot(apart) / apart.len_sq(), 0.0, 1.0) } else { 0.5 }
+    for w in [0.0f64, 0.5, 1.0, flat] {
+        let g = a.g.scale(w).add(b.g.scale(1.0 - w))
+        least = sc.greater(least, w * (a.d - a.lo) + (1.0 - w) * (b.d - b.lo) - spread(g, h))
+    }
+    least
+}
+
+/// Number the simple shapes that both recipes have in exactly the same place, as when one part fills a hole that was cut
+/// with that part's own outline. 0 for all others.
+priv fn kinship(a: sc.solid.Solid, b: sc.solid.Solid) -> (Vec<i64>, Vec<i64>) {
+    let kin_a: Vec<i64> = Vec.filled(a.leaves.len(), 0)
+    let kin_b: Vec<i64> = Vec.filled(b.leaves.len(), 0)
+    for i in 0..a.leaves.len() { for j in 0..b.leaves.len() {
+        if kin_b[j] != 0 || !same_leaf(a.leaves[i], a.flats, b.leaves[j], b.flats) { continue }
+        if kin_a[i] == 0 { kin_a[i] = i.to_i64() + 1 }
+        kin_b[j] = kin_a[i]
+    } }
+    (kin_a, kin_b)
+}
+priv fn same_leaf(a: Leaf, fa: [sc.solid.Profile], b: Leaf, fb: [sc.solid.Profile]) -> bool {
+    if a.at != b.at || a.x != b.x || a.y != b.y || a.z != b.z { return false }
+    match (a.shape, b.shape) {
+        (.Box { core, r }, .Box { core: c, r: q }) => core == c && r == q
+        (.Ball { r }, .Ball { r: q }) => r == q
+        (.Egg { radii }, .Egg { radii: q }) => radii == q
+        (.Limb { r0, r1, len, .. }, .Limb { r0: p, r1: q, len: l, .. }) => r0 == p && r1 == q && len == l
+        (.Below { .. }, .Below { .. }) => true
+        (.Prism { flat, .. }, .Prism { flat: g, .. }) => same_outline(fa[flat.to_u64()], fb[g.to_u64()])
+        (.Lathe { flat }, .Lathe { flat: g }) => same_outline(fa[flat.to_u64()], fb[g.to_u64()])
+        _ => false
+    }
+}
+priv fn same_outline(a: sc.solid.Profile, b: sc.solid.Profile) -> bool {
+    if a.segs.len() != b.segs.len() { return false }
+    for i in 0..a.segs.len() { if a.segs[i].a != b.segs[i].a || a.segs[i].b != b.segs[i].b || a.segs[i].r != b.segs[i].r { return false } }
+    true
+}
+
+/// When the only skin near the cube is one sharp outer edge of a prism or spun shape, the two sides that meet there.
+priv fn Leaf.corner_sides(l: Leaf, flats: [sc.solid.Profile], c: Cell, inside_out: bool) -> Vec<Slope> {
+    let q = l.local(c.at)
+    match l.shape {
+        .Prism { flat, .. } => [Slope { d: s.d, g: l.outward(s.g.at_z(0.0)), lo: s.lo } for s in flats[flat.to_u64()].corner_sides(q.xy(), spread(l.x, c.h), spread(l.y, c.h), inside_out)]
+        .Lathe { flat } => {
+            let rho = q.xy().len()
+            let rd = sc.v2(spread(l.x, c.h), spread(l.y, c.h)).len()
+            if rho <= 2.0 * rd { return [] }
+            let out = q.xy().scale(1.0 / rho)
+            // Going round the axis, a side that faces it bends away below its slope.
+            [Slope { d: s.d, g: l.outward(sc.v3(out.x * s.g.x, out.y * s.g.x, s.g.y)), lo: s.lo + sc.greater(-s.g.x, 0.0) * rd * rd / (2.0 * (rho - rd)) } for s in flats[flat.to_u64()].corner_sides(sc.v2(rho, q.z), rd, spread(l.z, c.h), inside_out)]
+        }
+        _ => []
+    }
+}
+@derive(Copy) priv struct FlatSlope { d: f64, g: sc.V2, lo: f64 }
+priv fn Profile.corner_sides(p: sc.solid.Profile, q: sc.V2, ex: f64, ey: f64, inside_out: bool) -> Vec<FlatSlope> {
+    let rd = sc.v2(ex, ey).len()
+    let reach = std.f64.sqrt(p.nearest(q).2) + 2.0 * rd
+    let near: Vec<u64> = []
+    p.each_near(q.sub(sc.v2(reach, reach)), q.add(sc.v2(reach, reach))) { i => if q.sub(p.segs[i].nearest(q)).len() <= reach { near.push(i) } }
+    if near.len() != 2 { return [] }
+    let (i, j) = if p.segs[near[0]].next.to_u64() == near[1] { (near[0], near[1]) } else { (near[1], near[0]) }
+    let (a, b) = (p.segs[i], p.segs[j])
+    if a.next.to_u64() != j || b.next.to_u64() == i || !b.sharp || a.b.sub(b.a).len_sq() > 1e-18 * (1.0 + a.b.len_sq()) { return [] }
+    let (t, u) = (a.dir_at_end(), b.dir_at_start())
+    // Between the two sides, just off the corner, on the left of the way round.
+    let left = sc.v2(-t.y - u.y, t.x + u.x)
+    let step = 1e-6 * (1.0 + b.a.len()) / sc.greater(left.len(), 1e-3)
+    let solid_left = p.inside(b.a.add(left.scale(step))) != inside_out
+    if (t.cross(u) > 0.0) != solid_left { return [] }
+    let out: Vec<FlatSlope> = []
+    for s in [a, b] {
+        // The way out is on the right when the solid is on the left.
+        let way = if solid_left { 1.0 } else { -1.0 }
+        if s.r == 0.0 {
+            let along = unit(s.b.sub(s.a))
+            let g = sc.v2(along.y, -along.x).scale(way)
+            out.push(FlatSlope { d: q.sub(s.a).dot(g), g, lo: 0.0 })
+            continue
+        }
+        let from = q.sub(s.c)
+        let len = from.len()
+        if len < 2.0 * rd { return [] }
+        // Turning left with the solid on the left, the solid is on the middle's side.
+        let bulges = (s.r > 0.0) == solid_left
+        let g = from.scale((if bulges { 1.0 } else { -1.0 }) / len)
+        out.push(FlatSlope { d: if bulges { len - std.f64.abs(s.r) } else { std.f64.abs(s.r) - len }, g, lo: if bulges { 0.0 } else { rd * rd / (2.0 * (len - rd)) } })
+    }
+    out
+}

@@ -1,0 +1,387 @@
+/// The 3D printing program: `blood run sc.print.cli.main -- check bracket.stl --printer bambu_p1s --material PETG`.
+namespace sc.print.cli
+
+const VERSION: str = "0.4.2"
+priv const HELP: str = """
+sanguine-print $VERSION — 3D printing DFM audit, orientation & .3mf/.step export
+
+USAGE:
+sanguine-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <number>] [--placement auto|fixed] [--spec <path.json>] [--calibration <path.json>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <mm>] [--nozzle <mm>] [--json] [--detail summary|compact|full] [--include-faces]
+sanguine-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <number>] [--layer-height <mm>] [--nozzle <mm>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]
+sanguine-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <number>] [--placement fixed|auto] [--layer-height <mm>] [--nozzle <mm>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]
+sanguine-print fit --shaft <mm> --clearance <mm> --orientation vertical|horizontal|angled [--printer <id>] [--material <id>] [--nozzle <mm>] [--calibration <path.json>] [--json]
+sanguine-print profiles [--tech fdm|sla|msla|sls] [--json]
+sanguine-print --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal
+sanguine-print --version
+sanguine-print --help
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        sc.print.cli.run(std.os.args())
+    }
+}
+/// The program without its surroundings: do what `args` ask and answer the exit code. 0 is good, 1 a failure, 2 a wrong
+/// call, and 3 a part that would not print or misses its spec.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    match try command(args) {
+        .Ok(code) => code
+        .Err(stop) => { std.sys.Stdio.eprintln("ERR: ${stop.say}"); stop.code }
+    }
+}
+
+priv fn command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let w = sc.stdio.Words.new(args)
+    let name = w.next() ?? "help"
+    match name {
+        "-h" | "--help" | "help" => { sc.stdio.print(HELP)?; 0 }
+        "-V" | "--version" | "version" => { sc.stdio.print("sanguine-print $VERSION")?; 0 }
+        "--mcp" => { serve(args[1..])?; 0 }
+        "check" => check(ask_of(name, mut w)?)?
+        "orient" => orient(ask_of(name, mut w)?)?
+        "export" => export(ask_of(name, mut w)?)?
+        "fit" => fit(mut w)?
+        "profiles" => profiles(mut w)?
+        _ => fail sc.stdio.misuse("unknown subcommand '$name'. Run `sanguine-print --help`.")
+    }
+}
+
+/// What a failed step of the work means for the program: a unit that makes no sense is a wrong call.
+priv fn done<T>(move r: std.Result<T, sc.Error>) -> T fails { sc.stdio.Stop } {
+    match move r { .Ok(v) => move v, .Err(e) => fail sc.stdio.Stop { say: e.msg.clone(), code: if e.msg.starts_with("invalid unit or scale:") { 2 } else { 1 } } }
+}
+/// The same for something that the caller chose, which is a wrong call.
+priv fn chosen<T>(move r: std.Result<T, sc.Error>) -> T fails { sc.stdio.Stop } { match move r { .Ok(v) => move v, .Err(e) => fail sc.stdio.misuse(e.msg) } }
+priv fn saved(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sc.stdio.Stop } {
+    sc.io.write_file(path, bytes) catch { e => fail sc.stdio.stop("I/O error: ${sc.stdio.io_text(e.kind)}") }
+}
+
+/// A word of the command line. `--name=value` is a flag with its value.
+priv struct Flag { raw: str, name: str, value: Option<str> }
+priv fn next_flag(mut w: sc.stdio.Words) -> Option<Flag> {
+    let .Some(raw) = w.next() else { return .None }
+    let at = raw.find("=") ?? { return .Some(Flag { name: raw.clone(), value: .None, raw: move raw }) }
+    .Some(Flag { name: raw[..at].clone(), value: .Some(raw[at + 1..].clone()), raw: move raw })
+}
+priv fn Flag.is_flag(f: Flag) -> bool { f.raw != "-" && f.raw.starts_with("-") }
+priv fn Flag.text(f: Flag, mut w: sc.stdio.Words) -> str fails { sc.stdio.Stop } {
+    if f.value is .Some(v) { v.clone() } else { w.value("${f.name} requires a value")? }
+}
+priv fn Flag.alone(f: Flag) fails { sc.stdio.Stop } { if f.value.is_some() { fail sc.stdio.misuse("${f.name} does not take a value") } }
+priv fn Flag.positive(f: Flag, mut w: sc.stdio.Words) -> f64 fails { sc.stdio.Stop } {
+    let raw = f.text(mut w)?
+    let v = std.num.parse_f64(raw) ?? { fail sc.stdio.misuse("${f.name} requires a valid number, got '$raw'") }
+    if !std.f64.is_finite(v) || v <= 0.0 { fail sc.stdio.misuse("${f.name} must be finite and > 0, got $raw") }
+    v
+}
+priv fn Flag.between(f: Flag, mut w: sc.stdio.Words, least: f64, most: f64) -> f64 fails { sc.stdio.Stop } {
+    let v = f.positive(mut w)?
+    if v < least || v > most { fail sc.stdio.misuse("${f.name} must be in [${sc.num(least)}, ${sc.num(most)}] mm, got ${sc.num(v)}") }
+    v
+}
+priv const LAYERS: (f64, f64) = (0.005, 1.2)
+priv const NOZZLES: (f64, f64) = (0.05, 5.0)
+
+/// How much of a report to print.
+@derive(Copy) priv enum Detail { Summary, Compact, Full }
+priv fn detail_of(text: str) -> Detail fails { sc.stdio.Stop } {
+    let name = std.text.ascii_lower_str(text.trim())
+    match name { "summary" => .Summary, "compact" => .Compact, "full" => .Full, _ => fail sc.stdio.misuse("--detail must be summary, compact, or full (got '$name')") }
+}
+
+/// What someone wants done with a model: the flags of `check`, `orient` and `export` together.
+priv struct Ask {
+    input: str = ""
+    printer: sc.print.Printer
+    material: sc.print.Material
+    unit: sc.print.UnitMode = .Auto
+    scale: Option<f64> = .None
+    json: bool = false
+    detail: Detail = .Compact
+    options: sc.print.AuditOptions = sc.print.AuditOptions {}
+    out: Option<str> = .None
+    heatmap: Option<str> = .None
+    spec: Option<str> = .None
+    calibration: Option<str> = .None
+    orient: bool = false
+    thumbnail: bool = true
+    modifiers: Vec<str> = []
+}
+/// Is this one of the flags that only some of the commands know?
+priv fn knows(command: str, flag: str) -> bool {
+    match flag {
+        "--heatmap" | "--spec" | "--calibration" | "--skip-wall-thickness" => command == "check"
+        "--detail" | "--include-faces" => command != "export"
+        "--out" | "-o" => command != "check"
+        "--placement" => command != "orient"
+        "--orient" | "--no-thumbnail" | "--modifier" => command == "export"
+        _ => true
+    }
+}
+priv fn ask_of(command: str, mut w: sc.stdio.Words) -> Ask fails { sc.stdio.Stop } {
+    let input: Option<str> = .None
+    let printer = sc.print.DEFAULT_PRINTER.clone()
+    let material: Option<str> = .None
+    let first = chosen(try sc.print.printer(printer))?
+    let a = Ask { material: first.default_material(), printer: first }
+    if command == "export" { a.options.placement = .Fixed }
+    while next_flag(mut w) is .Some(f) {
+        match if knows(command, f.name) { f.name.clone() } else { "" } {
+            "--printer" => printer = f.text(mut w)?
+            "--material" => material = .Some(f.text(mut w)?)
+            "--unit" => a.unit = chosen(try sc.print.UnitMode.parse(f.text(mut w)?))?
+            "--scale" => a.scale = .Some(f.positive(mut w)?)
+            "--layer-height" => a.options.layer_height_mm = .Some(f.between(mut w, LAYERS.0, LAYERS.1)?)
+            "--nozzle" => a.options.nozzle_mm = .Some(f.between(mut w, NOZZLES.0, NOZZLES.1)?)
+            "--json" => { f.alone()?; a.json = true }
+            "--detail" => a.detail = detail_of(f.text(mut w)?)?
+            "--include-faces" => { f.alone()?; a.detail = .Full }
+            "--placement" => a.options.placement = chosen(try sc.print.Placement.parse(f.text(mut w)?))?
+            "--skip-wall-thickness" => { f.alone()?; a.options.skip_wall_thickness = true }
+            "--heatmap" => a.heatmap = .Some(f.text(mut w)?)
+            "--spec" => a.spec = .Some(f.text(mut w)?)
+            "--calibration" => a.calibration = .Some(f.text(mut w)?)
+            "--out" | "-o" => a.out = .Some(f.text(mut w)?)
+            "--orient" => { f.alone()?; a.orient = true }
+            "--no-thumbnail" => { f.alone()?; a.thumbnail = false }
+            "--modifier" => a.modifiers.push(f.text(mut w)?)
+            _ => {
+                if f.is_flag() { fail sc.stdio.misuse("unknown flag '${f.raw}' for $command") }
+                if input.is_some() { fail sc.stdio.misuse("unexpected positional argument '${f.raw}'") }
+                input = .Some(f.raw.clone())
+            }
+        }
+    }
+    a.input = input ?? { fail sc.stdio.misuse("missing <input> path (or '-' for stdin)") }
+    if command == "export" && a.out.is_none() { fail sc.stdio.misuse("export requires --out <path>") }
+    let on = chosen(try setup_of(printer, material))?
+    a.printer = on.0.clone()
+    a.material = on.1.clone()
+    a
+}
+/// A printer and what it prints with, by name.
+fn setup_of(printer: str, material: Option<str>) -> (sc.print.Printer, sc.print.Material) fails { sc.Error } {
+    let p = sc.print.printer(printer)?
+    let m = if material is .Some(name) { sc.print.material(name)? } else { p.default_material() }
+    (p, m)
+}
+/// The model someone named, in mm, and how it was brought there.
+priv fn opened(a: Ask) -> (sc.print.Model, sc.print.UnitScale) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    done(try { in_mm(sc.print.read_model_file(a.input)?, a.unit, a.scale)? })?
+}
+fn in_mm(m: sc.print.Model, unit: sc.print.UnitMode, scale: Option<f64>) -> (sc.print.Model, sc.print.UnitScale) fails { sc.Error } {
+    let u = m.units(unit, scale)?
+    (m.in_mm(u.scale_to_mm)?, u)
+}
+
+/// A JSON object of names and values that are JSON already, in this order. An empty value is left out.
+fn object(fields: [(str, str)]) -> str { "{${std.text.join(["${std.json.encode(name)}:$value" for (name, value) in fields if !value.is_empty()], ",")}}" }
+/// The JSON of something that may not be there, for `object`.
+fn maybe<T: std.Json>(v: Option<T>) -> str { if v is .Some(x) { std.json.encode(x) } else { "" } }
+/// The fields of one JSON object and then those of another.
+priv fn both(a: str, b: str) -> str { "${a[..a.len() - 1]},${b[1..]}" }
+priv fn report_json(r: sc.print.Report, d: Detail) -> str {
+    match d { .Summary => std.json.encode(r.summary()), .Compact => std.json.encode(r.compact()), .Full => std.json.encode(r) }
+}
+priv fn size_text(size: [f64]) -> str { std.text.join([sc.fixed(v, 1) for v in size], "x") }
+
+/// How the part does against a spec, in the coordinates it came in.
+fn spec_report(m: sc.print.Model, spec: sc.print.Spec, a: sc.print.AuditOptions, on: (sc.print.Printer, sc.print.Material), calibration: Option<sc.print.FitProfile>) -> sc.print.SpecReport needs { std.tasks.Tasks } {
+    let whole = sc.print.merged(m.parts)
+    spec.verify(whole, sc.print.find_bores(whole), sc.print.SpecContext {
+        printer_id: on.0.id.clone(), material_id: on.1.id.clone(), nozzle_mm: a.nozzle_mm ?? on.0.default_nozzle_mm
+        calibration: if calibration is .Some(c) { c.clone() } else { sc.print.FitProfile {} }
+    })
+}
+/// The width and height of a picture of a part's troubles.
+const HEATMAP: u64 = 512
+
+priv fn check(a: Ask) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let spec: Option<sc.print.Spec> = if a.spec is .Some(p) { .Some(chosen(try sc.print.Spec.load(p))?) } else { .None }
+    let calibration: Option<sc.print.FitProfile> = if a.calibration is .Some(p) { .Some(chosen(try sc.print.FitProfile.load(p))?) } else { .None }
+    let (m, unit) = opened(a)?
+    let r = sc.print.audit_parts(m.parts, a.printer, a.material, a.options)
+    let s: Option<sc.print.SpecReport> = if spec is .Some(want) { .Some(spec_report(m, want, a.options, (a.printer.clone(), a.material.clone()), calibration)) } else { .None }
+    if s is .Some(found) { if !found.passed { r.printable = false } }
+    if a.heatmap is .Some(p) {
+        let png = done(try sc.print.heatmap_png(sc.print.merged(m.parts), r.face_severities, HEATMAP))?
+        saved(p, png)?
+    }
+    if a.json {
+        sc.stdio.print(sc.stdio.pretty(both(report_json(r, a.detail), object([
+            ("unit", std.json.encode(unit)), ("ams_swaps", "${r.stats.ams_swap_count}"), ("purge_grams", std.json.encode(r.stats.purge_mass_g)), ("spec_report", maybe(s))
+        ]))))?
+    } else {
+        say_report(r)?
+        if s is .Some(found) { say_spec(found)? }
+        if a.heatmap is .Some(p) { sc.stdio.print("  heatmap: $p")? }
+    }
+    if r.printable { 0 } else { 3 }
+}
+priv fn say_report(r: sc.print.Report) needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    let s = r.stats
+    sc.stdio.print("${if r.printable { "PASS" } else { "FAIL" }} printer=${r.printer_id} material=${r.material_id} placement=${r.checked_pose.mode.label()} size=${size_text(s.size_mm)}mm vol=${sc.fixed(s.volume_cm3, 2)}cm3 mass=${sc.fixed(s.total_mass_g, 1)}g time=${sc.fixed(s.total_time_min, 1)}min swaps=${s.ams_swap_count} purge=${sc.fixed(s.purge_mass_g, 2)}g")?
+    let c = r.checks
+    for (name, status) in [
+        ("bed_adhesion", c.bed_adhesion), ("bridges", c.bridges), ("build_volume", c.build_volume), ("clearance", c.clearance), ("floating_islands", c.floating_islands)
+        ("material_and_swaps", c.material_and_swaps), ("overhangs", c.overhangs), ("wall_thickness", c.wall_thickness), ("watertight", c.watertight)
+    ] { sc.stdio.print("  check $name: ${sc.stdio.bare("$status").lower()}")? }
+    for i in r.issues { sc.stdio.print("  [${sc.stdio.bare("${i.severity}")}] ${i.check}: ${i.message}")? }
+}
+priv fn say_spec(s: sc.print.SpecReport) needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    sc.stdio.print("  spec: ${if s.passed { "pass" } else { "fail" }} (passed=${s.passed_count}, failed=${s.failed_count}, unchecked=${s.unchecked_count})")?
+    for f in s.features { if f.reason is .Some(why) { sc.stdio.print("    [${sc.stdio.bare("${f.status}")}] ${f.id}: $why")? } }
+}
+
+priv fn orient(a: Ask) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let (m, unit) = opened(a)?
+    let (parts, o) = done(try sc.print.orient_parts(m.parts, a.printer, a.material, a.options))?
+    let turned = sc.print.Model { label: m.label.clone(), parts: move parts }
+    if a.out is .Some(p) {
+        let how = sc.print.Save3mf { layer_height_mm: a.options.layer_height_mm, nozzle_mm: a.options.nozzle_mm }
+        let bytes = done(try turned.to_file(std.path.extension(p) ?? "", a.printer, a.material, how))?
+        saved(p, bytes)?
+    }
+    if a.json {
+        sc.stdio.print(sc.stdio.pretty(object([
+            ("printer_id", std.json.encode(a.printer.id)), ("material_id", std.json.encode(a.material.id)), ("unit", std.json.encode(unit))
+            ("rotated_from_input", "${o.rotated_from_input}"), ("candidates_evaluated", "${o.candidates.len()}"), ("best", std.json.encode(o.best))
+            ("report", report_json(o.report, a.detail)), ("ams_swaps", "${o.report.stats.ams_swap_count}"), ("purge_grams", std.json.encode(o.report.stats.purge_mass_g))
+            ("out_path", maybe(a.out)), ("candidates", std.json.encode(o.candidates))
+        ])))?
+        return 0
+    }
+    let b = o.best
+    let turn = std.text.join([sc.fixed(v, 1) for v in b.rotation_deg], ",")
+    sc.stdio.print("ORIENT printer=${a.printer.id} material=${a.material.id} rotated=${o.rotated_from_input} source=${b.source} score=${sc.fixed(b.score, 3)} rot_deg=[$turn] overhang_mm2=${sc.fixed(b.overhang_area_mm2, 2)} bed_mm2=${sc.fixed(b.bed_contact_area_mm2, 2)} printable=${o.report.printable}")?
+    if a.out is .Some(p) { sc.stdio.print("  out: $p")? }
+    0
+}
+
+/// A model as a file, and where it stood when it was written.
+struct Written {
+    bytes: Vec<u8>
+    format: str
+    pose: sc.print.Pose
+    box: sc.Aabb
+    parts: u64
+    oriented: bool
+    printer: str
+    material: str
+}
+/// Write a model in mm in the format the name `out` asks for, turned to print best when `orient` says so.
+fn written(m: sc.print.Model, out: str, on: (sc.print.Printer, sc.print.Material), options: sc.print.AuditOptions, orient: bool, thumbnail: bool = true, modifiers: Vec<str> = []) -> Written needs { std.tasks.Tasks } fails { sc.Error } {
+    let target = sc.print.Model { label: m.label.clone(), parts: m.parts.clone() }
+    let o = options.clone()
+    if orient {
+        target.parts = sc.print.orient_parts(m.parts, on.0, on.1, options)?.0
+        // Turning it also put it on the bed.
+        o.placement = .Fixed
+    }
+    let box = sc.print.bounds_of(target.parts)
+    let pose = sc.print.pose_for(box, on.0, o)
+    let format = std.text.ascii_lower_str(std.path.extension(out) ?? "")
+    let how = sc.print.Save3mf {
+        layer_height_mm: options.layer_height_mm, nozzle_mm: options.nozzle_mm, modifier_parts: modifiers.clone()
+        shift_mm: if pose.transform_3mf.is_some() { pose.shift() } else { sc.ZERO }
+    }
+    let bytes = target.to_file(format, on.0, on.1, how, thumbnail)?
+    Written { bytes: move bytes, format, pose: move pose, box, parts: target.parts.len(), oriented: orient, printer: on.0.id.clone(), material: on.1.id.clone() }
+}
+/// The answer to an export. The two ways to ask call the unit by different names.
+fn Written.json(w: Written, out: str, unit: sc.print.UnitScale, unit_name: str) -> str {
+    let size = w.box.size()
+    object([
+        ("ok", "true"), ("out", std.json.encode(out)), ("format", std.json.encode(w.format)), ("output_unit", std.json.encode(sc.print.unit_of_format(w.format)))
+        ("bytes", "${w.bytes.len()}"), ("printer_id", std.json.encode(w.printer)), ("material_id", std.json.encode(w.material)), ("oriented", "${w.oriented}")
+        ("checked_pose", std.json.encode(w.pose)), (unit_name.clone(), std.json.encode(unit)), ("parts", "${w.parts}")
+        ("bbox_min_mm", three(w.box.min)), ("bbox_max_mm", three(w.box.max)), ("size_mm", three(size))
+    ])
+}
+priv fn three(p: sc.V3) -> str { "[${std.json.encode(p.x)},${std.json.encode(p.y)},${std.json.encode(p.z)}]" }
+
+priv fn export(a: Ask) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let out = a.out.clone() ?? ""
+    let (m, unit) = opened(a)?
+    let w = done(try written(m, out, (a.printer.clone(), a.material.clone()), a.options, a.orient, a.thumbnail, a.modifiers))?
+    saved(out, w.bytes)?
+    if a.json { sc.stdio.print(sc.stdio.pretty(w.json(out, unit, "unit")))? } else {
+        let size = w.box.size()
+        sc.stdio.print("OK exported '$out' (${w.bytes.len()} bytes, format=${w.format}, parts=${w.parts}, size=${size_text([size.x, size.y, size.z])}mm, oriented=${w.oriented}, placement=${w.pose.mode.label()})")?
+    }
+    0
+}
+
+priv fn fit(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sc.stdio.Stop } {
+    let printer = sc.print.DEFAULT_PRINTER.clone()
+    let material: Option<str> = .None
+    let nozzle: Option<f64> = .None
+    let shaft: Option<f64> = .None
+    let clearance: Option<f64> = .None
+    let orientation = sc.print.BoreOrientation.Vertical
+    let calibration: Option<str> = .None
+    let json = false
+    while next_flag(mut w) is .Some(f) {
+        match f.name {
+            "--printer" => printer = f.text(mut w)?
+            "--material" => material = .Some(f.text(mut w)?)
+            "--nozzle" => nozzle = .Some(f.between(mut w, NOZZLES.0, NOZZLES.1)?)
+            "--shaft" | "--nominal-shaft" => shaft = .Some(f.positive(mut w)?)
+            "--clearance" | "--radial-clearance" => {
+                let v = std.num.parse_f64(f.text(mut w)?) ?? { fail sc.stdio.misuse("${f.name} requires a finite number") }
+                if !std.f64.is_finite(v) { fail sc.stdio.misuse("${f.name} must be finite") }
+                clearance = .Some(v)
+            }
+            "--orientation" => orientation = chosen(try sc.print.BoreOrientation.parse(f.text(mut w)?))?
+            "--calibration" => calibration = .Some(f.text(mut w)?)
+            "--json" => { f.alone()?; json = true }
+            _ => fail sc.stdio.misuse("unknown argument '${f.raw}' for fit")
+        }
+    }
+    let shaft_mm = shaft ?? { fail sc.stdio.misuse("fit requires --shaft <mm>") }
+    let radial_clearance_mm = clearance ?? { fail sc.stdio.misuse("fit requires --clearance <mm>") }
+    let r = chosen(try {
+        let on = setup_of(printer, material)?
+        let shop = if calibration is .Some(p) { sc.print.FitProfile.load(p)? } else { sc.print.FitProfile {} }
+        shop.resolve(sc.print.FitQuery { printer: on.0.id.clone(), nozzle_mm: nozzle ?? on.0.default_nozzle_mm, material: on.1.id.clone(), orientation, shaft_mm, radial_clearance_mm })?
+    })?
+    if json { sc.stdio.print(sc.stdio.pretty(std.json.encode(r)))?; return 0 }
+    let grown = if r.diametral_correction_mm is .Some(c) { "${sc.stdio.signed(c, 3)}mm" } else { "missing" }
+    sc.stdio.print("FIT printer=${r.printer_id} nozzle=${sc.fixed(r.nozzle_mm, 2)}mm material=${r.material_id} orientation=${r.orientation.label()} shaft=${sc.fixed(r.nominal_shaft_diameter_mm, 3)}mm radial_clearance=${sc.fixed(r.radial_clearance_mm, 3)}mm target_bore=${sc.fixed(r.target_finished_bore_diameter_mm, 3)}mm diametral_correction=$grown cutter=${sc.fixed(r.compensated_cutter_diameter_mm, 3)}mm status=${sc.stdio.bare("${r.calibration_status}")}")?
+    0
+}
+
+/// The machines, plastics and inserts there are data for.
+fn lists(tech: Option<sc.print.Tech>) -> (Vec<sc.print.Printer>, Vec<sc.print.Material>, Vec<sc.print.HeatInsert>) {
+    ([p.clone() for p in sc.print.printers() if (tech ?? p.tech) == p.tech], [m.clone() for m in sc.print.materials() if (tech ?? m.tech) == m.tech], sc.print.heat_inserts())
+}
+fn lists_json(l: (Vec<sc.print.Printer>, Vec<sc.print.Material>, Vec<sc.print.HeatInsert>)) -> str {
+    object([("printers", std.json.encode(l.0)), ("materials", std.json.encode(l.1)), ("heat_inserts", std.json.encode(l.2))])
+}
+priv fn profiles(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    let tech: Option<sc.print.Tech> = .None
+    let json = false
+    while next_flag(mut w) is .Some(f) {
+        match f.name {
+            "--tech" => tech = .Some(chosen(try sc.print.Tech.parse(f.text(mut w)?))?)
+            "--json" => { f.alone()?; json = true }
+            _ => fail sc.stdio.misuse("unknown argument '${f.raw}' for profiles")
+        }
+    }
+    let all = lists(tech)
+    if json { sc.stdio.print(sc.stdio.pretty(lists_json(all)))?; return 0 }
+    sc.stdio.print("Printers (${all.0.len()}):")?
+    for p in all.0 {
+        sc.stdio.print("  ${sc.stdio.left(p.id, 22)} ${sc.stdio.bare("${p.tech}")} ${sc.stdio.bare("${p.kinematics}")} ${size_text(p.build_volume_mm)}mm nozzle=${sc.fixed(p.default_nozzle_mm, 2)}mm")?
+    }
+    sc.stdio.print("Materials (${all.1.len()}):")?
+    for m in all.1 {
+        sc.stdio.print("  ${sc.stdio.left(m.id, 12)} ${sc.stdio.bare("${m.tech}")} density=${sc.fixed(m.density_g_cm3, 2)}g/cm3 overhang<=${sc.fixed(m.max_overhang_deg, 0)}deg min_wall=${sc.fixed(m.min_wall_mm, 2)}mm")?
+    }
+    sc.stdio.print("Heat-Set Inserts (${all.2.len()}):")?
+    for h in all.2 {
+        sc.stdio.print("  ${sc.stdio.left(h.id, 10)} pilot=${sc.fixed(h.pilot_hole_mm, 1)}mm depth=${sc.fixed(h.blind_depth_mm, 1)}mm min_boss=${sc.fixed(h.min_boss_od_mm, 1)}mm")?
+    }
+    0
+}

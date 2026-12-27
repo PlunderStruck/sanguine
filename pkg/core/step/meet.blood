@@ -1,0 +1,302 @@
+namespace sc.step
+
+/// How a surface looks when cut along an axis it turns about: a line or a circle, with `x` the
+/// distance from the axis and `y` the way along it.
+@derive(Copy) priv enum Outline { Straight { n: sc.V2, c: f64 }, Round { center: sc.V2, r: f64 } }
+
+/// Outline of `s` about the axis through `at` along `dir`, which `s` must turn about.
+priv fn outline(s: sc.Surface, at: sc.V3, dir: sc.V3) -> Outline {
+    let y = s.origin.sub(at).dot(dir)
+    match s.shape {
+        .Plane => .Straight { n: sc.v2(0.0, 1.0), c: y }
+        .Cylinder(r) => .Straight { n: sc.v2(1.0, 0.0), c: r }
+        .Cone { base_radius, semi_angle } => {
+            let n = sc.v2(std.f64.cos(semi_angle), -std.f64.copysign(std.f64.sin(semi_angle), s.axis.dot(dir)))
+            .Straight { n, c: base_radius * n.x + y * n.y }
+        }
+        .Sphere(r) => .Round { center: sc.v2(0.0, y), r }
+        .Torus { major, minor } => .Round { center: sc.v2(major, y), r: minor }
+        // Turns about nothing, so nobody asks.
+        .Rolled { radius, .. } => .Round { center: sc.v2(0.0, y), r: radius }
+    }
+}
+
+/// Where two outlines cross, or the one point where they touch to within `slack`.
+priv fn crossings(a: Outline, b: Outline, slack: f64) -> Vec<sc.V2> {
+    match (a, b) {
+        (.Straight { n: na, c: ca }, .Straight { n: nb, c: cb }) => {
+            let det = na.cross(nb)
+            if std.f64.abs(det) < 1e-9 { return [] }
+            [sc.v2((ca * nb.y - cb * na.y) / det, (na.x * cb - nb.x * ca) / det)]
+        }
+        (.Straight { n, c }, .Round { center, r }) => line_circle(n, c, center, r, slack)
+        (.Round { center, r }, .Straight { n, c }) => line_circle(n, c, center, r, slack)
+        (.Round { center: p, r }, .Round { center: q, r: s }) => {
+            let d = q.sub(p).len()
+            if d <= slack || d > r + s + slack || d < std.f64.abs(r - s) - slack { return [] }
+            let u = q.sub(p).scale(1.0 / d)
+            // Touching circles leave a rounding error under the root, which would split one point into two.
+            if d > r + s - slack { return [p.add(u.scale(r))] }
+            if d < std.f64.abs(r - s) + slack { return [p.add(u.scale(std.f64.copysign(r, r - s)))] }
+            let x = (d * d + r * r - s * s) / (2.0 * d)
+            line_circle(u, p.dot(u) + x, p, r, slack)
+        }
+    }
+}
+priv fn line_circle(n: sc.V2, c: f64, center: sc.V2, r: f64, slack: f64) -> Vec<sc.V2> {
+    let h = c - n.dot(center)
+    if std.f64.abs(h) > r + slack { return [] }
+    if std.f64.abs(h) > r - slack { return [center.add(n.scale(std.f64.copysign(r, h)))] }
+    let w = std.f64.sqrt(r * r - h * h)
+    let foot = center.add(n.scale(h))
+    let u = sc.v2(-n.y, n.x)
+    [foot.add(u.scale(w)), foot.sub(u.scale(w))]
+}
+
+/// Whether `s` keeps its shape when turned about the line through `at` along `dir`.
+priv fn turns_about(s: sc.Surface, at: sc.V3, dir: sc.V3, size: f64) -> bool {
+    let off = s.origin.sub(at).cross(dir).len()
+    let tilt = s.axis.cross(dir).len()
+    match s.shape {
+        .Plane => tilt <= FINE
+        .Sphere(_) => off <= FINE * size
+        .Cylinder(_) => tilt <= FINE && off <= FINE * size
+        .Cone { .. } => tilt <= FINE && off <= FINE * size
+        .Torus { .. } => tilt <= FINE && off <= FINE * size
+        .Rolled { .. } => false
+    }
+}
+/// Edges must lie on their surfaces to within this share of the solid's size.
+priv const FINE: f64 = 1e-10
+
+/// The line both surfaces turn about, if there is one.
+priv fn shared_axis(a: sc.Surface, b: sc.Surface, size: f64) -> Option<(sc.V3, sc.V3)> {
+    let dir = match (a.shape, b.shape) {
+        (.Plane, .Plane) => { return .None }
+        (.Sphere(_), .Sphere(_)) => {
+            let d = b.origin.sub(a.origin)
+            if d.len() <= FINE * size { return .None }
+            d.normalized()
+        }
+        (.Sphere(_), _) => b.axis
+        (.Plane, .Sphere(_)) => a.axis
+        (.Plane, _) => b.axis
+        _ => a.axis
+    }
+    let at = if a.shape is .Plane { b.origin } else { a.origin }
+    if turns_about(a, at, dir, size) && turns_about(b, at, dir, size) { .Some((at, dir)) } else { .None }
+}
+
+/// The lines, circles and ellipses along which two different surfaces cross or touch, as far as
+/// they follow from the surfaces alone. `near` picks the spot where two bent tubes may join.
+/// Empty when the surfaces meet in some other curve.
+priv fn tracks(a: sc.Surface, b: sc.Surface, near: sc.V3, size: f64) -> Vec<Track> {
+    if a.shape is .Rolled { .. } || b.shape is .Rolled { .. } { return rolled_joint(a, b, near, size) }
+    if shared_axis(a, b, size) is .Some(line) {
+        let (at, dir) = line
+        let out: Vec<Track> = []
+        for p in crossings(outline(a, at, dir), outline(b, at, dir), FINE * size) {
+            if p.x > FINE * size { out.push(ring(at.add_scaled(dir, p.y), dir, p.x)) }
+        }
+        return out
+    }
+    match (a.shape, b.shape) {
+        (.Plane, .Plane) => plane_plane(a, b)
+        (.Plane, .Cylinder(r)) => plane_cylinder(a, b, r, size)
+        (.Cylinder(r), .Plane) => plane_cylinder(b, a, r, size)
+        (.Plane, .Cone { semi_angle, .. }) => plane_cone(a, b, semi_angle, size)
+        (.Cone { semi_angle, .. }, .Plane) => plane_cone(b, a, semi_angle, size)
+        (.Plane, .Torus { major, minor }) => plane_torus(a, b, major, minor, size)
+        (.Torus { major, minor }, .Plane) => plane_torus(b, a, major, minor, size)
+        (.Cylinder(r), .Cylinder(s)) => cylinder_cylinder(a, r, b, s, size)
+        (.Cylinder(_), .Cone { .. }) => around_one_ball(a, b, size)
+        (.Cone { .. }, .Cylinder(_)) => around_one_ball(a, b, size)
+        (.Cone { .. }, .Cone { .. }) => around_one_ball(a, b, size)
+        _ => tube_joint(a, b, near, size)
+    }
+}
+priv fn ring(center: sc.V3, axis: sc.V3, r: f64) -> Track {
+    .Round(sc.step.Oval { center, axis, long: sc.ortho_ref_dir(axis, .Some(sc.AXIS_X)), a: r, b: r })
+}
+
+priv fn plane_plane(a: sc.Surface, b: sc.Surface) -> Vec<Track> {
+    let d = a.axis.cross(b.axis)
+    if d.len() < 1e-9 { return [] }
+    let dir = d.normalized()
+    // From a point of the first plane, walk inside that plane to the second.
+    let along = dir.cross(a.axis)
+    let at = a.origin.add_scaled(along, b.origin.sub(a.origin).dot(b.axis) / along.dot(b.axis))
+    [.Straight { at, dir }]
+}
+
+priv fn plane_cylinder(p: sc.Surface, c: sc.Surface, r: f64, size: f64) -> Vec<Track> {
+    let tilt = c.axis.dot(p.axis)
+    if std.f64.abs(tilt) <= FINE {
+        let dir = c.axis.add_scaled(p.axis, -tilt).normalized()
+        let side = p.axis.cross(dir)
+        return [.Straight { at: c.origin.add_scaled(p.axis, q.y).add_scaled(side, q.x), dir }
+            for q in line_circle(sc.v2(0.0, 1.0), -p.signed_distance(c.origin), sc.v2(0.0, 0.0), r, FINE * size)]
+    }
+    // A very shallow cut is far longer than the solid, and loses its digits as an ellipse.
+    if std.f64.abs(tilt) < 1e-3 { return [] }
+    let center = c.origin.add_scaled(c.axis, -p.signed_distance(c.origin) / tilt)
+    let long = c.axis.add_scaled(p.axis, -tilt).normalized()
+    [.Round(sc.step.Oval { center, axis: p.axis, long, a: r / std.f64.abs(tilt), b: r })]
+}
+
+priv fn cone_tip(c: sc.Surface) -> sc.V3 {
+    match c.shape {
+        .Cone { base_radius, semi_angle } => c.origin.add_scaled(c.axis, -base_radius / std.f64.tan(semi_angle))
+        _ => c.origin
+    }
+}
+priv fn plane_cone(p: sc.Surface, c: sc.Surface, angle: f64, size: f64) -> Vec<Track> {
+    let tip = cone_tip(c)
+    let height = -p.signed_distance(tip)
+    // Look at the plane from the side where it leans towards the wide end.
+    let n = if p.axis.dot(c.axis) < 0.0 { p.axis.neg() } else { p.axis }
+    let lean = n.dot(c.axis)
+    if std.f64.abs(height) <= FINE * size {
+        let inside = c.axis.add_scaled(n, -lean)
+        let s = inside.len()
+        let k = std.f64.cos(angle) / s
+        if s < 1e-9 || k > 1.0 + FINE { return [] }
+        let mid = inside.div(s)
+        if k > 1.0 - FINE { return [.Straight { at: tip, dir: mid }] }
+        let side = n.cross(mid).scale(std.f64.sqrt(1.0 - k * k))
+        return [.Straight { at: tip, dir: mid.scale(k).add(side) }, .Straight { at: tip, dir: mid.scale(k).sub(side) }]
+    }
+    let d = if p.axis.dot(c.axis) < 0.0 { -height } else { height }
+    let up = n.add_scaled(c.axis, -lean).normalized()
+    let near = c.axis.scale(std.f64.cos(angle)).add_scaled(up, std.f64.sin(angle))
+    let far = c.axis.scale(std.f64.cos(angle)).add_scaled(up, -std.f64.sin(angle))
+    // Beyond this lean the cut is a parabola or hyperbola, or an ellipse too long to be of use.
+    if d <= 0.0 || n.dot(far) < 1e-3 { return [] }
+    let t0 = d / n.dot(near)
+    let t1 = d / n.dot(far)
+    let v0 = tip.add_scaled(near, t0)
+    let v1 = tip.add_scaled(far, t1)
+    let reach = v1.sub(v0)
+    [.Round(sc.step.Oval {
+        center: v0.lerp(v1, 0.5), axis: p.axis, long: reach.normalized()
+        a: 0.5 * reach.len(), b: std.f64.sin(angle) * std.f64.sqrt(t0 * t1)
+    })]
+}
+
+priv fn plane_torus(p: sc.Surface, t: sc.Surface, major: f64, minor: f64, size: f64) -> Vec<Track> {
+    // Only a cut through the axis is left here: it shows the tube's round section on both sides.
+    if std.f64.abs(p.axis.dot(t.axis)) > FINE || std.f64.abs(p.signed_distance(t.origin)) > FINE * size { return [] }
+    let side = p.axis.cross(t.axis).normalized()
+    [ring(t.origin.add_scaled(side, major), p.axis, minor), ring(t.origin.add_scaled(side, -major), p.axis, minor)]
+}
+
+priv fn cylinder_cylinder(a: sc.Surface, r: f64, b: sc.Surface, s: f64, size: f64) -> Vec<Track> {
+    let between = b.origin.sub(a.origin)
+    if a.axis.cross(b.axis).len() <= FINE {
+        let off = between.add_scaled(a.axis, -between.dot(a.axis))
+        let d = off.len()
+        if d <= FINE * size { return [] }
+        let u = off.div(d)
+        let v = a.axis.cross(u)
+        return [.Straight { at: a.origin.add_scaled(u, q.x).add_scaled(v, q.y), dir: a.axis }
+            for q in crossings(.Round { center: sc.v2(0.0, 0.0), r }, .Round { center: sc.v2(d, 0.0), r: s }, FINE * size)]
+    }
+    around_one_ball(a, b, size)
+}
+
+/// Two cylinders or cones that both wrap closely around one ball where their axes cross. They meet
+/// in two flat curves: measured from the ball, the square of the distance along each surface is the
+/// square of a linear function, so where the surfaces meet those two functions are equal or opposite.
+priv fn around_one_ball(a: sc.Surface, b: sc.Surface, size: f64) -> Vec<Track> {
+    let across = a.axis.cross(b.axis)
+    if across.len() <= FINE { return [] }
+    across = across.normalized()
+    let between = b.origin.sub(a.origin)
+    let along = across.cross(b.axis)
+    let hub = a.origin.add_scaled(a.axis, between.dot(along) / a.axis.dot(along))
+    let r = -a.signed_distance(hub)
+    if std.f64.abs(between.dot(across)) > FINE * size || r <= FINE * size || std.f64.abs(r + b.signed_distance(hub)) > FINE * size { return [] }
+    let out: Vec<Track> = []
+    for sign in [1.0f64, -1.0] {
+        let n = a.axis.scale(1.0 / std.f64.cos(slope(a))).add_scaled(b.axis, sign / std.f64.cos(slope(b)))
+        let shift = r * (std.f64.tan(slope(a)) + sign * std.f64.tan(slope(b)))
+        let plane = sc.Surface.plane(hub.add_scaled(n, -shift / n.len_sq()), n)
+        out.append_move(tracks(plane, a, hub, size))
+    }
+    out
+}
+/// Half the opening angle of a cone; a cylinder does not open.
+priv fn slope(s: sc.Surface) -> f64 {
+    match s.shape {
+        .Cone { semi_angle, .. } => semi_angle
+        _ => 0.0
+    }
+}
+
+/// The middle line of a pipe-like surface near `p`, and the pipe's radius. A ball has a point for one.
+priv fn spine(s: sc.Surface, p: sc.V3) -> Option<(sc.Mid, f64)> {
+    match s.shape {
+        .Cylinder(r) => .Some((sc.Mid { at: s.origin.add_scaled(s.axis, p.sub(s.origin).dot(s.axis)), dir: s.axis, bow: sc.ZERO }, r))
+        .Torus { major, minor } => {
+            let out = sc.ortho_ref_dir(s.axis, .Some(p.sub(s.origin)))
+            let r = std.f64.abs(major)
+            .Some((sc.Mid { at: s.origin.add_scaled(out, r), dir: s.axis.cross(out), bow: out.scale(-1.0 / sc.greater(r, 1e-100)) }, minor))
+        }
+        .Sphere(r) => .Some((sc.Mid { at: s.origin, dir: sc.ZERO, bow: sc.ZERO }, r))
+        .Rolled { radius, .. } => if s.middle_near(p) is .Some(m) { .Some((m, radius)) } else { .None }
+        _ => .None
+    }
+}
+/// A rolled fillet runs into another one, or into a pipe or a ball, along the round section where their middle lines
+/// touch. One line turns more than the other there, so how their directions differ tells how far it is to that place.
+priv fn rolled_joint(a: sc.Surface, b: sc.Surface, near: sc.V3, size: f64) -> Vec<Track> {
+    let (roll, other) = if a.shape is .Rolled { .. } { (a, b) } else { (b, a) }
+    let from = if other.shape is .Sphere(_) { other.origin } else { near }
+    let .Some((p, r)) = spine(roll, from) else { return [] }
+    let .Some((q, s)) = spine(other, p.at) else { return [] }
+    if std.f64.abs(r - s) > FINE * size { return [] }
+    if !(other.shape is .Sphere(_)) {
+        for _ in 0..4 {
+            let way = if p.dir.dot(q.dir) < 0.0 { -1.0 } else { 1.0 }
+            let more = p.bow.sub(q.bow)
+            if more.len() * size < 1e-6 { break }
+            let step = -p.dir.sub(q.dir.scale(way)).dot(more) / more.len_sq()
+            if std.f64.abs(step) > 0.1 * size { return [] }
+            let .Some((next, _)) = spine(roll, p.at.add_scaled(p.dir, step)) else { return [] }
+            p = next
+            let .Some((beside, _)) = spine(other, p.at) else { return [] }
+            q = beside
+            if std.f64.abs(step) < 1e-9 * size { break }
+        }
+        if p.dir.cross(q.dir).len() > 1e-6 { return [] }
+    }
+    if p.at.sub(q.at).len() <= FINE * size { [ring(p.at.lerp(q.at, 0.5), p.dir, r)] } else { [] }
+}
+/// Two pipes of one width that run into each other smoothly touch along one round section.
+priv fn tube_joint(a: sc.Surface, b: sc.Surface, near: sc.V3, size: f64) -> Vec<Track> {
+    let bent = if a.shape is .Torus { a } else { b }
+    let other = if a.shape is .Torus { b } else { a }
+    if !(bent.shape is .Torus) { return [] }
+    // Where the bend's middle line runs along the other pipe's.
+    let spot = match other.shape {
+        .Sphere(_) => other.origin
+        .Cylinder(_) => other.origin.add_scaled(other.axis, bent.origin.sub(other.origin).dot(other.axis))
+        .Torus { .. } => {
+            let shared = bent.axis.cross(other.axis)
+            let between = other.origin.sub(bent.origin)
+            if shared.len() < 1e-6 {
+                // Bends in one plane join on the line through their centres.
+                let toward = if near.sub(bent.origin).dot(between) < 0.0 { between.neg() } else { between }
+                bent.origin.add(toward)
+            } else {
+                let along = shared.normalized().cross(bent.axis)
+                bent.origin.add_scaled(along, between.dot(other.axis) / along.dot(other.axis))
+            }
+        }
+        _ => { return [] }
+    }
+    let .Some((p, r)) = spine(bent, spot) else { return [] }
+    let .Some((q, s)) = spine(other, p.at) else { return [] }
+    let same = p.at.sub(q.at).len() <= FINE * size && std.f64.abs(r - s) <= FINE * size && p.dir.cross(q.dir).len() <= FINE
+    if same { [ring(p.at, p.dir, r)] } else { [] }
+}

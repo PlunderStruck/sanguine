@@ -1,0 +1,159 @@
+namespace sc.uv
+
+priv fn even(mut t: std.Tape, a: f64, b: f64) -> f64 { a + (b - a) * t.pick(1000).to_f64() / 999.0 }
+priv fn close(a: f64, b: f64, slack: f64) -> bool { std.f64.abs(a - b) <= slack }
+/// Signed area of the texture on face `f`.
+priv fn page_area(m: sc.Mesh, f: u64) -> f64 {
+    let q = m.faces[f].uvs
+    let sum = 0.0
+    for i in 0..q.len() {
+        let r = q[(i + 1) % q.len()]
+        sum += 0.5 * (q[i][0].to_f64() * r[1].to_f64() - r[0].to_f64() * q[i][1].to_f64())
+    }
+    sum
+}
+
+test "every side of a box gets the texture the right way round and to scale" {
+    let m = sc.test_box(sc.v3(1.0, 2.0, 3.0), sc.v3(3.0, 3.5, 4.0))
+    sc.uv.box_project(mut m, sc.uv.BoxProjection { scale: 0.5 })?
+    for f in 0..m.faces.len() {
+        let n = m.face_normal(f)
+        for i in 0..4u64 {
+            let p = m.verts[m.faces[f].ring.at(i)].scale(0.5)
+            let want = if n.z != 0.0 { sc.v2(n.z * p.x, p.y) } else if n.x != 0.0 { sc.v2(n.x * p.y, p.z) } else { sc.v2(-n.y * p.x, p.z) }
+            assert m.faces[f].uvs[i] == [want.x.to_f32(), want.y.to_f32()]
+        }
+    }
+    // Along X, the texture runs up along X on every side but the two ends.
+    sc.uv.box_project(mut m, sc.uv.BoxProjection { axis: .Some("X") })?
+    for f in 0..m.faces.len() {
+        if m.face_normal(f).x != 0.0 { continue }
+        for i in 0..4u64 { assert m.faces[f].uvs[i][1].to_f64() == m.verts[m.faces[f].ring.at(i)].x }
+    }
+    // Rounding does not choose the side of a face at 45 degrees.
+    for off in [-1e-12f64, 0.0, 1e-12] {
+        let slope = sc.Mesh.new()
+        slope.verts = [sc.v3(0.0, 0.0, 0.0), sc.v3(1.0, 0.0, -1.0 - off), sc.v3(1.0, 1.0, -1.0 - off), sc.v3(0.0, 1.0, 0.0)]
+        let _ = slope.add_face([0, 1, 2, 3], 1, "slope")
+        sc.uv.box_project(mut slope, sc.uv.BoxProjection {})?
+        assert slope.faces[0].uvs[1] == [1.0, 0.0]
+    }
+}
+
+test "box projection keeps areas, fits the part of the page it is given, and works at any size" {
+    verify.property(seed: 61, trials: 400) { mut t =>
+        let m = sc.test_solid(mut t)
+        m.rotate_deg(even(mut t, 0.0, 360.0), even(mut t, 0.0, 360.0), even(mut t, 0.0, 360.0))
+        let size = [1e-9f64, 1e-3, 1.0, 1e6][t.pick(4)]
+        m.scale(sc.V3.splat(size))
+        let scale = even(mut t, 0.1, 4.0) / size
+        let axis: Option<str> = match t.pick(4) { 0 => .None, 1 => .Some("x"), 2 => .Some("y"), _ => .Some("z") }
+        sc.uv.box_project(mut m, sc.uv.BoxProjection { scale, axis: axis.clone() }) ?? { return false }
+        for f in 0..m.faces.len() {
+            // The side a face looks at most sees at least 1/sqrt(3) of it.
+            let real = m.face_area(f) * scale * scale
+            let flat = page_area(m, f)
+            let slack = 1e-4 * (1.0 + real)
+            if std.f64.abs(flat) > real + slack || std.f64.abs(flat) < 0.577 * real - slack { return false }
+            if axis == .None && flat < -slack { return false }
+        }
+        let u = even(mut t, 0.0, 0.5)
+        let v = even(mut t, 0.0, 0.5)
+        sc.uv.box_project(mut m, sc.uv.BoxProjection { rect: .Some([u, v, u + 0.25, v + 0.5]) }) ?? { return false }
+        for f in m.faces {
+            let low = [9.0f64, 9.0]
+            let high = [-9.0f64, -9.0]
+            for q in f.uvs { for k in 0..2u64 { low[k] = std.f64.min(low[k], q[k].to_f64()); high[k] = std.f64.max(high[k], q[k].to_f64()) } }
+            if !close(low[0], u, 1e-6) || !close(low[1], v, 1e-6) || !close(high[0], u + 0.25, 1e-6) || !close(high[1], v + 0.5, 1e-6) { return false }
+        }
+        true
+    }
+    let m = sc.test_box(sc.ZERO, sc.v3(4.0, 0.2, 0.2))
+    // Grain along X keeps its scale, and only runs across the part of the page.
+    sc.uv.box_project(mut m, sc.uv.BoxProjection { scale: 0.25, axis: .Some("x"), rect: .Some([0.5, 0.125, 0.75, 0.25]) })?
+    for f in 0..m.faces.len() {
+        if m.face_normal(f).x != 0.0 { continue }
+        for i in 0..4u64 {
+            let q = m.faces[f].uvs[i]
+            assert (q[0] == 0.5 || q[0] == 0.75) && q[1].to_f64() == 0.125 + 0.25 * m.verts[m.faces[f].ring.at(i)].x
+        }
+    }
+}
+
+test "box projection says what is wrong with its settings" {
+    let refusal: fn(sc.uv.BoxProjection) -> str = { how =>
+        let m = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        sc.test_refusal(try sc.uv.box_project(mut m, how))
+    }
+    assert refusal(sc.uv.BoxProjection { scale: 0.0 }) == "box_uv: scale must be finite and > 0 (got 0)"
+    assert refusal(sc.uv.BoxProjection { scale: std.f64.INFINITY }) == "box_uv: scale must be finite and > 0 (got inf)"
+    assert refusal(sc.uv.BoxProjection { axis: .Some("w") }) == "box_uv: axis must be x, y, or z (got 'w')"
+    let page = "box_uv: rect=(u0, v0, u1, v1) must be finite with u1 > u0 and v1 > v0"
+    assert refusal(sc.uv.BoxProjection { rect: .Some([0.5, 0.0, 0.5, 1.0]) }) == page
+    assert refusal(sc.uv.BoxProjection { rect: .Some([0.0, std.f64.NAN, 1.0, 1.0]) }) == page
+    let none = sc.Mesh.new()
+    assert sc.test_refusal(try sc.uv.box_project(mut none, sc.uv.BoxProjection {})) == "box_uv: empty mesh"
+}
+
+test "texture pieces end at seams and where the coordinates differ" {
+    let m = sc.Mesh.new()
+    m.verts = [sc.ZERO, sc.AXIS_X, sc.AXIS_Y, sc.v3(1.0, 1.0, 0.0)]
+    let _ = m.add_face([0, 1, 2], 0, "a")
+    let _ = m.add_face([2, 1, 3], 0, "b")
+    let uv: Vec<[f32; 2]> = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let whole = Vec.filled(6, false)
+    assert sc.uv.indexed_islands(m, uv, whole)? == [[0u64, 1]]
+    // The shared edge starts at corner 1 of the first triangle and corner 3, the first of the second.
+    for corner in [1u64, 3] {
+        let cut = whole.clone()
+        cut[corner] = true
+        assert sc.uv.indexed_islands(m, uv, cut)? == [[0u64], [1]]
+    }
+    let other = whole.clone()
+    other[0] = true
+    assert sc.uv.indexed_islands(m, uv, other)? == [[0u64, 1]]
+    let near = uv.clone()
+    near[3][0] += 1e-6
+    assert sc.uv.indexed_islands(m, near, whole)? == [[0u64], [1]]
+
+    let short = uv.clone()
+    short.truncate(5)
+    assert sc.test_refusal(try sc.uv.indexed_islands(m, short, whole)) == "indexed_islands: expected 6 UV corners, got 5"
+    let none: Vec<bool> = []
+    assert sc.test_refusal(try sc.uv.indexed_islands(m, uv, none)) == "indexed_islands: expected 6 cut flags, got 0"
+    near[4][1] = std.f32.NAN
+    assert sc.test_refusal(try sc.uv.indexed_islands(m, near, whole)) == "indexed_islands: non-finite UV at corner 4"
+    let bad = sc.Mesh.new()
+    bad.verts = m.verts.clone()
+    let _ = bad.add_face([0, 1, 2], 0, "a")
+    let _ = bad.add_face([1, 2, 3], 0, "b")
+    assert sc.test_refusal(try sc.uv.indexed_islands(bad, uv, whole)) == "indexed_islands: duplicate directed edge (1, 2)"
+}
+
+test "packed boxes stay on the page and apart" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 62, trials: 150) { mut t =>
+            let n = 1 + t.pick(if t.pick(8) == 0 { 500 } else { 70 })
+            let wide = even(mut t, 0.01, 1.0)
+            let sizes = [sc.v2(even(mut t, 0.001, 1.0), even(mut t, 0.001, wide)) for _ in 0..n]
+            let margin = std.f64.min([0.0f64, 0.005, 0.05][t.pick(3)], std.f64.sqrt(0.45 / n.to_f64()))
+            let (side, spots) = pack(sizes, margin)
+            if spots.len() != n { return false }
+            let area = 0.0
+            for i in 0..n {
+                let (a, s) = (sizes[i], spots[i])
+                let w = if s.turned { a.y } else { a.x }
+                let h = if s.turned { a.x } else { a.y }
+                area += w * h
+                if s.x < 0.0 || s.y < 0.0 || s.x + w > side * (1.0 + 1e-9) || s.y + h > side * (1.0 + 1e-9) { return false }
+                for j in 0..i {
+                    let (b, r) = (sizes[j], spots[j])
+                    let across = std.f64.max(s.x - r.x - if r.turned { b.y } else { b.x }, r.x - s.x - w)
+                    let up = std.f64.max(s.y - r.y - if r.turned { b.x } else { b.y }, r.y - s.y - h)
+                    if std.f64.max(across, up) < side * margin - 1e-7 * side { return false }
+                }
+            }
+            area <= side * side * (1.0 + 1e-9) && spots.len() == n
+        }
+    }
+}

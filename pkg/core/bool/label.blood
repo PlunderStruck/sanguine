@@ -1,0 +1,305 @@
+namespace sc.bool
+
+/// What becomes of a region or a face.
+@derive(Copy, Eq, Show) priv enum Fate { Drop, Keep, KeepFlipped }
+
+/// How deep the front of every sheet lies in one of the solids. Sheets are joined up along their edges, each knowing
+/// how much deeper it lies than the one it is joined to.
+priv struct Depths { up: Vec<u64>, by: Vec<i64> }
+
+/// Root of `x` and how much deeper `x` lies.
+priv fn root_of(mut d: Depths, x: u64) -> (u64, i64) {
+    let r = x
+    let sum: i64 = 0
+    while d.up[r] != r {
+        sum += d.by[r]
+        r = d.up[r]
+    }
+    // Hang everything on the way straight under the root.
+    let at = x
+    let rest = sum
+    while d.up[at] != r && at != r {
+        let next = d.up[at]
+        let step = d.by[at]
+        d.up[at] = r
+        d.by[at] = rest
+        rest -= step
+        at = next
+    }
+    (r, sum)
+}
+/// Record that `y` lies `more` deeper than `x`. False when that contradicts what is known.
+priv fn relate(mut d: Depths, x: u64, y: u64, more: i64) -> bool {
+    let (rx, dx) = root_of(mut d, x)
+    let (ry, dy) = root_of(mut d, y)
+    if rx == ry { return dy - dx == more }
+    if rx < ry {
+        d.up[ry] = rx
+        d.by[ry] = dx + more - dy
+    } else {
+        d.up[rx] = ry
+        d.by[rx] = dy - more - dx
+    }
+    true
+}
+
+/// Everything near the other solid: the regions of cut patches first, then faces that were left alone.
+priv struct Sheets {
+    regions: Vec<Region>
+    /// `(face, belongs to B)` of the faces after the regions.
+    whole: Vec<(u64, bool)>
+}
+@inline priv fn is_tool(w: Parts, s: Sheets, i: u64) -> bool {
+    if i < s.regions.len() { w.pieces[s.regions[i].piece].tool } else { s.whole[i - s.regions.len()].1 }
+}
+
+/// Where the outlines of the operands coincide with each other on a flat region.
+@derive(Copy, Eq) priv enum Twin { Alone, Same, Opposite }
+
+/// Decide what to do with every sheet. `.None` when the pieces contradict each other.
+priv fn find_fates(a: sc.Mesh, b: sc.Mesh, box_a: sc.Aabb, box_b: sc.Aabb, w: Parts, s: Sheets, op: sc.bool.Op) -> Option<Vec<Fate>> needs { std.tasks.Tasks } {
+    let n = s.regions.len() + s.whole.len()
+    let twin = find_twins(w, s.regions)
+    let sides: Vec<Side> = []
+    for i in 0..s.regions.len() { for p in s.regions[i].sides { sides.push(Side { from: p.0, to: p.1, owner: i }) } }
+    for k in 0..s.whole.len() {
+        let (fi, tool) = s.whole[k]
+        let ring = if tool { b.faces[fi].ring.view() } else { a.faces[fi].ring.view() }
+        let base = if tool { a.verts.len() } else { 0 }
+        let from = w.rep[ring[ring.len() - 1] + base]
+        for v in ring {
+            let to = w.rep[v + base]
+            if from != to { sides.push(Side { from, to, owner: s.regions.len() + k }) }
+            from = to
+        }
+    }
+    let in_a = Depths { up: [i for i in 0..n], by: Vec.filled(n, 0) }
+    let in_b = Depths { up: [i for i in 0..n], by: Vec.filled(n, 0) }
+    let g = group_edges(w.pts.len(), sides)
+    let fan: Vec<Blade> = []
+    let agree = true
+    for r in 0..g.runs.len() - 1 {
+        let from = g.runs[r]
+        let to = g.runs[r + 1]
+        let s0 = sides[g.order[from]]
+        let tool = is_tool(w, s, s0.owner)
+        let mixed = false
+        for i in from + 1..to { if is_tool(w, s, sides[g.order[i]].owner) != tool { mixed = true } }
+        if !mixed {
+            for i in from + 1..to {
+                let next = sides[g.order[i]]
+                agree = (if tool { relate(mut in_a, s0.owner, next.owner, 0) } else { relate(mut in_b, s0.owner, next.owner, 0) }) && agree
+                // How a solid's own faces lie in it is only plain where two of them meet.
+                if to - from == 2 && s0.from == next.to { agree = (if tool { relate(mut in_b, s0.owner, next.owner, 0) } else { relate(mut in_a, s0.owner, next.owner, 0) }) && agree }
+            }
+            continue
+        }
+        fan.clear()
+        for i in from..to {
+            let side = sides[g.order[i]]
+            if side.owner >= s.regions.len() { return .None }
+            let mine = is_tool(w, s, side.owner)
+            let step: i64 = if side.from < side.to { -1 } else { 1 }
+            // Of two that cover the same ground, A's stands for both.
+            if mine && twin[side.owner] != .Alone { continue }
+            let other = match twin[side.owner] { .Alone => 0, .Same => step, .Opposite => -step }
+            fan.push(Blade { sheet: side.owner, up: side.from < side.to, a: if mine { 0 } else { step }, b: if mine { step } else { other }, dir: sc.ZERO })
+        }
+        sort_fan(w, s, std.num.min(s0.from, s0.to), std.num.max(s0.from, s0.to), mut fan)
+        agree = relate_fan(fan, mut in_a, mut in_b) && agree
+    }
+    if !agree { return .None }
+    let .Some(depth_a) = settle_depths(a, b, false, box_a, w, s, twin, sides, mut in_a) else { return .None }
+    let .Some(depth_b) = settle_depths(a, b, true, box_b, w, s, twin, sides, mut in_b) else { return .None }
+    let out: Vec<Fate> = Vec.with_capacity(n)
+    for i in 0..n {
+        let tool = is_tool(w, s, i)
+        let mate = if i < twin.len() { twin[i] } else { Twin.Alone }
+        // The front of a solid's own skin lies outside it, or the solid covers some place twice.
+        if (if tool { mate is .Alone && depth_b[i] != 0 } else { depth_a[i] != 0 }) { return .None }
+        out.push(fate_of(op, tool, mate, if tool { depth_a[i] } else { depth_b[i] }))
+    }
+    .Some(move out)
+}
+priv fn fate_of(op: sc.bool.Op, tool: bool, twin: Twin, depth: i64) -> Fate {
+    match twin {
+        // Only one of the two stays, and it is always A's.
+        .Same => if tool || op is .Difference { .Drop } else { .Keep }
+        .Opposite => if !tool && op is .Difference { .Keep } else { .Drop }
+        .Alone => match op {
+            .Union => if depth <= 0 { .Keep } else { .Drop }
+            .Intersect => if depth > 0 { .Keep } else { .Drop }
+            .Difference => if tool { if depth > 0 { .KeepFlipped } else { .Drop } } else if depth <= 0 { .Keep } else { .Drop }
+        }
+    }
+}
+
+/// Find regions of the two solids that cover the same ground.
+priv fn find_twins(w: Parts, regions: [Region]) -> Vec<Twin> {
+    let of_a: Map<u64, u64> = Map.new()
+    for i in 0..regions.len() { if !w.pieces[regions[i].piece].tool { of_a.insert(regions[i].print, i) } }
+    let out = Vec.filled(regions.len(), Twin.Alone)
+    if of_a.is_empty() { return out }
+    for i in 0..regions.len() {
+        if !w.pieces[regions[i].piece].tool { continue }
+        let same = of_a.get(regions[i].print) ?? NONE
+        let turned = of_a.get(0u64.wrapping_sub(regions[i].print)) ?? NONE
+        if same != NONE {
+            out[i] = .Same
+            out[same] = .Same
+        } else if turned != NONE {
+            out[i] = .Opposite
+            out[turned] = .Opposite
+        }
+    }
+    out
+}
+
+/// A sheet that ends at an edge. `up` when its outline runs from the edge's lower point to its higher one,
+/// `a` and `b` say how much deeper in each solid one gets by passing it on a left turn round the edge,
+/// `dir` points from the edge into the sheet. How deep a `vague` one lies in the other solid does not show here.
+@derive(Copy) priv struct Blade { sheet: u64, up: bool, a: i64 = 0, b: i64 = 0, dir: sc.V3, vague: bool = false }
+
+/// Put the sheets round the edge from `lo` to `hi` in order, turning left as seen against its direction.
+priv fn sort_fan(w: Parts, s: Sheets, lo: u64, hi: u64, mut fan: Vec<Blade>) {
+    let axis = w.pts[hi].sub(w.pts[lo]).normalized()
+    for b in mut fan {
+        let n = w.pieces[s.regions[b.sheet].piece].normal
+        b.dir = if b.up { n.cross(axis) } else { axis.cross(n) }
+    }
+    sort_round(axis, mut fan)
+    // Two planes at next to no angle stay within reach of each other far beside the line where they cross. A short
+    // edge there that does not even run along that line says nothing about which of them comes first.
+    for i in 0..fan.len() {
+        let k = if i + 1 < fan.len() { i + 1 } else { 0 }
+        if fan[i].dir.cross(fan[k].dir).len_sq() > 1e-8 || fan[i].dir.dot(fan[k].dir) < 0.0 { continue }
+        let line = w.pieces[s.regions[fan[i].sheet].piece].normal.cross(w.pieces[s.regions[fan[k].sheet].piece].normal)
+        if std.f64.abs(line.dot(axis)) < 0.5 * line.len() {
+            fan[i].vague = true
+            fan[k].vague = true
+        }
+    }
+}
+priv fn sort_round(axis: sc.V3, mut fan: Vec<Blade>) {
+    let ref = fan[0].dir
+    let left = axis.cross(ref)
+    // The first sheet stays first: rounding could put it on either side of itself. Then comes the half turn that
+    // starts at it, then the other half.
+    let half: fn(sc.V3, sc.V3, sc.V3) -> u64 = { ref, left, d =>
+        let y = d.dot(left)
+        if y > 0.0 || (y == 0.0 && d.dot(ref) > 0.0) { 0 } else { 1 }
+    }
+    let rest = fan.slice_mut(1, fan.len())
+    std.slice.sort_by(mut rest) { x, y =>
+        let hx = half(ref, left, x.dir)
+        let hy = half(ref, left, y.dir)
+        if hx != hy { return hx.cmp(hy) }
+        let turn = x.dir.cross(y.dir).dot(axis)
+        if turn > 0.0 { .Less } else if turn < 0.0 { .Greater } else { .Equal }
+    }
+}
+/// Walking round an edge gives how deep the front of each sheet lies compared with the others.
+priv fn relate_fan(fan: [Blade], mut in_a: Depths, mut in_b: Depths) -> bool {
+    let a: i64 = 0
+    let b: i64 = 0
+    // The first sheet that shows how deep it lies in each solid, and how deep that is.
+    let first_a: Option<(u64, i64)> = .None
+    let first_b: Option<(u64, i64)> = .None
+    let agree = true
+    for x in fan {
+        // One comes to the front of a sheet before passing it when its outline runs down.
+        let front_a = if x.up { a + x.a } else { a }
+        let front_b = if x.up { b + x.b } else { b }
+        if !x.vague || x.a != 0 { if first_a is .Some(f) { agree = relate(mut in_a, f.0, x.sheet, front_a - f.1) && agree } else { first_a = .Some((x.sheet, front_a)) } }
+        if !x.vague || x.b != 0 { if first_b is .Some(f) { agree = relate(mut in_b, f.0, x.sheet, front_b - f.1) && agree } else { first_b = .Some((x.sheet, front_b)) } }
+        a += x.a
+        b += x.b
+    }
+    agree
+}
+
+/// Turn relative depths in one solid into true ones: from the other's sheets that reach outside its box, from its own
+/// sheets, or by looking from a sheet of the other that does not touch it.
+priv fn settle_depths(a: sc.Mesh, b: sc.Mesh, tool: bool, bb: sc.Aabb, w: Parts, s: Sheets, twin: [Twin], sides: [Side], mut d: Depths) -> Option<Vec<i64>> needs { std.tasks.Tasks } {
+    let n = d.up.len()
+    let known = Vec.filled(n, false)
+    let depth: Vec<i64> = Vec.filled(n, 0)
+    let far = bb.grown(w.eps)
+    for x in sides {
+        if (x.owner < twin.len() && twin[x.owner] != .Alone) || is_tool(w, s, x.owner) == tool { continue }
+        let p = w.pts[x.from]
+        if p.x < far.min.x || p.y < far.min.y || p.z < far.min.z || p.x > far.max.x || p.y > far.max.y || p.z > far.max.z {
+            let (r, by) = root_of(mut d, x.owner)
+            if known[r] && depth[r] != -by { return .None }
+            known[r] = true
+            depth[r] = -by
+        }
+    }
+    let best: Vec<Option<Lookout>> = Vec.filled(n, .None)
+    for i in 0..n {
+        if i < twin.len() && twin[i] != .Alone { continue }
+        let (r, _) = root_of(mut d, i)
+        if known[r] { continue }
+        let x = lookout(a, b, w, s, i, is_tool(w, s, i) == tool)
+        if best[r] is .Some(o) { if (o.own && !x.own) || (o.own == x.own && o.room >= x.room) { continue } }
+        best[r] = .Some(x)
+    }
+    let ask: Vec<Lookout> = []
+    for x in best { if x is .Some(l) { ask.push(l) } }
+    let answers = std.tasks.par_map_dynamic(ask, 1) { q =>
+        let deep = depth_along(one_of(a, b, tool), q.at, q.way, if q.own { 2.0 * w.eps } else { 0.0 })
+        // From the back of its own sheet the line starts one deeper.
+        if q.own && q.back { deep - 1 } else { deep }
+    }
+    for k in 0..ask.len() {
+        let (r, by) = root_of(mut d, ask[k].sheet)
+        depth[r] = answers[k] - by
+    }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (r, by) = root_of(mut d, i)
+        out.push(depth[r] + by)
+    }
+    .Some(move out)
+}
+/// A place in the middle of a sheet to look out from: `room` is larger the better it is, `own` when the sheet belongs
+/// to the solid looked at, `way` the direction to look in, `back` when that leaves through the sheet's back.
+@derive(Copy) priv struct Lookout { sheet: u64, room: f64, at: sc.V3, own: bool, way: u64 = 0, back: bool = false }
+priv fn lookout(a: sc.Mesh, b: sc.Mesh, w: Parts, s: Sheets, i: u64, own: bool) -> Lookout {
+    let best = Lookout { sheet: i, room: -1.0, at: sc.ZERO, own }
+    let see: fn(sc.V3, sc.V3, mut Lookout) -> () = { n, at, mut best =>
+        let room = n.len()
+        if room > best.room {
+            let way = clear_way(n)
+            best.room = room
+            best.at = at
+            best.way = way
+            best.back = n.dot(SIGHTS[way]) < 0.0
+        }
+    }
+    let see_triangle: fn(sc.V3, sc.V3, sc.V3, fn(sc.V3, sc.V3, mut Lookout) -> (), mut Lookout) -> () = { p, q, r, see, mut best =>
+        see(q.sub(p).cross(r.sub(p)), p.add(q).add(r).div(3.0), mut best)
+    }
+    if i >= s.regions.len() {
+        let (fi, tool) = s.whole[i - s.regions.len()]
+        let m = one_of(a, b, tool)
+        for t in m.triangulate_face(fi) { see_triangle(m.verts[t[0]], m.verts[t[1]], m.verts[t[2]], see, mut best) }
+        return best
+    }
+    let r = s.regions[i]
+    if r.room > 0.0 {
+        see(w.pieces[r.piece].normal.scale(r.room), r.spot, mut best)
+        return best
+    }
+    for fi in items_of(w.members, r.piece) {
+        let f = w.facets[fi]
+        if f.count == 3 {
+            see_triangle(w.pts[w.corners[f.first]], w.pts[w.corners[f.first + 1]], w.pts[w.corners[f.first + 2]], see, mut best)
+            continue
+        }
+        let m = one_of(a, b, f.tool)
+        let base = if f.tool { a.verts.len() } else { 0 }
+        for t in m.triangulate_face(f.face) { see_triangle(w.pts[w.rep[t[0] + base]], w.pts[w.rep[t[1] + base]], w.pts[w.rep[t[2] + base]], see, mut best) }
+    }
+    best
+}

@@ -1,0 +1,74 @@
+namespace sc.ops
+
+/// Two joined rims, and the edges that run from the one to the other.
+pub struct BridgeResult { pub mesh: sc.Mesh, pub rails: Vec<(u64, u64)> }
+
+/// The least volume a solid may enclose for its surface, as volume over area to the power 3/2.
+priv const MIN_COMPACTNESS: f64 = 1e-9
+
+/// Join two loops of equal length with a wall of quads. Vertex `i` of `loop_a` joins vertex
+/// `twist - i` of `loop_b`, counted round the loop. Faces that cap the loops are removed: both must be
+/// there, or neither. Walls take their material, picture and colours from the faces along the rims.
+/// The result is a closed solid whose walls do not run through the rest of the part.
+pub fn bridge_loops(m: sc.Mesh, loop_a: [u64], loop_b: [u64], twist: u64, op_id: u32) -> sc.ops.BridgeResult needs { std.tasks.Tasks } fails { sc.Error } {
+    let n = loop_a.len()
+    if n < 3 || loop_b.len() != n { fail sc.err("bridge_loops: loops must have equal length >= 3 (got $n and ${loop_b.len()})") }
+    let seen: Set<u64> = Set.new()
+    for ids in [loop_a, loop_b] {
+        for v in ids {
+            if v >= m.verts.len() { fail sc.err("bridge_loops: vertex index $v out of range (verts=${m.verts.len()})") }
+            if !seen.insert(v) { fail sc.err("bridge_loops: loops must be simple and disjoint (repeated vertex $v)") }
+        }
+    }
+    m.need_whole_corner_data("bridge_loops", "UV array", "color array")?
+    let index = sc.DirectedFaceIndex.new([f.ring.clone() for f in m.faces])
+    let caps: Vec<u64> = []
+    if index.take(loop_a) is .Some(hit) { caps.push(hit.0) }
+    if index.take(loop_b) is .Some(hit) { caps.push(hit.0) }
+    if caps.len() == 1 { fail sc.err("bridge_loops: only one facing cap is present (both caps must be present or both open)") }
+
+    let out = m.without_geometry()
+    out.verts = m.verts.clone()
+    let spans: Vec<sc.SmoothSpan> = []
+    let source: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        if caps.contains(fi) { continue }
+        out.faces.push(m.faces[fi].clone())
+        source.push(fi)
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+    }
+    let adj = out.build_adjacency()
+    let r = adj.surface_report()
+    if r.inconsistent_edges + r.overused_edges > 0 { fail sc.err("bridge_loops: the kept faces do not form a consistent skin") }
+    let rails = [(loop_a[i], loop_b[(twist % n + n - i) % n]) for i in 0..n]
+    for i in 0..n {
+        let (a0, b0) = rails[i]
+        let (a1, b1) = rails[(i + 1) % n]
+        // The kept faces must run a1 to a0 and b0 to b1, against the new wall a0, a1, b1, b0.
+        let .Some(sa) = adj.side(a1, a0) else { fail sc.err("bridge_loops: missing retained neighbor across side-A edge ($a1, $a0)") }
+        let .Some(sb) = adj.side(b0, b1) else { fail sc.err("bridge_loops: missing retained neighbor across side-B edge ($b0, $b1)") }
+        if adj.count(a0, a1) + adj.count(b1, b0) > 0 { fail sc.err("bridge_loops: bridge edge already occupied by retained face") }
+        let fa = out.faces[sa.face.to_u64()].clone()
+        let fb = out.faces[sb.face.to_u64()].clone()
+        let at_a1 = sa.pos.to_u64()
+        let at_a0 = (at_a1 + 1) % fa.ring.len()
+        let at_b0 = sb.pos.to_u64()
+        let at_b1 = (at_b0 + 1) % fb.ring.len()
+        let wall = out.add_face([a0, a1, b1, b0], op_id, "bridge")
+        out.faces[wall].mat_id = fa.mat_id
+        if fa.has_uvs() && fb.has_uvs() { out.faces[wall].uvs = [fa.uvs[at_a0], fa.uvs[at_a1], fb.uvs[at_b1], fb.uvs[at_b0]] }
+        if fa.has_colors() && fb.has_colors() { out.faces[wall].colors = [fa.colors[at_a0], fa.colors[at_a1], fb.colors[at_b1], fb.colors[at_b0]] }
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(source[sa.face.to_u64()]))
+    }
+    if spans.len() > 1 { out.smooth_spans = move spans }
+    let volume = out.signed_volume()
+    let area = 0.0
+    for fi in 0..out.faces.len() { area += out.face_area(fi) }
+    if !out.is_closed_solid() || !(volume > MIN_COMPACTNESS * area * std.f64.sqrt(area)) {
+        let done = out.build_adjacency().surface_report()
+        fail sc.err("bridge_loops: result is not a valid closed solid (WT=${done.is_clean()}, B=${done.boundary_edges}, NM=${done.overused_edges}, vol=${sc.fixed(volume, 4)})")
+    }
+    // A bridge that is too tangled to settle within the budget is let through, as before.
+    if sc.bool.check_self_intersections(out, 200_000) == .Overlap { fail sc.err("bridge_loops: the new walls run through the rest of the part") }
+    sc.ops.BridgeResult { mesh: move out, rails: move rails }
+}

@@ -1,0 +1,209 @@
+/// What a session remembers, writes and finds fault with.
+namespace sc.wasm
+
+priv fn number(v: std.json.Value, path: str) -> f64 { sc.export.find(v, path).as_f64() ?? -1.0 }
+priv fn names(o: sc.scene.Observation) -> Vec<str> { [k.clone() for k in o.parts.keys()] }
+/// The name of the first node of a file.
+priv fn first_node(glb: Vec<u8>) -> str fails { std.Malformed, std.json.Bad } { sc.export.text_at(sc.export.doc_of(glb)?, "nodes.0.name") }
+
+test "a mark tells the revision it was made at and does not change it" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let t = tab()
+        assert t.tx("checkpoint", "empty") == "OK checkpoint 'empty' saved (parts=0, rev=r0)"
+        for op in ["save", "edit", "save", "restore", "edit", "edit", "restore", "restore", "save", "edit"] {
+            if op == "edit" { let _ = t.run("p = box(1,2,3)")? }
+            if op == "restore" { assert t.tx("rollback", "empty").starts_with("OK rolled back to 'empty'") }
+            let before = t.sync()?
+            std.test.assert_eq(op, t.tx("checkpoint", "test"), "OK checkpoint 'test' saved (parts=${number(before, "parts").to_u64()}, rev=r${number(before, "rev").to_u64()})")
+            assert number(t.sync()?, "rev") == number(before, "rev")
+        }
+        assert t.tx("rollback", "no such").contains("no such") && t.tx("jump").contains("unknown tx action 'jump'") && t.tx("reset") == "OK scene reset" && t.report()?.parts.is_empty()
+    }
+}
+
+test "going back from a script and from the page is the same" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        verify.property(seed: 3, trials: 60) { mut t =>
+            let (script, page) = (tab(), tab())
+            let (_, _) = (script.tx("checkpoint", "empty"), page.tx("checkpoint", "empty"))
+            let same: Option<bool> = try {
+                for _ in 0..8u64 {
+                    match t.pick(3) {
+                        0 => {
+                            let _ = script.run("p = box(1,1,1)")?
+                            let _ = page.run("p = box(1,1,1)")?
+                        }
+                        1 => {
+                            let _ = script.run("rollback(\"empty\")")?
+                            if !page.tx("rollback", "empty").starts_with("OK") { return false }
+                        }
+                        _ => if script.tx("undo") != page.tx("undo") { return false }
+                    }
+                    if names(script.report()?) != names(page.report()?) { return false }
+                }
+                true
+            }
+            same ?? false
+        }
+        // A script that goes back itself is one step, and a question is none.
+        let t = tab()
+        let _ = t.run("a = box(2,2,2)")?
+        let _ = t.run("undo()\nc = box(1,1,5)")?
+        let _ = t.tx("undo")
+        assert names(t.report()?) == ["a"] && part(t.report()?, "a")?.volume == 8.0
+        assert t.run("section(a,0)")?.text.contains("query: section") && !t.report()?.text.contains("query:")
+        assert t.tx("undo").starts_with("OK undo") && t.report()?.parts.is_empty() && t.tx("undo").contains("nothing to undo")
+    }
+}
+
+test "a file without a name shows the last part that is still there" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let t = tab()
+        let last = ""
+        for op in ["base", "tmp", "pin", "tmp", "base", "tmp", "tmp", "pin", "pin"] {
+            if op == "tmp" { let _ = t.run("tmp = box(1,1,1)\ndel(\"tmp\")")? } else {
+                let _ = t.run("$op = box(2,2,1)")?
+                last = op.clone()
+            }
+            assert first_node(t.file("glb")?)? == last && sc.export.text_at(t.sync()?, "last_part") == last
+        }
+    }
+}
+
+test "a shape that nobody keeps is refused with what to write" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for strict in [true, false] {
+            for (edit, hint) in [("plate | cut(box(1,1,4))", "plate = plate | cut"), ("[plate, box(1,1,1)]", "union([")] {
+                let t = tab()
+                let _ = t.run("plate = box(4,4,2)")?
+                let before = t.scene()?
+                assert t.why("extra = box(1,1,1,at=(5,0,0))\n$edit", strict).contains(hint) && t.scene()? == before
+            }
+            for (edit, volume) in [("plate = plate | cut(box(1,1,4))", 30.0f64), ("section(plate, 0)\nplate", 32.0)] {
+                assert made("plate = box(4,4,2)\nextra = box(1,1,1,at=(5,0,0))\n$edit", "plate", strict)?.volume == volume
+            }
+        }
+    }
+}
+
+test "a picture is out of date after an edit, and up to date once it is drawn again" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let t = tab()
+        let _ = t.run("p = box(1,2,3)")?
+        let _ = t.file("png", "", 64)?
+        for view in ["quad", "iso"] { for all in [false, true] {
+            let _ = t.run("p = p | move(1,0,0)")?
+            assert sc.export.yes_at(t.sync()?, "stale_render")
+            // A picture that says it was not looked at changes nothing.
+            for marks in [false, true] {
+                let _ = told(try picture(mut t.st, Shot { what: if all { .All } else { .Newest }, view: view.clone(), size: 64, marks }))?
+                assert sc.export.yes_at(t.sync()?, "stale_render") == !marks
+            }
+        } }
+    }
+}
+
+/// How long a file is, or why there is none.
+priv fn written(mut t: Tab, ext: str, all: bool) -> str needs { std.tasks.Tasks } { match if all { try t.scene(ext) } else { try t.file(ext) } { .Ok(v) => "${v.len()}", .Err(e) => e.msg.clone() } }
+test "a format that cannot be written leads to one that can" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let t = tab()
+        let _ = t.run("p = box(2,3,4)")?
+        for all in [false, true] {
+            for (ext, better) in [("usd", "usda"), ("vrml", "wrl"), ("3ds", "glb"), ("stepp", "step")] {
+                std.test.assert_eq(ext, mentions(written(mut t, ext, all), ["unsupported", ".$ext", "Closest supported format is .$better"]), true)
+                assert (std.num.parse_u64(written(mut t, better, all)) ?? 0) > 0
+            }
+            let odd = written(mut t, "unrelated", all)
+            assert mentions(odd, ["unsupported", ".unrelated"]) && !odd.contains("Closest supported")
+            assert mentions(written(mut t, "fbx", all), ["unsupported", ".fbx", "Blender", "export .glb"]) && !written(mut t, "abc", all).contains("Blender")
+        }
+    }
+}
+
+test "one part and the whole scene cannot be asked for together" {
+    assert chosen(.None, true)? is .All && chosen(.None, false)? is .Newest && chosen(.Some("a"), false)? is .One { name } && name == "a"
+    assert (try chosen(.Some("a"), true)) is .Err(e) && e.msg.contains("Choose 'part' or 'scene=true'")
+}
+
+test "a scene with nothing to show is a fault" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (code, clean) in [("", false), ("w = 5", false), ("_p = box(1,1,1)", false), ("p = box(1,1,1)\ndel(\"p\")", false), ("p = box(1,1,1)", true), ("_p = box(1,1,1)\ninst(_p, at=(0,0,0))", true)] {
+            let t = tab()
+            let _ = t.run(code)?
+            let r = t.faults()?
+            std.test.assert_eq(code, r.clean, clean)
+            std.test.assert_eq(code, codes(r, "scene"), if clean { [] } else { [sc.check.LintCode.EmptyScene] })
+        }
+    }
+}
+fn Tab.faults(mut t: Tab) -> Linted needs { std.tasks.Tasks } fails { sc.Error, std.json.Bad } { std.json.decode<Linted>(std.text.from_utf8_lossy(lint(mut t.st, false, 0)?))? }
+/// The kinds of fault found in a part.
+fn codes(r: Linted, of: str) -> Vec<sc.check.LintCode> { [f.code for f in r.findings if f.part == of] }
+priv fn floats(code: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error, std.json.Bad } {
+    let t = tab()
+    let _ = t.run(code)?
+    codes(t.faults()?, "p").any({ c => c == .FloatingShell })
+}
+
+test "a loose piece is a fault, a hollow or a copy asked for is none" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        assert !floats("p = box(4,4,4) | cut(box(1,1,1))")? && !floats("p = box(4,4,4) | move(0.1,0,0) | cut(box(1,1,1))")?
+        assert floats("p = box(4,4,4) | add(box(1,1,1,at=(6,0,0)))")?
+        for (from, stray) in [("box(1,1,1)", false), ("box(1,1,1,at=[(0,0,0),(0,0,2)])", false), ("box(1,1,1) | array(3,(0,0,2),union=false)", false), ("box(1,1,1) | add(box(1,1,1,at=(0,0,2)))", true)] {
+            for op in ["radial(4,r=4", "array(4,(3,0,0)"] { for union in [false, true] {
+                std.test.assert_eq("$from $op $union", floats("p = $from | $op,union=$union)")?, union || stray)
+            } }
+        }
+        let pair = "box(1,1,1, at=[(0,0,0),(3,0,0)])"
+        for (code, loose) in [("cyl(0.3,0.32, at=[(0,0,0),(3,0,0),(6,0,0)])", false), ("$pair | move(0,1,0)", false), ("box(1,1,1) | add(box(1,1,1, at=(3,0,0)))", true), ("$pair | add(box(1,1,1, at=(6,0,0)))", true), ("$pair | add($pair | move(0,4,0))", true)] {
+            std.test.assert_eq(code, floats("p = $code")?, loose)
+        }
+    }
+}
+
+test "a scene with too many neighbours says how many pairs were not looked at" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (cluster, pairs) in [(91u64, 0u64), (91, 1), (91, 2), (91, 5), (92, 0), (373, 0), (400, 0)] {
+            let code = "_p = box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range($cluster)])"
+            for i in 0..pairs { code.push("\na$i = box(1,1,1,at=(4,${3 * i},0))\nb$i = box(1,1,1,at=(5,${3 * i},0))") }
+            let t = tab()
+            let _ = t.run(code)?
+            let r = t.faults()?
+            let n = cluster * (cluster - 1) / 2 + pairs
+            std.test.assert_eq("$cluster $pairs", r.contacts.len(), std.num.min(n, 4096u64))
+            let about = [f.message.clone() for f in r.findings if f.code == .ContactCheckIncomplete]
+            if n <= 4096 { assert about.is_empty() } else {
+                assert about.len() == 1 && codes(r, "scene").len() == 1
+                // The search gives up after 65,536 more pairs that touch.
+                std.test.assert_eq(about[0], about[0].contains(if cluster == 400 { "4096 candidate pairs checked, at least 65537 skipped" } else { "4096 of $n candidate pairs checked, ${n - 4096} skipped" }), true)
+            }
+        }
+    }
+}
+
+test "a shaft fits its gear when their flats meet" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for teeth in [16u64, 20, 24, 32, 40] { for fit in ["aligned", "fixed", "clearance"] {
+            let turn = sc.num(180.0 / teeth.to_f64())
+            let t = tab()
+            let _ = t.run("units(\"mm\")\nwheel = gear($teeth, module=2, h=8, bore=5) | rot(0,0,$turn)\nshaft = cyl(${if fit == "clearance" { "4.9" } else { "5" }}, 20) | rot(0,0,${if fit == "aligned" { turn } else { "0" }})")?
+            let r = t.faults()?
+            let crossed = r.findings.any({ f => f.code == .PartIntersection })
+            let touch = if r.contacts.is_empty() { "apart" } else if r.contacts[0].kind == .FlushContact { "flush" } else { "near" }
+            // 16 teeth turn by one whole flat of the bore.
+            std.test.assert_eq("$teeth $fit", if crossed { "crossed" } else { touch }, if fit == "clearance" { "apart" } else if fit == "fixed" && teeth != 16 { "crossed" } else { "flush" })
+        } }
+    }
+}
+
+test "bevelled rims are flats, not parts of a round" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for at in ["", " | move(3,1,2)"] { for rim in ["top_rim", "bottom_rim"] {
+            let t = tab()
+            let _ = t.run("p = box(60,40,6)$at | bevel(width=1.5, edges=\"$rim\", segs=1)")?
+            let f = std.json.Value.parse(std.text.from_utf8_lossy(features(mut t.st, .Some("p"))?))?
+            assert sc.export.find(f, "features.planes").len() == 10 && sc.export.find(f, "features.cylinders").len() == 0 && sc.export.text_at(f, "part") == "p"
+        } }
+    }
+}

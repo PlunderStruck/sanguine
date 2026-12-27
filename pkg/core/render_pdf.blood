@@ -1,0 +1,163 @@
+namespace sc.render
+
+/// Points per unit of the drawing on an A4 page on its side, with a margin of a quarter inch.
+priv const PT: f64 = (595.0 - 2.0 * 18.0) / 900.0
+@inline priv fn page_x(x: f64) -> f64 { 0.5 * (842.0 - 1200.0 * PT) + x * PT }
+@inline priv fn page_y(y: f64) -> f64 { 595.0 - 18.0 - y * PT }
+
+/// The same drawing as [`blueprint_svg`] on an A4 page.
+pub fn blueprint_pdf(parts: [view sc.Mesh], title: str, o: sc.render.BlueprintOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let page = page_of(sc.render.blueprint_svg(parts, title, o)?)
+    let font = "/Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /BaseFont"
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>"
+        "<< $font /Courier >>"
+        "<< $font /Courier-Bold >>"
+        "<< /Length ${page.len()} >>\nstream\n${page}endstream"
+    ]
+    let out = std.bytes.Bytes.new()
+    // The high bytes tell programs that this is not a text file.
+    out.push_str("%PDF-1.4\n%âãÏÓ\n")
+    let index = ""
+    for i in 0..objects.len() {
+        let at = std.text.show(out.len())
+        for _ in at.len()..10 { index.push("0") }
+        index.push("$at 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let start = out.len()
+    let n = objects.len() + 1
+    out.push_str("xref\n0 $n\n0000000000 65535 f \n${index}trailer\n<< /Size $n /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The value of an attribute, given as ` name="`, of a tag or else of the group round it.
+priv fn attr(tag: str, group: str, name: str) -> Option<str> {
+    let at = tag.find(name) ?? { return if group.is_empty() { .None } else { attr(group, "", name) } }
+    let from = at + name.len()
+    .Some(tag[from..tag.find_from("\"", from) ?? tag.len()].clone())
+}
+priv fn number(tag: str, group: str, name: str, otherwise: f64) -> f64 {
+    let .Some(text) = attr(tag, group, name) else { return otherwise }
+    std.num.parse_f64(text) ?? otherwise
+}
+/// A `#rrggbb` colour as PDF writes it, thinned towards the sheet's colour.
+priv fn colour(hex: str, opacity: f64) -> str {
+    let sheet: [f64; 3] = [248.0, 250.0, 252.0]
+    let out = ""
+    for i in 0..3 {
+        let c = if hex.len() == 7 { std.num.parse_u64_radix(hex[1 + 2 * i..3 + 2 * i], 16) ?? 0 } else { 0 }
+        out.push("${sc.fixed((sheet[i] + (c.to_f64() - sheet[i]) * opacity) / 255.0, 3)} ")
+    }
+    out
+}
+/// Line colour, width and dashes of a tag.
+priv fn pen(tag: str, group: str) -> str {
+    let width = number(tag, group, " stroke-width=\"", 1.0) * PT
+    let dashes = ""
+    for d in (attr(tag, group, " stroke-dasharray=\"") ?? "").split(",") {
+        let x = std.num.parse_f64(d) ?? 0.0
+        if x > 0.0 { dashes.push("${f2(x * PT)} ") }
+    }
+    let ink = colour(attr(tag, group, " stroke=\"") ?? "", number(tag, group, " stroke-opacity=\"", 1.0))
+    "[$dashes] 0 d ${ink}RG ${f2(width)} w\n"
+}
+/// The drawing's own SVG as PDF page commands. Knows only what [`blueprint_svg`] writes.
+priv fn page_of(svg: str) -> str {
+    let out = "1 1 1 rg 0 0 842 595 re f\n"
+    let last = ""
+    let group = ""
+    let at: u64 = 0
+    while true {
+        let from = svg.find_from("<", at) ?? { return out }
+        at = (svg.find_from(">", from) ?? { return out }) + 1
+        let tag = svg[from..at]
+        if tag.starts_with("<g ") { group = tag.clone() } else if tag == "</g>" { group = "" }
+        let shape = tag.starts_with("<line ") || tag.starts_with("<polyline ") || tag.starts_with("<circle ")
+        if shape {
+            let p = pen(tag, group)
+            if p != last {
+                out.push(p)
+                last = move p
+            }
+        }
+        if tag.starts_with("<line ") {
+            let a = (number(tag, "", " x1=\"", 0.0), number(tag, "", " y1=\"", 0.0))
+            let b = (number(tag, "", " x2=\"", 0.0), number(tag, "", " y2=\"", 0.0))
+            push_path(mut out, [a, b])
+            push_heads(mut out, tag, group, [a, b])
+        } else if tag.starts_with("<polyline ") {
+            let points: Vec<(f64, f64)> = []
+            for pair in (attr(tag, "", " points=\"") ?? "").split(" ") {
+                let xy = [std.num.parse_f64(c) ?? 0.0 for c in pair.split(",")]
+                if xy.len() == 2 { points.push((xy[0], xy[1])) }
+            }
+            push_path(mut out, points)
+            push_heads(mut out, tag, group, points)
+        } else if tag.starts_with("<circle ") {
+            let (x, y, r) = (number(tag, "", " cx=\"", 0.0), number(tag, "", " cy=\"", 0.0), number(tag, "", " r=\"", 0.0))
+            push_path(mut out, [(x + r * std.f64.cos(i.to_f64() * std.f64.TAU / 72.0), y + r * std.f64.sin(i.to_f64() * std.f64.TAU / 72.0)) for i in 0..73])
+        } else if tag.starts_with("<rect ") {
+            let (w, h) = (number(tag, "", " width=\"", 0.0), number(tag, "", " height=\"", 0.0))
+            let shape = "${f2(page_x(number(tag, "", " x=\"", 0.0)))} ${f2(page_y(number(tag, "", " y=\"", 0.0) + h))} ${f2(w * PT)} ${f2(h * PT)} re"
+            let fill = attr(tag, "", " fill=\"") ?? "none"
+            if fill != "none" { out.push("${colour(fill, 1.0)}rg $shape f\n") }
+            if attr(tag, "", " stroke=\"").is_some() {
+                last = pen(tag, "")
+                out.push("$last$shape S\n")
+            }
+        } else if tag.starts_with("<text ") {
+            let end = svg.find_from("</text>", at) ?? { return out }
+            push_text(mut out, tag, group, svg[at..end])
+            at = end
+        }
+    }
+    out
+}
+priv fn push_path(mut out: str, points: [(f64, f64)]) {
+    for i in 0..points.len() { out.push("${f2(page_x(points[i].0))} ${f2(page_y(points[i].1))} ${if i == 0 { "m" } else { "l" }} ") }
+    out.push("S\n")
+}
+/// Arrow heads where the line's tag asks for them.
+priv fn push_heads(mut out: str, tag: str, group: str, line: [(f64, f64)]) {
+    let n = line.len()
+    if n < 2 { return }
+    let size = 0.6 * number(tag, group, " stroke-width=\"", 1.0)
+    if tag.contains(" marker-start=") { push_head(mut out, line[1], line[0], size) }
+    if tag.contains(" marker-end=") { push_head(mut out, line[n - 2], line[n - 1], size) }
+}
+/// The sheet's `arr` marker, centred on `tip` and pointing away from `from`.
+priv fn push_head(mut out: str, from: (f64, f64), tip: (f64, f64), size: f64) {
+    let len = std.f64.hypot(tip.0 - from.0, tip.1 - from.1)
+    if !(len > 0.0) { return }
+    let (x, y) = ((tip.0 - from.0) / len * size, (tip.1 - from.1) / len * size)
+    out.push(colour("#2563eb", 1.0))
+    out.push("rg")
+    let corners: [(f64, f64); 3] = [(-5.0, -4.0), (5.0, 0.0), (-5.0, 4.0)]
+    for i in 0..3 {
+        let c = corners[i]
+        let at = (tip.0 + c.0 * x - c.1 * y, tip.1 + c.0 * y + c.1 * x)
+        out.push(" ${f2(page_x(at.0))} ${f2(page_y(at.1))} ${if i == 0 { "m" } else { "l" }}")
+    }
+    out.push(" f\n")
+}
+priv fn push_text(mut out: str, tag: str, group: str, body: str) {
+    let text = ""
+    let n: u64 = 0
+    for c in body.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&").chars() {
+        n += 1
+        if c == '(' || c == ')' || c == '\\' { text.push("\\") }
+        // The font knows Latin letters only.
+        if c >= 32 && c < 127 { text.push_char(c) } else if c >= 160 && c < 256 { text.push("\\${c / 64}${c / 8 % 8}${c % 8}") } else { text.push("?") }
+    }
+    let size = std.f64.clamp(number(tag, group, " font-size=\"", 11.0) * PT, 5.0, 24.0)
+    // Every letter of the font is 0.6 wide.
+    let width = 0.6 * size * n.to_f64()
+    let anchor = attr(tag, group, " text-anchor=\"") ?? "start"
+    let shift = if anchor == "middle" { 0.5 * width } else if anchor == "end" { width } else { 0.0 }
+    let font = if tag.contains(" font-weight=\"700\"") { "F2" } else { "F1" }
+    let at = "${f2(page_x(number(tag, "", " x=\"", 0.0)) - shift)} ${f2(page_y(number(tag, "", " y=\"", 0.0)))}"
+    out.push("BT ${colour(attr(tag, group, " fill=\"") ?? "", 1.0)}rg /$font ${f2(size)} Tf $at Td ($text) Tj ET\n")
+}

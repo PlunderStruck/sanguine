@@ -1,0 +1,102 @@
+namespace sc.prim
+
+/// The most points a height grid may have.
+priv const MAX_HEIGHTS: u64 = 65_536
+
+/// Ground heights read from a file: rows from north to south, and the width of a cell.
+pub struct HeightGrid { pub rows: Vec<Vec<f64>>, pub cell: f64 }
+
+/// Read an ESRI ASCII grid (`.asc`). Places without data become 0.
+pub fn parse_esri_ascii_grid(text: str) -> sc.prim.HeightGrid fails { sc.Error } {
+    let cols: Option<u64> = .None
+    let rows: Option<u64> = .None
+    let cell = 1.0
+    let nodata: Option<f64> = .None
+    let heights: Vec<f64> = []
+    let in_head = true
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.is_empty() || words[0].starts_with("#") { continue }
+        if in_head && words.len() >= 2 {
+            let known = true
+            match std.text.ascii_lower_str(words[0]) {
+                "ncols" => { cols = .Some(count_of("ncols", words[1])?) }
+                "nrows" => { rows = .Some(count_of("nrows", words[1])?) }
+                "cellsize" => { cell = std.num.parse_f64(words[1]) ?? fail sc.err("heightfield: invalid cellsize '${words[1]}'") }
+                "nodata_value" => { nodata = (try std.num.parse_f64(words[1])).ok() }
+                "xllcorner" | "yllcorner" | "xllcenter" | "yllcenter" => {}
+                _ => { known = false }
+            }
+            if known { continue }
+        }
+        in_head = false
+        for w in words {
+            let h = std.num.parse_f64(w) ?? fail sc.err("heightfield: invalid elevation '$w'")
+            if nodata is .Some(none) && is_nodata(h, none) { h = 0.0 }
+            if heights.len() < MAX_HEIGHTS { heights.push(h) }
+        }
+    }
+    let nc = cols ?? fail sc.err("heightfield: missing 'ncols' header")
+    let nr = rows ?? fail sc.err("heightfield: missing 'nrows' header")
+    if nc < 2 || nr < 2 { fail sc.err("heightfield: grid must be at least 2x2 (got ${nr}x${nc})") }
+    if nc > MAX_HEIGHTS || nr > MAX_HEIGHTS || nc * nr > MAX_HEIGHTS { fail sc.err("heightfield: grid ${nr}x${nc} exceeds 65,536-point safety cap") }
+    if heights.len() < nc * nr { fail sc.err("heightfield: expected ${nc * nr} values for ${nr}x${nc} grid, got ${heights.len()}") }
+    sc.prim.HeightGrid { rows: [heights[r * nc..(r + 1) * nc].to_vec() for r in 0..nr], cell }
+}
+priv fn count_of(name: str, word: str) -> u64 fails { sc.Error } { std.num.parse_u64(word) ?? fail sc.err("heightfield: invalid $name '$word'") }
+/// Tools print the marker with varying numbers of digits, so it only has to agree to seven.
+priv fn is_nodata(h: f64, none: f64) -> bool {
+    if std.f64.is_finite(none) { std.f64.abs(h - none) <= 1e-9 + 1e-7 * std.f64.abs(none) } else { !std.f64.is_finite(h) }
+}
+
+/// A solid with a grid of heights on top, straight walls and a flat floor at `base_z`, or just below the
+/// lowest height if that is lower. Row 0 is the far side (+Y).
+pub fn heightfield_from_grid(heights: [Vec<f64>], cell_x: f64, cell_y: f64, base_z: f64, z_scale: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    let nr = heights.len()
+    if nr < 2 { fail sc.err("heightfield requires at least 2 rows") }
+    let nc = heights[0].len()
+    if nc < 2 { fail sc.err("heightfield requires at least 2 columns") }
+    if nr * nc > MAX_HEIGHTS { fail sc.err("heightfield grid ${nr}x${nc} exceeds 65,536 points") }
+    if !positive(cell_x) || !positive(cell_y) { fail sc.err("heightfield cell size must be finite and > 0") }
+    if !std.f64.is_finite(base_z) || !std.f64.is_finite(z_scale) { fail sc.err("heightfield base_z and z_scale must be finite") }
+    let lowest = std.f64.INFINITY
+    for r in 0..nr {
+        if heights[r].len() != nc { fail sc.err("heightfield row ${r} has ${heights[r].len()} entries, expected ${nc}") }
+        for h in heights[r] {
+            if !std.f64.is_finite(h) || !std.f64.is_finite(h * z_scale) { fail sc.err("heightfield contains non-finite elevation") }
+            lowest = std.f64.min(lowest, h * z_scale)
+        }
+    }
+    let floor = std.f64.min(base_z, lowest - 1e-3 * std.f64.max(cell_x, cell_y))
+
+    let m = sc.Mesh.new()
+    for r in 0..nr { for c in 0..nc {
+        let x = (c.to_f64() - 0.5 * (nc - 1).to_f64()) * cell_x
+        let y = (0.5 * (nr - 1).to_f64() - r.to_f64()) * cell_y
+        m.verts.push(sc.v3(x, y, heights[r][c] * z_scale))
+        m.verts.push(sc.v3(x, y, floor))
+    } }
+    // Each grid point has its top vertex first and the floor vertex right after.
+    let row = 2 * nc
+    for r in 0..nr - 1 { for c in 0..nc - 1 {
+        let a = r * row + 2 * c
+        let _ = m.add_face([a, a + row, a + row + 2], op_id, "top")
+        let _ = m.add_face([a, a + row + 2, a + 2], op_id, "top")
+        let _ = m.add_face([a + 1, a + row + 3, a + row + 1], op_id, "bottom")
+        let _ = m.add_face([a + 1, a + 3, a + row + 3], op_id, "bottom")
+    } }
+    let last = (nr - 1) * row
+    for c in 0..nc - 1 {
+        let a = 2 * c
+        let _ = m.add_face([a, a + 2, a + 3, a + 1], op_id, "back")
+        let _ = m.add_face([last + a + 2, last + a, last + a + 1, last + a + 3], op_id, "front")
+    }
+    for r in 0..nr - 1 {
+        let a = r * row
+        let b = a + row - 2
+        let _ = m.add_face([a + row, a, a + 1, a + row + 1], op_id, "left")
+        let _ = m.add_face([b, b + row, b + row + 1, b + 1], op_id, "right")
+    }
+    m.ensure_outward_winding()
+    m
+}

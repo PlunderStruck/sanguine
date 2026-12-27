@@ -1,0 +1,394 @@
+namespace sc.cad.sketch
+
+/// Errors up to this many drawing units still count as solved, so that dimensions someone rounded to six
+/// digits may repeat each other. Drawings smaller than one unit get a finer limit in proportion.
+const ACCEPT: f64 = 1e-5
+/// A slope this small, next to one of size 1, counts as no slope at all.
+const FLAT: f64 = 1e-6
+
+/// How many other starting places to try before giving a group up.
+const TRIES: u64 = 40
+
+/// Slopes of `rows` equations in `cols` variables, one row after the other.
+struct Slopes { rows: u64, cols: u64, v: Vec<f64> }
+
+/// The step that best removes the errors `r`, held back by `damp`: it makes `|J d + r|² + damp |d|²` least.
+/// Worked out with reflections instead of from `JᵀJ`, which would lose half the digits.
+fn damped_step(j: sc.cad.sketch.Slopes, r: [f64], damp: f64) -> Vec<f64> {
+    let m = j.rows
+    let n = j.cols
+    let high = m + n
+    // Column by column: J over a diagonal of sqrt(damp), and the right side last.
+    let a: Vec<f64> = Vec.filled(high * (n + 1), 0.0)
+    for i in 0..m {
+        for k in 0..n { a[k * high + i] = j.v[i * n + k] }
+        a[n * high + i] = -r[i]
+    }
+    let root = std.f64.sqrt(damp)
+    for k in 0..n { a[k * high + m + k] = root }
+    let rows: Vec<u64> = []
+    for k in 0..n {
+        // A constraint touches a few variables only, so most of a column is zero. Below row m + k all of it is.
+        rows.clear()
+        let sq = 0.0
+        for i in k..m + k + 1 {
+            let v = a[k * high + i]
+            if v != 0.0 || i == k { rows.push(i) }
+            sq += v * v
+        }
+        let len = std.f64.sqrt(sq)
+        let top = a[k * high + k]
+        let turned = if top > 0.0 { -len } else { len }
+        let head = top - turned
+        let vv = sq - top * top + head * head
+        a[k * high + k] = head
+        if vv > 0.0 {
+            for c in k + 1..n + 1 {
+                let dot = 0.0
+                for i in rows { dot += a[k * high + i] * a[c * high + i] }
+                if dot == 0.0 { continue }
+                let f = 2.0 * dot / vv
+                for i in rows { a[c * high + i] -= f * a[k * high + i] }
+            }
+        }
+        a[k * high + k] = turned
+    }
+    let d: Vec<f64> = Vec.filled(n, 0.0)
+    for back in 0..n {
+        let k = n - 1 - back
+        let sum = a[n * high + k]
+        for c in k + 1..n { sum -= a[c * high + k] * d[c] }
+        let p = a[k * high + k]
+        d[k] = if p != 0.0 { sum / p } else { 0.0 }
+    }
+    d
+}
+
+/// For each row, whether it points somewhere the rows before it do not.
+fn new_directions(j: sc.cad.sketch.Slopes) -> Vec<bool> {
+    let n = j.cols
+    let kept: Vec<f64> = []
+    let out: Vec<bool> = []
+    for i in 0..j.rows {
+        let row = j.v.slice(i * n, i * n + n)
+        let len = length(row)
+        let fresh = false
+        if len > 0.0 {
+            for x in mut row { x /= len }
+            // Taking the known part out twice also removes what rounding left the first time.
+            for _ in 0..2u64 {
+                for q in 0..kept.len() / n {
+                    let dot = 0.0
+                    for k in 0..n { dot += kept[q * n + k] * row[k] }
+                    for k in 0..n { row[k] -= dot * kept[q * n + k] }
+                }
+            }
+            let left = length(row)
+            if left > FLAT {
+                fresh = true
+                for x in row { kept.push(x / left) }
+            }
+        }
+        out.push(fresh)
+    }
+    out
+}
+priv fn length(v: [f64]) -> f64 {
+    let sq = 0.0
+    for x in v { sq += x * x }
+    std.f64.sqrt(sq)
+}
+priv fn largest(v: [f64]) -> f64 {
+    let top = 0.0
+    for x in v { top = std.f64.max(top, std.f64.abs(x)) }
+    top
+}
+
+/// Equations that share variables, solved apart from the rest of the drawing.
+struct Group { variables: Vec<u64>, equations: Vec<u64> }
+
+/// Split the drawing where nothing connects it. A constraint that cannot move anything is a group of its own.
+fn Problem.groups(p: sc.cad.sketch.Problem) -> Vec<sc.cad.sketch.Group> {
+    let n = p.start.len()
+    let up = [i for i in 0..n]
+    let used = [e.1.variables() for e in p.equations]
+    for vs in used { for v in vs { join_sets(mut up, vs[0], v) } }
+    let out: Vec<sc.cad.sketch.Group> = []
+    let of_root: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for v in 0..n {
+        let root = find_set(mut up, v)
+        if of_root[root] == std.u64.MAX {
+            of_root[root] = out.len()
+            out.push(sc.cad.sketch.Group { variables: [], equations: [] })
+        }
+        out[of_root[root]].variables.push(v)
+    }
+    for i in 0..used.len() {
+        if used[i].is_empty() {
+            out.push(sc.cad.sketch.Group { variables: [], equations: [i] })
+        } else {
+            out[of_root[find_set(mut up, used[i][0])]].equations.push(i)
+        }
+    }
+    out
+}
+priv fn find_set(mut up: Vec<u64>, v: u64) -> u64 {
+    let r = v
+    while up[r] != r {
+        up[r] = up[up[r]]
+        r = up[r]
+    }
+    r
+}
+priv fn join_sets(mut up: Vec<u64>, a: u64, b: u64) {
+    let ra = find_set(mut up, a)
+    let rb = find_set(mut up, b)
+    if ra != rb { up[rb] = ra }
+}
+
+fn Problem.errors(p: sc.cad.sketch.Problem, equations: [u64], x: [f64]) -> Vec<f64> { [p.equations[e].1.error(x) for e in equations] }
+fn Problem.slopes(p: sc.cad.sketch.Problem, g: sc.cad.sketch.Group, x: [f64]) -> sc.cad.sketch.Slopes {
+    let n = g.variables.len()
+    let out: Vec<f64> = Vec.filled(n * g.equations.len(), 0.0)
+    let full: Vec<f64> = Vec.filled(x.len(), 0.0)
+    for i in 0..g.equations.len() {
+        p.equations[g.equations[i]].1.slopes(x, mut full)
+        for k in 0..n { out[i * n + k] = full[g.variables[k]] }
+    }
+    sc.cad.sketch.Slopes { rows: g.equations.len(), cols: n, v: move out }
+}
+
+/// Move the group's variables until its errors cannot get smaller nearby. Returns the largest error left
+/// and the number of steps tried.
+fn Problem.settle(p: sc.cad.sketch.Problem, g: sc.cad.sketch.Group, mut x: Vec<f64>) -> (f64, u64) {
+    let r = p.errors(g.equations, x)
+    if g.variables.is_empty() || g.equations.is_empty() { return (largest(r), 0) }
+    let cost = square_sum(r)
+    let damp: f64 = 0.0
+    let grow: f64 = 2.0
+    let steps: u64 = 0
+    let slow: u64 = 0
+    while steps < 200 && slow < 12 {
+        if largest(r) <= 4e-16 * p.scale { break }
+        steps += 1
+        let j = p.slopes(g, x)
+        let top = 0.0
+        for v in j.v { top = std.f64.max(top, v * v) }
+        if top == 0.0 { break }
+        if steps == 1 { damp = 1e-6 * top }
+        // Never quite zero: this keeps a drawing with freedom left from wandering off along it.
+        damp = std.f64.max(damp, 1e-14 * top)
+        let d = p.step(g, mut j, r, x, damp)
+        let gone = square_sum(r) - square_sum(j.after(d, r))
+        let next = x.clone()
+        for k in 0..d.len() {
+            let v = g.variables[k]
+            next[v] += d[k]
+            // Rounding must not leave a size a hair above zero, from where every step would be cut to nothing.
+            if p.is_size[v] && next[v] < std.f64.EPSILON * p.scale { next[v] = 0.0 }
+        }
+        let nr = p.errors(g.equations, next)
+        let ncost = square_sum(nr)
+        let small = length(d) <= 1e-15 * p.scale
+        if ncost < cost {
+            let shrink = 1.0 - std.f64.pow(2.0 * (cost - ncost) / std.f64.max(gone, std.f64.MIN_POSITIVE) - 1.0, 3.0)
+            damp *= std.f64.clamp(shrink, 0.1, 2.0)
+            grow = 2.0
+            // At the best compromise between constraints that conflict, the error stops falling before the step does.
+            // Even where two solutions meet, the slowest way to one, every step takes away most of the error.
+            slow = if ncost > 0.99 * cost { slow + 1 } else { 0 }
+            let settled = cost - ncost <= 1e-15 * cost && length(d) <= 1e-9 * p.scale
+            x = move next
+            r = move nr
+            cost = ncost
+            if small || settled { break }
+        } else {
+            if small { break }
+            damp *= grow
+            grow *= 2.0
+        }
+    }
+    (largest(r), steps)
+}
+priv fn square_sum(v: [f64]) -> f64 {
+    let sq = 0.0
+    for x in v { sq += x * x }
+    sq
+}
+fn Slopes.after(j: sc.cad.sketch.Slopes, d: [f64], r: [f64]) -> Vec<f64> {
+    let out = r.to_vec()
+    for i in 0..j.rows { for k in 0..j.cols { out[i] += j.v[i * j.cols + k] * d[k] } }
+    out
+}
+/// One damped step that leaves no size below zero. A size already at zero that wants to shrink stays put, and
+/// a step that would carry one past zero is cut short there.
+priv fn Problem.step(p: sc.cad.sketch.Problem, g: sc.cad.sketch.Group, mut j: sc.cad.sketch.Slopes, r: [f64], x: [f64], damp: f64) -> Vec<f64> {
+    let n = j.cols
+    let d = damped_step(j, r, damp)
+    let held = Vec.filled(n, false)
+    loop {
+        let more = false
+        for k in 0..n {
+            let v = g.variables[k]
+            if !held[k] && p.is_size[v] && x[v] <= 0.0 && d[k] < 0.0 {
+                for i in 0..j.rows { j.v[i * n + k] = 0.0 }
+                held[k] = true
+                more = true
+            }
+        }
+        if !more { break }
+        d = damped_step(j, r, damp)
+        for k in 0..n { if held[k] { d[k] = 0.0 } }
+    }
+    let part = 1.0
+    for k in 0..n {
+        let v = g.variables[k]
+        if p.is_size[v] && x[v] + d[k] < 0.0 { part = std.f64.min(part, -x[v] / d[k]) }
+    }
+    if part < 1.0 { for v in mut d { v *= part } }
+    d
+}
+
+/// Solve a group from where the drawing starts. If that ends in a dead end, try again from nearby places, then
+/// from farther ones, always the same ones for the same drawing.
+fn Problem.solve_group(p: sc.cad.sketch.Problem, g: sc.cad.sketch.Group, mut x: Vec<f64>) -> (f64, u64) {
+    // A real solution is met to the last digits. An error that is merely small may be a dead end that
+    // happens to lie close to one, or dimensions that were rounded and only nearly agree.
+    let exact = 1e-12 * p.scale
+    let from = x.clone()
+    let (worst, steps) = p.settle(g, mut x)
+    if worst <= exact || (g.equations.all { e => p.equations[e].1.is_straight() }) { return (worst, steps) }
+    let dice: u64 = 0x9E3779B97F4A7C15
+    for t in 0..TRIES {
+        let reach = p.scale * [0.01f64, 0.05, 0.2, 0.5, 1.0, 2.0][std.num.min(t, 5)]
+        let y = from.clone()
+        for v in g.variables {
+            y[v] += reach * roll(mut dice)
+            if p.is_size[v] { y[v] = std.f64.abs(y[v]) }
+        }
+        let (left, more) = p.settle(g, mut y)
+        steps += more
+        if left <= exact || (left <= p.accept() && worst > p.accept()) {
+            x = move y
+            worst = left
+        }
+        if worst <= exact { break }
+    }
+    (worst, steps)
+}
+fn Problem.accept(p: sc.cad.sketch.Problem) -> f64 { ACCEPT * std.f64.min(p.scale, 1.0) }
+/// A number from -1 to 1 (Vigna's splitmix64).
+@overflow(wrap) priv fn roll(mut state: u64) -> f64 {
+    state += 0x9E3779B97F4A7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 4503599627370496.0 - 1.0
+}
+
+/// Constraints of a group that cannot all hold, as few as possible: without any one of them the others would.
+/// `x` is the best compromise found.
+fn Problem.conflict(p: sc.cad.sketch.Problem, g: sc.cad.sketch.Group, x: Vec<f64>) -> Vec<u64> {
+    // At the best compromise, only constraints that pull against each other still have an error.
+    let r = p.errors(g.equations, x)
+    let worst = largest(r)
+    let all: Vec<u64> = []
+    let pulling: Vec<u64> = []
+    for i in 0..g.equations.len() {
+        let c = p.equations[g.equations[i]].0
+        if !all.contains(c) { all.push(c) }
+        if std.f64.abs(r[i]) > 1e-3 * worst && !pulling.contains(c) { pulling.push(c) }
+    }
+    let left = if p.can_hold(g, pulling, x) { move all } else { move pulling }
+    let out: Vec<u64> = []
+    // Each round finds one conflict and takes it away; the next finds another that shares no constraint with it.
+    while !p.can_hold(g, left, x) {
+        let core = left.clone()
+        let i: u64 = 0
+        while i < core.len() && core.len() <= 48 {
+            let without = core.clone()
+            let _ = without.try_remove(i)
+            if p.can_hold(g, without, x) { i += 1 } else { core = move without }
+        }
+        for c in core { out.push(c) }
+        left.retain { c => !core.contains(c) }
+    }
+    out.sort()
+    out
+}
+/// Whether the named constraints of a group can hold together, trying from the start and from `x`.
+priv fn Problem.can_hold(p: sc.cad.sketch.Problem, g: sc.cad.sketch.Group, only: Vec<u64>, x: Vec<f64>) -> bool {
+    let part = sc.cad.sketch.Group { variables: g.variables.clone(), equations: [e for e in g.equations if only.contains(p.equations[e].0)] }
+    let here = x.clone()
+    if p.settle(part, mut here).0 <= p.accept() { return true }
+    let there = p.start.clone()
+    p.solve_group(part, mut there).0 <= p.accept()
+}
+
+/// Solve a drawing: move what is free as little as needed until every driving constraint holds. When they
+/// cannot all hold, the entities come back as they were, with the names of the constraints to blame.
+pub fn solve(spec: sc.cad.sketch.Spec) -> sc.cad.sketch.Solution fails { sc.Error } {
+    let p = sc.cad.sketch.Problem.new(spec)?
+    for v in 0..p.start.len() { if p.is_size[v] { p.start[v] = std.f64.abs(p.start[v]) } }
+    let x = p.start.clone()
+    let worst = 0.0
+    let steps: u64 = 0
+    let rank: u64 = 0
+    let clash: Vec<u64> = []
+    let useful: Vec<bool> = Vec.filled(spec.constraints.len(), false)
+    for g in p.groups() {
+        let (left, n) = p.solve_group(g, mut x)
+        worst = std.f64.max(worst, left)
+        steps = std.num.max(steps, n)
+        let fresh = new_directions(p.slopes(g, x))
+        for i in 0..fresh.len() {
+            if fresh[i] {
+                rank += 1
+                useful[p.equations[g.equations[i]].0] = true
+            }
+        }
+        if left > p.accept() { clash.append_copy(p.conflict(g, x)) }
+    }
+    // What is left far below the last digit of the drawing is rounding, and zero reads better.
+    for v in mut x { if std.f64.abs(v) < std.f64.EPSILON * p.scale { v = 0.0 } }
+    clash.sort()
+    let free = p.start.len()
+    let converged = clash.is_empty() && worst <= p.accept()
+    let measured: Vec<(str, f64)> = []
+    for c in spec.constraints {
+        // A drawing that did not solve keeps its shape, so that is the shape to measure.
+        if !c.driving { measured.push((c.name.clone(), p.measure(c.rule, if converged { x } else { p.start })?)) }
+    }
+    measured.sort_by { a, b => a.0.cmp(b.0) }
+    let dimensions: Map<str, f64> = Map.new()
+    for (name, v) in measured { dimensions.insert(name.clone(), v) }
+    let spare: Vec<str> = []
+    if converged {
+        for i in 0..useful.len() { if spec.constraints[i].driving && !useful[i] { spare.push(spec.constraints[i].name.clone()) } }
+    }
+    sc.cad.sketch.Solution {
+        status: if !converged { .Conflicting } else if rank == free { .FullyConstrained } else { .UnderConstrained }
+        converged
+        degrees_of_freedom: free - rank
+        free_variables: free
+        jacobian_rank: rank
+        max_residual: worst
+        iterations: steps
+        entities: if converged { [p.moved(e, x) for e in spec.entities] } else { spec.entities.clone() }
+        reference_dimensions: move dimensions
+        conflicting_constraints: [spec.constraints[i].name.clone() for i in clash]
+        redundant_constraints: move spare
+    }
+}
+/// The entity with its solved coordinates. What is fixed keeps the number it was given.
+priv fn Problem.moved(p: sc.cad.sketch.Problem, e: sc.cad.sketch.Entity, x: [f64]) -> sc.cad.sketch.Entity {
+    let .Some(at) = p.placed.get_view(e.id()) else { return e.clone() }
+    match e {
+        .Point { id, fixed, .. } => .Point { id: id.clone(), x: at.x.at(x), y: at.y.at(x), fixed }
+        .Circle { id, fixed_center, fixed_radius, .. } =>
+            .Circle { id: id.clone(), x: at.x.at(x), y: at.y.at(x), r: at.half_x.at(x), fixed_center, fixed_radius }
+        .Rect { id, fixed_center, fixed_size, .. } =>
+            .Rect { id: id.clone(), cx: at.x.at(x), cy: at.y.at(x), w: 2.0 * at.half_x.at(x), h: 2.0 * at.half_y.at(x), fixed_center, fixed_size }
+    }
+}

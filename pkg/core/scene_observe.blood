@@ -1,0 +1,243 @@
+/// What a script, a tool or a person is told about a scene after an edit.
+namespace sc.scene
+
+/// The measures by which a report tells whether a part changed.
+@derive(Copy, Eq) pub struct Measure {
+    pub volume: f64
+    pub verts: u64
+    pub faces: u64
+    pub components: u64
+    pub bbox: sc.Aabb
+}
+/// How far the flat faces of one bore or shaft stray from the true round.
+@derive(Eq, Show, std.Json) pub struct ChordFeature {
+    pub part: str
+    /// `bore` or `shaft`.
+    pub kind: str
+    pub radius: f64
+    pub target_tol: f64
+    pub achieved_dev: f64
+    pub met: bool
+}
+/// A report on the whole scene. `text` says the same in a few lines.
+@derive(std.Json) pub struct Observation {
+    /// Every part is a sound solid, and in a strict scene round enough.
+    pub ok: bool
+    /// A cut in the history had to shift its tool.
+    pub boolean_approximate: bool
+    pub elapsed_ms: f64
+    pub parts: Map<str, sc.check.Invariants>
+    /// What changed against the measures given, on one line.
+    pub diff: str
+    pub warnings: Vec<str>
+    @std.Json(omit_empty) pub sections: Vec<SectionNote>
+    @std.Json(omit_empty) pub chord_features: Vec<ChordFeature>
+    pub text: str
+}
+
+/// The measures of all parts, to compare a later report with.
+pub fn Scene.measures(s: Scene) -> Vec<(str, Measure)> { [(p.name.clone(), measure(s.stored(p.mesh).inv)) for p in s.now.parts] }
+priv fn measure(i: sc.check.Invariants) -> Measure {
+    Measure { volume: i.volume, verts: i.verts, faces: i.faces, components: i.components, bbox: sc.Aabb { min: i.bbox_min.v3(), max: i.bbox_max.v3() } }
+}
+/// What to say about a part that had measures before, or `.None` when it is as it was.
+priv fn change(name: str, old: Measure, new: Measure) -> Option<str> {
+    let dv = new.volume - old.volume
+    if std.f64.abs(dv) <= 1e-9 * std.f64.max(std.f64.abs(old.volume), std.f64.abs(new.volume)) { dv = 0.0 }
+    if dv != 0.0 || new.faces != old.faces {
+        let count = if new.faces >= old.faces { "+${new.faces - old.faces}" } else { "-${old.faces - new.faces}" }
+        return .Some("$name: vol ${sc.check.volume_text(dv, true)} -> ${sc.check.volume_text(new.volume)} | F $count")
+    }
+    let a = old.bbox
+    let b = new.bbox
+    if [b.min.sub(a.min), b.max.sub(a.max)].any({ d => std.f64.max(std.f64.abs(d.x), std.f64.max(std.f64.abs(d.y), std.f64.abs(d.z))) > 1e-5 }) {
+        let corner: fn(sc.V3) -> str = { p => "[${sc.fixed(p.x, 2)},${sc.fixed(p.y, 2)},${sc.fixed(p.z, 2)}]" }
+        return .Some("$name: bbox=${corner(b.min)}..${corner(b.max)}")
+    }
+    if new.verts != old.verts || new.components != old.components { .Some("") } else { .None }
+}
+
+/// So many parts that did not change are listed by name.
+priv const MOST_LISTED: u64 = 12
+/// Look at the whole scene. With the measures of an earlier moment it also tells what changed since.
+pub fn Scene.observe(mut s: Scene, elapsed_ms: f64, before: Option<Vec<(str, Measure)>> = .None) -> Observation needs { std.tasks.Tasks } {
+    s.check_skins()
+    let warnings = s.warnings.clone()
+    let shifted = sc.check.LintCode.SanguineBooleanApproximate.as_str()
+    if s.now.boolean_approximate && !warnings.any({ w => w.contains(shifted) }) {
+        warnings.push("$shifted: scene history includes a Boolean with a shifted tool. Individual affected parts are unknown.")
+    }
+    let old: Vec<(str, Measure)> = if before is .Some(b) { b.clone() } else { [] }
+    let count = s.now.parts.len()
+    let sound = true
+    let body: Vec<str> = []
+    let same: Vec<str> = []
+    let diff: Vec<str> = []
+    let parts: Map<str, sc.check.Invariants> = Map.new()
+    for i in 0..count {
+        let name = s.now.parts[i].name.clone()
+        let id = s.now.parts[i].mesh
+        let warned = warnings.len()
+        if !s.inspect(name, id, mut warnings) { sound = false }
+        let inv = s.stored(id).inv.clone()
+        let changed = true
+        if row_of(old, name) is .Some(k) {
+            let c = change(name, old[k].1, measure(inv))
+            changed = c.is_some()
+            if move c is .Some(line) && !line.is_empty() { diff.push(move line) }
+        } else if before.is_some() && !(old.is_empty() && count > 6) {
+            diff.push("+$name (vol=${sc.check.volume_text(inv.volume)})")
+        }
+        if before.is_some() && count > 2 && !changed && warnings.len() == warned { same.push(name.clone()) } else { body.push(inv.summary_line(name)) }
+        parts.insert(move name, move inv)
+    }
+    for (name, _) in old { if !s.has_part(name) { diff.push("-$name") } }
+    if before.is_some() && old.is_empty() && count > 6 { diff.push("+$count parts") }
+    if !same.is_empty() {
+        let more = if same.len() > MOST_LISTED { ", +${same.len() - MOST_LISTED} more" } else { "" }
+        body.push("unchanged(${same.len()}): ${std.text.join([same[i].clone() for i in 0..std.num.min(same.len(), MOST_LISTED)], ", ")}$more (all WT=ok)")
+    }
+    if !s.now.copies.is_empty() {
+        let sets = [if c.group.is_empty() { "${c.name} x${c.places.len()}" } else { "${c.name} x${c.places.len()} [${c.group}]" } for c in s.now.copies]
+        body.push("instances: ${s.total_instance_count()} (${sets.len()} ${if sets.len() == 1 { "proto" } else { "protos" }}: ${std.text.join(sets, ", ")})")
+    }
+
+    let chord_features = s.chord_features()
+    let round = !s.now.chord_capped
+    for f in chord_features {
+        if f.met { continue }
+        round = false
+        warnings.push("chord_tol: ${f.part} ${f.kind} (r=${sc.fixed(f.radius, 4)}) achieved radial deviation ${sc.fixed(f.achieved_dev, 6)} > target ${sc.fixed(f.target_tol, 6)}")
+    }
+    let text = "${if sound { "OK" } else { "ERR" }} [${sc.fixed(elapsed_ms, 2)}ms] parts=$count"
+    if !s.now.copies.is_empty() { text.push(" insts=${s.total_instance_count()}") }
+    if s.now.unit != .Meter { text.push(" unit=${s.now.unit.symbol()}") }
+    for line in body { text.push("\n$line") }
+    let changes = std.text.join(diff, "; ")
+    if !changes.is_empty() { text.push("\ndiff: $changes") }
+    if !warnings.is_empty() { text.push("\nWARN: ${std.text.join(warnings, " | ")}") }
+    for n in s.notes { text.push("\nquery: $n") }
+    if s.sync_status(true) is .Some(line) { text.push("\n$line") }
+    Observation {
+        ok: sound && (!s.strict_manifold || round), boolean_approximate: s.now.boolean_approximate, elapsed_ms, parts, diff: changes, warnings
+        sections: s.sections.clone(), chord_features, text
+    }
+}
+/// Warn of all that is wrong with one part, and say whether it is a sound solid.
+priv fn Scene.inspect(mut s: Scene, name: str, id: u64, mut warnings: Vec<str>) -> bool needs { std.tasks.Tasks } {
+    let skin = s.skin(id)
+    let fault = s.fault_of(id)
+    let inv = s.stored(id).inv
+    let sound = true
+    if inv.faces == 0 {
+        sound = false
+        warnings.push("part '$name' is empty: $EMPTY_HINT")
+    } else if !inv.is_valid_solid() {
+        sound = false
+        let pinched = if inv.non_manifold_verts > 0 { " NMV=${inv.non_manifold_verts}" } else { "" }
+        let more = if fault.is_empty() { "" } else { " $fault" }
+        warnings.push("part '$name' invalid solid (WT=${inv.watertight} CW=${inv.consistent_winding} NM=${inv.non_manifold_edges}$pinched B=${inv.boundary_edges} vol=${sc.sci(inv.volume, 3)})$more")
+    }
+    match skin.shells {
+        .Clear => {}
+        .Overlap => {
+            sound = false
+            warnings.push("part '$name' has overlapping/self-intersecting shells (${inv.components} components). $OVERLAP_HINT")
+        }
+        .Unverified => warnings.push("part '$name': shell overlap check unverified (work budget exceeded; ${inv.components} shells too densely interleaved to verify)")
+    }
+    match skin.faces {
+        .Clear => {}
+        .Overlap => {
+            sound = false
+            warnings.push("part '$name' has a self-intersecting surface (faces pass through each other)")
+        }
+        .Unverified => warnings.push("part '$name': self-intersection check unverified (work budget exceeded)")
+    }
+    if inv.degenerate_faces > 0 { warnings.push("part '$name' has ${inv.degenerate_faces} micro-sliver faces") }
+    sound
+}
+/// How round the bores and shafts of all parts are, when the scene has a tolerance for that.
+priv fn Scene.chord_features(s: Scene) -> Vec<ChordFeature> {
+    let out: Vec<ChordFeature> = []
+    let .Some(tol) = s.now.chord_tol else { return out }
+    for p in s.now.parts {
+        let m: view sc.Mesh = s.stored(p.mesh).mesh
+        if m.surfaces.is_empty() { continue }
+        let size = m.aabb().size().len()
+        for w in sc.feat.round_walls(m, size) {
+            let .Some(r) = nearest_chord(m, w, 1e-4 * size) else { continue }
+            let dev = std.f64.max(w.radius - r, 0.0)
+            out.push(ChordFeature { part: p.name.clone(), kind: if w.bore { "bore" } else { "shaft" }, radius: w.radius, target_tol: tol, achieved_dev: dev, met: dev <= tol + 1e-9 })
+        }
+    }
+    out
+}
+/// How near the axis the middle of an edge across the wall comes, or `.None` when none is nearer than the radius.
+priv fn nearest_chord(m: sc.Mesh, w: sc.feat.RoundWall, flat: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for fi in w.faces {
+        let ring = m.faces[fi].ring
+        for i in 0..ring.len() {
+            let a = m.verts[ring.at(i)]
+            let b = m.verts[ring.after(i)]
+            if std.f64.abs(b.sub(a).dot(w.axis)) > flat { continue }
+            let d = a.add(b).scale(0.5).sub(w.origin)
+            let r = d.sub(w.axis.scale(d.dot(w.axis))).len()
+            if r > 1e-9 && r < (best ?? w.radius) { best = .Some(r) }
+        }
+    }
+    best
+}
+
+/// The measures of one part or copy, the unit, and whether the last picture and file still show the scene.
+pub fn Scene.observe_part(s: Scene, name: str) -> str fails { Error } {
+    let out = if s.now.part_at(name) is .Some(i) { s.stored(s.now.parts[i].mesh).inv.summary_line(name) } else { sc.check.compute(s.world_mesh(name)?).summary_line(name) }
+    if s.now.unit != .Meter { out.push("\nunit=${s.now.unit.symbol()}") }
+    if s.sync_status() is .Some(line) { out.push("\n$line") }
+    out
+}
+/// The mesh of a part or of one copy, where it stands in the world.
+pub fn Scene.world_mesh(s: Scene, name: str) -> sc.Mesh fails { Error } {
+    if s.now.part_at(name) is .Some(i) { return s.stored(s.now.parts[i].mesh).mesh.clone() }
+    let .Some((c, k)) = s.now.copy_at(name) else { fail s.unknown_part(name) }
+    s.now.copies[c].places[k].transform_mesh(s.stored(s.now.copies[c].mesh).mesh)
+}
+
+/// Look for flaws in the parts and in how they meet.
+pub fn Scene.lint(mut s: Scene, options: sc.check.LintOptions) -> sc.check.LintReport needs { std.tasks.Tasks } {
+    s.check_skins()
+    let q = sc.check.LintScene { boolean_approximate: s.now.boolean_approximate, seam_warnings: s.seam_warnings.clone() }
+    for i in 0..s.now.parts.len() {
+        let item: view Stored = s.stored(s.now.parts[i].mesh)
+        q.parts.push(sc.check.LintPart { name: s.now.parts[i].name.clone(), mesh: item.mesh, inv: .Some(item.inv.clone()), skin: item.skin, consumed: s.now.parts[i].helper })
+    }
+    for i in 0..s.now.copies.len() {
+        let item: view Stored = s.stored(s.now.copies[i].mesh)
+        let copies = s.now.copies[i].for_lint()
+        q.copies.push(sc.check.LintCopies { name: s.now.copies[i].name.clone(), mesh: item.mesh, copies })
+    }
+    sc.check.lint(q, options)
+}
+priv fn Copies.for_lint(c: Copies) -> Vec<sc.check.LintCopy> {
+    [sc.check.LintCopy { name: c.node_name(i), turn: c.places[i].linear_mat3(), shift: c.places[i].translation } for i in 0..c.places.len()]
+}
+/// How much room there is between two parts.
+pub fn Scene.clearance(s: Scene, a: str, b: str) -> sc.spatial.ClearanceReport needs { std.tasks.Tasks } fails { Error } { sc.spatial.clearance(s.get_part(a)?, s.get_part(b)?) }
+/// The room between two parts, from their exact surfaces where a shaft of one sits in a bore of the other.
+pub fn Scene.clearance_analytic(s: Scene, a: str, b: str) -> sc.spatial.AnalyticClearanceReport needs { std.tasks.Tasks } fails { Error } { sc.spatial.clearance_analytic(s.get_part(a)?, s.get_part(b)?) }
+/// Cut a part level at height `z` and measure what is cut.
+pub fn Scene.section_z(s: Scene, part: str, z: f64) -> sc.spatial.SectionReport fails { Error } { sc.spatial.section_z(s.get_part(part)?, z) }
+/// The bores, shafts, flats and walls of a part or a copy, or of the part set last, with its name.
+pub fn Scene.features(mut s: Scene, part: Option<str> = .None) -> (str, sc.feat.MeshFeatures) needs { std.tasks.Tasks } fails { Error } {
+    let name = if part is .Some(n) && !n.is_empty() { n.clone() } else {
+        let .Some(n) = s.last_part_name() else { fail .EmptyScene }
+        n
+    }
+    if s.now.part_at(name) is .Some(i) {
+        let id = s.now.parts[i].mesh
+        return (move name, s.features_of(id))
+    }
+    let f = sc.feat.extract(s.world_mesh(name)?)
+    (move name, move f)
+}

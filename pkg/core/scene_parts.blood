@@ -1,0 +1,281 @@
+namespace sc.scene
+
+/// A strict scene that holds a shifted cut refuses all further work, because no part of it can be trusted to be exact.
+pub fn Scene.require_unperturbed_session(s: Scene) fails { Error } {
+    if s.strict_manifold && s.now.boolean_approximate {
+        fail .InvariantViolation { part: "scene", reason: "${sc.check.LintCode.SanguineBooleanApproximate.as_str()}: scene history contains a shifted Boolean. Undo it, restore a clean checkpoint or reset the scene." }
+    }
+}
+
+/// The part names of the scene, in order.
+pub fn Scene.part_names(s: Scene) -> Vec<str> { [p.name.clone() for p in s.now.parts] }
+/// The names of all parts and then of all copies, each in name order.
+pub fn Scene.node_names(s: Scene) -> Vec<str> {
+    let out = s.part_names()
+    for c in s.now.copies { for i in 0..c.places.len() { out.push(c.node_name(i)) } }
+    out
+}
+/// All parts in name order.
+pub fn Scene.parts(s: Scene) -> [Part] { s.now.parts }
+/// All sets of copies in name order.
+pub fn Scene.copies(s: Scene) -> [Copies] { s.now.copies }
+/// Do these copies show the part of the same name, and only moved? `inst(peg, at=[..])` makes such ones when `peg` stays a part.
+pub fn Scene.repeats_part(s: Scene, c: Copies) -> bool {
+    let .Some(i) = s.now.part_at(c.name) else { return false }
+    let plain = c.places.all { at => sc.inst.Trs.from_translation(at.translation) == at }
+    plain && s.stored(s.now.parts[i].mesh).mesh == s.stored(c.mesh).mesh
+}
+pub fn Scene.has_part(s: Scene, name: str) -> bool { s.now.part_at(name).is_some() }
+pub fn Scene.total_instance_count(s: Scene) -> u64 { s.now.copies.fold(0u64, { n, c => n + c.places.len() }) }
+/// The part that was set last.
+pub fn Scene.last_part_name(s: Scene) -> Option<str> { if s.now.newest() is .Some(i) { .Some(s.now.parts[i].name.clone()) } else { .None } }
+fn State.newest(n: State) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..n.parts.len() { if best is .None || n.parts[i].made > n.parts[best ?? 0].made { best = .Some(i) } }
+    best
+}
+fn Scene.unknown_part(s: Scene, name: str) -> Error { Error.UnknownPart { name: name.clone(), known: s.part_list() } }
+/// The parts there are, for an error. A scene of copies only names some of those.
+priv fn Scene.part_list(s: Scene) -> str {
+    if !s.now.parts.is_empty() { return std.text.join(s.part_names(), ", ") }
+    let total = s.total_instance_count()
+    if total == 0 { return "none" }
+    let names: Vec<str> = []
+    for c in s.now.copies { for i in 0..c.places.len() { if names.len() < 8 { names.push(c.node_name(i)) } } }
+    let list = std.text.join(names, ", ")
+    if total > names.len() { "none; instances: $list, ... ($total total)" } else { "none; instances: $list" }
+}
+/// The mesh of a part.
+pub fn Scene.get_part(s: Scene, name: str) -> view sc.Mesh fails { Error } {
+    let .Some(i) = s.now.part_at(name) else { fail s.unknown_part(name) }
+    s.store.meshes[s.now.parts[i].mesh].mesh
+}
+/// The measures of a part, taken when it was set.
+pub fn Scene.get_invariants(s: Scene, name: str) -> view sc.check.Invariants fails { Error } {
+    let .Some(i) = s.now.part_at(name) else { fail s.unknown_part(name) }
+    s.store.meshes[s.now.parts[i].mesh].inv
+}
+
+/// The copy called `name`: its set, and its place in it.
+fn State.copy_at(n: State, name: str) -> Option<(u64, u64)> {
+    if n.copies_at(name) is .Some(c) { if n.copies[c].places.len() == 1 { return .Some((c, 0)) } }
+    let cut = name.rfind("_") ?? { return .None }
+    let .Some(c) = n.copies_at(name[..cut].clone()) else { return .None }
+    let k = std.num.parse_u64(name[cut + 1..]) ?? { return .None }
+    // `peg_00` is not `peg_0`.
+    if k < n.copies[c].places.len() && n.copies[c].places.len() > 1 && n.copies[c].node_name(k) == name { .Some((c, k)) } else { .None }
+}
+
+/// Add a part, or give a part a new mesh. A closed mesh that is inside out is turned round. A strict scene refuses what
+/// is not a sound solid. Returns the measures of the part.
+pub fn Scene.set_part(mut s: Scene, name: str, move mesh: sc.Mesh) -> sc.check.Invariants needs { std.tasks.Tasks } fails { Error } {
+    s.may_set(name, mesh)?
+    let item = s.checked(name, "result", move mesh)?
+    let inv = item.inv.clone()
+    let id = s.keep_mesh(move item)
+    s.show(name, id)
+    inv
+}
+/// Whether a mesh can become the part `name` at all.
+fn Scene.may_set(s: Scene, name: str, mesh: sc.Mesh) fails { Error } {
+    s.require_unperturbed_session()?
+    if s.now.copy_at(name) is .Some(c) {
+        fail .OpFailed("part '$name' has the name of a node of instance set '${s.now.copies[c.0].name}'. Pick another part name or another inst(..., name=)")
+    }
+    if s.over_budget(mesh) {
+        fail .OpFailed("part '$name' has ${mesh.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()")
+    }
+}
+priv fn Scene.over_budget(s: Scene, m: sc.Mesh) -> bool { s.max_faces_per_part > 0 && m.faces.len() > s.max_faces_per_part }
+/// Measure a mesh, turn it right side out, and in a strict scene prove that it is a sound solid.
+priv fn Scene.checked(s: Scene, name: str, what: str, move mesh: sc.Mesh) -> Stored needs { std.tasks.Tasks } fails { Error } {
+    let inv = sc.check.compute_shared(mesh)
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        mesh.flip_winding()
+        inv = sc.check.compute_shared(mesh)
+    }
+    if !s.strict_manifold { return Stored { mesh: move mesh, inv: move inv } }
+    let skin = sound_skin(name, what, mesh, inv, .None)?
+    // A later cut of this part then only has to look at the faces it makes.
+    mesh.certify(true, true)
+    Stored { mesh: move mesh, inv: move inv, skin: .Some(skin) }
+}
+/// Point the name at a mesh of the store, and make it the part changed last.
+fn Scene.show(mut s: Scene, name: str, id: u64) {
+    let _ = drop_row(mut s.now.scalars, name)
+    let _ = drop_row(mut s.now.forms, name)
+    s.now.made += 1
+    if s.now.part_at(name) is .Some(i) {
+        s.now.parts[i].mesh = id
+        s.now.parts[i].made = s.now.made
+        s.now.parts[i].helper = false
+    } else {
+        let at = first_from(s.now.parts.len(), { i => s.now.parts[i].name < name })
+        insert_at(mut s.now.parts, at, Part { name: name.clone(), mesh: id, made: s.now.made })
+    }
+    s.revision += 1
+}
+
+priv const OVERLAP_HINT: str = "Split the shells into separate parts or use union=true with mirror, array or radial."
+priv const EMPTY_HINT: str = "no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)"
+/// The checks a part of a strict scene must pass. `known` is the slow part of them, when it was done before.
+fn sound_skin(name: str, what: str, m: sc.Mesh, inv: sc.check.Invariants, known: Option<sc.check.Skin>) -> sc.check.Skin needs { std.tasks.Tasks } fails { Error } {
+    if m.faces.is_empty() { fail broken(name, if what == "result" { "empty result: $EMPTY_HINT" } else { "empty $what" }) }
+    if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.non_manifold_verts > 0 || inv.nan_verts > 0 {
+        let fault = fault_text(m, inv)
+        let more = if fault.is_empty() { "" } else { "; $fault" }
+        fail broken(name, "non-manifold $what (WT=${inv.watertight}, CW=${inv.consistent_winding}, NM=${inv.non_manifold_edges}, NMV=${inv.non_manifold_verts}, B=${inv.boundary_edges}, NaN=${inv.nan_verts})$more")
+    }
+    if inv.has_negligible_volume() {
+        fail broken(name, "zero or negligible volume $what (vol=${sc.sci(inv.signed_volume, 3)}, vol/area^1.5=${sc.sci(inv.compactness(), 1)}, minimum ${sc.sci(sc.check.MIN_COMPACTNESS, 0)})")
+    }
+    if inv.components > 1 && sc.check.has_inverted_outer_shell(m) {
+        fail broken(name, "inverted (inside-out) outer shell in multi-shell $what (${inv.components} components); split shells or ensure outward winding")
+    }
+    let k = known ?? sc.check.skin(m, inv)
+    match k.shells {
+        .Clear => {}
+        .Overlap => fail broken(name, "overlapping/self-intersecting multi-shell $what (${inv.components} components overlap). $OVERLAP_HINT")
+        .Unverified => fail broken(name, "shell overlap check exceeded its work budget (${inv.components} shells too densely interleaved to verify; union or split the part, or run without --strict)")
+    }
+    match k.faces {
+        .Clear => k
+        .Overlap => {
+            let near = ""
+            if sc.check.check_self_intersections_with_witness(m, sc.check.SELF_INTERSECTION_BUDGET).1 is .Some(p) && p.is_finite() {
+                near = " near (${sc.fixed(p.x, 3)}, ${sc.fixed(p.y, 3)}, ${sc.fixed(p.z, 3)}); reduce bevel/shell/solidify thickness or widen overlap/clearance"
+            }
+            fail broken(name, "self-intersecting surface on $what (faces of one shell pass through each other)$near")
+        }
+        .Unverified => fail broken(name, "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)")
+    }
+}
+fn broken(part: str, move reason: str) -> Error { Error.InvariantViolation { part: part.clone(), reason: move reason } }
+
+/// Take away a part, a set of copies, or both when they share the name.
+pub fn Scene.remove_part(mut s: Scene, name: str) fails { Error } {
+    let part = s.now.part_at(name)
+    let set = s.now.copies_at(name)
+    if part.is_none() && set.is_none() { fail s.unknown_part(name) }
+    if part is .Some(i) { drop_at(mut s.now.parts, i) }
+    if set is .Some(i) { drop_at(mut s.now.copies, i) }
+    s.revision += 1
+}
+
+/// Say that a part only served to make another one.
+pub fn Scene.mark_consumed_operand(mut s: Scene, name: str) { if s.now.part_at(name) is .Some(i) { s.now.parts[i].helper = true } }
+pub fn Scene.unmark_consumed_operand(mut s: Scene, name: str) { if s.now.part_at(name) is .Some(i) { s.now.parts[i].helper = false } }
+pub fn Scene.is_consumed_operand(s: Scene, name: str) -> bool { s.now.part_at(name) is .Some(i) && s.now.parts[i].helper }
+/// The parts that only served to make others, in name order.
+pub fn Scene.consumed_helper_names(s: Scene) -> Vec<str> { [p.name.clone() for p in s.now.parts if p.helper] }
+
+/// Put a decal on a part, or on the part set last. One with the same name is replaced.
+pub fn Scene.add_part_decal_anchor(mut s: Scene, part: Option<str>, move decal: sc.Decal) fails { Error } {
+    let i = s.part_or_newest(part)?
+    let old = s.stored(s.now.parts[i].mesh)
+    let next = Stored { mesh: old.mesh.clone(), inv: old.inv.clone(), skin: old.skin, features: old.features.clone(), fault: old.fault.clone() }
+    next.mesh.add_decal(move decal)
+    let id = s.keep_mesh(move next)
+    s.now.parts[i].mesh = id
+    s.revision += 1
+}
+/// The part called `name`, or the one set last.
+fn Scene.part_or_newest(s: Scene, name: Option<str>) -> u64 fails { Error } {
+    let .Some(n) = name else {
+        let .Some(i) = s.now.newest() else { fail .EmptyScene }
+        return i
+    }
+    let .Some(i) = s.now.part_at(n) else { fail s.unknown_part(n) }
+    i
+}
+
+/// `a//b/ c ` as `a/b/c`.
+fn group_path(group: str) -> str {
+    let steps = [g.trim() for g in group.split("/") if !g.trim_view().is_empty()]
+    std.text.join(steps, "/")
+}
+/// The group one step up, or `.None` at the top.
+fn parent_group(path: str) -> Option<str> {
+    let cut = path.rfind("/") ?? { return .None }
+    .Some(path[..cut].clone())
+}
+/// Hang a part or a set of copies in a group such as `pavilion/drum`. An empty group takes it out.
+pub fn Scene.set_part_group(mut s: Scene, name: str, group: str) fails { Error } {
+    let part = s.now.part_at(name)
+    let set = s.now.copies_at(name)
+    if part.is_none() && set.is_none() { fail s.unknown_part(name) }
+    let path = group_path(group)
+    if part is .Some(i) {
+        s.now.parts[i].group = path.clone()
+        s.now.parts[i].helper = false
+    }
+    if set is .Some(i) { s.now.copies[i].group = move path }
+    s.revision += 1
+}
+/// The group of a part, or `.None`.
+pub fn Scene.part_group(s: Scene, name: str) -> Option<str> {
+    let .Some(i) = s.now.part_at(name) else { return .None }
+    if s.now.parts[i].group.is_empty() { .None } else { .Some(s.now.parts[i].group.clone()) }
+}
+/// Set the origin of a whole group in exported files. It also counts for groups below it that are added later.
+pub fn Scene.set_group_pivot(mut s: Scene, group: str, pivot: sc.Pivot) fails { Error } {
+    let path = group_path(group)
+    if path.is_empty() { fail .OpFailed("group pivot requires a non-empty path") }
+    if pivot is .Point(p) { for v in [p.x, p.y, p.z] { if !std.f32.is_finite(v.to_f32()) { fail .OpFailed("group pivot exceeds glTF coordinate range") } } }
+    if pivot == .Origin { let _ = drop_row(mut s.now.pivots, path) } else { put_row(mut s.now.pivots, path, pivot) }
+    s.revision += 1
+}
+/// Where the groups stand that have a place of their own, in name order.
+fn Scene.group_frames(s: Scene) -> Vec<(str, sc.inst.Trs)> {
+    let out = s.now.frames.clone()
+    if s.now.pivots.is_empty() { return out }
+    let boxes: Vec<sc.Aabb> = Vec.filled(s.now.pivots.len(), sc.Aabb.empty())
+    for p in s.now.parts { s.widen(mut boxes, p.group, p.mesh, sc.inst.Trs {}) }
+    for c in s.now.copies { for t in c.places { s.widen(mut boxes, c.group, c.mesh, t) } }
+    for i in 0..boxes.len() {
+        let (path, pivot) = s.now.pivots[i].clone()
+        let o = pivot.resolve_box(boxes[i])
+        // An imported group keeps its turn and size.
+        let at = if row_of(out, path) is .Some(k) { out[k].1 } else { sc.inst.Trs {} }
+        at.translation = o
+        put_row(mut out, path, at)
+    }
+    out
+}
+/// Add what a node fills to the box of every group above it whose pivot depends on that.
+priv fn Scene.widen(s: Scene, mut boxes: Vec<sc.Aabb>, group: str, mesh: u64, at: sc.inst.Trs) {
+    let own: Option<sc.Aabb> = .None
+    let up: Option<str> = if group.is_empty() { .None } else { .Some(group.clone()) }
+    while up is .Some(path) {
+        if row_of(s.now.pivots, path) is .Some(i) && s.now.pivots[i].1 is .Base | .Center {
+            // A turned copy may fill less than its turned box, so go by its points.
+            let bb = own ?? sc.Aabb.of([at.apply_point(v) for v in s.stored(mesh).mesh.verts])
+            own = .Some(bb)
+            if bb.is_valid() { boxes[i] = boxes[i].join(bb) }
+        }
+        up = parent_group(path)
+    }
+}
+
+/// Add a set of copies of one mesh, which is stored and checked once. Returns how many copies there are.
+pub fn Scene.add_instances(mut s: Scene, name: str, move proto: sc.Mesh, move places: Vec<sc.inst.Trs>, group: str = "") -> u64 needs { std.tasks.Tasks } fails { Error } {
+    s.require_unperturbed_session()?
+    if places.is_empty() { fail .OpFailed("inst '$name' requires at least 1 transform") }
+    if s.over_budget(proto) {
+        fail .OpFailed("instance prototype '$name' has ${proto.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower prototype segs/subsurf levels or decimate() before inst()")
+    }
+    let item = s.checked(name, "instance prototype", move proto)?
+    let set = Copies { name: name.clone(), mesh: 0, places: move places, group: group_path(group) }
+    let count = set.places.len()
+    for i in 0..count {
+        let node = set.node_name(i)
+        if s.has_part(node) { fail .OpFailed("inst '$name' would export a node '$node', which is already a part. Pick another name= or rename the part") }
+        if s.now.copy_at(node) is .Some(c) && s.now.copies[c.0].name != name {
+            fail .OpFailed("inst '$name' would export a node '$node' already in instance set '${s.now.copies[c.0].name}'")
+        }
+    }
+    set.mesh = s.keep_mesh(move item)
+    if s.now.copies_at(name) is .Some(i) { s.now.copies[i] = move set } else { insert_at(mut s.now.copies, first_from(s.now.copies.len(), { i => s.now.copies[i].name < name }), move set) }
+    s.revision += 1
+    count
+}

@@ -1,0 +1,262 @@
+namespace sc.cad.step
+
+/// The map of one face being filled with triangles.
+struct Filling {
+    net: sc.cad.cdt.Net
+    /// What map places are multiplied by, so that lengths in the net are about those on the sheet.
+    scale: sc.V2
+    /// The mesh vertex of each point of the net.
+    ids: Vec<u64>
+    /// The points of the net that border vertices were put at, and how near two of the same vertex are one.
+    known: Map<u64, Vec<u64>>
+    tiny: f64
+    /// Which triangles belong to the face.
+    inside: Vec<bool>
+}
+fn Filling.new(lo: sc.V2, hi: sc.V2, scale: sc.V2) -> sc.cad.step.Filling {
+    let (from, to) = (sc.v2(lo.x * scale.x, lo.y * scale.y), sc.v2(hi.x * scale.x, hi.y * scale.y))
+    sc.cad.step.Filling { net: sc.cad.cdt.Net.new(from, to), scale, ids: [NEW, NEW, NEW], known: Map.new(), tiny: 1e-10 * to.sub(from).len(), inside: [] }
+}
+fn Filling.spot(f: sc.cad.step.Filling, v: u64) -> sc.V2 { sc.v2(f.net.at[v].x / f.scale.x, f.net.at[v].y / f.scale.y) }
+/// Put a mesh vertex on the map. `.None` when another vertex is already there.
+fn Filling.put(mut f: sc.cad.step.Filling, id: u64, at: sc.V2) -> Option<u64> {
+    let p = sc.v2(at.x * f.scale.x, at.y * f.scale.y)
+    // A loop that comes back along the same seam gets there with other rounding.
+    let seen = f.known.get(id) ?? []
+    for v in seen { if f.net.at[v].sub(p).len() <= f.tiny { return .Some(v) } }
+    let v = f.net.add(p)
+    if v == f.ids.len() { f.ids.push(id) }
+    if f.ids[v] != id { return .None }
+    seen.push(v)
+    f.known.insert(id, seen)
+    .Some(v)
+}
+
+/// Put all points of some loops on the map and give their numbers. `.None` when two vertices meet in one place.
+/// Every second point goes in before those between: one after the other along two long lines, each new point would
+/// take over all sides of the one before it.
+fn Filling.put_all(mut f: sc.cad.step.Filling, loops: [sc.cad.step.Track]) -> Option<Vec<Vec<u64>>> {
+    let out: Vec<Vec<u64>> = [Vec.filled(t.ids.len(), NEW) for t in loops]
+    let all: Vec<(u64, u64)> = []
+    for l in 0..loops.len() { for i in 0..loops[l].ids.len() { all.push((l, i)) } }
+    let step: u64 = 1
+    while step < all.len() { step *= 2 }
+    let k: u64 = 0
+    while step > 0 {
+        while k < all.len() {
+            let (l, i) = all[k]
+            let .Some(v) = f.put(loops[l].ids[i], loops[l].at[i]) else { return .None }
+            out[l][i] = v
+            k += 2 * step
+        }
+        k = step / 2
+        step /= 2
+    }
+    .Some(move out)
+}
+
+/// Why a face could not be filled.
+@derive(Copy, Eq, Show) enum Trouble {
+    /// Border lines cross. Finer steps along the edges may part them.
+    Crossed
+    /// The loops do not enclose a piece of the surface.
+    Lost
+}
+/// A face with its border drawn, or why there is none.
+enum Bordered { Ready(sc.cad.step.Filling), Not(sc.cad.step.Trouble) }
+
+/// Spread a mark over triangles until border lines stop it. `.None` when it reaches the far corners.
+priv fn Filling.flood(mut f: sc.cad.step.Filling, from: [u64], contained: bool) -> Option<Vec<bool>> {
+    let out = Vec.filled(f.net.tri.len(), false)
+    let todo = from.to_vec()
+    for t in from { out[t] = true }
+    while todo.try_pop() is .Some(t) {
+        f.net.steps += 1
+        if contained && (f.net.tri[t][0] < 3 || f.net.tri[t][1] < 3 || f.net.tri[t][2] < 3) { return .None }
+        for k in 0..3u64 {
+            let s = f.net.side[t][k]
+            if s == sc.cad.cdt.NONE || f.net.wall[t][k] > 0 || out[s] { continue }
+            out[s] = true
+            todo.push(s)
+        }
+    }
+    .Some(move out)
+}
+
+/// A heap that gives the nearest vertex first. Equal distances go by number, so every run takes the same way.
+priv struct Nearest { items: Vec<(f64, u64)> }
+priv fn before(a: (f64, u64), b: (f64, u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+priv fn Nearest.push(mut h: Nearest, x: (f64, u64)) {
+    let i = h.items.len()
+    h.items.push(x)
+    while i > 0 && before(x, h.items[(i - 1) / 2]) {
+        h.items[i] = h.items[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    h.items[i] = x
+}
+priv fn Nearest.pop(mut h: Nearest) -> Option<(f64, u64)> {
+    let .Some(last) = h.items.try_pop() else { return .None }
+    if h.items.is_empty() { return .Some(last) }
+    let top = h.items[0]
+    let i: u64 = 0
+    loop {
+        let k = 2 * i + 1
+        if k >= h.items.len() { break }
+        if k + 1 < h.items.len() && before(h.items[k + 1], h.items[k]) { k += 1 }
+        if !before(h.items[k], last) { break }
+        h.items[i] = h.items[k]
+        i = k
+    }
+    h.items[i] = last
+    .Some(top)
+}
+
+/// Where each copy of the loops went. `mate` is the same point one round on, or `NONE` for the last copy.
+priv struct Copies { low: Vec<u64>, high: Vec<u64>, mate: Vec<u64> }
+
+/// The shortest way from the low rim to the high one through the zone. Walking along border lines is free, so the
+/// way never comes back to a hole it has left, which would cut the face in two.
+priv fn Filling.way_across(mut f: sc.cad.step.Filling, zone: [bool], c: Copies) -> Option<Vec<u64>> {
+    let n = f.net.at.len()
+    let links: Vec<Vec<(u64, f64)>> = [[] for _ in 0..n]
+    for t in 0..f.net.tri.len() {
+        if !zone[t] { continue }
+        for k in 0..3u64 {
+            let (a, b) = (f.net.tri[t][k], f.net.tri[t][sc.cad.cdt.next3(k)])
+            let far = if f.net.wall[t][k] > 0 { 0.0 } else { f.net.at[a].sub(f.net.at[b]).len() }
+            if c.mate[a] == sc.cad.cdt.NONE || c.mate[b] == sc.cad.cdt.NONE { continue }
+            links[a].push((b, far))
+            links[b].push((a, far))
+        }
+    }
+    let goal = Vec.filled(n, false)
+    for v in c.high { goal[v] = true }
+    let start = Vec.filled(n, false)
+    let best = Vec.filled(n, std.f64.INFINITY)
+    let from = Vec.filled(n, sc.cad.cdt.NONE)
+    let heap = Nearest { items: [] }
+    for v in c.low {
+        start[v] = true
+        if best[v] == 0.0 { continue }
+        best[v] = 0.0
+        heap.push((0.0, v))
+    }
+    while heap.pop() is .Some((d, v)) {
+        f.net.steps += 1
+        if d > best[v] { continue }
+        if goal[v] {
+            let out: Vec<u64> = [v]
+            let at = v
+            while !start[at] {
+                at = from[at]
+                out.push(at)
+            }
+            out.reverse()
+            return .Some(move out)
+        }
+        for (to, far) in links[v] {
+            if d + far < best[to] {
+                best[to] = d + far
+                from[to] = v
+                heap.push((d + far, to))
+            }
+        }
+    }
+    .None
+}
+
+/// The angle between two directions, in degrees.
+fn between(a: sc.V3, b: sc.V3) -> f64 { sc.degrees(std.f64.atan2(a.cross(b).len(), a.dot(b))) }
+/// How far the sheet turns along a straight line of the map, and how far the line itself does. On top of a ring the
+/// sheet looks up all the way round, though the line comes full circle.
+priv fn Chart.turning(c: sc.cad.step.Chart, a: sc.V2, b: sc.V2) -> (f64, f64) {
+    let (p, up) = c.point(a)
+    let (mid, up_mid) = c.point(a.lerp(b, 0.5))
+    let (q, up_q) = c.point(b)
+    (between(up, up_mid) + between(up_mid, up_q), 2.0 * between(mid.sub(p), q.sub(mid)))
+}
+/// How bent the sheet is along a side. Near a pole a line may turn a lot and still lie flat, so there only the sheet counts.
+fn Chart.bend(c: sc.cad.step.Chart, a: sc.V2, b: sc.V2) -> f64 {
+    let (sheet, line) = c.turning(a, b)
+    if c.low.is_some() || c.high.is_some() { sheet } else { std.f64.max(sheet, line) }
+}
+
+/// Draw the region between two rims that both go round once by `along`, less the holes, cut open so that it lies
+/// flat. `across` is a round the other way, or zero where the sheet does not close that way.
+fn Chart.strip(c: sc.cad.step.Chart, low: sc.cad.step.Track, high: sc.cad.step.Track, holes: [sc.cad.step.Track], turn: f64, mut verts: Vec<sc.V3>) -> sc.cad.step.Bordered {
+    let along = low.round
+    let all: Vec<sc.cad.step.Track> = [low.clone(), high.clone()]
+    for h in holes { all.push(h.clone()) }
+    let lo = low.lo()
+    let hi = high.hi()
+    for t in all {
+        lo = sc.v2(std.f64.min(lo.x, t.lo().x), std.f64.min(lo.y, t.lo().y))
+        hi = sc.v2(std.f64.max(hi.x, t.hi().x), std.f64.max(hi.y, t.hi().y))
+    }
+    let f = Filling.new(lo.sub(along), hi.add(along.scale(3.0)), c.stretch(lo, hi))
+    let laid: Vec<sc.cad.step.Track> = []
+    for t in all { for j in 0..4u64 {
+        let own = t.clone()
+        own.shift(along.scale(j.to_f64() - 1.0))
+        laid.push(move own)
+    } }
+    let .Some(at) = f.put_all(laid) else { return .Not(.Crossed) }
+    let copies = Copies { low: at[1].clone(), high: [], mate: Vec.filled(f.ids.len(), sc.cad.cdt.NONE) }
+    let lines: Vec<(u64, u64)> = []
+    for which in 0..all.len() {
+        let last = sc.cad.cdt.NONE
+        for j in 0..4u64 {
+            let here = at[4 * which + j]
+            for i in 0..here.len() {
+                if j > 0 { copies.mate[at[4 * which + j - 1][i]] = here[i] }
+                if last != sc.cad.cdt.NONE && last != here[i] { lines.push((last, here[i])) }
+                last = here[i]
+            }
+            if which == 1 { copies.high.append_copy(here) }
+            if which > 1 {
+                if last != here[0] { lines.push((last, here[0])) }
+                last = sc.cad.cdt.NONE
+            }
+        }
+    }
+    for (a, b) in lines { if !f.net.draw(a, b) { return .Not(.Crossed) } }
+    let first: Vec<u64> = []
+    for i in 1..copies.low.len() { if f.net.side_between(copies.low[i - 1], copies.low[i]) is .Some((t, _)) { first.push(t) } }
+    let .Some(zone) = f.flood(first, false) else { return .Not(.Lost) }
+    let .Some(way) = f.way_across(zone, copies) else { return .Not(.Lost) }
+
+    let cut: Option<(u64, u64)> = .None
+    for i in 1..way.len() {
+        let (a, b) = (way[i - 1], way[i])
+        let (a2, b2) = (copies.mate[a], copies.mate[b])
+        let .Some((t, k)) = f.net.side_between(a, b) else { return .Not(.Lost) }
+        if f.net.wall[t][k] > 0 { continue }
+        let (from, to) = (f.spot(a), f.spot(b))
+        let turning = c.turning(from, to)
+        let pieces = std.num.clamp(std.f64.ceil(std.f64.max(turning.0, turning.1) / turn - 1e-9).to_u64(), 1, 256)
+        let (p, p2) = (a, a2)
+        for s in 1..pieces + 1 {
+            let (q, q2) = (b, b2)
+            if s < pieces {
+                let at = from.lerp(to, s.to_f64() / pieces.to_f64())
+                let id = verts.len()
+                verts.push(c.point(at).0)
+                let .Some(v) = f.put(id, at) else { return .Not(.Lost) }
+                let .Some(v2) = f.put(id, at.add(along)) else { return .Not(.Lost) }
+                q = v
+                q2 = v2
+            }
+            if !f.net.draw(p, q) || !f.net.draw(p2, q2) { return .Not(.Crossed) }
+            if cut.is_none() { cut = .Some((p, q)) }
+            p = q
+            p2 = q2
+        }
+    }
+    // The face lies to the right of the cut, up to the copy of the cut one round on.
+    let .Some((a, b)) = cut else { return .Not(.Lost) }
+    let .Some((right, _)) = f.net.side_between(b, a) else { return .Not(.Lost) }
+    let .Some(inside) = f.flood([right], true) else { return .Not(.Lost) }
+    f.inside = move inside
+    .Ready(move f)
+}

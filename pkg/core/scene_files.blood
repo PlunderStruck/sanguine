@@ -1,0 +1,176 @@
+namespace sc.scene
+
+/// So many files can be handed to a scene; the oldest goes first.
+priv const MAX_ASSETS: u64 = 32
+priv const MAX_INCLUDE_BYTES: u64 = 2_097_152
+
+/// The files a scene was handed, and what it may read from the disk.
+pub struct Files {
+    /// Whether anything may be read from the disk.
+    pub allow: bool = true
+    /// The folder imports must come from, or any of `roots`. With neither there is no limit.
+    pub root: Option<str> = .None
+    pub roots: Vec<str> = []
+    /// Where the paths of included scripts start.
+    pub script_dir: Option<str> = .None
+    pub max_bytes: u64 = 33_554_432
+    pub max_faces: u64 = 200_000
+    priv assets: Vec<(str, Vec<u8>)> = []
+}
+/// Hand the scene a file, so that `load("name")` finds it without a disk.
+pub fn Scene.insert_asset(mut s: Scene, name: str, move bytes: Vec<u8>) {
+    if s.files.assets.find_index({ a => a.0 == name }) is .Some(i) {
+        s.files.assets[i].1 = move bytes
+        return
+    }
+    if s.files.assets.len() >= MAX_ASSETS { drop_at(mut s.files.assets, 0) }
+    s.files.assets.push((name.clone(), move bytes))
+}
+pub fn Scene.asset(s: Scene, name: str) -> Option<[u8]> {
+    let .Some(i) = s.files.assets.find_index({ a => a.0 == name }) else { return .None }
+    .Some(s.files.assets[i].1.view_of())
+}
+/// The names of the files handed to the scene, oldest first.
+pub fn Scene.asset_names(s: Scene) -> Vec<str> { [a.0.clone() for a in s.files.assets] }
+
+/// Where a path really leads, when the scene may read there.
+fn Files.resolve(f: Files, path: str) -> str needs { std.sys.Fs } fails { sc.Error } {
+    if !f.allow {
+        if sc.import.step_hint(std.path.extension(path) ?? "") is .Some(hint) {
+            fail sc.err("filesystem import disabled in sandboxed mode. $hint, then attach the GLB as an asset or load it with native sanguine")
+        }
+        fail sc.err("filesystem import disabled in sandboxed mode; upload '$path' in request assets")
+    }
+    let roots: Vec<str> = []
+    if f.root is .Some(r) {
+        let real = sc.roots.canonical_path(r)?
+        let info = std.sys.Fs.stat(real) catch { e => fail sc.err("invalid filesystem import root '$r': ${sc.import.why_not(e)}") }
+        if info.kind != .Dir { fail sc.err("invalid filesystem import root '$r': it is no folder") }
+        roots.push(move real)
+    }
+    for r in f.roots { roots.push(sc.roots.canonical_path(r)?) }
+    if roots.is_empty() { return path.clone() }
+    if f.roots.is_empty() {
+        sc.roots.check_inside_roots(roots, path, "") catch { sc.Error { .. } => fail sc.err("filesystem import path '$path' escapes allowed directory '${roots[0]}'") }
+    } else { sc.roots.check_inside_roots(roots, path, "filesystem import path")? }
+    sc.roots.canonical_path(path)?
+}
+/// The bytes of a file the scene was handed or may read.
+pub fn Scene.read_sandboxed_asset_bytes(s: Scene, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { sc.Error } {
+    if s.asset(path) is .Some(bytes) {
+        if bytes.len() > s.files.max_bytes { fail sc.err("asset '$path' exceeds max size (${s.files.max_bytes} bytes)") }
+        return std.bytes.Bytes.from_vec(bytes.to_vec())
+    }
+    sc.import.read_file(s.files.resolve(path)?, s.files.max_bytes)?
+}
+/// Read a model and bring it into the scene's unit. Formats that name no unit are taken to be in it already.
+/// A name without an extension is a GLB file the scene was handed.
+priv fn Scene.read(s: Scene, path: str, yup: Option<bool>, frames: bool, whole: bool) -> sc.io.Loaded needs { std.tasks.Tasks, std.sys.Fs } fails { sc.Error } {
+    let given = s.asset(path)
+    let ext = std.path.extension(path) ?? if given.is_some() { "glb" } else { "" }
+    let o = sc.import.Options { yup, max_bytes: s.files.max_bytes, max_faces: s.files.max_faces, frames }
+    let l = if given is .Some(bytes) {
+        sc.io.read_parts(bytes, sc.import.readable(ext)?, o, whole)?
+    } else {
+        sc.io.read_parts_file(s.files.resolve(path)?, sc.import.readable(ext)?, o, whole)?
+    }
+    if l.unit is .Some(unit) {
+        let k = unit.meters_per_unit() / s.now.unit.meters_per_unit()
+        if std.f64.abs(k - 1.0) > 1e-12 {
+            for p in mut l.parts { p.mesh.scale(sc.V3.splat(k)) }
+            for f in mut l.frames { f.1.translation = f.1.translation.scale(k) }
+        }
+    }
+    l
+}
+/// Read a model as one mesh in the scene's unit, with a line on what could not be kept. `yup` overrules what the file
+/// says about its axes.
+pub fn Scene.load_asset_mesh(s: Scene, path: str, yup: Option<bool> = .None) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks, std.sys.Fs } fails { sc.Error } {
+    let sc.io.Loaded { parts, note, .. } = s.read(path, yup, false, true)?
+    for p in move parts { return (move p.mesh, move note) }
+    (sc.Mesh.new(), move note)
+}
+/// Read a model as named parts in the scene's unit, without placing them.
+pub fn Scene.load_parts(s: Scene, path: str, yup: Option<bool> = .None) -> (Vec<sc.fmt.Part>, Option<str>) needs { std.tasks.Tasks, std.sys.Fs } fails { sc.Error } {
+    let l = s.read(path, yup, false, false)?
+    name_parts(mut l.parts, path)
+    (move l.parts, move l.note)
+}
+/// Give parts without a name that of the file, and keep all names apart.
+priv fn name_parts(mut parts: Vec<sc.fmt.Part>, path: str) {
+    let names = sc.fmt.Names.new()
+    for p in mut parts { p.name = names.unique(if p.name.is_empty() { stem_of(path) } else { p.name }) }
+}
+/// The name of a file without folder and extension, or `mesh` when that leaves nothing.
+fn stem_of(path: str) -> str {
+    let file = std.path.file_name(path) ?? "mesh"
+    let dot = file.rfind(".") ?? 0
+    let stem = if dot > 0 { file[..dot].clone() } else { move file }
+    if stem.trim().is_empty() { "mesh" } else { move stem }
+}
+/// Place all parts of a model as one edit. With `keep_frames`, groups of a glTF file that stand somewhere keep that
+/// place for export; the parts themselves stand in the world either way. Returns the names, and a line on what could
+/// not be kept.
+pub fn Scene.import_scene(mut s: Scene, path: str, yup: Option<bool>, keep_frames: bool) -> (Vec<str>, Option<str>) needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let l = done(try s.read(path, yup, keep_frames, false))?
+    name_parts(mut l.parts, path)
+    for f in l.frames {
+        if row_of(s.now.frames, f.0) is .Some(i) && s.now.frames[i].1 != f.1 { fail .OpFailed("conflicting group frame '${f.0}'") }
+    }
+    let tx = s.begin_transaction()
+    let placed = try { s.place_parts(move l.parts, keep_frames)? }
+    match move placed {
+        .Err(e) => {
+            s.abort_transaction(move tx)
+            fail e
+        }
+        .Ok(names) => {
+            for f in l.frames { put_row(mut s.now.frames, f.0, f.1) }
+            s.commit_transaction(move tx)
+            (move names, move l.note)
+        }
+    }
+}
+priv fn Scene.place_parts(mut s: Scene, move parts: Vec<sc.fmt.Part>, keep_frames: bool) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    let names: Vec<str> = []
+    for p in move parts {
+        let sc.fmt.Part { name, mesh, group } = move p
+        let _ = s.set_part(name, move mesh)?
+        if !group.is_empty() || s.part_group(name).is_some() { s.set_part_group(name, group)? }
+        if !keep_frames { s.now.forget_frames(group) }
+        names.push(move name)
+    }
+    names
+}
+/// The file read last says where its groups stand. Drop the places an earlier import gave them, and pivots set on
+/// those. Groups that were made by hand are left alone.
+priv fn State.forget_frames(mut n: State, group: str) {
+    let up: Option<str> = .Some(group.clone())
+    while up is .Some(path) {
+        if drop_row(mut n.frames, path) { let _ = drop_row(mut n.pivots, path) }
+        up = parent_group(path)
+    }
+}
+
+/// The text of an included script, a name that is the same however the file was reached, and the folder its own includes start from.
+@derive(Eq, Show) pub struct Include { pub text: str, pub key: str, pub dir: Option<str> }
+/// Read a script to include: a file the scene was handed, also under `base_dir`, or one from the disk.
+pub fn Scene.load_include_text(s: Scene, path: str, base_dir: Option<str>) -> Include needs { std.sys.Fs } fails { sc.Error } {
+    let dir = if base_dir.is_some() { base_dir.clone() } else { s.files.script_dir.clone() }
+    let full = if dir is .Some(d) && !std.path.is_abs(path) { std.path.join(d, path) } else { path.clone() }
+    for name in [path.clone(), full.clone()] {
+        if s.asset(name) is .Some(bytes) { return Include { text: include_text(path, bytes)?, key: "asset:$name", dir: folder_of(name) } }
+    }
+    let real = s.files.resolve(full)?
+    let bytes = std.sys.Fs.read_regular_bounded(real, MAX_INCLUDE_BYTES + 1) catch { e => fail sc.err("cannot read include '$path': ${e.kind}") }
+    let key = sc.roots.canonical_path(real) ?? real
+    Include { text: include_text(path, bytes)?, dir: folder_of(key), key }
+}
+priv fn folder_of(path: str) -> Option<str> {
+    let d = std.path.parent(path) ?? ""
+    if d.is_empty() || d == "." { .None } else { .Some(d) }
+}
+priv fn include_text(path: str, bytes: [u8]) -> str fails { sc.Error } {
+    if bytes.len() > MAX_INCLUDE_BYTES { fail sc.err("include '$path' exceeds maximum size ($MAX_INCLUDE_BYTES bytes)") }
+    std.text.from_utf8(bytes.to_vec()) catch { std.Malformed { .. } => fail sc.err("include '$path' is not valid UTF-8") }
+}

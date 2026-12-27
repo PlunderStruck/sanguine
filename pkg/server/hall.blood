@@ -1,0 +1,264 @@
+namespace sc.server
+
+// One task talks to all clients and never waits for any of them, so a slow or silent client costs nothing but its place.
+// Requests that take work go to the workers, and their answers come back here.
+
+/// How much the server puts up with.
+@derive(Copy) pub struct Limits {
+    /// Most clients at a time.
+    pub guests: u64 = 512
+    /// Most bytes of requests and answers in memory.
+    pub held: u64 = 268_435_456
+    /// How long a client may take to send its request.
+    pub read_ns: u64 = 15_000_000_000
+    /// How long a client may go without taking any of its answer.
+    pub write_ns: u64 = 15_000_000_000
+    /// How long to wait for a client to hang up after its answer.
+    pub leave_ns: u64 = 2_000_000_000
+}
+
+/// Work for a client, and the answer it gets.
+pub struct Job { guest: u64, path: str, body: Vec<u8> }
+pub struct Done { guest: u64, wire: std.bytes.Bytes }
+
+@derive(Copy) priv enum Doing {
+    /// It sends its request.
+    Asking
+    /// A worker has its request, of this many bytes.
+    Waiting { bytes: u64 }
+    /// It takes its answer.
+    Telling
+    /// It has its answer. Closing while it still sends could wipe the answer out before it is read, so it hangs up first.
+    Leaving
+}
+/// A client.
+priv linear struct Guest {
+    id: u64
+    fd: std.os.Fd
+    doing: Doing = .Asking
+    reading: Reading
+    /// What is still to be sent, from `sent` on.
+    out: std.bytes.Bytes
+    sent: u64 = 0
+    /// When it began what it is doing, and when that has taken too long.
+    since: u64
+    until: u64
+    watched: std.sys.Interest
+}
+priv fn Guest.is_waiting(g: Guest) -> bool { g.doing is .Waiting { .. } }
+priv fn Guest.held(g: Guest) -> u64 { g.reading.held.len() + g.out.len() + if g.doing is .Waiting(bytes) { bytes } else { 0 } }
+
+priv fn Guest.take_in(mut g: Guest) -> u64 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.recv_upto(g.fd, mut g.reading.held, g.reading.wants())? }
+
+priv linear struct Hall {
+    limits: Limits
+    poller: std.sys.Poller
+    guests: Vec<Guest>
+    next_id: u64 = FIRST_GUEST
+    scratch: std.bytes.Bytes
+    /// The time, as of the last look at the clock.
+    now: u64
+    /// Until when no warning is printed.
+    quiet_until: u64 = 0
+}
+
+priv const LISTENER: u64 = 0
+priv const WAKER: u64 = 1
+priv const FIRST_GUEST: u64 = 2
+
+/// Serve the clients that come to `listener` until `done` is closed. Whoever puts an answer into `done` wakes the poller.
+pub fn serve(listener: std.os.Fd, move poller: std.sys.Poller, desk: Desk, limits: Limits, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let h = Hall { limits, poller: move poller, guests: Vec.new_linear(), scratch: std.bytes.Bytes.new(), now: std.sys.Clock.now() }
+    let over = try h.run(listener, desk, jobs, done)
+    let Hall { guests, poller: spent, .. } = move h
+    guests.drain_with { move g => shut(move g) }
+    let closed = try std.sys.Poll.close(mut spent)
+    over?
+    closed?
+}
+priv fn shut(move g: Guest) needs { std.sys.Net } {
+    let Guest { fd, .. } = move g
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Hall.run(mut h: Hall, listener: std.os.Fd, desk: Desk, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        std.sys.Poll.wait(mut h.poller, mut events, h.patience())?
+        h.now = std.sys.Clock.now()
+        for e in events {
+            if e.token.raw == LISTENER { h.welcome(listener) } else if e.token.raw >= FIRST_GUEST { h.attend(e, desk, jobs) }
+        }
+        loop {
+            match done.try_recv() {
+                .Ok(d) => if h.guests.find_index({ g => g.id == d.guest }) is .Some(i) { h.tell(i, move d.wire) }
+                .Err(.Empty) => break
+                .Err(.Closed) => return
+            }
+        }
+        h.hurry()
+    }
+}
+/// How long nothing has to be done unless something happens.
+priv fn Hall.patience(h: Hall) -> Option<u64> {
+    let first: Option<u64> = .None
+    for g in h.guests { if !g.is_waiting() { first = .Some(std.num.min(first ?? g.until, g.until)) } }
+    if first is .Some(t) { .Some(t - std.num.min(h.now, t)) } else { .None }
+}
+
+/// Let new clients in.
+priv fn Hall.welcome(mut h: Hall, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..64 {
+        let fd = match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => move fd
+            .Err(e) => {
+                if e.kind == .WouldBlock { return }
+                // Mostly there are no more descriptors. A client less makes room, and the pause keeps this from spinning.
+                h.warn("accept failed: ${sc.stdio.io_text(e.kind)}")
+                h.make_room()
+                std.sys.Clock.sleep(std.time.millis(10))
+                return
+            }
+        }
+        if h.guests.len() >= h.limits.guests { h.make_room() }
+        let id = h.next_id
+        h.next_id += 1
+        h.guests.push_linear(Guest { id, fd: move fd, reading: Reading.new(), out: std.bytes.Bytes.new(), since: h.now, until: h.now + h.limits.read_ns, watched: std.sys.Interest.empty() })
+        h.settle(h.guests.len() - 1)
+    }
+}
+/// Say what is wrong, but not a thousand times a second.
+priv fn Hall.warn(mut h: Hall, text: str) needs { std.sys.Stdio } {
+    if h.now < h.quiet_until { return }
+    h.quiet_until = h.now + 1_000_000_000
+    std.sys.Stdio.eprintln("WARN: $text")
+}
+/// Send away the client that has kept the server waiting longest. Those whose request is being worked on stay.
+priv fn Hall.make_room(mut h: Hall) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let oldest: Option<u64> = .None
+    for i in 0..h.guests.len() {
+        if h.guests[i].is_waiting() { continue }
+        let older = if oldest is .Some(k) { h.guests[i].since < h.guests[k].since || (h.guests[i].since == h.guests[k].since && h.guests[i].id < h.guests[k].id) } else { true }
+        if older { oldest = .Some(i) }
+    }
+    let .Some(i) = oldest else { return false }
+    // It hears why if that takes no waiting.
+    if h.guests[i].doing is .Asking { let _ = std.sys.Net.send_from(h.guests[i].fd, Answer.busy("too many requests at once").wire(), 0) catch { std.sys.IoError { .. } => 0 } }
+    h.dismiss(i)
+    true
+}
+priv fn Hall.dismiss(mut h: Hall, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if !h.guests[i].watched.is_empty() {
+        std.sys.Poll.deregister_fd(mut h.poller, h.guests[i].fd.borrow()) catch { e => h.warn("cannot let go of a client: ${sc.stdio.io_text(e.kind)}") }
+    }
+    match move try h.guests.swap_remove(i) { .Ok(g) => shut(move g), .Err(_) => {} }
+}
+
+/// A client sent something, can take something, or is gone.
+priv fn Hall.attend(mut h: Hall, e: std.sys.PollEvent, desk: Desk, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let .Some(i) = h.guests.find_index({ g => g.id == e.token.raw }) else { return }
+    if e.error { return h.dismiss(i) }
+    match h.guests[i].doing {
+        .Asking => if e.readable { h.hear(i, desk, jobs) } else { h.settle(i) }
+        .Leaving => {
+            h.scratch.clear()
+            let n = std.sys.Net.recv_upto(h.guests[i].fd, mut h.scratch, 65_536) catch { why => if why.kind == .WouldBlock { 1 } else { 0 } }
+            if n == 0 { h.dismiss(i) }
+        }
+        _ => h.settle(i)
+    }
+}
+/// Take in what a client sent, and act when that completes its request.
+priv fn Hall.hear(mut h: Hall, i: u64, desk: Desk, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let got = try h.guests[i].take_in()
+    if got is .Err(e) { return if e.kind != .WouldBlock { h.dismiss(i) } }
+    let ended = got is .Ok(0)
+    let found = try h.guests[i].reading.look(ended)
+    if found is .Ok(.Continue) {
+        h.guests[i].out.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        found = try h.guests[i].reading.look(ended)
+    }
+    match move found {
+        .Ok(.Nobody) => h.dismiss(i)
+        .Ok(.Whole { request }) => match move desk.way(move request) {
+            .Now { answer } => h.tell(i, answer.wire())
+            .Work { path, body } => {
+                let bytes = body.len()
+                if jobs.try_send(Job { guest: h.guests[i].id, path, body: move body }) is .Ok(_) {
+                    h.guests[i].reading = Reading.new()
+                    h.turn_to(i, .Waiting { bytes })
+                    h.settle(i)
+                } else { h.tell(i, Answer.busy("worker queue saturated").wire()) }
+            }
+        }
+        .Ok(_) => h.settle(i)
+        .Err(refusal) => h.tell(i, refusal.answer().wire())
+    }
+    while h.held() > h.limits.held && h.make_room() {}
+}
+/// The bytes of all requests and answers.
+priv fn Hall.held(h: Hall) -> u64 {
+    let sum: u64 = 0
+    for g in h.guests { sum += g.held() }
+    sum
+}
+priv fn Hall.turn_to(mut h: Hall, i: u64, doing: Doing) {
+    h.guests[i].doing = doing
+    h.guests[i].since = h.now
+    h.guests[i].until = h.now + match doing { .Leaving => h.limits.leave_ns, _ => h.limits.write_ns }
+}
+/// Give a client its answer.
+priv fn Hall.tell(mut h: Hall, i: u64, move wire: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    h.guests[i].reading = Reading.new()
+    // A client that waited for `100 Continue` may not have read that yet.
+    if h.guests[i].sent < h.guests[i].out.len() { h.guests[i].out.push_bytes(wire.view_of()) } else {
+        h.guests[i].out = move wire
+        h.guests[i].sent = 0
+    }
+    h.turn_to(i, .Telling)
+    h.settle(i)
+}
+
+/// Send what can be sent, and watch for what comes next.
+priv fn Hall.settle(mut h: Hall, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    while h.guests[i].sent < h.guests[i].out.len() {
+        match try std.sys.Net.send_from(h.guests[i].fd, h.guests[i].out, h.guests[i].sent) {
+            .Ok(n) => {
+                h.guests[i].sent += n
+                if h.guests[i].doing is .Telling { h.guests[i].until = h.now + h.limits.write_ns }
+            }
+            .Err(e) => { if e.kind == .WouldBlock { break } else { return h.dismiss(i) } }
+        }
+    }
+    let unsent = h.guests[i].sent < h.guests[i].out.len()
+    if !unsent {
+        h.guests[i].out = std.bytes.Bytes.new()
+        h.guests[i].sent = 0
+        if h.guests[i].doing is .Telling {
+            if (try std.sys.Net.shutdown_write(h.guests[i].fd)) is .Err(_) { return h.dismiss(i) }
+            h.turn_to(i, .Leaving)
+        }
+    }
+    let want = std.sys.Interest.empty()
+    if h.guests[i].doing is .Asking || h.guests[i].doing is .Leaving { want = want.with(.Readable) }
+    if unsent { want = want.with(.Writable) }
+    let was = h.guests[i].watched
+    if want == was { return }
+    let token = std.sys.Token { raw: h.guests[i].id }
+    let changed = if was.is_empty() { try std.sys.Poll.register_fd(mut h.poller, h.guests[i].fd.borrow(), token, want) } else if want.is_empty() { try std.sys.Poll.deregister_fd(mut h.poller, h.guests[i].fd.borrow()) } else { try std.sys.Poll.modify_fd(mut h.poller, h.guests[i].fd.borrow(), token, want) }
+    h.guests[i].watched = want
+    if changed is .Err(_) { h.dismiss(i) }
+}
+
+/// Deal with the clients that took too long.
+priv fn Hall.hurry(mut h: Hall) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    // From the end, because a client that is dismissed is replaced by the last one.
+    let i = h.guests.len()
+    while i > 0 {
+        i -= 1
+        if h.guests[i].is_waiting() || h.now < h.guests[i].until { continue }
+        if h.guests[i].doing is .Asking { h.tell(i, h.guests[i].reading.late().answer().wire()) } else { h.dismiss(i) }
+    }
+}

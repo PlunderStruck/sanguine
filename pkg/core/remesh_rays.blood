@@ -1,0 +1,142 @@
+namespace sc.remesh
+
+// Everything here is measured in grid cells: the corners of the grid are the whole numbers from 0 to `size - 1`.
+
+/// Where a line goes into a solid or comes out of it: how far along, which way the skin faces, and whose face it is.
+@derive(Copy) struct Step { t: f64, n: sc.V3, face: u32, enters: bool }
+/// The lines along one axis through every corner of the grid. Line `r` has `steps[starts[r]..starts[r + 1]]`, in
+/// order, going in and out in turn. `least` and `most` tell how often the skins wind round a point: 0 and 1 for
+/// solids that are clear of each other, or -1 and 0 when they are inside out.
+struct Rays { starts: Vec<u32>, steps: Vec<Step>, least: i64 = 0, most: i64 = 0 }
+
+@inline fn part_of(p: sc.V3, axis: u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+/// The point with `t` along `axis` and `u`, `v` along the two axes after it.
+@inline fn from_axis(axis: u64, u: f64, v: f64, t: f64) -> sc.V3 { if axis == 0 { sc.v3(t, u, v) } else if axis == 1 { sc.v3(v, t, u) } else { sc.v3(u, v, t) } }
+@inline priv fn to_axis(axis: u64, p: sc.V3) -> sc.V3 { if axis == 0 { sc.v3(p.y, p.z, p.x) } else if axis == 1 { sc.v3(p.z, p.x, p.y) } else { p } }
+
+/// Solids or gaps thinner than this many cells are only rounding.
+priv const NOTHING: f64 = 1e-9
+
+/// Follow every line along `axis` through the triangles. A line is in a solid where the skins wind round it, so
+/// solids that overlap count as one. Exact also where lines run through edges and corners.
+fn rays(tris: [[sc.V3; 3]], face_of: [u32], size: [u64; 3], axis: u64) -> Rays {
+    let nu = size[(axis + 1) % 3]
+    let nv = size[(axis + 2) % 3]
+    let raw: Vec<Turn> = []
+    for i in 0..tris.len() {
+        let q = [to_axis(axis, tris[i][0]), to_axis(axis, tris[i][1]), to_axis(axis, tris[i][2])]
+        let bb = sc.tri_box(q)
+        let n = q[1].sub(q[0]).cross(q[2].sub(q[0]))
+        for iv in whole_from(bb.min.y, bb.max.y, nv) {
+            let v = iv.to_f64()
+            let (lo, hi) = width_at(q, v)
+            for iu in whole_from(lo, hi, nu) {
+                let u = iu.to_f64()
+                let way = way_through(q, sc.v2(u, v))
+                if way == 0 { continue }
+                // Seen all but edge on, a triangle can have no width left after rounding: then the middle will do.
+                let t = if n.z == 0.0 { 0.5 * (bb.min.z + bb.max.z) } else { q[0].z - ((u - q[0].x) * n.x + (v - q[0].y) * n.y) / n.z }
+                raw.push(Turn { row: (iu + nu * iv).to_u32(), tri: i.to_u32(), t: std.f64.clamp(t, bb.min.z, bb.max.z), way })
+            }
+        }
+    }
+    let starts: Vec<u32> = Vec.filled(nu * nv + 1, 0)
+    for r in raw { starts[r.row.to_u64() + 1] += 1 }
+    for r in 0..nu * nv { starts[r + 1] += starts[r] }
+    let free = starts.clone()
+    let sorted = raw.clone()
+    for r in raw {
+        let at = free[r.row.to_u64()]
+        free[r.row.to_u64()] = at + 1
+        sorted[at.to_u64()] = r
+    }
+    let out = Rays { starts: [0], steps: [] }
+    for r in 0..nu * nv {
+        let line = sorted[starts[r].to_u64()..starts[r + 1].to_u64()].to_vec()
+        if line.len() > 1 { line.sort_by { a, b => if a.t < b.t { .Less } else if a.t > b.t { .Greater } else { a.tri.cmp(b.tri) } } }
+        add_steps(mut out, line, tris, face_of, axis)
+        out.starts.push(out.steps.len().to_u32())
+    }
+    out
+}
+@derive(Copy) priv struct Turn { row: u32, tri: u32, t: f64, way: i64 }
+
+/// The whole numbers from `a` to `b` that are below `n`, and one more at each end that rounding may have hidden.
+priv fn whole_from(a: f64, b: f64, n: u64) -> std.Range {
+    let lo = std.f64.clamp(std.f64.ceil(a - 1e-6), 0.0, n.to_f64()).to_u64()
+    let hi = std.f64.clamp(std.f64.floor(b + 1e-6) + 1.0, 0.0, n.to_f64()).to_u64()
+    lo..std.num.max(lo, hi)
+}
+/// How far a triangle reaches along its first axis where the second is `v`.
+priv fn width_at(q: [sc.V3; 3], v: f64) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for k in 0..3u64 {
+        let a = q[k]
+        let b = q[(k + 1) % 3]
+        if std.f64.min(a.y, b.y) > v || std.f64.max(a.y, b.y) < v { continue }
+        // A level side has all of its length here.
+        let (x, y) = if a.y == b.y { (a.x, b.x) } else {
+            let cut = a.x + (b.x - a.x) * std.f64.clamp((v - a.y) / (b.y - a.y), 0.0, 1.0)
+            (cut, cut)
+        }
+        lo = std.f64.min(lo, std.f64.min(x, y))
+        hi = std.f64.max(hi, std.f64.max(x, y))
+    }
+    (lo, hi)
+}
+/// Whether the line at `p` runs through a triangle: 1 on the way out of its solid, -1 on the way in. A side holds
+/// its lower end but not its upper one, so a line through a corner is counted once.
+priv fn way_through(q: [sc.V3; 3], p: sc.V2) -> i64 { passes(q[0], q[1], p) + passes(q[1], q[2], p) + passes(q[2], q[0], p) }
+priv fn passes(a: sc.V3, b: sc.V3, p: sc.V2) -> i64 {
+    if a.y <= p.y && p.y < b.y { return if sc.orient2d(a.xy(), b.xy(), p) > 0.0 { 1 } else { 0 } }
+    if b.y <= p.y && p.y < a.y { return if sc.orient2d(a.xy(), b.xy(), p) < 0.0 { -1 } else { 0 } }
+    0
+}
+/// Add the places where the solid begins and ends along the next line.
+priv fn add_steps(mut out: Rays, line: [Turn], tris: [[sc.V3; 3]], face_of: [u32], axis: u64) {
+    let first = out.steps.len()
+    let around: i64 = 0
+    for r in line {
+        let was = around != 0
+        around -= r.way
+        out.least = std.num.min(out.least, around)
+        out.most = std.num.max(out.most, around)
+        if (around != 0) == was { continue }
+        let p = tris[r.tri.to_u64()]
+        let n = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalized()
+        // A skin that is inside out still has its outside where the solid is not.
+        if (part_of(n, axis) > 0.0) == !was { n = n.neg() }
+        if out.steps.len() > first && r.t - out.steps[out.steps.len() - 1].t <= NOTHING { let _ = out.steps.try_pop() } else {
+            out.steps.push(Step { t: r.t, n, face: face_of[r.tri.to_u64()], enters: !was })
+        }
+    }
+}
+
+/// Which corners of the grid are in the solid, as at least two of the three lines through each one say. They only
+/// disagree on the skin itself and at holes in it.
+fn insides(along: [Rays], size: [u64; 3]) -> Vec<bool> {
+    let votes: Vec<u8> = Vec.filled(size[0] * size[1] * size[2], 0)
+    for axis in 0..3u64 {
+        let (nu, nv) = (size[(axis + 1) % 3], size[(axis + 2) % 3])
+        let stride = strides(size)
+        let r = along[axis]
+        for iv in 0..nv { for iu in 0..nu {
+            let row = iu + nu * iv
+            let from = iu * stride[(axis + 1) % 3] + iv * stride[(axis + 2) % 3]
+            let at = r.starts[row].to_u64()
+            let end = r.starts[row + 1].to_u64()
+            while at < end {
+                let lo = first_after(r.steps[at].t, size[axis])
+                let hi = if at + 1 < end { first_after(r.steps[at + 1].t, size[axis]) } else { size[axis] }
+                for k in lo..hi { votes[from + k * stride[axis]] += 1 }
+                at += 2
+            }
+        } }
+    }
+    [n >= 2 for n in votes]
+}
+/// How far apart neighbours along each axis are in a list of all corners.
+fn strides(size: [u64; 3]) -> [u64; 3] { [1, size[0], size[0] * size[1]] }
+/// The first whole number after `t`, at most `n`.
+@inline fn first_after(t: f64, n: u64) -> u64 { std.f64.clamp(std.f64.floor(t) + 1.0, 0.0, n.to_f64()).to_u64() }

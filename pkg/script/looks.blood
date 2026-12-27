@@ -1,0 +1,187 @@
+/// Colours, materials, shading and texture places.
+namespace sc.script
+
+fn Stage.op_paint(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.sys.Fs } fails { sc.lang.Error } {
+    let mat = a.material()?.to_owned()
+    if a.has("texture") { mat.base_color_tex = .Some(st.picture(a.text("texture")?.to_owned())?) }
+    if a.has("emissive_texture") { mat.emissive_tex = .Some(st.picture(a.text("emissive_texture")?.to_owned())?) }
+    if a.flag("name_only")? && !st.named.any({ n => n.material.name == mat.name }) {
+        st.named.push(Named { line: a.line, material: mat.clone() })
+    }
+    let m = st.taken(a)?
+    m.assign_material(move mat, if a.has("faces") { .Some(a.text("faces")?.to_owned()) } else { .None })
+    st.give(move m)
+}
+/// The picture in a file the script may read.
+priv fn Stage.picture(mut st: Stage, path: str) -> sc.Texture needs { std.sys.Fs } fails { sc.lang.Error } {
+    let data = st.asset(path)?
+    let mime = if data.view_of().starts_with(PNG_HEAD) { "image/png" } else if data.view_of().starts_with(JPEG_HEAD) { "image/jpeg" } else {
+        fail sc.lang.bad("texture '$path' must be a PNG or JPEG image (glTF 2.0 core formats)")
+    }
+    sc.Texture { name: std.path.file_name(path) ?? path.clone(), mime, data: move data }
+}
+priv const PNG_HEAD: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+priv const JPEG_HEAD: [u8; 3] = [0xFF, 0xD8, 0xFF]
+
+fn Stage.op_intent(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    if a.bound("kind")? is .Texts(labels) { for l in labels { said(try m.add_intent(l))? } }
+    st.give(move m)
+}
+fn Stage.op_smooth(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let deg = a.num("angle")?
+    let how = if deg > 0.0 { sc.Smooth { angle_deg: .Some(deg), weighted: a.flag("weighted")? } } else { FLAT }
+    st.shaded(a, how)?
+}
+fn Stage.op_flat(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } { st.shaded(a, FLAT)? }
+priv const FLAT: sc.Smooth = sc.Smooth { angle_deg: .None, weighted: false }
+/// The mesh shaded by one rule all over. What a true shape under it or an earlier rule said no longer holds.
+priv fn Stage.shaded(mut st: Stage, a: sc.lang.Args, how: sc.Smooth) -> sc.lang.Val fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    m.smooth = how
+    m.smooth_spans.clear()
+    m.exact = .None
+    st.give(move m)
+}
+
+fn Stage.op_box_uv(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let how = sc.uv.BoxProjection { scale: a.num("scale")? }
+    if a.has("axis") { if a.text("axis")?.len() > 0 { how.axis = .Some(a.text("axis")?.to_owned()) } }
+    if a.has("rect") {
+        let r = a.numbers("rect")?
+        how.rect = .Some([r[0], r[1], r[2], r[3]])
+    }
+    let m = st.taken(a)?
+    said(try sc.uv.box_project(mut m, how))?
+    st.give(move m)
+}
+fn Stage.op_unwrap(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    let got = said(try sc.uv.unwrap_lscm(mut m, a.num("angle")?, a.num("margin")?))?
+    st.scene.notes.push("uv: charts=${got.charts} util=${sc.fixed(got.utilization * 100.0, 1)}% stretch=${sc.fixed(got.mean_stretch, 3)} inv=${got.inverted_tris}")
+    st.give(move m)
+}
+
+/// The faces that `faces=` names, or all of them.
+priv fn chosen(m: sc.Mesh, faces: Option<str>) -> Vec<u64> fails { sc.lang.Error } {
+    let which: sc.sel.Face = if faces is .Some(text) { said(try sc.sel.Face.parse(text))? } else { .All }
+    which.select(m)
+}
+priv fn faces_of(a: sc.lang.Args) -> Option<str> fails { sc.lang.Error } {
+    if a.has("faces") { .Some(a.text("faces")?.to_owned()) } else { .None }
+}
+/// The corners of the chosen faces, face by face, with the normal each is shaded with.
+fn Stage.corners(mut st: Stage, mesh: u64, faces: Option<str>) -> Vec<sc.lang.Corner> needs { std.tasks.Tasks } fails { sc.lang.Error } {
+    let m = st.scene.held(mesh)
+    let normals = m.corner_normals_parallel()
+    let out: Vec<sc.lang.Corner> = []
+    for fi in chosen(m, faces)? {
+        let own = normals.of(fi)
+        let ring = m.faces[fi].ring.view()
+        for i in 0..ring.len() { out.push(sc.lang.Corner { at: m.verts[ring[i]], normal: own[i] }) }
+    }
+    out
+}
+/// The answers of the script's function, in the order of `Stage.corners`: `u` and `v` for each corner.
+fn Stage.op_set_uv(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    let values = a.numbers("values")?.view_of()
+    let at: u64 = 0
+    for fi in chosen(m, faces_of(a)?)? {
+        let n = m.faces[fi].ring.len()
+        m.faces[fi].uvs = [[values[at + 2 * i].to_f32(), values[at + 2 * i + 1].to_f32()] for i in 0..n]
+        at += 2 * n
+    }
+    st.give(move m)
+}
+/// The same with red, green, blue and alpha for each corner.
+fn Stage.op_set_colors(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    let values = a.numbers("values")?.view_of()
+    let multiply = a.flag("multiply")?
+    let at: u64 = 0
+    for fi in chosen(m, faces_of(a)?)? {
+        let old = multiply && m.faces[fi].has_colors()
+        let colors: Vec<[f32; 4]> = []
+        for i in 0..m.faces[fi].ring.len() {
+            let c: [f32; 4] = [values[at].to_f32(), values[at + 1].to_f32(), values[at + 2].to_f32(), values[at + 3].to_f32()]
+            if old {
+                let was = m.faces[fi].colors[i]
+                for k in 0..4u64 { c[k] = c[k] * was[k] }
+            }
+            colors.push(c)
+            at += 4
+        }
+        m.faces[fi].colors = move colors
+    }
+    st.give(move m)
+}
+
+fn Stage.op_tangents(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    if a.text("mode")? == "radial" {
+        let (origin, axis) = m.infer_radial_axis()
+        if a.has("origin") { origin = a.point("origin")? }
+        if a.has("axis") { axis = a.point("axis")?.normalized() }
+        m.tangent_mode = .Some(.Radial { origin, axis })
+    } else { m.tangent_mode = .Some(.Mikk) }
+    st.give(move m)
+}
+fn Stage.op_decal(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let m = st.taken(a)?
+    let normal = a.point("normal")?
+    let at = if a.has("at") { a.point("at")? } else {
+        if m.verts.is_empty() { fail sc.lang.bad("missing at=(x,y,z) anchor position") }
+        // Where the box of the mesh ends on that side.
+        let bb = m.aabb()
+        let n = if normal.len_sq() > 1e-18 { normal.normalized() } else { sc.AXIS_Z }
+        let half = bb.size().scale(0.5)
+        bb.center().add(n.scale(std.f64.abs(n.x) * half.x + std.f64.abs(n.y) * half.y + std.f64.abs(n.z) * half.z))
+    }
+    let up: Option<sc.V3> = if a.has("up") { .Some(a.point("up")?) } else { .None }
+    let mode: Option<str> = if a.has("mode") { .Some(a.text("mode")?.to_owned()) } else { .None }
+    m.add_decal(said(try sc.Decal.make(a.text("name")?.to_owned(), at, normal, up, a.point("size")?, mode))?)
+    st.give(move m)
+}
+
+fn Stage.op_vcolor(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+    let how = sc.ops.VColor {
+        ambient: a.num("ambient")?, steps: a.count("steps")?, ao: a.num("ao")?, multiply: a.flag("multiply")?
+        axis: match a.text("axis")? { "x" => .X, "y" => .Y, _ => .Z }
+    }
+    if a.has("color") { how.color = .Some(a.color("color")?) }
+    if a.has("low") { how.low = .Some(a.color("low")?) }
+    if a.has("high") { how.high = .Some(a.color("high")?) }
+    if a.has("ramp") { if a.bound("ramp")? is .Ramp(stops) { how.ramp = .Some([(s.at, s.color) for s in stops]) } }
+    if a.has("sun") { how.sun = .Some(a.point("sun")?) }
+    if a.has("shadow") { how.shadow = .Some(a.color("shadow")?) }
+    if a.has("faces") { how.faces = .Some(said(try sc.sel.Face.parse(a.text("faces")?.to_owned()))?) }
+    let m = said(try sc.ops.op_vcolor(st.scene.held(a.mesh("mesh")?), how))?
+    st.give(move m)
+}
+/// Warnings about the scene as a whole after a pipe script. `mat("steel")` makes a plain material of that name. When the scene
+/// also shows another material called so, the script most likely meant that one.
+fn Stage.finish(mut st: Stage) {
+    if st.named.is_empty() { return }
+    let used = Vec.filled(st.named.len(), false)
+    let others: Vec<Option<str>> = [.None for _ in st.named]
+    let nodes = st.scene.part_names()
+    for c in st.scene.copies() { nodes.push(c.node_name(0)) }
+    for name in nodes {
+        // These names come from the scene, so each has a mesh.
+        let .Ok(m) = try st.scene.world_mesh(name) else { continue }
+        let shown = Vec.filled(m.materials.len(), false)
+        for f in m.faces { if f.mat_id.to_u64() < shown.len() { shown[f.mat_id.to_u64()] = true } }
+        for i in 0..shown.len() {
+            if !shown[i] { continue }
+            let .Some(k) = st.named.view_of().find_index({ n => n.material.name == m.materials[i].name }) else { continue }
+            if m.materials[i] == st.named[k].material { used[k] = true } else if others[k].is_none() { others[k] = .Some(name.clone()) }
+        }
+    }
+    let found: Vec<(u64, str, str)> = []
+    for k in 0..used.len() { if used[k] && others[k] is .Some(owner) { found.push((st.named[k].line, st.named[k].material.name.clone(), owner.clone())) } }
+    found.sort()
+    for (line, name, owner) in found {
+        st.scene.warnings.push("line $line: mat(\"$name\") with only a name creates a default material. To reuse the material on $owner, repeat its arguments.")
+    }
+}

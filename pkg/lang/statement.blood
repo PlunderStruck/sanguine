@@ -1,0 +1,171 @@
+namespace sc.lang
+
+/// Reads one statement and what follows it on the line. After a syntax error that no run can skip there is
+/// nothing left to read. `taken` tells which keywords are names here.
+pub fn Parser.statement(mut p: sc.lang.Parser, taken: sc.lang.Taken, table: sc.lang.Table) -> sc.lang.Statement {
+    p.broken = false
+    p.depth = 0
+    p.not_is_name = taken.not_
+    p.frames.clear()
+    p.push_frame(.Statement)
+    let line = p.line()
+    let action = p.action(line, taken, table)
+    let tail = NONE
+    if !p.broken && !(p.peek() is .Newline | .End) {
+        let msg = p.unexpected()
+        tail = p.code.add_word(move msg)
+    }
+    if p.broken || tail != NONE { p.pos = p.toks.len() - 1 }
+    p.finish_lambdas()
+    sc.lang.Statement { action, line, tail }
+}
+
+/// Steps over line ends; true when no statement is left.
+pub fn Parser.at_end(mut p: sc.lang.Parser) -> bool {
+    while p.peek() is .Newline { p.advance() }
+    p.peek() is .End
+}
+
+priv fn Parser.bad_action(mut p: sc.lang.Parser, move msg: str) -> sc.lang.Action {
+    p.broken = true
+    .Bad(p.code.add_word(move msg))
+}
+
+priv fn Parser.action(mut p: sc.lang.Parser, line: u64, taken: sc.lang.Taken, table: sc.lang.Table) -> sc.lang.Action {
+    let assigns = p.followed_by_assign()
+    if p.is_name(p.pos, "def") && !assigns {
+        p.advance()
+        return p.definition(line, table) catch { e => p.bad_action(e.text()) }
+    }
+    if p.is_name(p.pos, "assert") && !assigns {
+        p.advance()
+        return p.assertion()
+    }
+    if starts_for(p.toks, p.pos) { return p.bad_action(statement_for_error(line)) }
+    if p.is_name(p.pos, "if") && !assigns && !taken.if_ { return p.bad_action(statement_if_error(line)) }
+    let start = p.pos
+    if assigns && p.peek() is .Name(_) {
+        let name = p.take_name() ?? ""
+        if is_constant(name) { return p.bad_action("line $line: cannot assign to built-in constant '$name'") }
+        p.advance()
+        let value = p.expr()
+        let lone = p.lone_name(start + 2)
+        return .Assign { word: p.code.add_word(move name), value, lone }
+    }
+    let value = p.expr()
+    .Run { value, lead: p.lead(start) }
+}
+
+/// What the statement that started at `start` and was read up to here began with.
+priv fn Parser.lead(mut p: sc.lang.Parser, start: u64) -> sc.lang.Lead {
+    let first = p.lone_name(start)
+    if first != NONE { return .Name(first) }
+    if p.broken || p.pos < start + 3 || !(p.toks[start + 1].tok is .Pipe) { return .Other }
+    let .Name(id) = p.toks[start].tok else { return .Other }
+    let .Name(op) = p.toks[start + 2].tok else { return .Other }
+    if id.starts_with("_") { return .Other }
+    let word = p.code.add_word(id.clone())
+    let op_word = p.code.add_word(op.clone())
+    let chained = false
+    for i in start + 3..p.pos { if p.toks[i].tok is .Pipe { chained = true } }
+    .Piped { word, op: op_word, chained }
+}
+
+/// After `assert`: a test and a message. The two sides of a single comparison are kept apart, so that a failure can
+/// show both.
+priv fn Parser.assertion(mut p: sc.lang.Parser) -> sc.lang.Action {
+    let lhs = p.expr()
+    let op: sc.lang.BinOp = .Eq
+    let rhs = NONE
+    let msg = NONE
+    if p.code.nodes[lhs].kind is .Compare { first, rest } && rest.len == 1 {
+        let link = p.code.links[rest.start]
+        lhs = first
+        op = link.op
+        rhs = link.node
+    }
+    if !p.broken && p.peek() is .Comma {
+        p.advance()
+        msg = p.expr()
+    }
+    .Assert { lhs, op, rhs, msg }
+}
+
+/// After `def`: `name(p, q=default) = body`.
+priv fn Parser.definition(mut p: sc.lang.Parser, line: u64, table: sc.lang.Table) -> sc.lang.Action fails { sc.lang.Error } {
+    let got = p.peek().describe()
+    let .Some(name) = p.take_name() else { fail bad("line $line: expected macro name after 'def', got $got") }
+    if table.is_builtin(name) { fail bad("line $line: cannot redefine built-in '$name'") }
+    p.expect(.LParen)?
+    let params = p.parameters(name)?
+    p.expect(.RParen)?
+    p.expect(.Assign)?
+    let start = p.pos
+    let open: Open = .{}
+    while !(p.peek() is .Newline | .End) {
+        let tok = p.peek().clone()
+        if tok is .RParen && open.round == 0 { fail bad("line ${p.line()}: unmatched ')' in macro '$name'") }
+        if tok is .RBracket && open.square == 0 { fail bad("line ${p.line()}: unmatched ']' in macro '$name'") }
+        open = opened(open, tok)
+        p.advance()
+    }
+    if !all_closed(open) { fail bad("line $line: unclosed delimiter in macro '$name'") }
+    let end = p.pos
+    if end == start { fail bad("line $line: macro '$name' requires a body expression after '='") }
+    let names = [q.name.clone() for q in params]
+    let scope = add_words(mut p.code, names)
+    let word = p.code.add_word(name.clone())
+    let body = p.body(scope, start, Frame { around: .Macro, end, word })
+    let made: Vec<sc.lang.MacroParam> = []
+    for i in 0..params.len() {
+        let q = params[i]
+        let at = scope.start + i
+        // A default sees the parameters before it.
+        let seen: sc.lang.Span = .{ start: scope.start, len: i }
+        let default = if q.end == 0 { NONE } else { p.body(seen, q.start, Frame { around: .Default, end: q.end, word: at }) }
+        made.push(sc.lang.MacroParam { word: at, default })
+    }
+    p.pos = end
+    let first = p.code.params.len()
+    for m in made { p.code.params.push(m) }
+    .Def { word, params: .{ start: first, len: made.len() }, body }
+}
+
+/// A parameter and the tokens of its default; `end` is zero without one.
+priv struct RawParam { name: str, start: u64, end: u64 }
+
+priv fn Parser.parameters(mut p: sc.lang.Parser, macro_name: str) -> Vec<sc.lang.RawParam> fails { sc.lang.Error } {
+    let out: Vec<sc.lang.RawParam> = []
+    let defaults = false
+    while !(p.peek() is .RParen | .End) {
+        let line = p.line()
+        let got = p.peek().describe()
+        let .Some(name) = p.take_name() else { fail bad("line $line: expected parameter name in macro '$macro_name', got $got") }
+        if out.view_of().any({ q => q.name == name }) { fail bad("line $line: duplicate parameter '$name' in macro '$macro_name'") }
+        let start: u64 = 0
+        let end: u64 = 0
+        if p.peek() is .Assign {
+            p.advance()
+            start = p.pos
+            let open: Open = .{}
+            while !(p.peek() is .End) && !(all_closed(open) && p.peek() is .Comma | .RParen) {
+                open = opened(open, p.peek())
+                p.advance()
+            }
+            end = p.pos
+            if end == start { fail bad("line $line: missing default expression for parameter '$name' in macro '$macro_name'") }
+            defaults = true
+        } else if defaults {
+            fail bad("line $line: non-default parameter '$name' follows default parameter in macro '$macro_name'")
+        }
+        out.push(sc.lang.RawParam { name, start, end })
+        if !(p.peek() is .Comma) { break }
+        p.advance()
+    }
+    out
+}
+
+priv fn Parser.expect(mut p: sc.lang.Parser, tok: sc.lang.Tok) fails { sc.lang.Error } {
+    if p.peek() != tok { fail bad("line ${p.line()}: expected ${tok.describe()}, got ${p.peek().describe()}") }
+    p.advance()
+}

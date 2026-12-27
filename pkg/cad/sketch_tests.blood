@@ -1,0 +1,200 @@
+namespace sc.cad.sketch
+
+priv fn why(spec: sc.cad.sketch.Spec) -> str { match try sc.cad.sketch.solve(spec) { .Ok(_) => "no failure", .Err(e) => e.msg.clone() } }
+priv fn close(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+priv fn like(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool { close(a.0, b.0) && close(a.1, b.1) && close(a.2, b.2) }
+priv fn circle_of(e: sc.cad.sketch.Entity) -> (f64, f64, f64) { if e is .Circle { x, y, r, .. } { (x, y, r) } else { (0.0, 0.0, -1.0) } }
+priv fn point_of(e: sc.cad.sketch.Entity) -> (f64, f64) { if e is .Point { x, y, .. } { (x, y) } else { (std.f64.NAN, std.f64.NAN) } }
+priv fn named(name: str, move rule: sc.cad.sketch.Rule) -> sc.cad.sketch.Constraint { sc.cad.sketch.Constraint { name: name.clone(), rule: move rule } }
+
+priv fn plate(width: f64, end_offset: bool, pitch: Option<f64>) -> sc.cad.sketch.Spec {
+    let cs: Vec<sc.cad.sketch.Constraint> = [
+        named("left_on_centerline", .Horizontal { a: at("hole_l"), b: anchor("plate", "center") }),
+        named("holes_symmetric", .SymmetricX { a: at("hole_l"), b: at("hole_r") }),
+        named("hole_l_radius", .Radius { circle: "hole_l", value: 2.0 }),
+        named("equal_holes", .EqualRadius { a: "hole_l", b: "hole_r" }),
+        sc.cad.sketch.Constraint { name: "ref_center_pitch", rule: .DistanceX { a: at("hole_l"), b: at("hole_r"), value: 0.0 }, driving: false },
+    ]
+    if end_offset { cs.push(named("end_offset_8mm", .DistanceX { a: anchor("plate", "left"), b: at("hole_l"), value: 8.0 })) }
+    if pitch is .Some(v) { cs.push(named("conflict_pitch_40mm", .DistanceX { a: at("hole_l"), b: at("hole_r"), value: v })) }
+    sc.cad.sketch.Spec {
+        entities: [
+            .Rect { id: "plate", cx: 0.0, cy: 0.0, w: width, h: 30.0, fixed_center: true, fixed_size: true },
+            .Circle { id: "hole_l", x: -10.0, y: 3.0, r: 1.5 },
+            .Circle { id: "hole_r", x: 10.0, y: -2.0, r: 3.0 },
+        ]
+        constraints: move cs
+    }
+}
+
+test "a mounting plate solves, keeps one freedom, or names its conflict" {
+    for (width, x) in [(60.0f64, 22.0f64), (80.0, 32.0)] {
+        let s = sc.cad.sketch.solve(plate(width, true, .None))?
+        assert s.status == .FullyConstrained && s.converged
+        assert (s.free_variables, s.jacobian_rank, s.degrees_of_freedom) == (6, 6, 0)
+        assert s.conflicting_constraints.is_empty() && s.redundant_constraints.is_empty()
+        assert like(circle_of(s.entities[1]), (-x, 0.0, 2.0))
+        assert like(circle_of(s.entities[2]), (x, 0.0, 2.0))
+        assert close(s.reference_dimensions.get("ref_center_pitch")?, 2.0 * x)
+    }
+    let under = sc.cad.sketch.solve(plate(60.0, false, .None))?
+    assert under.status == .UnderConstrained
+    assert under.degrees_of_freedom == 1
+    let spec = plate(60.0, true, .Some(40.0))
+    let c = sc.cad.sketch.solve(spec)?
+    assert c.status == .Conflicting && !c.converged
+    assert c.conflicting_constraints == ["holes_symmetric", "end_offset_8mm", "conflict_pitch_40mm"]
+    assert c.entities == spec.entities
+    // The drawing stays as it was, so its pitch is the 20 it had.
+    assert c.reference_dimensions.get("ref_center_pitch")? == 20.0
+    // The same pitch as the rest already gives is no conflict, only one constraint too many.
+    let twice = sc.cad.sketch.solve(plate(60.0, true, .Some(44.0)))?
+    assert twice.status == .FullyConstrained
+    assert twice.redundant_constraints == ["conflict_pitch_40mm"]
+}
+
+test "circles touch from outside and from inside" {
+    let spec: fn(bool) -> sc.cad.sketch.Spec = { internal =>
+        sc.cad.sketch.Spec {
+            entities: [
+                .Circle { id: "c1", x: 0.0, y: 0.0, r: 5.0, fixed_center: true, fixed_radius: true },
+                .Circle { id: "c2", x: 12.0, y: 1.0, r: 3.0, fixed_radius: true },
+            ]
+            constraints: [
+                named("on_x_axis", .FixY { target: at("c2"), value: 0.0 }),
+                named("tangent", .TangentCircles { a: "c1", b: "c2", internal }),
+            ]
+        }
+    }
+    let out = sc.cad.sketch.solve(spec(false))?
+    assert out.status == .FullyConstrained
+    assert like(circle_of(out.entities[1]), (8.0, 0.0, 3.0))
+    let inside = sc.cad.sketch.solve(spec(true))?
+    assert like(circle_of(inside.entities[1]), (2.0, 0.0, 3.0))
+}
+
+test "angles are measured from the X axis or from another line" {
+    let spec = sc.cad.sketch.Spec {
+        entities: [
+            .Point { id: "o", x: 0.0, y: 0.0, fixed: true },
+            // Starts on the wrong side: the turn of 30 degrees must not come out as 210.
+            .Point { id: "p", x: -9.0, y: -2.0 },
+            .Point { id: "q", x: 1.0, y: -5.0 },
+        ]
+        constraints: [
+            named("arm", .Distance { a: at("o"), b: at("p"), value: 10.0 }),
+            named("slope", .Angle { a: at("o"), b: at("p"), value: 30.0 }),
+            named("arm2", .Distance { a: at("o"), b: at("q"), value: 4.0 }),
+            named("corner", .Angle { a: at("o"), b: at("q"), c: .Some(at("o")), d: .Some(at("p")), value: 90.0 }),
+            sc.cad.sketch.Constraint { name: "seen", rule: .Angle { a: at("o"), b: at("q"), value: 0.0 }, driving: false },
+        ]
+    }
+    let s = sc.cad.sketch.solve(spec)?
+    assert s.status == .FullyConstrained
+    let (px, py) = point_of(s.entities[1])
+    assert close(px, 10.0 * std.f64.sqrt(0.75)) && close(py, 5.0)
+    let (qx, qy) = point_of(s.entities[2])
+    assert close(qx, -2.0) && close(qy, 4.0 * std.f64.sqrt(0.75))
+    assert close(s.reference_dimensions.get("seen")?, 120.0)
+}
+
+test "sizes stay positive and dead ends are left behind" {
+    // Both ends in one place, where a distance has no direction to grow in.
+    let stuck = sc.cad.sketch.solve(sc.cad.sketch.Spec {
+        entities: [.Point { id: "a", x: 1.0, y: 1.0, fixed: true }, .Point { id: "b", x: 1.0, y: 1.0 }]
+        constraints: [named("apart", .Distance { a: at("a"), b: at("b"), value: 5.0 })]
+    })?
+    assert stuck.status == .UnderConstrained && stuck.degrees_of_freedom == 1
+    let (x, y) = point_of(stuck.entities[1])
+    assert close(std.f64.hypot(x - 1.0, y - 1.0), 5.0)
+    // Only a circle of negative radius would touch from there.
+    let c = sc.cad.sketch.solve(sc.cad.sketch.Spec {
+        entities: [
+            .Circle { id: "a", x: 0.0, y: 0.0, r: 5.0, fixed_center: true, fixed_radius: true },
+            .Circle { id: "b", x: 3.0, y: 0.0, r: 1.0, fixed_center: true },
+        ]
+        constraints: [named("touch", .TangentCircles { a: "a", b: "b" })]
+    })?
+    assert c.status == .Conflicting && c.conflicting_constraints == ["touch"]
+    assert why_conflict(.Radius { circle: "c", value: -1.0 })? == ["it"]
+    assert why_conflict(.Distance { a: at("c"), b: at("p"), value: -2.0 })? == ["it"]
+}
+priv fn why_conflict(move rule: sc.cad.sketch.Rule) -> Vec<str> fails { sc.Error } {
+    sc.cad.sketch.solve(sc.cad.sketch.Spec {
+        entities: [.Circle { id: "c", x: 0.0, y: 0.0, r: 5.0 }, .Point { id: "p", x: 3.0, y: 1.0 }]
+        constraints: [named("other", .FixX { target: at("p"), value: 2.0 }), named("it", move rule)]
+    })?.conflicting_constraints
+}
+
+test "separate conflicts are all named, and nothing else is" {
+    let s = sc.cad.sketch.solve(sc.cad.sketch.Spec {
+        entities: [
+            .Point { id: "a", x: 0.0, y: 0.0, fixed: true }, .Point { id: "b", x: 10.0, y: 0.0, fixed: true },
+            .Point { id: "c", x: 5.0, y: 5.0 }, .Point { id: "d", x: 5.0, y: -5.0 }, .Rect { id: "r", cx: 20.0, cy: 0.0, w: 4.0, h: 2.0 },
+        ]
+        constraints: [
+            // Two sides of 3 cannot span 10.
+            named("ac", .Distance { a: at("a"), b: at("c"), value: 3.0 }), named("bc", .Distance { a: at("b"), b: at("c"), value: 3.0 }),
+            named("ad", .Distance { a: at("a"), b: at("d"), value: 6.0 }), named("bd", .Distance { a: at("b"), b: at("d"), value: 6.0 }),
+            named("wide", .DistanceX { a: anchor("r", "left"), b: anchor("r", "right"), value: 8.0 }),
+            named("center", .FixX { target: at("r"), value: 20.0 }),
+            named("edge", .FixX { target: anchor("r", "top_right"), value: 25.0 }),
+            named("fixed_apart", .Distance { a: at("a"), b: at("b"), value: 11.0 }),
+        ]
+    })?
+    assert s.conflicting_constraints == ["ac", "bc", "wide", "center", "edge", "fixed_apart"]
+}
+
+test "drawings that make no sense are refused with a reason" {
+    let one: fn(sc.cad.sketch.Rule) -> str = { rule =>
+        why(sc.cad.sketch.Spec {
+            entities: [.Point { id: "p", x: 0.0, y: 0.0 }, .Circle { id: "c", x: 0.0, y: 0.0, r: 1.0 }, .Rect { id: "r", cx: 0.0, cy: 0.0, w: 1.0, h: 1.0 }]
+            constraints: [named("n", rule.clone())]
+        })
+    }
+    assert one(.FixX { target: at("zz"), value: 0.0 }) == "invalid CNC profile or option: unknown sketch entity 'zz'"
+    assert one(.FixX { target: anchor("r", "mid"), value: 0.0 }).contains("unknown anchor 'mid' on rect 'r' (expected center, left, right, bottom, top)")
+    assert one(.FixX { target: anchor("p", "left"), value: 0.0 }).contains("unknown anchor 'left' on point 'p'")
+    assert one(.FixX { target: anchor("c", "top_left"), value: 0.0 }).contains("unknown anchor 'top_left' on circle 'c'")
+    assert one(.Radius { circle: "r", value: 1.0 }).contains("entity 'r' is not a circle")
+    assert one(.Radius { circle: "zz", value: 1.0 }).contains("unknown circle entity 'zz'")
+    assert one(.FixX { target: at("p"), value: std.f64.NAN }).contains("not a finite number")
+    assert one(.FixX { target: at("p"), value: 1e200 }).contains("too large")
+    assert one(.Angle { a: at("p"), b: at("c"), c: .Some(at("r")), value: 1.0 }).contains("both 'c' and 'd'")
+    let twins = why(sc.cad.sketch.Spec { entities: [.Point { id: "p", x: 0.0, y: 0.0 }, .Point { id: "p", x: 1.0, y: 0.0 }], constraints: [] })
+    assert twins.contains("duplicate sketch entity id 'p'")
+    assert sc.cad.sketch.solve(sc.cad.sketch.Spec { entities: [], constraints: [] })?.status == .FullyConstrained
+}
+
+test "a drawing reads from JSON" {
+    let text = r#"{"entities":[{"kind":"rect","id":"plate","cx":0,"cy":0,"w":60,"h":30,"fixed_center":true,"fixed_size":true},
+        {"kind":"circle","id":"h","x":-10,"y":3,"r":1.5}],
+        "constraints":[{"kind":"distance_x","name":"off","a":{"entity":"plate","anchor":"left"},"b":{"entity":"h"},"value":8},
+        {"kind":"fix_y","name":"y","target":{"entity":"h"},"value":0},
+        {"kind":"radius","name":"look","circle":"h","value":0,"driving":false}]}"#
+    let spec = std.json.decode<sc.cad.sketch.Spec>(text)?
+    assert spec.constraints[2] == sc.cad.sketch.Constraint { name: "look", rule: .Radius { circle: "h", value: 0.0 }, driving: false }
+    assert std.json.decode<sc.cad.sketch.Spec>(std.json.encode(spec))? == spec
+    assert std.json.encode(spec.constraints[1]) == r#"{"kind":"fix_y","target":{"entity":"h","anchor":null},"value":0.0,"name":"y","driving":true}"#
+    let got = std.json.encode(sc.cad.sketch.solve(spec)?)
+    assert got.contains(r#""status":"under_constrained","converged":true,"degrees_of_freedom":1,"free_variables":3,"jacobian_rank":2"#)
+    assert got.contains(r#"{"kind":"circle","id":"h","x":-22.0,"y":0.0,"r":1.5,"fixed_center":false,"fixed_radius":false}"#)
+    assert got.contains(r#""reference_dimensions":{"look":1.5},"conflicting_constraints":[]}"#)
+}
+
+test "a long chain of touching circles closes, and a conflict in it is found" {
+    let es: Vec<sc.cad.sketch.Entity> = [.Circle { id: "c0", x: 0.0, y: 0.0, r: 1.0, fixed_center: true, fixed_radius: true }]
+    let cs: Vec<sc.cad.sketch.Constraint> = []
+    for i in 1..60u64 {
+        es.push(.Circle { id: "c$i", x: 2.2 * i.to_f64(), y: if i % 2 == 0 { 0.5 } else { -0.5 }, r: 0.8 })
+        cs.push(named("same$i", .EqualRadius { a: "c0", b: "c$i" }))
+        cs.push(named("touch$i", .TangentCircles { a: "c${i - 1}", b: "c$i" }))
+        cs.push(named("level$i", .Horizontal { a: at("c${i - 1}"), b: at("c$i") }))
+    }
+    let s = sc.cad.sketch.solve(sc.cad.sketch.Spec { entities: es.clone(), constraints: cs.clone() })?
+    assert s.status == .FullyConstrained && s.free_variables == 177
+    for i in 0..60u64 { assert like(circle_of(s.entities[i]), (2.0 * i.to_f64(), 0.0, 1.0)) }
+    cs.push(named("wrong", .Radius { circle: "c1", value: 1.5 }))
+    let c = sc.cad.sketch.solve(sc.cad.sketch.Spec { entities: move es, constraints: move cs })?
+    assert c.conflicting_constraints == ["same1", "wrong"]
+}

@@ -1,0 +1,84 @@
+namespace sc.cli
+
+@derive(std.Json) priv struct Program { version: str, os: str, arch: str, exe: Option<str> }
+@derive(std.Json) priv struct Wasm { present: bool, path: Option<str>, size_bytes: Option<u64> }
+@derive(std.Json) priv struct Tool { present: bool, version: Option<str> }
+/// What `SANGUINE_MCP_ROOT` allows: `unrestricted`, `ok` with the folders, or `error`.
+@derive(std.Json) priv struct McpRoot { status: str, roots: Vec<str> = [], error: Option<str> = .None }
+@derive(std.Json) priv struct Health { ok: bool, cli: Program, wasm: Wasm, node: Tool, npm: Tool, mcp_root: McpRoot }
+
+/// `sanguine doctor`: what this machine has for Sanguine, and whether the server's folders are set up right.
+fn doctor(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.stdio.Stop } {
+    let json = false
+    loop {
+        let word = w.next() ?? { break }
+        if word != "--json" { fail misused("unknown argument '$word' for `sanguine doctor`. Usage: sanguine doctor [--json]") }
+        json = true
+    }
+    let exe: Option<str> = try std.sys.Process.self_path()
+    let root = mcp_root()
+    let h = Health {
+        ok: root.error.is_none(), mcp_root: move root, node: tool("node"), npm: tool("npm"), wasm: find_wasm(exe)
+        cli: Program { version: sc.export.VERSION.clone(), os: os_name(), arch: arch_name(), exe }
+    }
+    let _ = if json { say_json(std.json.encode(h))? } else { say(h.text())? }
+    if h.ok { 0 } else { 1 }
+}
+
+priv fn Health.text(h: Health) -> str {
+    let version: fn(Tool) -> str = { t => (t.version ?? "not found (optional)").clone() }
+    let wasm = if h.wasm.path is .Some(p) { "present (${h.wasm.size_bytes ?? 0} bytes at $p)" } else { "not found (optional)" }
+    let root = if h.mcp_root.error is .Some(e) { "ERROR ($e)" }
+        else if h.mcp_root.roots.is_empty() { "unrestricted (${sc.roots.ROOT_ENV} unset)" }
+        else { "ok (${std.text.join(h.mcp_root.roots, ", ")})" }
+    std.text.join([
+        "sanguine doctor (${h.cli.version} ${h.cli.os}-${h.cli.arch})"
+        "  wasm:     $wasm"
+        "  node:     ${version(h.node)}"
+        "  npm:      ${version(h.npm)}"
+        "  mcp_root: $root"
+        if h.ok { "OK" } else { "ERR: doctor check failed" }
+    ], "\n")
+}
+
+priv fn os_name() -> str { match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", .Wasm => "wasm" } }
+priv fn arch_name() -> str needs { std.sys.Env } {
+    match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "aarch64", .None => "unknown" }
+}
+/// What a program says its version is. One that does not answer within a few seconds counts as missing.
+priv fn tool(name: str) -> Tool needs { std.sys.Process } {
+    let cmd = std.sys.command(name)
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let said: Option<str> = try { std.sys.Process.run(cmd)?.stdout.trim() }
+    if said is .Some(v) && v != "" { Tool { present: true, version: .Some(v) } } else { Tool { present: false, version: .None } }
+}
+/// The WebAssembly build, in `wasm` here or in one of the folders above the program.
+priv fn find_wasm(exe: Option<str>) -> Wasm needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    if (try std.sys.Fs.resolve(".")) is .Ok(here) { folders.push(here) }
+    let up = exe.clone()
+    for _ in 0..4u64 {
+        let .Some(at) = up else { break }
+        folders.push(at.clone())
+        up = try std.path.parent(at)
+    }
+    for folder in folders {
+        let path = std.path.join(std.path.join(folder, "wasm"), "sanguine.wasm")
+        let info: Option<std.sys.Stat> = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+        if info is .Some(s) && s.kind == .File { return Wasm { present: true, path: .Some(path), size_bytes: .Some(s.len) } }
+    }
+    Wasm { present: false, path: .None, size_bytes: .None }
+}
+priv fn mcp_root() -> McpRoot needs { std.sys.Env, std.sys.Fs } {
+    let .Some(bytes) = std.sys.Env.var_bytes(sc.roots.ROOT_ENV) else { return McpRoot { status: "unrestricted" } }
+    if bytes.is_empty() { return McpRoot { status: "unrestricted" } }
+    let roots = try {
+        let list = bytes.to_str() catch { std.Malformed { .. } => fail sc.err("${sc.roots.ROOT_ENV} is not valid UTF-8") }
+        sc.roots.parse_roots_from([], .Some(list))?
+    }
+    match move roots {
+        .Ok(found) => McpRoot { status: "ok", roots: move found }
+        .Err(e) => McpRoot { status: "error", error: .Some(e.msg.clone()) }
+    }
+}

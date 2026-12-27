@@ -1,0 +1,212 @@
+namespace sc.render
+
+/// How a named view maps the model onto its pixels. `lo` and `hi` bound the model along right, up and into the view.
+@derive(Copy) priv struct Fit { lo: sc.V3, hi: sc.V3, cx: f64, cy: f64, scale: f64 }
+/// What a side of nothing counts as, so that flat models can be scaled.
+priv fn thinnest(size: sc.V3) -> f64 { std.f64.max(std.f64.min(std.f64.max(size.x, std.f64.max(size.y, size.z)), 1.0) * 1e-4, 1e-300) }
+@inline priv fn middle(f: Fit) -> sc.V3 { f.lo.add(f.hi).scale(0.5) }
+
+priv const GRID: u64 = 96
+/// The shadow a model throws straight down, on a coarse grid that is blurred and laid on the floor.
+priv struct Ground { dark: Vec<f32>, box: sc.Aabb, det: f64, fit: Fit }
+
+/// Darken `grid` under one triangle. Higher parts throw a weaker shadow.
+priv fn darken(mut grid: [f32], p: [sc.V3; 3], opacity: f32, box: sc.Aabb, reach: f64) {
+    let height = std.f64.max((p[0].z + p[1].z + p[2].z) / 3.0 - box.min.z, 0.0) / reach
+    let dark = (1.0 / (1.0 + height * height)).to_f32() * opacity
+    if !(dark >= 0.02) { return }
+    let last = (GRID - 1).to_f64()
+    let kx = last / (box.max.x - box.min.x)
+    let ky = last / (box.max.y - box.min.y)
+    let x = [(p[0].x - box.min.x) * kx, (p[1].x - box.min.x) * kx, (p[2].x - box.min.x) * kx]
+    let y = [(p[0].y - box.min.y) * ky, (p[1].y - box.min.y) * ky, (p[2].y - box.min.y) * ky]
+    let area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0])
+    if !(std.f64.abs(area) > 1e-6) {
+        let at = std.f64.clamp(std.f64.round(y[0]), 0.0, last).to_u64() * GRID + std.f64.clamp(std.f64.round(x[0]), 0.0, last).to_u64()
+        grid[at] = std.f32.max(grid[at], dark)
+        return
+    }
+    let turn = if area > 0.0 { 1.0 } else { -1.0 }
+    let x0 = std.f64.max(std.f64.floor(std.f64.min(std.f64.min(x[0], x[1]), x[2])), 0.0).to_u64()
+    let x1 = std.f64.min(std.f64.ceil(std.f64.max(std.f64.max(x[0], x[1]), x[2])), last).to_u64()
+    let y0 = std.f64.max(std.f64.floor(std.f64.min(std.f64.min(y[0], y[1]), y[2])), 0.0).to_u64()
+    let y1 = std.f64.min(std.f64.ceil(std.f64.max(std.f64.max(y[0], y[1]), y[2])), last).to_u64()
+    for gy in y0..y1 + 1 {
+        let py = gy.to_f64() + 0.5
+        for gx in x0..x1 + 1 {
+            let px = gx.to_f64() + 0.5
+            let e0 = ((x[1] - x[0]) * (py - y[0]) - (y[1] - y[0]) * (px - x[0])) * turn
+            let e1 = ((x[2] - x[1]) * (py - y[1]) - (y[2] - y[1]) * (px - x[1])) * turn
+            let e2 = ((x[0] - x[2]) * (py - y[2]) - (y[0] - y[2]) * (px - x[2])) * turn
+            if e0 >= -0.5 && e1 >= -0.5 && e2 >= -0.5 { grid[gy * GRID + gx] = std.f32.max(grid[gy * GRID + gx], dark) }
+        }
+    }
+}
+
+priv const BLUR: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+/// Blur along columns and turn the grid on its side, so two calls blur both ways.
+priv fn blur_and_turn(grid: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(GRID * GRID, 0.0)
+    for y in 0..GRID {
+        for b in 0..GRID / 8 {
+            let sum = all8(0.0)
+            for k in 0..5 {
+                let row = std.num.min(std.num.max(y + k, 2) - 2, GRID - 1)
+                sum = sum + load8(grid, row * GRID + b * 8) * all8(BLUR[k])
+            }
+            let cells = std.simd.f32x8.to_array(sum)
+            for i in 0..8 { out[(b * 8 + i) * GRID + y] = cells[i] }
+        }
+    }
+    out
+}
+
+priv fn shadow(s: Stage, shot: Shot) -> Option<Ground> needs { std.tasks.Tasks } {
+    let .Some(fit) = shot.fit else { return .None }
+    if !shot.grounded || shot.transparent || !s.solid.is_valid() || !(fit.scale > 1e-6) { return .None }
+    let a = shot.axes
+    let det = a.right.x * a.up.y - a.right.y * a.up.x
+    // Seen along the floor, there is no floor to draw on.
+    if std.f64.abs(det) < 1e-4 { return .None }
+    let size = s.solid.size()
+    let wide = std.f64.max(std.f64.max(size.x, size.y), thinnest(size))
+    let reach = std.f64.max(size.z * 0.42, wide * 0.18)
+    let box = sc.Aabb { min: s.solid.min.sub(sc.v3(wide * 0.28, wide * 0.28, 0.0)), max: s.solid.max.add(sc.v3(wide * 0.28, wide * 0.28, 0.0)) }
+    if !box.min.is_finite() || !box.max.is_finite() { return .None }
+    let grids = std.tasks.par_map_dynamic(sc.shares(s.tris.len(), CHUNK), 1) { r =>
+        let grid: Vec<f32> = Vec.filled(GRID * GRID, 0.0)
+        for i in r.0..r.1 {
+            let t = s.tris[i]
+            let opacity = s.looks[s.sides[t.side.to_u64()].look.to_u64()].shadow
+            if opacity < 0.25 { continue }
+            let p = [s.points[t.at[0].to_u64()], s.points[t.at[1].to_u64()], s.points[t.at[2].to_u64()]]
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() { darken(mut grid, p, opacity, box, reach) }
+        }
+        grid
+    }
+    let dark: Vec<f32> = Vec.filled(GRID * GRID, 0.0)
+    for g in grids { for i in 0..g.len() { dark[i] = std.f32.max(dark[i], g[i]) } }
+    for _ in 0..6 { dark = blur_and_turn(dark) }
+    .Some(Ground { dark: move dark, box, det, fit })
+}
+
+/// Lay the shadow on the empty pixels of row `y`.
+priv fn lay_shadow(g: Ground, a: Axes, y: u64, depth: [f32], w: u64, mut ink: [u32]) {
+    let mid = middle(g.fit)
+    let last = (GRID - 1).to_f64()
+    let kx = last / (g.box.max.x - g.box.min.x)
+    let ky = last / (g.box.max.y - g.box.min.y)
+    let u = (0.5 - g.fit.cx) / g.fit.scale + mid.x - g.box.min.z * a.right.z
+    let v = (g.fit.cy - (y.to_f64() + 0.5)) / g.fit.scale + mid.y - g.box.min.z * a.up.z
+    // Where the row starts on the grid, and how far each pixel moves along it.
+    let x0 = ((a.up.y * u - a.right.y * v) / g.det - g.box.min.x) * kx
+    let y0 = ((a.right.x * v - a.up.x * u) / g.det - g.box.min.y) * ky
+    let dx = a.up.y / (g.det * g.fit.scale) * kx
+    let dy = -a.up.x / (g.det * g.fit.scale) * ky
+    if !(x0 + y0 + dx + dy).is_finite() { return }
+    // The pixels that lie over the grid.
+    let from = 0.0
+    let to = w.to_f64()
+    for (start, step) in [(x0, dx), (y0, dy)] {
+        if std.f64.abs(step) < 1e-12 {
+            if start < 0.0 || start >= last { return }
+        } else {
+            from = std.f64.max(from, std.f64.min(-start / step, (last - start) / step))
+            to = std.f64.min(to, std.f64.max(-start / step, (last - start) / step))
+        }
+    }
+    if from >= to { return }
+    let last_x = std.f64.ceil(to).to_u64()
+    let x = std.f64.ceil(from).to_u64()
+    while x < last_x {
+        let free = load8(depth, x) > all8(EMPTY)
+        if any8(free) {
+            let dark: [f32; 8] = [0.0; 8]
+            for i in 0..std.num.min(8, last_x - x) { dark[i] = g.at(x0 + (x + i).to_f64() * dx, y0 + (x + i).to_f64() * dy) }
+            let d = std.simd.f32x8.from_array(dark)
+            let was = std.simd.u32x8.load_slice(ink, x)
+            let now = dimmed(was, all8(1.0) - min8(d * all8(0.16), all8(0.18)))
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(free & (d > all8(0.005)), now, was), mut ink, x)
+        }
+        x += 8
+    }
+}
+/// How dark the floor is at a place on the grid.
+@inline priv fn Ground.at(g: Ground, x: f64, y: f64) -> f32 {
+    let fx = std.f64.max(x, 0.0)
+    let fy = std.f64.max(y, 0.0)
+    let ix = std.num.min(fx.to_u64(), GRID - 2)
+    let iy = std.num.min(fy.to_u64(), GRID - 2)
+    let tx = (fx - ix.to_f64()).to_f32()
+    let ty = (fy - iy.to_f64()).to_f32()
+    let at = iy * GRID + ix
+    let near = g.dark[at] * (1.0 - tx) + g.dark[at + 1] * tx
+    let far = g.dark[at + GRID] * (1.0 - tx) + g.dark[at + GRID + 1] * tx
+    near * (1.0 - ty) + far * ty
+}
+
+/// Colours of eight pixels times `k`, opacity left alone.
+@inline(always) priv fn dimmed(c: simd<u32, 8>, k: simd<f32, 8>) -> simd<u32, 8> {
+    let out = c & bits8(0xFF00_0000)
+    for i in 0..3 {
+        let shift = bits8(i.to_u32() * 8)
+        out = out | (whole8(std.simd.u32x8.to_f32((c >> shift) & bits8(255)) * k) << shift)
+    }
+    out
+}
+
+/// A step back in depth of this much (of the model's own depth) is drawn as an outline.
+priv const STEP_BACK: f32 = 0.045
+/// Smaller steps than this are flat.
+priv const LEVEL: f32 = 0.0025
+
+/// Outline the model, darken its creases, and lay the ground shadow. Reads the depth of the bands above and below.
+priv fn finish_band(shot: Shot, depth: [Vec<f32>], ground: Option<Ground>, b: u64, stride: u64, mut ink: [u32]) {
+    let first = b * BAND
+    for y in first..std.num.min(first + BAND, shot.h) {
+        let line = (y - first) * stride
+        let cur = row_of(depth, stride, y)
+        if y > 0 && y + 1 < shot.h && shot.w > 2 {
+            shade_creases(row_of(depth, stride, y - 1), cur, row_of(depth, stride, y + 1), shot.w, mut ink[line..line + stride])
+        }
+        if ground is .Some(g) { lay_shadow(g, shot.axes, y, cur, shot.w, mut ink[line..line + stride]) }
+    }
+}
+
+@inline(always) priv fn load8(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+priv fn shade_creases(up: [f32], cur: [f32], down: [f32], w: u64, mut ink: [u32]) {
+    let zero = all8(0.0)
+    let level = all8(LEVEL)
+    let empty = all8(EMPTY)
+    let x: u64 = 1
+    while x < w - 1 {
+        let z = load8(cur, x)
+        let drawn = z < empty
+        if w - 1 - x < 8 { drawn = drawn & first_lanes(w - 1 - x) }
+        if !any8(drawn) { x += 8; continue }
+        let near = [load8(cur, x - 1), load8(cur, x + 1), load8(up, x), load8(down, x), load8(up, x - 1), load8(up, x + 1), load8(down, x - 1), load8(down, x + 1)]
+        let far = near[0]
+        let front = near[0]
+        for i in 1..8 { far = max8(far, near[i]); front = min8(front, near[i]) }
+        let outline = drawn & ((far > empty) | (z - front > all8(STEP_BACK)))
+        let crease = drawn & (z - front > level)
+        if any8(outline | crease) {
+            let hidden = zero
+            for n in near {
+                let d = z - n
+                hidden = hidden + std.simd.f32x8.select(d > level, d, zero)
+            }
+            let k = all8(1.0) - min8(hidden * all8(2.8), all8(0.32))
+            let was = std.simd.u32x8.load_slice(ink, x)
+            let dark = was & bits8(0xFF00_0000)
+            let line: [u32; 3] = [150, 190, 260]
+            for i in 0..3 {
+                let shift = bits8(i.to_u32() * 8)
+                dark = dark | (((((was >> shift) & bits8(255)) * bits8(3) + bits8(line[i])) >> bits8(3)) << shift)
+            }
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(outline, dark, std.simd.u32x8.select(crease, dimmed(was, k), was)), mut ink, x)
+        }
+        x += 8
+    }
+}

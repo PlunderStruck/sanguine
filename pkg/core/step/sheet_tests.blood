@@ -1,0 +1,246 @@
+namespace sc.step
+
+// The spline surfaces of a file, read and measured without any help from the code that made them.
+
+/// A rational spline surface: points and weights by `u` first, then by `v`, and all the knots.
+struct Sheet { degree_u: u64, degree_v: u64, points: Vec<Vec<sc.V3>>, weights: Vec<Vec<f64>>, u: Vec<f64>, v: Vec<f64> }
+
+fn Records.sheet(r: Records, id: u64) -> Option<Sheet> {
+    let e = r.all[id]
+    if e.name != "" { return .None }
+    let parts: Map<str, Vec<Item>> = Map.new()
+    for x in e.items { if x is .Typed(p) { parts.insert(p.name.clone(), p.items.clone()) } }
+    let (.Some(a), .Some(b)) = (parts.lookup("B_SPLINE_SURFACE"), parts.lookup("B_SPLINE_SURFACE_WITH_KNOTS")) else { return .None }
+    let .Some(c) = parts.lookup("RATIONAL_B_SPLINE_SURFACE") else { return .None }
+    .Some(Sheet {
+        degree_u: a[0].number().to_u64(), degree_v: a[1].number().to_u64()
+        points: [[r.triple(i) for i in row.ids()] for row in a[2].rows()], weights: [row.numbers() for row in c[0].rows()]
+        u: all_knots(b[0], b[2]), v: all_knots(b[1], b[3])
+    })
+}
+
+priv fn Item.rows(i: Item) -> Vec<Item> { if i is .List(l) { l.clone() } else { [] } }
+/// Every knot as often as it counts.
+priv fn all_knots(times: Item, at: Item) -> Vec<f64> {
+    let (n, t) = (times.numbers(), at.numbers())
+    let out: Vec<f64> = []
+    for i in 0..t.len() { for _ in 0..n[i].to_u64() { out.push(t[i]) } }
+    out
+}
+
+/// The basis functions that are not 0 at `t`, their slopes, and the number of the first of them.
+priv fn basis(knots: [f64], degree: u64, t: f64) -> (u64, Vec<f64>, Vec<f64>) {
+    let k = degree
+    while k + degree + 2 < knots.len() && t >= knots[k + 1] { k += 1 }
+    let now: Vec<f64> = [1.0]
+    let slope: Vec<f64> = [0.0]
+    for d in 1..degree + 1 {
+        let next: Vec<f64> = Vec.filled(d + 1, 0.0)
+        slope = Vec.filled(d + 1, 0.0)
+        for i in 0..d {
+            // now[i] belongs to the function that starts at knot k - d + 1 + i.
+            let lo = knots[k + 1 + i - d]
+            let hi = knots[k + 1 + i]
+            next[i] += now[i] * (hi - t) / (hi - lo)
+            next[i + 1] += now[i] * (t - lo) / (hi - lo)
+            slope[i] -= d.to_f64() * now[i] / (hi - lo)
+            slope[i + 1] += d.to_f64() * now[i] / (hi - lo)
+        }
+        now = next
+    }
+    (k - degree, now, slope)
+}
+/// The point at `u`, `v` and how it moves with each of them.
+fn Sheet.at(s: Sheet, u: f64, v: f64) -> (sc.V3, sc.V3, sc.V3) {
+    let (i0, a, da) = basis(s.u, s.degree_u, u)
+    let (j0, b, db) = basis(s.v, s.degree_v, v)
+    let (p, pu, pv) = (sc.ZERO, sc.ZERO, sc.ZERO)
+    let (w, wu, wv) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..a.len() { for j in 0..b.len() {
+        let q = s.points[i0 + i][j0 + j]
+        let m = s.weights[i0 + i][j0 + j]
+        p = p.add_scaled(q, m * a[i] * b[j])
+        pu = pu.add_scaled(q, m * da[i] * b[j])
+        pv = pv.add_scaled(q, m * a[i] * db[j])
+        w += m * a[i] * b[j]
+        wu += m * da[i] * b[j]
+        wv += m * a[i] * db[j]
+    } }
+    let at = p.scale(1.0 / w)
+    (at, pu.add_scaled(at, -wu).scale(1.0 / w), pv.add_scaled(at, -wv).scale(1.0 / w))
+}
+fn Sheet.ends(s: Sheet) -> (f64, f64, f64, f64) { (s.u[0], s.u[s.u.len() - 1], s.v[0], s.v[s.v.len() - 1]) }
+/// Changes of `u` and `v` that move a point by `d`, as nearly as can be.
+priv fn split(pu: sc.V3, pv: sc.V3, d: sc.V3) -> (f64, f64) {
+    let (a, b, c, x, y) = (pu.dot(pu), pu.dot(pv), pv.dot(pv), pu.dot(d), pv.dot(d))
+    let det = a * c - b * b
+    ((x * c - y * b) / det, (y * a - x * b) / det)
+}
+/// The place on the surface nearest to a point, from a place not far off, or from anywhere.
+fn Sheet.nearest(s: Sheet, p: sc.V3, from: Option<(f64, f64)>) -> (f64, f64) {
+    let (u0, u1, v0, v1) = s.ends()
+    let best = (u0, v0)
+    if from is .Some(b) { best = b } else {
+        let far = std.f64.INFINITY
+        for i in 0..201u64 { for j in 0..41u64 {
+            let (u, v) = (u0 + (u1 - u0) * i.to_f64() / 200.0, v0 + (v1 - v0) * j.to_f64() / 40.0)
+            let d = s.at(u, v).0.sub(p).len()
+            if d < far {
+                far = d
+                best = (u, v)
+            }
+        } }
+    }
+    for _ in 0..30 {
+        let (q, pu, pv) = s.at(best.0, best.1)
+        let (du, dv) = split(pu, pv, p.sub(q))
+        best = (sc.within(best.0 + du, u0, u1), sc.within(best.1 + dv, v0, v1))
+        if std.f64.abs(du) <= 1e-15 * (u1 - u0) && std.f64.abs(dv) <= 1e-15 * (v1 - v0) { break }
+    }
+    best
+}
+/// The radius of the arc across the surface at `u`, when it is one to within `slack`.
+fn Sheet.radius(s: Sheet, u: f64, slack: f64) -> f64 {
+    let (_, _, v0, v1) = s.ends()
+    let (a, b, c) = (s.at(u, v0).0, s.at(u, 0.5 * (v0 + v1)).0, s.at(u, v1).0)
+    let (x, y) = (b.sub(a), c.sub(a))
+    let n = x.cross(y)
+    let center = a.add(n.cross(x).scale(y.len_sq()).add(y.cross(n).scale(x.len_sq())).scale(0.5 / n.len_sq()))
+    let r = center.sub(a).len()
+    for i in 0..9u64 { if !(std.f64.abs(s.at(u, v0 + (v1 - v0) * i.to_f64() / 8.0).0.sub(center).len() - r) <= slack) { return std.f64.NAN } }
+    r
+}
+
+/// Check one face on a spline surface. Returns its area and its share of three times the volume.
+fn sheet_sums(f: Records, id: u64, s: Sheet, joints: Map<u64, Joint>, slack: f64, mut out: Report) -> (f64, f64) {
+    let e = f.named(id, "ADVANCED_FACE")
+    let outward = e[3].said() == "T"
+    if s.is_bent_facet(slack) { return bent_sums(f, id, s, joints, slack, mut out) }
+    let (u0, u1, v0, v1) = s.ends()
+    let r = s.radius(u0, slack)
+    // The radius of an arc much shorter than that is known less well than its points are.
+    let short = sc.lesser(1.0, 0.125 * (v1 - v0) * (v1 - v0))
+    for i in 1..101u64 { if !(std.f64.abs(s.radius(u0 + (u1 - u0) * i.to_f64() / 100.0, slack) - r) * short <= slack) { out.problems.push("the radius of face #$id changes at $i") } }
+    out.faces += 1
+    out.fillets.push((r, outward))
+    // Twice the sums along the borders of what lies between them and one side of the surface.
+    let (area, reach) = (0.0f64, 0.0f64)
+    let border = Border {}
+    let outer: u64 = 0
+    for b in e[1].ids() {
+        let bound = f.all[b]
+        if bound.name == "FACE_OUTER_BOUND" { outer += 1 }
+        if bound.items[2].said() != "T" { out.problems.push("bound #$b is reversed") }
+        let place: Option<(f64, f64)> = .None
+        let first: Option<sc.V2> = .None
+        let last = sc.v2(0.0, 0.0)
+        let last_vertex: u64 = 0
+        let first_vertex: u64 = 0
+        let turned = 0.0
+        for o in f.all[bound.items[1].id()].items[1].ids() {
+            let use_ = f.named(o, "ORIENTED_EDGE")
+            let .Some(j) = joints.lookup(use_[3].id()) else {
+                out.problems.push("#$o uses no edge")
+                return (0.0, 0.0)
+            }
+            let ahead = use_[4].said() == "T"
+            let (start, end) = if ahead { (j.from, j.to) } else { (j.to, j.from) }
+            if first_vertex == 0 { first_vertex = start } else if start != last_vertex { out.problems.push("loop #$b breaks before #$o") }
+            last_vertex = end
+            let cuts = j.pieces(0.2)
+            if !ahead { cuts.reverse() }
+            for k in 1..cuts.len() {
+                let span = cuts[k] - cuts[k - 1]
+                for t in [0.0f64, 0.29, 0.5, 0.83, 1.0] {
+                    let p = j.wire.at(cuts[k - 1] + t * span).0
+                    let uv = s.nearest(p, place)
+                    place = .Some(uv)
+                    let off = s.at(uv.0, uv.1).0.sub(p).len()
+                    if !(off <= slack) { out.problems.push("#$o is ${sc.num(off)} off the spline face #$id") }
+                    let flat = sc.v2(uv.0, r * uv.1)
+                    if first.is_none() { first = .Some(flat) } else {
+                        border.pieces.push((last, flat))
+                        turned += 0.5 * last.cross(flat)
+                    }
+                    last = flat
+                }
+                for (node, weight) in NODES {
+                    let (p, speed) = j.wire.at(cuts[k - 1] + span * node)
+                    let uv = s.nearest(p, place)
+                    let (_, pu, pv) = s.at(uv.0, uv.1)
+                    let du = split(pu, pv, speed.scale(span * weight)).0
+                    // From one side of the surface up to here.
+                    let stops: Vec<f64> = [v0]
+                    for x in s.v { if x > stops[stops.len() - 1] && x < uv.1 { stops.push(x) } }
+                    stops.push(uv.1)
+                    for m in 1..stops.len() {
+                        let wide = stops[m] - stops[m - 1]
+                        for (n2, w2) in NODES {
+                            let (q, qu, qv) = s.at(uv.0, stops[m - 1] + wide * n2)
+                            let n = qu.cross(qv)
+                            area -= n.len() * wide * w2 * du
+                            reach -= q.dot(n) * wide * w2 * du
+                        }
+                    }
+                }
+            }
+        }
+        if first is .Some(p) { if p.sub(last).len() > 10.0 * slack { out.problems.push("loop #$b does not close on its spline face") } }
+        if first_vertex != last_vertex { out.problems.push("loop #$b does not come back") }
+        if (turned > 0.0) == outward != (bound.name == "FACE_OUTER_BOUND") { out.problems.push("loop #$b of the spline face #$id runs the wrong way") }
+    }
+    if border.is_tangled(sc.Surface.plane(sc.ZERO, sc.v3(0.0, 0.0, 1.0)), 1e5 * slack) { out.problems.push("the border of face #$id crosses itself") }
+    if outer != 1 { out.problems.push("spline face #$id has $outer outer bounds") }
+    let sign = if outward { 1.0 } else { -1.0 }
+    if !(sign * area > 0.0) { out.problems.push("face #$id has the area ${sc.num(sign * area)}") }
+    (sign * area, reach)
+}
+
+/// Whether the surface is made of straight lines from a curve to one point.
+priv fn Sheet.is_bent_facet(s: Sheet, slack: f64) -> bool {
+    let tip = s.points[0][s.points[0].len() - 1]
+    s.weights.all({ row => row.all({ w => w == 1.0 }) }) && s.points.all({ row => row.len() == 3 && row[2].sub(tip).len() <= slack && row[1].sub(row[0].lerp(tip, 0.5)).len() <= slack })
+}
+/// Check a facet that is bent to a round face beside it: one edge follows the surface's own curve, and the two others
+/// are straight and meet at its tip. Returns the same as `sheet_sums`.
+priv fn bent_sums(f: Records, id: u64, s: Sheet, joints: Map<u64, Joint>, slack: f64, mut out: Report) -> (f64, f64) {
+    let e = f.named(id, "ADVANCED_FACE")
+    let (u0, u1, v0, v1) = s.ends()
+    out.faces += 1
+    out.bent += 1
+    let (from, to, tip) = (s.at(u0, v0).0, s.at(u1, v0).0, s.at(u0, v1).0)
+    let bounds = e[1].ids()
+    if bounds.len() != 1 || f.all[bounds[0]].name != "FACE_OUTER_BOUND" { out.problems.push("bent face #$id has other bounds than one") }
+    // Round the face as its loop goes: the curve, and then by way of the tip.
+    let corners = if e[3].said() == "T" { [from, to, tip] } else { [to, from, tip] }
+    let sides = [f.named(o, "ORIENTED_EDGE") for o in f.all[f.all[bounds[0]].items[1].id()].items[1].ids()]
+    if sides.len() != 3 {
+        out.problems.push("bent face #$id has ${sides.len()} sides")
+        return (0.0, 0.0)
+    }
+    for i in 0..3u64 {
+        let .Some(j) = joints.lookup(sides[i][3].id()) else { return (0.0, 0.0) }
+        let cuts = j.pieces(0.2)
+        let ahead = sides[i][4].said() == "T"
+        let (start, end) = (j.wire.at(cuts[0]).0, j.wire.at(cuts[cuts.len() - 1]).0)
+        let (a, b) = if ahead { (start, end) } else { (end, start) }
+        if !(a.sub(corners[i]).len() <= slack && b.sub(corners[(i + 1) % 3]).len() <= slack) { out.problems.push("side $i of the bent face #$id is somewhere else") }
+        for k in 1..cuts.len() { for t in [0.0f64, 0.29, 0.5, 0.83] {
+            let p = j.wire.at(cuts[k - 1] + t * (cuts[k] - cuts[k - 1])).0
+            let off = if i == 0 { s.at(s.nearest(p, .Some((u0 + (u1 - u0) * p.sub(from).dot(to.sub(from)) / to.sub(from).len_sq(), v0))).0, v0).0.sub(p).len() } else { p.sub(a).cross(b.sub(a).normalized()).len() }
+            if !(off <= slack) { out.problems.push("side $i of the bent face #$id is ${sc.num(off)} off") }
+        } }
+    }
+    let (area, reach) = (0.0f64, 0.0f64)
+    let stops = [s.u[0]].to_vec()
+    for x in s.u { if x > stops[stops.len() - 1] { stops.push(x) } }
+    for i in 1..stops.len() { for (x, w) in NODES { for (y, m) in NODES {
+        let (p, pu, pv) = s.at(stops[i - 1] + x * (stops[i] - stops[i - 1]), v0 + y * (v1 - v0))
+        let n = pu.cross(pv).scale(w * m * (stops[i] - stops[i - 1]) * (v1 - v0))
+        area += n.len()
+        reach += p.dot(n)
+    } } }
+    let sign = if e[3].said() == "T" { 1.0 } else { -1.0 }
+    if !(area > 0.0) { out.problems.push("bent face #$id has no area") }
+    (area, sign * reach)
+}

@@ -1,0 +1,87 @@
+namespace sc.import
+
+/// Read a binary or text STL file as one mesh. Corners at equal positions become one vertex.
+pub fn stl(bytes: [u8], options: Options) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if bytes.len() > options.max_bytes { fail sc.err("STL exceeds max size (${options.max_bytes} bytes)") }
+    if bytes.len() >= 84 {
+        let n = std.bytes.load_u32_le(bytes, 80).to_u64()
+        // Text files may open with any word, so only the exact length tells the two kinds apart.
+        if n > 0 && 84 + n * 50 == bytes.len() {
+            if n > options.max_faces { fail sc.err("STL exceeds max face budget (${options.max_faces}). Got $n triangles") }
+            return binary_stl(bytes, n)?
+        }
+    }
+    text_stl(bytes, options.max_faces)?
+}
+
+/// The mesh with these corners, three to a facet. A facet with two corners in one place is left out.
+priv fn of_corners(corners: [sc.V3], file: [u8]) -> sc.Mesh needs { std.tasks.Tasks } {
+    let m = sc.Mesh.new()
+    let ids = firsts(Spot.all_of(corners), Hash.new(file))
+    for i in 0..ids.len() {
+        let first = ids[i].to_u64()
+        ids[i] = if first == i { m.add_vert(corners[i]).to_u32() } else { ids[first] }
+    }
+    let kept = Loops { ids: Vec.with_capacity(ids.len()), ends: Vec.with_capacity(ids.len() / 3) }
+    for t in 0..ids.len() / 3 {
+        let (a, b, c) = (ids[3 * t], ids[3 * t + 1], ids[3 * t + 2])
+        if a != b && b != c && c != a { kept.add([a, b, c]) }
+    }
+    kept.add_to(mut m)
+    m
+}
+
+priv fn binary_stl(bytes: [u8], n: u64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let corners: Vec<sc.V3> = Vec.filled(3 * n, sc.ZERO)
+    std.tasks.par_for_chunks_mut(mut corners, 3 * SHARE) { s, mut part =>
+        for i in 0..part.len { part[i] = f32_point(bytes, 84 + (s * SHARE + i / 3) * 50 + 12 + i % 3 * 12) }
+    }
+    if (corners.any { p => !p.is_finite() }) { fail sc.err("STL contains non-finite vertex") }
+    let m = of_corners(corners, bytes)
+    if m.faces.is_empty() { fail sc.err("binary STL contained no valid triangles") }
+    turn_outward(mut m)
+    m
+}
+
+priv fn text_stl(bytes: [u8], max_faces: u64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let text = text_of(bytes) catch { _ => fail sc.err("STL is neither valid binary nor UTF-8 ASCII") }
+    // The last facet stays open until it closes with three corners, so a cut-off one never borrows
+    // corners from the next.
+    let inside = false
+    let corners: Vec<sc.V3> = []
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (end, next) = line_at(text, at)
+        let line = text[at..end]
+        at = next
+        let (from, to) = std.text.next_word(line, 0)
+        let key = line[from..to]
+        if std.text.eq_ignore_ascii_case(key, "vertex") {
+            if !inside { fail sc.err("ASCII STL vertex outside facet") }
+            if corners.len() == 3 * count + 3 { fail sc.err("ASCII STL facet must contain three vertices") }
+            let x = number_at(line, mut to, "ASCII STL vertex x", "STL x")?
+            let y = number_at(line, mut to, "ASCII STL vertex y", "STL y")?
+            let z = number_at(line, mut to, "ASCII STL vertex z", "STL z")?
+            let p = sc.v3(x, y, z)
+            if !p.is_finite() { fail sc.err("ASCII STL contains non-finite vertex") }
+            corners.push(p)
+        } else if std.text.eq_ignore_ascii_case(key, "facet") {
+            if inside { fail sc.err("ASCII STL facet is missing endfacet") }
+            inside = true
+        } else if std.text.eq_ignore_ascii_case(key, "endfacet") {
+            if !inside { fail sc.err("ASCII STL endfacet without facet") }
+            if corners.len() != 3 * count + 3 { fail sc.err("ASCII STL facet must contain three vertices") }
+            if count >= max_faces { fail sc.err("STL exceeds max face budget ($max_faces)") }
+            count += 1
+            inside = false
+        } else if inside && (std.text.eq_ignore_ascii_case(key, "solid") || std.text.eq_ignore_ascii_case(key, "endsolid")) {
+            fail sc.err("ASCII STL facet is missing endfacet")
+        }
+    }
+    if inside { fail sc.err("ASCII STL facet is missing endfacet") }
+    let m = of_corners(corners, bytes)
+    if m.faces.is_empty() { fail sc.err("STL contained no valid triangles") }
+    turn_outward(mut m)
+    m
+}

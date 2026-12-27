@@ -1,0 +1,360 @@
+namespace sc.check
+
+/// Whether surfaces pass through each other. `Unverified` when the budget ran out before a clear answer.
+@derive(Copy, Eq, Show) pub enum OverlapCheck { Clear, Overlap, Unverified }
+
+/// How close is touching, and how much shared line or area is a real overlap.
+@derive(Copy) priv struct Limits { touch: f64, line: f64, area: f64 }
+/// `extent` is the size of what is compared, `reach` its largest coordinate, which sets the rounding of its points.
+@inline priv fn limits(extent: f64, reach: f64) -> Limits {
+    Limits { touch: 1e-12 * extent + 8.0 * std.f64.EPSILON * reach, line: 1e-7 * extent, area: 1e-10 * extent * extent }
+}
+/// A triangle and the vertices it was made from.
+@derive(Copy) priv struct Tri { flat: sc.FlatTri, ids: [u32; 3] }
+priv fn tri_of(p: [sc.V3; 3], ids: [u64; 3]) -> Tri { Tri { flat: sc.flat_tri(p), ids: [ids[0].to_u32(), ids[1].to_u32(), ids[2].to_u32()] } }
+
+/// Whether `t` is wholly above the plane of `plane` or wholly below it, by more than `gap`.
+@inline(always) priv fn to_one_side(plane: sc.FlatTri, t: sc.FlatTri, gap: f64) -> bool {
+    let a = t.p[0].sub(plane.p[0]).dot(plane.n)
+    let b = t.p[1].sub(plane.p[0]).dot(plane.n)
+    let c = t.p[2].sub(plane.p[0]).dot(plane.n)
+    sc.lesser(sc.lesser(a, b), c) > gap || sc.greater(sc.greater(a, b), c) < -gap
+}
+/// Whether a side of `a` has `b` wholly beyond it, by more than `touch`.
+priv fn beside(a: sc.FlatTri, b: sc.FlatTri, touch: f64) -> bool {
+    for k in 0..3u64 {
+        let from = a.p[k]
+        let out = a.p[if k == 2 { 0 } else { k + 1 }].sub(from).cross(a.n)
+        let d = sc.lesser(sc.lesser(b.p[0].sub(from).dot(out), b.p[1].sub(from).dot(out)), b.p[2].sub(from).dot(out))
+        if d > 0.0 && d * d > touch * touch * out.len_sq() { return true }
+    }
+    false
+}
+/// Whether two triangles pass through each other or cover part of the same plane. Touching from
+/// outside is fine. `both_solid` says both belong to solids of their own, which must not share the
+/// wedge behind an edge where they meet.
+priv fn crosses(a: sc.FlatTri, b: sc.FlatTri, l: Limits, both_solid: bool) -> bool {
+    if a.twice == 0.0 || b.twice == 0.0 { return false }
+    // The usual case, told without the exact sums. Rounding moves these heights by far less than one more `touch`.
+    if to_one_side(a, b, 2.0 * l.touch) || to_one_side(b, a, 2.0 * l.touch) { return false }
+    // Most of the others lie side by side, as those in one plane do all over a flat face. Their heights would need the
+    // slowest sums.
+    if beside(a, b, l.touch) || beside(b, a, l.touch) { return false }
+    let hb = a.heights(b)
+    if hb.lo > l.touch || hb.hi < -l.touch { return false }
+    let ha = b.heights(a)
+    if ha.lo > l.touch || ha.hi < -l.touch { return false }
+    if (ha.lo >= -l.touch && ha.hi <= l.touch) || (hb.lo >= -l.touch && hb.hi <= l.touch) { return a.shared_area(b) > l.area }
+    // A triangle that stays outside the other can only rest on it. If its solid goes in, a neighbour shows it.
+    if ha.lo >= -l.touch || hb.lo >= -l.touch { return false }
+    // Neither reaches the outside of the other: they meet along their rims, as two solids standing on one edge do.
+    if ha.hi <= l.touch && hb.hi <= l.touch && !both_solid { return false }
+    if a.stretch(ha, b, hb, l.touch) is .Some(ends) { ends.0.sub(ends.1).len() > l.line } else { false }
+}
+/// The power of two that brings a mesh to about one unit across. It changes no digit of any point.
+priv fn unit_scale(bb: sc.Aabb) -> f64 {
+    let extent = bb.size().largest()
+    if !std.f64.is_finite(extent) || extent <= 0.0 { return 0.0 }
+    let exponent = std.num.clamp(extent.to_bits() >> 52, 1, 2045)
+    std.f64.from_bits((2046 - exponent) << 52)
+}
+/// Put the corners of the triangles of face `fi` into `cuts`. None when it has unsound corners.
+priv fn cut_face(m: sc.Mesh, fi: u64, mut cuts: Vec<[u64; 3]>) {
+    cuts.clear()
+    if m.faces[fi].ring.len() < 3 || !in_range(m, m.faces[fi]) { return }
+    m.triangulate_face_into(fi, mut cuts)
+    let ring = m.faces[fi].ring.view()
+    let sound = true
+    for c in mut cuts {
+        c = [ring[c[0]], ring[c[1]], ring[c[2]]]
+        sound = sound && m.verts[c[0]].is_finite() && m.verts[c[1]].is_finite() && m.verts[c[2]].is_finite()
+    }
+    if !sound { cuts = [c for c in cuts if m.verts[c[0]].is_finite() && m.verts[c[1]].is_finite() && m.verts[c[2]].is_finite()] }
+}
+@inline priv fn tri_at(m: sc.Mesh, c: [u64; 3], scale: f64) -> Tri { tri_of([m.verts[c[0]].scale(scale), m.verts[c[1]].scale(scale), m.verts[c[2]].scale(scale)], c) }
+/// Every triangle of face `fi` with sound corners, scaled.
+priv fn face_tris(m: sc.Mesh, fi: u64, scale: f64, mut cuts: Vec<[u64; 3]>, mut out: Vec<Tri>) {
+    cut_face(m, fi, mut cuts)
+    for c in cuts { out.push(tri_at(m, c, scale)) }
+}
+
+/// Neighbours are allowed to meet: triangles with a corner in common, or corners this close (as a part
+/// of the model's size) that nobody welded.
+priv const WELD: f64 = 1e-5
+@inline priv fn share_corner(a: Tri, b: Tri) -> bool {
+    a.ids[0] == b.ids[0] || a.ids[0] == b.ids[1] || a.ids[0] == b.ids[2] || a.ids[1] == b.ids[0] || a.ids[1] == b.ids[1]
+        || a.ids[1] == b.ids[2] || a.ids[2] == b.ids[0] || a.ids[2] == b.ids[1] || a.ids[2] == b.ids[2]
+}
+priv fn passes_through(a: Tri, b: Tri, l: Limits, extent: f64) -> bool {
+    if share_corner(a, b) || !crosses(a.flat, b.flat, l, false) { return false }
+    let near = WELD * extent
+    for p in a.flat.p { for q in b.flat.p { if p.sub(q).len_sq() <= near * near { return false } } }
+    true
+}
+/// Axes to measure boxes along. Thin diagonal parts have huge boxes along x, y and z, and small ones along their own length.
+@derive(Copy) priv struct Frame { u: sc.V3, v: sc.V3, w: sc.V3 }
+priv const WORLD: Frame = Frame { u: sc.AXIS_X, v: sc.AXIS_Y, w: sc.AXIS_Z }
+@inline priv fn turned(f: Frame, p: sc.V3) -> sc.V3 { sc.v3(p.dot(f.u), p.dot(f.v), p.dot(f.w)) }
+priv fn turned_box(f: Frame, t: Tri) -> sc.Aabb {
+    let a = turned(f, t.flat.p[0])
+    let b = turned(f, t.flat.p[1])
+    let c = turned(f, t.flat.p[2])
+    sc.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) }
+}
+/// Whether a skin passes through itself at these two of its triangles. It does not when a groove only comes up to a
+/// face from the inside, as one just as deep as the wall is thick does. `tree` holds all `tris` in boxes along `frame`.
+@inline priv fn is_crossing(a: Tri, b: Tri, l: Limits, extent: f64, tris: [Tri], tree: sc.bvh.Tree, frame: Frame) -> bool {
+    passes_through(a, b, l, extent) && !is_groove(a, b, l, tris, tree, frame) && !is_groove(b, a, l, tris, tree, frame)
+}
+/// Whether `t` is one side of a groove that has its bottom in the plane of `wall` and lies behind it.
+priv fn is_groove(t: Tri, wall: Tri, l: Limits, tris: [Tri], tree: sc.bvh.Tree, frame: Frame) -> bool {
+    let h = wall.flat.heights(t.flat)
+    let deep = [k for k in 0..3u64 if h.at[k] < -l.touch]
+    if h.hi > l.touch || deep.len() != 1 { return false }
+    let u = t.ids[(deep[0] + 1) % 3]
+    let v = t.ids[(deep[0] + 2) % 3]
+    let others: u64 = 0
+    let ends = tree.any_near_box(turned_box(frame, t), 0.0) { j =>
+        let o = tris[j]
+        for k in 0..3u64 {
+            let (p, q) = (o.ids[(k + 1) % 3], o.ids[(k + 2) % 3])
+            if !((p == v && q == u) || (p == u && q == v)) || o.ids[k] == t.ids[deep[0]] { continue }
+            // The other side of a groove looks at this one, and lies behind the wall too.
+            if wall.flat.heights(o.flat).at[k] >= -l.touch || t.flat.heights(o.flat).at[k] <= l.touch { return true }
+            others += 1
+        }
+        false
+    }
+    others > 0 && !ends
+}
+/// The frame along the direction most of the long edges share.
+priv fn edge_frame(tris: [Tri]) -> Frame {
+    let rows = [sc.ZERO, sc.ZERO, sc.ZERO]
+    for t in tris {
+        let best = sc.ZERO
+        for k in 0..3u64 {
+            let e = t.flat.p[if k == 2 { 0 } else { k + 1 }].sub(t.flat.p[k])
+            if e.len_sq() > best.len_sq() { best = e }
+        }
+        let l = best.len()
+        if l < 1e-150 { continue }
+        rows[0] = rows[0].add_scaled(best, best.x / l)
+        rows[1] = rows[1].add_scaled(best, best.y / l)
+        rows[2] = rows[2].add_scaled(best, best.z / l)
+    }
+    let v = sc.v3(0.6123, 0.5231, 0.5929).normalized()
+    for _ in 0..64 {
+        let next = sc.v3(rows[0].dot(v), rows[1].dot(v), rows[2].dot(v))
+        if !(next.len() > 1e-150) { break }
+        v = next.normalized()
+    }
+    let u = v.cross(if std.f64.abs(v.x) < 0.9 { sc.AXIS_X } else { sc.AXIS_Y }).normalized()
+    Frame { u: v, v: u, w: v.cross(u).normalized() }
+}
+/// Frames for parts that run along two crossing diagonals, where no single direction stands out.
+priv fn slanted_frames() -> [Frame; 4] {
+    let s = std.f64.sqrt(0.5)
+    let phi = 0.5 * (1.0 + std.f64.sqrt(5.0))
+    let g = sc.v3(1.0, phi, 1.0 / phi).normalized()
+    let h = g.cross(sc.v3(-phi, 1.0, 0.0)).normalized()
+    [Frame { u: sc.v3(s, s, 0.0), v: sc.v3(-s, s, 0.0), w: sc.AXIS_Z }, Frame { u: sc.v3(s, 0.0, s), v: sc.AXIS_Y, w: sc.v3(-s, 0.0, s) }
+        Frame { u: sc.AXIS_X, v: sc.v3(0.0, s, s), w: sc.v3(0.0, -s, s) }, Frame { u: g, v: h, w: g.cross(h).normalized() }]
+}
+
+/// Pairs of triangles to look at before trying other axes, and at most.
+priv const FIRST_BUDGET: u64 = 1000000
+pub const SELF_INTERSECTION_BUDGET: u64 = 40000000
+
+/// Pairs to look at along one frame among `n` triangles: a sound mesh needs a few per triangle whatever the axes.
+priv fn first_budget(n: u64, budget: u64) -> u64 { std.num.min(budget, std.num.max(FIRST_BUDGET, 40 * n)) }
+/// Run `pass(frame, budget)` with one frame after another until it gives a clear answer.
+priv fn try_frames(tris: [Tri], budget: u64, pass: (Frame, u64) -> sc.check.OverlapCheck) -> sc.check.OverlapCheck {
+    let first = first_budget(tris.len(), budget)
+    let r = pass(WORLD, first)
+    if r != .Unverified || budget <= first { return r }
+    let own = edge_frame(tris)
+    r = pass(own, first)
+    if r != .Unverified { return r }
+    for f in slanted_frames() {
+        r = pass(f, first)
+        if r != .Unverified { return r }
+    }
+    pass(own, budget)
+}
+
+/// Faces that one thread takes at a time.
+priv const FACES_AT_ONCE: u64 = 4096
+/// The corners of the triangles of all faces, in the order of the faces.
+priv fn all_corners(m: sc.Mesh) -> Vec<[u32; 3]> needs { std.tasks.Tasks } {
+    let n = m.faces.len()
+    let parts = std.tasks.par_map_dynamic([k for k in 0..(n + FACES_AT_ONCE - 1) / FACES_AT_ONCE], 1) { k =>
+        let (from, to) = (k * FACES_AT_ONCE, std.num.min((k + 1) * FACES_AT_ONCE, n))
+        let out: Vec<[u32; 3]> = Vec.with_capacity((to - from) * 2)
+        let cuts: Vec<[u64; 3]> = []
+        for fi in from..to {
+            cut_face(m, fi, mut cuts)
+            for c in cuts { out.push([c[0].to_u32(), c[1].to_u32(), c[2].to_u32()]) }
+        }
+        out
+    }
+    let count: u64 = 0
+    for p in parts { count += p.len() }
+    let all: Vec<[u32; 3]> = Vec.with_capacity(count)
+    for p in parts { all.append_copy(p) }
+    all
+}
+/// Parts of the search for pairs of `n` triangles, each worth a thread's while.
+priv fn parts_of(tree: sc.bvh.Tree, n: u64, eps: f64) -> Vec<(u32, u32)> { if n < 4096 { [(0, 0)] } else { tree.self_pair_parts(eps, n / 1024) } }
+/// The first two triangles in the order of the search that pass through each other, after a look at no more than `most`
+/// pairs whose boxes in `frame` touch. The answer does not depend on how many threads share the work.
+priv fn first_pair(tris: [Tri], frame: Frame, l: Limits, extent: f64, most: u64) -> (sc.check.OverlapCheck, Option<(u64, u64)>) needs { std.tasks.Tasks } {
+    let eps = 4.0 * l.touch
+    let tree = sc.bvh.build_wide(std.tasks.par_map_dynamic(tris, FACES_AT_ONCE) { t => turned_box(frame, t) })
+    let parts = parts_of(tree, tris.len, eps)
+    // Parts after the first one with a hit need no answer.
+    let done = std.sync.Atomic.new(std.u64.MAX)
+    let allowed = sc.bvh.allow(most, parts.len())
+    let seen = std.tasks.par_map_dynamic([k for k in 0..parts.len()], 1) { k =>
+        let count: u64 = 0
+        let found: Option<(u64, u64)> = .None
+        let _ = tree.any_pair_under(parts[k], eps) { i, j =>
+            count += 1
+            if allowed.is_spent(k, count) || (count % 1024 == 0 && done.load(.Relaxed) < k) { return true }
+            if is_crossing(tris[i], tris[j], l, extent, tris, tree, frame) {
+                found = .Some((i, j))
+                while done.load(.Relaxed) > k { let _ = done.compare_exchange(done.load(.Relaxed), k, .Relaxed, .Relaxed) }
+            }
+            found.is_some()
+        }
+        (count, found)
+    }
+    allowed.close()
+    let count: u64 = 0
+    for s in seen {
+        count += s.0
+        if count > most { break }
+        if s.1 is .Some(pair) { return (.Overlap, .Some(pair)) }
+    }
+    (if count >= most { .Unverified } else { .Clear }, .None)
+}
+
+/// Whether the skin of a mesh passes through itself. Triangles with a corner in common are not compared.
+pub fn check_self_intersections(m: sc.Mesh, budget: u64) -> sc.check.OverlapCheck needs { std.tasks.Tasks } { sc.check.check_self_intersections_with_witness(m, budget).0 }
+/// The same, with a point close to a place where it does.
+pub fn check_self_intersections_with_witness(m: sc.Mesh, budget: u64) -> (sc.check.OverlapCheck, Option<sc.V3>) needs { std.tasks.Tasks } {
+    let bb = m.aabb()
+    let scale = unit_scale(bb)
+    if m.certified().0 || m.faces.len() < 2 || scale == 0.0 { return (.Clear, .None) }
+    let extent = bb.size().largest() * scale
+    let l = limits(extent, std.f64.max(bb.min.largest(), bb.max.largest()) * scale)
+    let corners = all_corners(m)
+    // The usual answer. Where it cannot be proven, the search below finds out why, the same way every time.
+    let quick = shoal_of([v.scale(scale) for v in m.verts], corners.clone(), l, extent)
+    if quick is .Some(s) && is_surely_clear(s, first_budget(corners.len(), budget)) { return (.Clear, .None) }
+    let tris = std.tasks.par_map_dynamic(corners, FACES_AT_ONCE) { c => tri_at(m, whole(c), scale) }
+    let found: Option<sc.V3> = .None
+    let r = try_frames(tris, budget) { frame, most =>
+        let (r, pair) = first_pair(tris, frame, l, extent, most)
+        if pair is .Some(p) { found = .Some(sc.tri_middle(tris[p.0].flat.p).add(sc.tri_middle(tris[p.1].flat.p)).scale(0.5 / scale)) }
+        r
+    }
+    (r, found)
+}
+/// Triangles of one surface, ready to be asked which of them pass through each other, judged as
+/// `check_self_intersections` does.
+pub struct Weave { tris: Vec<Tri>, tree: sc.bvh.Tree, limits: Limits, extent: f64, scale: f64 }
+pub fn weave(verts: [sc.V3], corners: [[u32; 3]]) -> sc.check.Weave needs { std.tasks.Tasks } {
+    let w = sc.check.loose_weave(verts, corners)
+    w.tie()
+    w
+}
+/// The same, not ready to be searched before [`Weave.tie`].
+pub fn loose_weave(verts: [sc.V3], corners: [[u32; 3]]) -> sc.check.Weave needs { std.tasks.Tasks } {
+    let bb = sc.Aabb.of(verts)
+    let scale = unit_scale(bb)
+    let tris = std.tasks.par_map_dynamic(corners, FACES_AT_ONCE) { c => tri_of([verts[c[0]].scale(scale), verts[c[1]].scale(scale), verts[c[2]].scale(scale)], [c[0].to_u64(), c[1].to_u64(), c[2].to_u64()]) }
+    let extent = bb.size().largest() * scale
+    sc.check.Weave { tris, tree: sc.bvh.build([]), limits: limits(extent, std.f64.max(bb.min.largest(), bb.max.largest()) * scale), extent, scale }
+}
+/// Sort the triangles for searching.
+pub fn Weave.tie(mut w: sc.check.Weave) needs { std.tasks.Tasks } { w.tree = sc.bvh.build_wide([sc.tri_box(t.flat.p) for t in w.tris]) }
+/// The same triangles for a proof that nothing passes through anything. `corners` are those of the weave.
+pub fn Weave.shoal(w: sc.check.Weave, verts: [sc.V3], move corners: Vec<[u32; 3]>) -> Option<sc.check.Shoal> needs { std.tasks.Tasks } {
+    if w.scale == 0.0 { return .None }
+    shoal_of([v.scale(w.scale) for v in verts], move corners, w.limits, w.extent)
+}
+/// Triangles that one thread looks at in one go.
+priv const SHARE: u64 = 2048
+/// Every pair that crosses, each once.
+pub fn Weave.crossings(w: sc.check.Weave) -> Vec<(u32, u32)> needs { std.tasks.Tasks } {
+    if w.scale == 0.0 { return [] }
+    let n = w.tris.len()
+    let parts = std.tasks.par_map_dynamic([i for i in 0..(n + SHARE - 1) / SHARE], 1) { part =>
+        let found: Vec<(u32, u32)> = []
+        for i in part * SHARE..std.num.min((part + 1) * SHARE, n) {
+            w.tree.each_near_box(w.tree.box_of(i), 4.0 * w.limits.touch) { j => if j > i && w.pass_through(i, j) { found.push((i.to_u32(), j.to_u32())) } }
+        }
+        found
+    }
+    let out: Vec<(u32, u32)> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+/// Whether two of its triangles pass through each other. Two that share a corner do not count.
+@inline pub fn Weave.pass_through(w: sc.check.Weave, i: u64, j: u64) -> bool { w.scale != 0.0 && is_crossing(w.tris[i], w.tris[j], w.limits, w.extent, w.tris, w.tree, WORLD) }
+/// The unit normal of a triangle, or zero when it is too thin to have one.
+@inline pub fn Weave.normal(w: sc.check.Weave, i: u64) -> sc.V3 { w.tris[i].flat.n }
+/// Parts of the search over all pairs of triangles whose boxes come within `eps`, for sharing the work.
+pub fn Weave.parts(w: sc.check.Weave, eps: f64) -> Vec<(u32, u32)> { parts_of(w.tree, w.tris.len(), eps * w.scale) }
+/// Whether `visit` says yes to a pair in one of these parts. All of them together show each pair once.
+pub fn Weave.any_pair_in(w: sc.check.Weave, part: (u32, u32), eps: f64, visit: (u64, u64) -> bool) -> bool { w.scale != 0.0 && w.tree.any_pair_under(part, eps * w.scale, visit) }
+/// The triangles whose boxes come within `eps` of the one of triangle `i`.
+pub fn Weave.near(w: sc.check.Weave, i: u64, eps: f64) -> Vec<u64> { w.tree.near_box(w.tree.box_of(i), eps * w.scale) }
+/// The triangles near these places.
+pub fn Weave.around(w: sc.check.Weave, pts: [sc.V3]) -> Vec<u64> { w.tree.near_box(sc.Aabb.of([p.scale(w.scale) for p in pts]), 4.0 * w.limits.touch) }
+/// How many of the triangles `among` a triangle with these corners would cross.
+pub fn Weave.met(w: sc.check.Weave, p: [sc.V3; 3], ids: [u32; 3], among: [u64]) -> u64 {
+    let t = tri_of([p[0].scale(w.scale), p[1].scale(w.scale), p[2].scale(w.scale)], [ids[0].to_u64(), ids[1].to_u64(), ids[2].to_u64()])
+    let n: u64 = 0
+    for j in among { if passes_through(t, w.tris[j], w.limits, w.extent) { n += 1 } }
+    n
+}
+pub fn has_self_intersections(m: sc.Mesh) -> bool needs { std.tasks.Tasks } { sc.check.check_self_intersections(m, std.u64.MAX) == .Overlap }
+
+/// Whether any of the listed pairs of faces pass through each other, judged as `check_self_intersections`
+/// does. Pairs that name a face twice or one that does not exist are skipped.
+pub fn face_pairs_self_intersect(m: sc.Mesh, pairs: [(u64, u64)]) -> bool {
+    let bb = m.aabb()
+    let scale = unit_scale(bb)
+    if scale == 0.0 { return false }
+    let extent = bb.size().largest() * scale
+    let l = limits(extent, std.f64.max(bb.min.largest(), bb.max.largest()) * scale)
+    let cuts: Vec<[u64; 3]> = []
+    let tris: Vec<Tri> = []
+    let all: Vec<Tri> = []
+    let tree = sc.bvh.build([])
+    // A face with many corners is in many pairs, and splitting it costs far more than looking at a pair: do it once.
+    let spans: Vec<(u64, u64)> = Vec.filled(m.faces.len(), (std.u64.MAX, 0))
+    for pair in pairs {
+        if pair.0 == pair.1 || pair.0 >= m.faces.len() || pair.1 >= m.faces.len() { continue }
+        for fi in [pair.0, pair.1] {
+            if spans[fi].0 != std.u64.MAX { continue }
+            let from = tris.len()
+            face_tris(m, fi, scale, mut cuts, mut tris)
+            spans[fi] = (from, tris.len())
+        }
+        for i in spans[pair.0].0..spans[pair.0].1 {
+            let box = sc.tri_box(tris[i].flat.p)
+            for j in spans[pair.1].0..spans[pair.1].1 {
+                if !box.overlaps(sc.tri_box(tris[j].flat.p), l.touch) || !passes_through(tris[i], tris[j], l, extent) { continue }
+                // Only now are the other faces needed, to tell a groove.
+                if all.is_empty() {
+                    for f in 0..m.faces.len() { face_tris(m, f, scale, mut cuts, mut all) }
+                    tree = sc.bvh.build([turned_box(WORLD, t) for t in all])
+                }
+                if is_crossing(tris[i], tris[j], l, extent, all, tree, WORLD) { return true }
+            }
+        }
+    }
+    false
+}

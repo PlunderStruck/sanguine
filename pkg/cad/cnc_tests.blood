@@ -1,0 +1,420 @@
+namespace sc.cad
+
+/// The skin of all grid cells that `solid` picks, with one flat face for every cell side that shows.
+priv fn grid_part(xs: [f64], ys: [f64], zs: [f64], solid: (u64, u64, u64) -> bool) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let (nx, ny, nz) = (xs.len(), ys.len(), zs.len())
+    let ids: Vec<Option<u64>> = Vec.filled(nx * ny * nz, .None)
+    let is_solid = Vec.filled(nx * ny * nz, false)
+    for i in 0..nx - 1 { for j in 0..ny - 1 { for k in 0..nz - 1 { is_solid[(i * ny + j) * nz + k] = solid(i, j, k) } } }
+    for i in 0..nx - 1 { for j in 0..ny - 1 { for k in 0..nz - 1 {
+        if !is_solid[(i * ny + j) * nz + k] { continue }
+        for axis in 0..3u64 { for up in 0..2u64 {
+            let c: [u64; 3] = [i, j, k]
+            let n: [u64; 3] = [nx - 1, ny - 1, nz - 1]
+            let has_next = if up == 1 { c[axis] + 1 < n[axis] } else { c[axis] > 0 }
+            if has_next {
+                let d = c
+                if up == 1 { d[axis] += 1 } else { d[axis] -= 1 }
+                if is_solid[(d[0] * ny + d[1]) * nz + d[2]] { continue }
+            }
+            let ring: Vec<u64> = []
+            for (a, b) in [(0u64, 0u64), (1, 0), (1, 1), (0, 1)] {
+                let p = c
+                p[axis] += up
+                p[(axis + 1) % 3] += if up == 1 { a } else { b }
+                p[(axis + 2) % 3] += if up == 1 { b } else { a }
+                let at = (p[0] * ny + p[1]) * nz + p[2]
+                let id = ids[at] ?? m.add_vert(sc.v3(xs[p[0]], ys[p[1]], zs[p[2]]))
+                ids[at] = .Some(id)
+                ring.push(id)
+            }
+            let _ = m.add_face(ring, 1, "side")
+        } }
+    } } }
+    m
+}
+/// A box around `at`.
+@derive(Copy) priv struct Block { size: sc.V3, at: sc.V3 = sc.ZERO }
+/// `body` with every one of `cuts` taken out.
+priv fn carved(body: Block, cuts: [Block]) -> sc.Mesh {
+    let lines: [Vec<f64>; 3] = [[], [], []]
+    let half = body.size.scale(0.5)
+    for axis in 0..3u64 {
+        let dir = [sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z][axis]
+        let end = half.dot(dir)
+        lines[axis] = [-end, end]
+        for c in cuts {
+            for s in [-0.5f64, 0.5] {
+                let x = c.at.dot(dir) + s * c.size.dot(dir)
+                if std.f64.abs(x) < end { lines[axis].push(x) }
+            }
+        }
+        lines[axis].sort()
+        lines[axis].dedup()
+    }
+    grid_part(lines[0], lines[1], lines[2]) { i, j, k =>
+        let p = sc.v3(lines[0][i] + lines[0][i + 1], lines[1][j] + lines[1][j + 1], lines[2][k] + lines[2][k + 1]).scale(0.5)
+        !cuts.any { c =>
+            let d = p.sub(c.at).scale(2.0)
+            d.x.abs() < c.size.x && d.y.abs() < c.size.y && d.z.abs() < c.size.z
+        }
+    }
+}
+test "parts carved from a grid are closed" {
+    let m = carved(Block { size: sc.v3(40.0, 40.0, 40.0) }, [Block { size: sc.v3(20.0, 20.0, 20.0) }])
+    assert m.is_closed() && m.signed_volume() == 56000.0 && m.faces.len() == 60
+}
+
+/// Reachability by asking every triangle about every ray: (face, directions, hidden area) for each face that needs work.
+priv fn slow_masks(m: sc.Mesh) -> Vec<(u64, u32, f64)> {
+    let bb = m.aabb()
+    let size = bb.size().len()
+    let tol = std.f64.clamp(1e-3 * size, 1e-4, 0.05)
+    let lift = std.f64.clamp(1e-4 * size, 1e-5, 2e-3)
+    let is_stock = [m.faces[fi].ring.view().all { v => on_side(m.verts[v], m.face_normal(fi).normalized(), bb, tol) } for fi in 0..m.faces.len()]
+    let tris: Vec<(u64, [u64; 3])> = []
+    let total = 0.0
+    for fi in 0..m.faces.len() {
+        for t in m.triangulate_face(fi) {
+            tris.push((fi, t))
+            if !is_stock[fi] { total += tri_area(m, t) }
+        }
+    }
+    let cell = if tris.len() <= 2000 { 0.002 * total } else { std.f64.INFINITY }
+    let dirs = [sc.AXIS_Z, sc.AXIS_Z.neg(), sc.AXIS_X, sc.AXIS_X.neg(), sc.AXIS_Y, sc.AXIS_Y.neg()]
+    let out: Vec<(u64, u32, f64)> = []
+    for fi in 0..m.faces.len() {
+        if is_stock[fi] { continue }
+        let (hidden, all, some) = (0.0f64, 63u32, 0u32)
+        for (own, t) in tris {
+            if own != fi { continue }
+            let (a, b, c) = (m.verts[t[0]], m.verts[t[1]], m.verts[t[2]])
+            let n = b.sub(a).cross(c.sub(a)).normalized()
+            let area = tri_area(m, t)
+            let k = if area > cell { std.f64.clamp(std.f64.ceil(std.f64.sqrt(area / cell)), 1.0, 8.0) } else { 1.0 }
+            // The middles of the k * k small triangles have weights in thirds of 1/k.
+            let thirds = 3 * k.to_u64()
+            for i in 0..thirds {
+                for j in 0..thirds - i {
+                    if i % 3 != j % 3 || i % 3 == 0 || i + j >= thirds { continue }
+                    let (u, v) = (i.to_f64() / (3.0 * k), j.to_f64() / (3.0 * k))
+                    let from = a.scale(1.0 - u - v).add_scaled(b, u).add_scaled(c, v).add_scaled(n, lift)
+                    let mask: u32 = 0
+                    for d in 0..6u64 {
+                        let is_hit = n.dot(dirs[d]) < -1e-3 || tris.any({ w =>
+                            if w.0 == fi { false } else {
+                                let hit = sc.ray_triangle(from, dirs[d], m.verts[w.1[0]], m.verts[w.1[1]], m.verts[w.1[2]])
+                                if hit is .Some(h) { h.t > 0.25 * lift } else { false }
+                            }
+                        })
+                        if !is_hit { mask |= 1u32 << d.to_u32() }
+                    }
+                    if mask == 0 { hidden += area / (k * k) } else {
+                        all &= mask
+                        some |= mask
+                    }
+                }
+            }
+        }
+        out.push((fi, if some != 0 && all != 0 { all } else { some }, hidden))
+    }
+    out
+}
+priv fn tri_area(m: sc.Mesh, t: [u64; 3]) -> f64 { 0.5 * m.verts[t[1]].sub(m.verts[t[0]]).cross(m.verts[t[2]].sub(m.verts[t[0]])).len() }
+priv fn on_side(p: sc.V3, n: sc.V3, bb: sc.Aabb, tol: f64) -> bool {
+    (n.x >= 0.999 && std.f64.abs(p.x - bb.max.x) <= tol) || (n.x <= -0.999 && std.f64.abs(p.x - bb.min.x) <= tol)
+        || (n.y >= 0.999 && std.f64.abs(p.y - bb.max.y) <= tol) || (n.y <= -0.999 && std.f64.abs(p.y - bb.min.y) <= tol)
+        || (n.z >= 0.999 && std.f64.abs(p.z - bb.max.z) <= tol) || (n.z <= -0.999 && std.f64.abs(p.z - bb.min.z) <= tol)
+}
+/// The fewest directions that reach everything, by trying all sets, from the masks of whole faces.
+priv fn agrees(m: sc.Mesh) -> bool {
+    let fast = analyze_3axis_accessibility(m)
+    let slow = slow_masks(m)
+    let hidden = 0.0
+    if fast.face_masks.len() != slow.len() || fast.machined_faces != slow.len() { return false }
+    for i in 0..slow.len() {
+        let f = fast.face_masks[i]
+        hidden += slow[i].2
+        if f.face_index != slow[i].0 || f.dir_mask != slow[i].1 || std.f64.abs(f.inaccessible_area_mm2 - slow[i].2) > 1e-9 * f.area_mm2 { return false }
+    }
+    std.f64.abs(fast.inaccessible_area_mm2 - hidden) <= 1e-9 * std.f64.max(hidden, 1.0)
+}
+
+priv fn check_named(r: sc.cad.CncReport, id: str) -> sc.cad.CncCheck { r.checks[r.checks.find_index { c => c.id == id } ?? 0].clone() }
+priv fn plate() -> sc.Mesh { carved(Block { size: sc.v3(60.0, 40.0, 10.0) }, [Block { size: sc.v3(30.0, 20.0, 6.0), at: sc.v3(0.0, 0.0, 5.0) }]) }
+priv fn hollow() -> sc.Mesh { carved(Block { size: sc.v3(40.0, 40.0, 40.0) }, [Block { size: sc.v3(20.0, 20.0, 20.0) }]) }
+priv fn t_blind() -> sc.Mesh {
+    carved(Block { size: sc.v3(40.0, 40.0, 20.0) }, [Block { size: sc.v3(24.0, 8.0, 12.0), at: sc.v3(0.0, 0.0, 10.0) }, Block { size: sc.v3(24.0, 20.0, 8.0) }])
+}
+
+priv fn reach_of(r: sc.cad.CncReport) -> sc.cad.AccessibilityReport fails { sc.Error } {
+    let .Some(a) = r.accessibility else { fail sc.err("no accessibility") }
+    a.clone()
+}
+
+test "pockets, slots and hollows get the right setups and undercuts" {
+    provide { std.tasks.PoolTasks } {
+        let bracket = carved(Block { size: sc.v3(40.0, 40.0, 40.0) }, [
+            Block { size: sc.v3(16.0, 16.0, 12.0), at: sc.v3(0.0, 0.0, 20.0) }, Block { size: sc.v3(12.0, 16.0, 16.0), at: sc.v3(20.0, 0.0, 0.0) }
+            Block { size: sc.v3(16.0, 12.0, 16.0), at: sc.v3(0.0, -20.0, 0.0) }
+        ])
+        let two_sided = carved(Block { size: sc.v3(50.0, 40.0, 16.0) }, [
+            Block { size: sc.v3(20.0, 16.0, 6.0), at: sc.v3(0.0, 0.0, 8.0) }, Block { size: sc.v3(20.0, 16.0, 6.0), at: sc.v3(0.0, 0.0, -8.0) }
+        ])
+        for (name, m, dirs, status) in [
+            ("plate", plate(), "+Z", sc.cad.CncCheckStatus.Pass), ("two_sided", two_sided, "+Z -Z", .Pass), ("bracket", bracket, "+Z +X -Y", .Warn)
+        ] {
+            let r = audit_cnc_mesh(name, m, .{})?
+            let a = reach_of(r)?
+            let c = check_named(r, "setup_accessibility")
+            assert std.text.join([d.label() for d in a.setup_directions], " ") == dirs && r.estimated_setups == a.setup_directions.len()
+            assert r.undercut_area_mm2 == 0.0 && a.undercut_faces == 0 && c.status == status && c.summary.contains("machined face")
+            assert agrees(m)
+        }
+        // Two ceiling lips, two floor wings, two outer walls and the wings of both end walls: 288 + 288 + 384 + 192.
+        let blind = audit_cnc_mesh("t_blind", t_blind(), .{})?
+        assert reach_of(blind)?.undercut_faces > 0 && check_named(blind, "setup_accessibility").status == .Fail
+        assert (blind.undercut_area_mm2 / 1152.0 - 1.0).abs() < 1e-9 && agrees(t_blind())
+        let shut = audit_cnc_mesh("hollow", hollow(), .{})?
+        assert reach_of(shut)?.undercut_faces == 6 && (shut.undercut_area_mm2 - 2400.0).abs() < 1e-9 && agrees(hollow())
+        // The same slot run right through the block is open at both ends.
+        let through = carved(Block { size: sc.v3(40.0, 40.0, 20.0) }, [Block { size: sc.v3(50.0, 8.0, 12.0), at: sc.v3(0.0, 0.0, 10.0) }, Block { size: sc.v3(50.0, 20.0, 8.0) }])
+        let open = audit_cnc_mesh("t_slot", through, .{})?
+        assert open.undercut_area_mm2 == 0.0 && reach_of(open)?.setup_directions == [.PosX] && agrees(through)
+    }
+}
+
+test "reachability agrees with asking every triangle, on random carved blocks" {
+    verify.property(seed: 11, trials: 60) { mut t =>
+        let n = 2 + t.pick(3)
+        let solid: Vec<bool> = [t.pick(3) > 0 for _ in 0..64]
+        let lines: Vec<f64> = [i.to_f64() * [1.0f64, 0.07, 13.0][t.pick(3)] for i in 0..n + 1]
+        let m = grid_part([i.to_f64() for i in 0..n + 1], [i.to_f64() * 1.7 for i in 0..n + 1], lines) { i, j, k => solid[(i * 4 + j) * 4 + k] }
+        m.faces.is_empty() || agrees(m)
+    }
+}
+
+test "the fewest setups are found, best liked directions first" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let seen: [bool; 64] = [false; 64]
+        let masks: Vec<u32> = [1 + t.pick(63).to_u32() for _ in 0..1 + t.pick(6)]
+        for m in masks { seen[m.to_u64()] = true }
+        let got: u32 = 0
+        for d in fewest_setups(seen) { for i in 0..6u64 { if APPROACH_DIRS[i] == d { got |= 1u32 << i.to_u32() } } }
+        let serves = (masks.all { m => m & got != 0 })
+        // No smaller set and no equally small set with a lower number serves as well.
+        serves && ([c.to_u32() for c in 1..64u64].all { c =>
+            !(masks.all { m => m & c != 0 }) || std.u32.popcount(c) > std.u32.popcount(got) || std.u32.popcount(c) == std.u32.popcount(got) && c >= got
+        })
+    }
+}
+
+test "the first five checks are the same for every mill, and only 3-axis mills get a reachability report" {
+    provide { std.tasks.PoolTasks } {
+        let m = bored_plate(60.0, 40.0, 10.0, 5.0, 32)
+        let parts = [sc.cad.PartView { name: "part", mesh: m }]
+        let r3 = audit_cnc_parts(parts, .Millimeter, .{})?
+        let r5 = audit_cnc_parts(parts, .Millimeter, .{ machine: .FiveAxis })?
+        assert r3.len() == 1 && r3[0].checks.len() == 6 && r5[0].checks.len() == 6 && r3[0].checks[0..5].to_vec() == r5[0].checks[0..5].to_vec()
+        assert r3[0].accessibility.is_some() && r5[0].accessibility.is_none()
+        assert r5[0].checks[5].summary == "1 estimated setup(s) on 5-axis Mill (1 bore axis/axes)"
+    }
+}
+
+test "a plain bored plate passes and a long thin hole does not" {
+    provide { std.tasks.PoolTasks } {
+        let clean = audit_cnc_mesh("plate", bored_plate(60.0, 40.0, 10.0, 5.0, 32), .{})?
+        assert clean.overall != .Fail && clean.bore_count == 1 && clean.size_mm == sc.cad.xyz(60.0, 40.0, 10.0)
+        assert check_named(clean, "bore_depth_ratio").summary == "1 bore(s), max L/D=1.00 (Ø10.00mm × 10.00mm deep (L/D=1.0))"
+        let deep = audit_cnc_mesh("block", bored_plate(30.0, 30.0, 40.0, 1.5, 32), .{})?
+        let c = check_named(deep, "bore_depth_ratio")
+        assert c.status == .Fail && c.summary == "excessive bore aspect ratio: Ø3.00mm × 40.00mm deep (L/D=13.3)" && deep.overall == .Fail
+    }
+}
+
+test "a plate cut into fifty thousand triangles still needs one setup" {
+    let n: u64 = 112
+    let heights: Vec<Vec<f64>> = [[if i * 4 >= n && i * 4 <= 3 * n && j * 4 >= n && j * 4 <= 3 * n { 2.0 } else { 10.0 } for i in 0..n + 1] for j in 0..n + 1]
+    let m = sc.prim.heightfield_from_grid(heights, 60.0 / n.to_f64(), 40.0 / n.to_f64(), 0.0, 1.0, 1)?
+    let a = analyze_3axis_accessibility(m)
+    assert m.faces.len() > 50_000 && a.undercut_faces == 0 && a.setup_directions == [.PosZ]
+}
+
+/// A ring of constant height whose inner outline has corners rounded to `r`.
+priv fn window_frame(r: f64) -> sc.Mesh {
+    let segs: u64 = 6
+    let m = rounded_block(30.0, 24.0, 5.0, 4.0, segs)
+    let n = m.verts.len() / 2
+    m.faces.truncate(0)
+    let inner = rounded_block(20.0, 14.0, 5.0, r, segs)
+    let hole = m.verts.len()
+    m.append(inner)
+    m.faces.truncate(0)
+    for i in 0..n {
+        let j = (i + 1) % n
+        for ids in [[i, j, n + j, n + i], [hole + j, hole + i, hole + n + i, hole + n + j], [n + i, n + j, hole + n + j, hole + n + i], [j, i, hole + i, hole + j]] {
+            let _ = m.add_face(ids, 1, "side")
+        }
+        // The four rounded corners of the hole keep their exact walls.
+        if i % (segs + 1) < segs {
+            let c = inner.surfaces[inner.surfaces.len() - 4 + i / (segs + 1)]
+            m.faces[4 * i + 1].surface = .Some(sc.SurfaceRef { id: m.add_surface(c), same_sense: false })
+        }
+    }
+    m
+}
+priv fn corners_said(m: sc.Mesh, how: sc.cad.CncOptions) -> str needs { std.tasks.Tasks } fails { sc.Error } { check_named(audit_cnc_mesh("p", m, how)?, "internal_corner_radius").summary.clone() }
+test "inside corners must fit the cutter, wherever else there are holes" {
+    provide { std.tasks.PoolTasks } {
+        let clear = "no tight or sharp internal pocket corners detected"
+        assert window_frame(3.0).is_closed()
+        assert corners_said(window_frame(3.0), .{})? == "smallest internal concave fillet R=3.00mm >= min tool R=1.00mm"
+        assert corners_said(window_frame(0.5), .{})? == "tight internal fillet R=0.50mm < target endmill R=1.00mm"
+        assert corners_said(window_frame(0.5), .{ min_endmill_radius_mm: 0.5 })? == "smallest internal concave fillet R=0.50mm >= min tool R=0.50mm"
+        // A drilled hole is no corner, and must not hide the sharp corners of a pocket beside it.
+        assert corners_said(bored_plate(30.0, 30.0, 10.0, 0.4, 32), .{})? == clear
+        let both = plate()
+        let beside = bored_plate(30.0, 30.0, 10.0, 5.0, 32)
+        beside.translate(sc.v3(100.0, 0.0, 0.0))
+        both.append(beside)
+        assert corners_said(both, .{})? == "4 sharp internal concave edge(s) with R=0mm detected"
+        assert corners_said(both, .{ machine: .Lathe })? == clear
+        // Steps and slots open at the ends are milled sharp by a flat cutter; a window and a dovetail are not.
+        let size = sc.v3(20.0, 20.0, 20.0)
+        assert corners_said(carved(Block { size }, [Block { size, at: sc.v3(10.0, 0.0, 10.0) }]), .{})? == clear
+        assert corners_said(carved(Block { size }, [Block { size: sc.v3(8.0, 30.0, 8.0), at: sc.v3(0.0, 0.0, 10.0) }]), .{})? == clear
+        assert corners_said(carved(Block { size }, [Block { size: sc.v3(8.0, 8.0, 30.0) }]), .{})?.starts_with("4 sharp")
+        let tail = prism([sc.v2(-10.0, 0.0), sc.v2(10.0, 0.0), sc.v2(10.0, 10.0), sc.v2(3.0, 10.0), sc.v2(6.0, 4.0), sc.v2(-6.0, 4.0), sc.v2(-3.0, 10.0), sc.v2(-10.0, 10.0)], 0.0, 20.0)
+        assert corners_said(tail, .{})?.starts_with("2 sharp")
+    }
+}
+
+test "holes past the thirty-second are checked too" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.Mesh.new()
+        for i in 0..40u64 {
+            let one = bored_plate(20.0, 20.0, 10.0, if i == 39 { 0.5 } else { 3.0 }, 16)
+            one.translate(sc.v3(30.0 * i.to_f64(), 0.0, 0.0))
+            m.append(one)
+        }
+        let r = audit_cnc_mesh("p", m, .{})?
+        assert r.bore_count == 40 && check_named(r, "bore_depth_ratio").summary == "excessive bore aspect ratio: Ø1.00mm × 10.00mm deep (L/D=10.0)"
+    }
+}
+
+test "drill sizes" {
+    provide { std.tasks.PoolTasks } {
+        for d in [0.5f64, 1.6, 2.05, 3.3, 4.2, 6.8, 7.5, 10.2, 12.0, 24.5, 25.0, 26.0, 12.02] { assert is_standard_metric_drill(d) }
+        for d in [0.0f64, -1.0, 0.01, 0.3, 3.2, 7.3, 24.75, 26.5, std.f64.NAN, std.f64.INFINITY] { assert !is_standard_metric_drill(d) }
+        // Right on the limit, also when the measure came through other units.
+        for d in [2.52f64, 3.48, 5.48, 5.479999999999999, 12.02, 3.33, 1.57] { assert is_standard_metric_drill(d) }
+        for d in [2.521f64, 5.479, 3.331] { assert !is_standard_metric_drill(d) }
+        let r = audit_cnc_mesh("p", bored_plate(30.0, 30.0, 10.0, 3.65, 32), .{ machine: .Lathe, material: .Delrin })?
+        assert check_named(r, "standard_drill_size").summary == "non-standard bore diameter(s): Ø7.300mm" && r.overall == .Warn
+        assert check_named(r, "setup_accessibility").summary == "1 estimated setup(s) on CNC Lathe (1 bore axis/axes)"
+    }
+}
+
+test "a part in other units is judged in millimetres" {
+    provide { std.tasks.PoolTasks } {
+        let mm = bored_plate(60.0, 40.0, 10.0, 5.0, 32)
+        let m = mm.clone()
+        m.scale(sc.V3.splat(0.001))
+        let a = audit_cnc_parts([sc.cad.PartView { name: "p", mesh: mm }], .Millimeter, .{})?
+        let b = audit_cnc_parts([sc.cad.PartView { name: "p", mesh: m }], .Meter, .{})?
+        assert [c.summary.clone() for c in a[0].checks] == [c.summary.clone() for c in b[0].checks] && b[0].size_mm.at.sub(a[0].size_mm.at).len() < 1e-9
+        // A given scale wins over the unit, even when it is 1.
+        let c = audit_cnc_parts([sc.cad.PartView { name: "p", mesh: mm }], .Meter, .{ scale_to_mm: .Some(1.0) })?
+        assert c[0].size_mm == a[0].size_mm
+    }
+}
+
+test "what the CNC audit refuses, and its names" {
+    provide { std.tasks.PoolTasks } {
+        let empty = sc.Mesh.new()
+        assert (try audit_cnc_mesh("x", empty, .{})) is .Err(e) && e.msg == "invalid or empty geometry: cannot run CNC DFM on empty mesh 'x'"
+        assert (try audit_cnc_parts([sc.cad.PartView { name: "x", mesh: empty }], .Meter, .{})) is .Err(e) && e.msg == "invalid or empty geometry: scene contains no parts"
+        for bad in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+            assert (try audit_cnc_mesh("x", block(1.0, 1.0, 1.0), .{ scale_to_mm: .Some(bad) })) is .Err(e) && e.msg.starts_with("invalid CNC profile or option: scale")
+        }
+        for (text, want) in [("VMC", sc.cad.CncMachine.ThreeAxis), (" 5-axis ", .FiveAxis), ("swiss", .Lathe)] { assert CncMachine.parse(text)? == want }
+        for (text, want) in [("Aluminium", sc.cad.CncMaterial.Alu6061), ("ss304", .Steel304), ("brass", .Brass360), ("POM", .Delrin)] { assert CncMaterial.parse(text)? == want }
+        assert (try CncMachine.parse("Saw")) is .Err(e) && e.msg == "invalid CNC profile or option: unknown CNC machine 'saw' (use 3axis, 5axis, or lathe)"
+        assert (try CncMaterial.parse("wood")) is .Err(e) && e.msg == "invalid CNC profile or option: unknown CNC material 'wood' (use alu6061, steel304, brass360, or delrin)"
+    }
+}
+
+test "an open or thin part fails, with a hint" {
+    provide { std.tasks.PoolTasks } {
+        let m = block(20.0, 20.0, 10.0)
+        let _ = m.faces.pop()?
+        let r = audit_cnc_mesh("p", m, .{})?
+        assert check_named(r, "watertight_solid") == sc.cad.CncCheck {
+            id: "watertight_solid", status: .Fail, summary: "non-watertight mesh (boundary=4, non_manifold=0)"
+            hint: .Some("CAM toolpaths require a watertight closed solid; repair open seams first")
+        }
+        for (h, status) in [(0.5f64, sc.cad.CncCheckStatus.Fail), (0.7, .Warn), (0.8, .Pass)] {
+            assert check_named(audit_cnc_mesh("p", block(20.0, 20.0, h), .{})?, "thin_wall_chatter").status == status
+        }
+    }
+}
+
+test "the CNC report as JSON" {
+    provide { std.tasks.PoolTasks } {
+        let text = std.json.encode(audit_cnc_mesh("p", block(20.0, 20.0, 10.0), .{})?)
+        assert text.starts_with("{\"part_name\":\"p\",\"machine\":\"three_axis\",\"material\":\"alu6061\",\"overall\":\"pass\",\"size_mm\":[20")
+        assert text.contains("\"setup_directions\":[\"+Z\"],\"face_masks\":[]") && text.contains("\"id\":\"watertight_solid\",\"status\":\"pass\"") && text.contains("\"hint\":null")
+        assert !std.json.encode(audit_cnc_mesh("p", block(20.0, 20.0, 10.0), .{ machine: .Lathe })?).contains("accessibility\":{")
+    }
+}
+
+test "a round hole made of tilted triangles is still one straight hole" {
+    provide { std.tasks.PoolTasks } {
+        // Every flat of the wall is cut in four round a point on the true wall, so no triangle runs along the hole.
+        let m = bored_plate(60.0, 40.0, 10.0, 5.0, 16)
+        let quads = m.faces.len()
+        for fi in 0..quads {
+            let .Some(on) = m.faces[fi].surface else { continue }
+            if on.same_sense { continue }
+            let ids: Vec<u64> = m.faces[fi].ring.view().to_vec()
+            let middle = m.add_vert(m.surfaces[on.id.to_u64()].project_point(m.face_centroid(fi).add(sc.v3(0.0, 0.0, if fi % 2 == 0 { 3.0 } else { -2.0 }))))
+            m.faces[fi].ring = sc.Ring.tri(ids[0], ids[1], middle)
+            for k in 1..4u64 {
+                let new = m.add_face([ids[k], ids[(k + 1) % 4], middle], 1, "cut")
+                m.faces[new].surface = .Some(on)
+            }
+        }
+        let r = audit_cnc_mesh("p", m, .{})?
+        assert m.is_closed() && r.undercut_area_mm2 == 0.0 && reach_of(r)?.setup_directions == [.PosZ] && r.overall == .Pass
+    }
+}
+
+test "round walls that touch are no undercut" {
+    provide { std.tasks.PoolTasks } {
+        for segs in [12u64, 16, 24] {
+            let m = sc.prim.cylinder(20.0, 35.0, segs, 1)
+            let other = m.clone()
+            other.translate(sc.v3(40.0, 0.0, 0.0))
+            m.append(other)
+            let r = audit_cnc_mesh("p", m, .{})?
+            assert r.undercut_area_mm2 == 0.0 && reach_of(r)?.setup_directions == [.PosZ]
+        }
+    }
+}
+
+test "a slight overhang shows on a coarse round wall too" {
+    provide { std.tasks.PoolTasks } {
+        // A closed tunnel of radius 8 lies 2 below the top of a block, so its opening is a little narrower than the tunnel. Hidden are
+        // the strips as far above and below its middle as the top is.
+        let truth = 4.0 * 40.0 * 8.0 * std.f64.asin(2.0 / 8.0)
+        for segs in [24u64, 48, 96] {
+            let tunnel = sc.prim.cylinder(8.0, 40.0, segs, 2)
+            tunnel.rotate_deg(0.0, 90.0, 0.0)
+            tunnel.translate(sc.v3(0.0, 0.0, 8.0))
+            let m = sc.bool.op(sc.prim.box(60.0, 40.0, 20.0, 1), tunnel, .Difference)?
+            let r = audit_cnc_mesh("p", m, .{})?
+            assert std.f64.abs(r.undercut_area_mm2 - truth) < 0.06 * truth && r.overall == .Fail
+        }
+    }
+}

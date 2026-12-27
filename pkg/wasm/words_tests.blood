@@ -1,0 +1,186 @@
+/// Scripts, and what they are told.
+namespace sc.wasm
+
+test "a misspelt name is answered with the right one, or with all there are" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (code, right, line) in [("p = bx(1,1,1)", "box", "p = box(1,1,1)"), ("p = box(1,1,1) | bevell(all,0.1)", "bevel", "p = box(1,1,1) | bevel(all,0.1)")] {
+            assert refused(code).ends_with("(did you mean '$right'?); fix: $line") && made(line)?.watertight
+        }
+        for (code, right) in [("p = bx(1,1,1,1,1)", "box"), ("groupp()", "group"), ("p = box(1,1,1) | bevell()", "bevel")] {
+            let told = refused(code)
+            assert told.contains("did you mean '$right'")
+            let names = told[(told.find("accepted: ") ?? 0) + 10..].clone()
+            let once: Set<str> = Set.new()
+            for name in names.split(", ") { std.test.assert_eq("$name is there twice", once.insert(name.clone()), true) }
+            for name in ["anchor", "decal_anchor", "group", "tangents", "bevel"] { std.test.assert_eq("$code $name", once.contains(name), true) }
+            assert once.contains(right)
+        }
+    }
+}
+
+// The language has cameras and lights of its own, but not as steps of a part.
+test "someone who looks for a camera or a light is told where they are" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for name in ["sun", "area_light", "camera", "light"] {
+            let told = refused("p = box(1,1,1) | $name()")
+            std.test.assert_eq("$name: $told", mentions(told, ["accepted:", "sanguine render --camera frame.json", "lights"]) && !told.contains("did you mean"), true)
+        }
+        for code in ["bevell()", "p = box(1,1,1) | bevell()"] {
+            let told = refused(code)
+            assert told.contains("did you mean 'bevel'") && !told.contains("--camera")
+        }
+    }
+}
+
+test "an axis is no number until the script gives it one" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for axis in ["x", "y", "z"] {
+            assert mentions(refused("p = box($axis,1,1)"), ["expected number", "axis name '$axis'"])
+            assert refused("$axis = 2\np = box(\"$axis\",1,1)").ends_with("box(): expected number")
+            for code in ["$axis = 2\np = box($axis,1,1)", "p = cyl(1,2,axis=$axis)"] { assert made(code)?.watertight }
+        }
+    }
+}
+
+test "a batch that is too long is told how to split" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for op in ["cut", "add"] { for tools in 1..4u64 {
+            let most = 512 / tools
+            let told = refused("p = box(1,1,1) | $op(${row(tools, { _ => "box(0.5,0.5,2)" })},at=${row(most + 1, { i => "($i,0,0)" })})")
+            std.test.assert_eq("$op $tools: $told", mentions(told, ["exceeds limit (512)", "Split into batches of $most or fewer"]), true)
+        } }
+    }
+}
+
+test "too many copies are sent to inst, which shares one mesh" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for n in [513u64, 520] {
+            let at = row(n, { i => "($i,0,0)" })
+            let cut = refused("p = box(1,1,1) | cut(box(0.5,0.5,2),at=$at)")
+            assert cut.contains("count $n exceeds limit (512)") && !cut.contains("inst(")
+            for word in ["at", "center"] { assert mentions(refused("p = box(0.5,0.5,0.5,$word=$at)"), ["$word=[...] count $n exceeds limit (512)", "inst(shape, at=[...])"]) }
+            let t = tab()
+            let _ = t.run("inst(box(0.5,0.5,0.5),at=$at,name=\"tile\")")?
+            let doc = t.doc()?
+            assert sc.export.find(doc, "meshes").len() == 1 && sc.export.find(doc, "nodes").len() == n
+            let places = [sc.export.find(doc, "nodes.$i.translation.0").as_f64() ?? 0.0 for i in 0..n]
+            for i in 0..n { assert places.any({ x => x == i.to_f64() }) && sc.export.whole_at(doc, "nodes.$i.mesh") == 0 }
+        }
+    }
+}
+
+test "a box too thin to be one is refused in both dialects" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (dialect, before, after) in [(0u32, "p = box(", ",1,1)"), (1, "new p box ", " 1 1")] {
+            for width in ["1e-12", "1e-9", "0.000000001"] { assert mentions(refused("$before$width$after", true, dialect), ["dimensions > 1e-9", "sx="]) }
+            assert made("${before}1$after", "p", true, dialect)?.watertight
+        }
+    }
+}
+
+test "comments, the mark of an editor and any line ending are read over" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (dialect, code) in [(0u32, "p = box(7 // 2, 2, 1)\n# between steps\n | mat(\"tile #2\")"), (1, "new p box 3 2 1")] {
+            for end in ["", "\n", "\r\n"] { for mark in ["", "\u{FEFF}"] {
+                std.test.assert_eq("volume", made("$mark# first line\n$code # ignore ; @ // and quotes '$end", "p", true, dialect)?.volume, 6.0)
+                std.test.assert_eq("volume", made("$mark$code$end", "p", true, dialect)?.volume, 6.0)
+            } }
+            let rules = std.text.lower(std.text.from_utf8_lossy(spec(sc.lang.Table.new(), dialect, false)))
+            assert rules.split("\n").any({ line => (line.find("#") ?? std.u64.MAX) < (line.find("comment") ?? 0) })
+        }
+    }
+}
+
+test "len and sum take one list, by any of its names" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (list, len, sum) in [("[]", 0.0f64, 0.0f64), ("xs=[i for i in range(5)]", 5.0, 10.0), ("list=[2,3,-1]", 3.0, 4.0)] {
+            assert near(made("p = box(1 + len($list), 1, 1)")?.volume, 1.0 + len) && near(made("p = box(1 + sum($list), 1, 1)")?.volume, 1.0 + sum)
+        }
+        for op in ["len", "sum"] { for both in ["[1], xs=[2,3]", "xs=[1], list=[2,3]"] { assert refused("p = box(1 + $op($both), 1, 1)").contains("$op(): multiple values") } }
+    }
+}
+
+test "an error names its line, also after a text of three lines" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for quote in ["'", "\""] { for end in ["\n", "\r\n"] { for tail in ["@", "n = 1 // 0", "s = \"missing\nclose"] {
+            let told = refused("p = box(1,1,1) | mat(${quote}one${end}two # literal${end}three$quote)$end$tail")
+            std.test.assert_eq(told, told.contains("line 4:"), true)
+        } } }
+    }
+}
+
+test "63 brackets may stand in each other, 64 are explained" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (open, close) in [("(", ")"), ("[", "]"), ("abs(", ")")] {
+            std.test.assert_eq(open, refused("value = ${open.repeat(63)}1${close.repeat(63)}"), "accepted")
+            assert mentions(refused("value = ${open.repeat(64)}1${close.repeat(64)}"), ["nesting exceeds limit", "128 parser levels", "about 63 deep"])
+        }
+    }
+}
+
+test "a step with a number it cannot use names the argument" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (op, field, good, bad) in [("bevel", "width", ["all, 0.1"].to_vec(), ["all, -0.1", "all, 0"].to_vec()), ("remesh", "voxel_size", ["0", "0.25"].to_vec(), ["-1"].to_vec()), ("decimate", "ratio", ["0.5", "1"].to_vec(), ["-1", "0", "2"].to_vec())] {
+            for x in good { let p = made("p = box(1,1,1) | $op($x)")?; std.test.assert_eq("$op $x", p.watertight && p.volume > 0.0, true) }
+            for x in bad { std.test.assert_eq("$op $x", refused("p = box(1,1,1) | $op($x)").contains("$op: $field"), true) }
+        }
+    }
+}
+
+test "a text in a point is refused wherever it stands" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for point in ["(\"bad\",0,0)", "(0,\"bad\",0)", "(0,0,\"bad\")"] { for at in [point.clone(), "[(2,0,0),$point,(4,0,0)]"] {
+            std.test.assert_eq(at, refused("p = box(1,1,1, at=$at)"), "line 1: box(): expected number")
+        } }
+    }
+}
+
+test "a loop over pairs gives the names back afterwards, and // rounds down" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for target in ["i, j", "(i, j)", "(i, j,)"] { for d in [-3.0f64, -2.0, 2.0, 3.0] {
+            let p = made("i = 3\nj = 4\npairs = [(-5,1)] + [(7,2)]\nwidths = [i // ${sc.num(d)} + j for $target in pairs]\np = box(10 + sum(widths), i, j)")?
+            let size = p.size.v3()
+            assert near_all([size.x, size.y, size.z], [13.0 + std.f64.floor(-5.0 / d) + std.f64.floor(7.0 / d), 3.0, 4.0])
+        } }
+    }
+}
+
+test "undo goes back between calls, inside a script a mark does" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (dialect, one, two, save, back, undo) in [(0u32, "p = box(1,1,1)", "p = box(2,1,1)", "checkpoint(\"x\")", "rollback(\"x\")", "undo()"), (1, "new p box 1 1 1", "new p box 2 1 1", "ckpt x", "rb x", "undo")] {
+            assert made("$one\n$save\n$two\n$back", "p", true, dialect)?.volume == 1.0
+            let t = tab()
+            assert mentions(t.why("$one\n$two\n$undo", true, dialect), ["nothing to undo", "eval", save.clone(), back.clone()]) && t.report()?.parts.is_empty()
+        }
+    }
+}
+
+test "copies that overlap are told of union=true" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let words = ["separate parts", "union=true", "mirror", "array", "radial"]
+        let copies: fn(str, str) -> str = { step, union => "p = box(1,1,1) | array(3,step=($step,0,0),union=$union)" }
+        for strict in [true, false] {
+            for (step, union, volume) in [("0.5", "true", 2.0f64), ("2", "false", 3.0)] {
+                let o = ran(copies(step, union), strict)?
+                assert part(o, "p")?.watertight && part(o, "p")?.volume == volume && !o.warnings.any({ w => w.contains("union=true") })
+            }
+        }
+        assert mentions(std.text.join(ran(copies("0.5", "false"), false)?.warnings, " "), words)
+        let t = tab()
+        assert mentions(t.why(copies("0.5", "false")), words) && t.report()?.parts.is_empty()
+    }
+}
+
+test "a step that cannot work leaves the part as it was" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (dialect, code, word) in [(0u32, "p = torus(1,1)", "minor radius"), (1, "new p tor 1 1", "minor radius"), (0, "p = p | extrude(top,0)", "non-zero"), (1, "ext p top -0", "non-zero")] {
+            let t = tab()
+            let _ = t.run("p = box(1,1,1)")?
+            for strict in [true, false, true] {
+                assert t.why(code, strict, dialect).contains(word)
+                let p = part(t.report()?, "p")?
+                assert p.faces == 6 && p.verts == 8 && p.volume == 1.0
+            }
+        }
+    }
+}

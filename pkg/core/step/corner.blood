@@ -1,0 +1,147 @@
+namespace sc.step
+
+/// Move `seed` onto all of the tracks and surfaces at once, as little as possible. Returns the
+/// point and how far it still is from the worst of them. Surfaces can meet in more than one place. With a `reach`, one that
+/// is that many times farther away than the seed was off is not the place that is meant.
+fn settle_point(seed: sc.V3, onto: [Track], surfaces: [sc.Surface], size: f64, reach: f64 = std.f64.INFINITY) -> (sc.V3, f64) {
+    let p = seed
+    let best = seed
+    let least_off = std.f64.INFINITY
+    let first_off = std.f64.INFINITY
+    for _ in 0..60 {
+        // Normal equations of the pull towards each of them. The slight damping keeps directions
+        // that nothing pulls along, or where two surfaces only touch, at rest.
+        let m: [[f64; 3]; 3] = [[1e-9, 0.0, 0.0], [0.0, 1e-9, 0.0], [0.0, 0.0, 1e-9]]
+        let pull = sc.ZERO
+        let off = 0.0
+        for k in onto {
+            let q = k.nearest(p)
+            let t = k.heading(q)
+            pull = pull.add(q.sub(p))
+            off = std.f64.max(off, q.sub(p).len())
+            for i in 0..3u64 { m[i][i] = m[i][i] + 1.0 }
+            add_square(mut m, t, -1.0)
+        }
+        for s in surfaces {
+            let d = s.signed_distance(p)
+            let n = s.unit_normal(p)
+            pull = pull.add_scaled(n, -d)
+            off = std.f64.max(off, std.f64.abs(d))
+            add_square(mut m, n, 1.0)
+        }
+        if first_off == std.f64.INFINITY { first_off = off }
+        if off < least_off && p.sub(seed).len() <= reach * (first_off + 1e-8 * size) {
+            least_off = off
+            best = p
+        }
+        let .Some(x) = sc.solve_3x3(m, pull.to_array()) else { break }
+        let step = sc.V3.from_array(x)
+        let far = step.len()
+        if !std.f64.is_finite(far) || off <= 1e-16 * size { break }
+        p = p.add(if far > 0.1 * size { step.scale(0.1 * size / far) } else { step })
+        if far < 1e-15 * size { break }
+    }
+    (best, least_off)
+}
+priv fn add_square(mut m: [[f64; 3]; 3], v: sc.V3, k: f64) {
+    let a = v.to_array()
+    for i in 0..3u64 { for j in 0..3u64 { m[i][j] = m[i][j] + k * a[i] * a[j] } }
+}
+
+/// The final place of every vertex. Corners go where all the exact curves and surfaces around them
+/// meet; the others stay. Collects patches that cannot meet at one of their corners.
+fn place_corners(s: Skin, lay: Layout, runs: [Run], sides: [u64], corner: [bool], cuts: Map<u64, sc.Mid>, size: f64, mut stuck: Vec<Snag>) -> Vec<sc.V3> {
+    let out = s.verts.clone()
+    // The runs that end at each vertex, as a list threaded through one array: entry `2 * run` is
+    // the run's start and `2 * run + 1` its end.
+    let first: Vec<u64> = Vec.filled(s.verts.len(), NONE)
+    let after: Vec<u64> = Vec.filled(2 * runs.len(), NONE)
+    // A run along a rolled fillet's wall that ends at each vertex.
+    let on_rail: Map<u64, (sc.Surface, sc.Surface)> = Map.new()
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.at.closed || !(r.way is .Follow(_) | .Rail(_)) { continue }
+        let v = s.from[sides[r.at.first]]
+        let w = s.to(sides[r.at.first + r.at.count - 1])
+        if r.way is .Rail(left) {
+            let (a, b) = (lay.patches[r.at.left].surface, lay.patches[r.at.right].surface)
+            for x in [v, w] { on_rail.insert(x, if left { (a, b) } else { (b, a) }) }
+            continue
+        }
+        after[2 * i] = first[v]
+        first[v] = 2 * i
+        after[2 * i + 1] = first[w]
+        first[w] = 2 * i + 1
+    }
+    let seen = Vec.filled(s.verts.len(), false)
+    let here: Vec<u64> = []
+    let onto: Vec<Track> = []
+    let covered: Vec<u64> = []
+    let surfaces: Vec<sc.Surface> = []
+    for h in 0..s.from.len() {
+        let v = s.from[h]
+        if seen[v] || !corner[v] { continue }
+        seen[v] = true
+        here.clear()
+        let g = h
+        while true {
+            let i = lay.of[s.face[g]]
+            if lay.patches[i].is_exact() && !here.contains(i) { here.push(i) }
+            g = s.twin[s.prev(g)]
+            if g == h || g == NONE { break }
+        }
+        if here.is_empty() { continue }
+        onto.clear()
+        covered.clear()
+        surfaces.clear()
+        let e = first[v]
+        while e != NONE {
+            let r = runs[e / 2]
+            if r.way is .Follow(t) { onto.push(t) }
+            covered.push(lay.patches[r.at.left].on)
+            covered.push(lay.patches[r.at.right].on)
+            e = after[e]
+        }
+        for i in here {
+            if !covered.contains(lay.patches[i].on) {
+                covered.push(lay.patches[i].on)
+                surfaces.push(lay.patches[i].surface)
+            }
+        }
+        let cut = cuts.lookup(v)
+        if on_rail.lookup(v) is .Some((roll, wall)) {
+            let (p, off) = rail_end(roll, wall, s.verts[v], cut, onto, [lay.patches[i].surface for i in here], size)
+            if off <= 100.0 * FINE * size { out[v] = p } else { stuck.push(Snag { patch: least_wanted(lay, here), at: v }) }
+            continue
+        }
+        if cut is .Some(m) { surfaces.push(sc.Surface.plane(m.at, m.dir)) }
+        let (p, off) = settle_point(s.verts[v], onto, surfaces, size, 100.0)
+        // More planes than three need not share a point exactly, and a hair of slack is the honest answer.
+        let flat = here.all { i => lay.patches[i].surface.shape is .Plane }
+        if off <= FINE * size || flat && off <= 1e-7 * size { out[v] = at_tip(p, [lay.patches[i].surface for i in here], onto, size) ?? p } else { stuck.push(Snag { patch: least_wanted(lay, here), at: v }) }
+    }
+    out
+}
+/// The tip of a ring that reaches its axis, for a corner that is meant to be there. The curves through a tip can run so
+/// nearly alongside each other that the corner is found some way along them.
+priv fn at_tip(p: sc.V3, around: [sc.Surface], onto: [Track], size: f64) -> Option<sc.V3> {
+    for s in around {
+        let .Torus { minor, .. } = s.shape else { continue }
+        let .Some(tip) = spindle(s) else { continue }
+        let t = s.origin.add_scaled(s.axis, std.f64.copysign(minor * std.f64.sin(tip), p.sub(s.origin).dot(s.axis)))
+        if t.sub(p).len() > 1e-4 * minor { continue }
+        let fits = around.all({ o => std.f64.abs(o.signed_distance(t)) <= FINE * size }) && onto.all({ k => k.nearest(t).sub(t).len() <= FINE * size })
+        if fits { return .Some(t) }
+    }
+    .None
+}
+/// Of the patches at a corner, a round one before a flat one, then the one with the fewest polygons.
+priv fn least_wanted(lay: Layout, here: [u64]) -> u64 {
+    let pick = here[0]
+    for i in here {
+        let flat = lay.patches[i].surface.shape is .Plane
+        let flat_pick = lay.patches[pick].surface.shape is .Plane
+        if flat == flat_pick && lay.patches[i].count < lay.patches[pick].count || flat_pick && !flat { pick = i }
+    }
+    pick
+}

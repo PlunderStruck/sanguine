@@ -1,0 +1,126 @@
+namespace sc.stdio
+
+// A program that takes work from strangers lets a helper do it: the same program, started a second time. When the work
+// crashes, never ends or is called off, only the helper dies.
+//
+// Both sides speak in messages, which are lists of byte strings: how many there are, then the length and the bytes of each.
+
+priv const MOST_PARTS: u32 = 65_536
+priv const MOST_BYTES: u64 = 4_294_967_296
+
+/// A message as it is sent.
+pub fn packed(parts: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let size: u64 = 4
+    for p in parts { size += 8 + p.len() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_u32_le(parts.len().to_u32())
+    for p in parts {
+        out.push_u64_le(p.len())
+        out.push_bytes(p)
+    }
+    out
+}
+/// Take the message at the front of `held`, if all of it has arrived.
+pub fn unpack(mut held: std.bytes.Bytes) -> Option<Vec<Vec<u8>>> fails { sc.Error } {
+    if held.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(held.view_of(), 0)
+    if n > MOST_PARTS { fail sc.err("a message of $n parts") }
+    let at: u64 = 4
+    let spans: Vec<(u64, u64)> = []
+    for _ in 0..n {
+        if held.len() - at < 8 { return .None }
+        let len = std.bytes.load_u64_le(held.view_of(), at)
+        if len > MOST_BYTES { fail sc.err("a message with $len bytes in one part") }
+        at += 8
+        if held.len() - at < len { return .None }
+        spans.push((at, at + len))
+        at += len
+    }
+    let parts = [held.view_range(s.0, s.1).to_vec() for s in spans]
+    held.consume(at)
+    .Some(move parts)
+}
+
+/// What a helper answered, or how it ended. A helper that ended is started anew for the next question.
+pub enum Outcome { Parts { parts: Vec<Vec<u8>> }, Crashed { why: str }, Stopped }
+
+pub struct Helper { cmd: std.sys.Command, child: Option<std.sys.IoChild> = .None }
+
+/// A helper that runs `program` with `args` in folder `dir`, or in this program's folder when `dir` is empty. It starts
+/// with the first question.
+pub fn Helper.new(program: str, args: Vec<str>, dir: str) -> sc.stdio.Helper {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
+    sc.stdio.Helper { cmd: move cmd }
+}
+
+/// How long to wait before asking `stop` again. An answer is seen at once.
+priv const PATIENCE_NS: u64 = 20_000_000
+
+/// Ask, and wait for the answer. `stop` is asked over and over whether to give up; giving up ends the helper.
+pub fn Helper.ask(mut h: sc.stdio.Helper, parts: Vec<Vec<u8>>, stop: || -> bool) -> sc.stdio.Outcome needs { std.sys.Process } {
+    let child = match std.mem.replace(mut h.child, .None) {
+        .Some(c) => move c
+        .None => std.sys.spawn_io(h.cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch {
+            std.sys.IoError { kind, .. } => return .Crashed { why: "it could not start: ${sc.stdio.io_text(kind)}" }
+        }
+    }
+    let held = std.bytes.Bytes.new()
+    let sent = try child.write_all(sc.stdio.packed(parts).view_of())
+    // A helper that died before it read everything may still have said why on the way out, so its end is looked at below.
+    let reply: Option<sc.stdio.Outcome> = if sent is .Err(_) { .Some(.Crashed { why: "" }) } else { .None }
+    while reply is .None {
+        if stop() {
+            reply = .Some(.Stopped)
+            break
+        }
+        let n = match try child.read_stdout_within(mut held, PATIENCE_NS) {
+            .Ok(n) => n
+            .Err(e) => if e.kind is .TimedOut { continue } else { 0 }
+        }
+        match try sc.stdio.unpack(mut held) {
+            .Ok(.Some(said)) => { reply = .Some(.Parts { parts: said }) }
+            .Ok(.None) => if n == 0 { reply = .Some(.Crashed { why: "" }) }
+            .Err(e) => { reply = .Some(.Crashed { why: e.msg.clone() }) }
+        }
+    }
+    match reply {
+        .Some(.Parts { parts: said }) => {
+            if std.mem.replace(mut h.child, .Some(move child)) is .Some(old) { old.abort() }
+            .Parts { parts: said.clone() }
+        }
+        .Some(.Crashed { why }) if why.is_empty() => .Crashed { why: end_of(move child) }
+        .Some(.Crashed { why }) => { child.abort(); .Crashed { why: why.clone() } }
+        _ => { child.abort(); .Stopped }
+    }
+}
+/// How a helper that closed its output came to its end.
+priv fn end_of(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
+    let exit = (child.wait_within(1_000_000_000) catch { std.sys.IoError { .. } => .None }) ?? .Unknown
+    child.abort()
+    match exit {
+        .Code { code } => "exit code $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "no reason known"
+    }
+}
+/// End the helper, if it runs.
+pub fn Helper.end(move h: sc.stdio.Helper) needs { std.sys.Process } {
+    let sc.stdio.Helper { cmd: _, child } = move h
+    match move child { .Some(c) => c.abort(), .None => {} }
+}
+
+/// The helper's ears: pass on the messages from standard input. When the asker goes away, the program ends at once,
+/// whatever it was busy with.
+pub fn hear(asked: std.sync.Channel<Vec<Vec<u8>>>) needs { std.sys.Stdio, std.os.Libc } {
+    let held = std.bytes.Bytes.new()
+    while (try std.sys.Stdio.read_in(mut held)) is .Ok(n) && n > 0 {
+        while (try sc.stdio.unpack(mut held)) is .Ok(.Some(parts)) { let _ = asked.send(parts) }
+    }
+    std.os.exit(0)
+}
+/// The helper's mouth.
+pub fn reply(parts: Vec<Vec<u8>>) needs { std.sys.Stdio, std.os.Libc } {
+    if (try std.sys.Stdio.write_out_no_sigpipe(sc.stdio.packed(parts).view_of())) is .Err(_) { std.os.exit(0) }
+}

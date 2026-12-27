@@ -1,0 +1,82 @@
+namespace sc.import
+
+/// Where something stands: the places its three axes and its origin go to.
+@derive(Copy, Eq) struct Affine { x: sc.V3, y: sc.V3, z: sc.V3, t: sc.V3 }
+const AT_ORIGIN: Affine = Affine { x: sc.V3 { x: 1.0, y: 0.0, z: 0.0 }, y: sc.V3 { x: 0.0, y: 1.0, z: 0.0 }, z: sc.V3 { x: 0.0, y: 0.0, z: 1.0 }, t: sc.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+fn Affine.of(p: sc.inst.Trs) -> Affine {
+    let m = sc.inst.Trs { rotation: p.rotation.unit(), ..p }.linear_mat3()
+    Affine { x: m.column(0), y: m.column(1), z: m.column(2), t: p.translation }
+}
+@inline fn Affine.dir(a: Affine, d: sc.V3) -> sc.V3 {
+    sc.v3(a.x.x * d.x + a.y.x * d.y + a.z.x * d.z, a.x.y * d.x + a.y.y * d.y + a.z.y * d.z, a.x.z * d.x + a.y.z * d.y + a.z.z * d.z)
+}
+@inline fn Affine.point(a: Affine, p: sc.V3) -> sc.V3 {
+    sc.v3(a.x.x * p.x + a.y.x * p.y + a.z.x * p.z + a.t.x, a.x.y * p.x + a.y.y * p.y + a.z.y * p.z + a.t.y, a.x.z * p.x + a.y.z * p.y + a.z.z * p.z + a.t.z)
+}
+/// `b` as placed by `a`.
+fn Affine.around(a: Affine, b: Affine) -> Affine { Affine { x: a.dir(b.x), y: a.dir(b.y), z: a.dir(b.z), t: a.point(b.t) } }
+/// How many times larger volumes become, negative in a mirror.
+fn Affine.volume(a: Affine) -> f64 { a.x.dot(a.y.cross(a.z)) }
+/// The direction a plane facing `n` faces afterwards.
+priv fn Affine.facing(a: Affine, n: sc.V3) -> sc.V3 {
+    let v = a.y.cross(a.z).scale(n.x).add(a.z.cross(a.x).scale(n.y)).add(a.x.cross(a.y).scale(n.z))
+    if a.volume() < 0.0 { v.neg() } else { v }
+}
+/// The same for all directions at once: how much everything grows, or `.None` when it is stretched or sheared.
+priv fn Affine.even_scale(a: Affine) -> Option<f64> {
+    let kx = a.x.len()
+    let ky = a.y.len()
+    let kz = a.z.len()
+    let slack = 1e-4
+    let even = std.f64.abs(ky - kx) <= slack * kx && std.f64.abs(kz - kx) <= slack * kx && std.f64.abs(a.x.dot(a.y)) <= slack * kx * ky && std.f64.abs(a.x.dot(a.z)) <= slack * kx * kz && std.f64.abs(a.y.dot(a.z)) <= slack * ky * kz
+    if even { .Some((kx + ky + kz) / 3.0) } else { .None }
+}
+
+/// The surface `s` where its mesh stands, in model space. `.None` when the placing breaks it.
+fn SurfaceNote.placed(s: SurfaceNote, at: Affine, yup: bool) -> Option<sc.Surface> {
+    let grown = at.x.len() * at.y.len() * at.z.len()
+    if !(std.f64.abs(at.volume()) > 1e-9 * grown) { return .None }
+    let turn: fn(sc.V3, bool) -> sc.V3 = { v, yup => (if yup { z_up(v) } else { v }).normalized() }
+    let origin = if yup { z_up(at.point(s.origin)) } else { at.point(s.origin) }
+    let axis = sc.AXIS_Z
+    if s.axis is .Some(a) { axis = turn(if s.shape is .Plane { at.facing(a) } else { at.dir(a) }, yup) }
+    if axis == sc.ZERO { return .None }
+    let side: Option<sc.V3> = .None
+    if s.side is .Some(d) {
+        let v = turn(at.dir(d), yup)
+        if v != sc.ZERO { side = .Some(v) }
+    }
+    let shape = s.shape
+    if !(shape is .Plane) {
+        let .Some(k) = at.even_scale() else { return .None }
+        shape = match s.shape {
+            .Plane => .Plane
+            .Cylinder(r) => .Cylinder(r * k)
+            .Sphere(r) => .Sphere(r * k)
+            .Cone { base_radius, semi_angle } => .Cone { base_radius: base_radius * k, semi_angle }
+            .Torus { major, minor } => .Torus { major: major * k, minor: minor * k }
+            .Rolled { radius, a, b } => .Rolled { radius: radius * k, a: placed_guide(a, at, k, yup), b: placed_guide(b, at, k, yup) }
+        }
+    }
+    let out = sc.Surface { origin, axis, ref_dir: sc.ortho_ref_dir(axis, side), shape }
+    if out.is_valid() { .Some(out) } else { .None }
+}
+
+priv fn placed_guide(g: sc.Guide, at: Affine, k: f64, yup: bool) -> sc.Guide {
+    let turn: fn(sc.V3, bool) -> sc.V3 = { v, yup => if yup { z_up(v) } else { v } }
+    let grown = g.scaled(sc.V3.splat(k))
+    sc.Guide { at: turn(at.point(g.at), yup), axis: turn(at.dir(g.axis), yup).normalized(), form: grown.form }
+}
+
+/// `a` as a turn and a move, in model space, or `.None` when it also stretches.
+fn Affine.as_frame(a: Affine, yup: bool) -> Option<sc.inst.Trs> {
+    let q = sc.inst.Quat.from_mat3(sc.M3.from_columns(a.x, a.y, a.z))
+    let back = Affine.of(sc.inst.Trs { translation: a.t, rotation: q })
+    for d in [back.x.sub(a.x), back.y.sub(a.y), back.z.sub(a.z)] {
+        if !(std.f64.abs(d.x) <= 1e-6 && std.f64.abs(d.y) <= 1e-6 && std.f64.abs(d.z) <= 1e-6) { return .None }
+    }
+    if !a.t.is_finite() { return .None }
+    if !yup { return .Some(sc.inst.Trs { translation: a.t, rotation: q }) }
+    .Some(sc.inst.Trs { translation: z_up(a.t), rotation: sc.inst.Quat { x: q.x, y: -q.z, z: q.y, w: q.w } })
+}

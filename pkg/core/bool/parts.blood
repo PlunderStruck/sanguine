@@ -1,0 +1,317 @@
+namespace sc.bool
+
+/// The faces of both solids that lie where their boxes overlap.
+priv struct Near {
+    a: Vec<u64>
+    b: Vec<u64>
+    /// Which of them come close to a face of the other solid.
+    hot_a: Vec<bool>
+    hot_b: Vec<bool>
+    /// Positions in `a` and `b` of faces whose boxes touch.
+    pairs: Vec<(u64, u64)>
+}
+/// No more pairs of faces than this are looked at. Even solids of a million faces that lie on each other have fewer,
+/// but where one corner is extremely far away, "close" takes in everything near the others.
+priv const MOST_NEAR: u64 = 33_554_432
+
+/// `.None` with more than [`MOST_NEAR`] pairs.
+priv fn find_near(a: sc.Mesh, b: sc.Mesh, box_a: sc.Aabb, box_b: sc.Aabb, eps: f64) -> Option<Near> {
+    let (ia, ta) = near_faces(a, box_b, eps)
+    let (ib, tb) = near_faces(b, box_a, eps)
+    let n = Near { hot_a: Vec.filled(ia.len(), false), hot_b: Vec.filled(ib.len(), false), a: move ia, b: move ib, pairs: [] }
+    let too_many = ta.any_pair(tb, 2.0 * eps) { i, j =>
+        n.hot_a[i] = true
+        n.hot_b[j] = true
+        n.pairs.push((i, j))
+        n.pairs.len() > MOST_NEAR
+    }
+    if too_many { .None } else { .Some(move n) }
+}
+priv fn near_faces(m: sc.Mesh, other: sc.Aabb, eps: f64) -> (Vec<u64>, sc.bvh.Tree) {
+    let ids: Vec<u64> = []
+    let boxes: Vec<sc.Aabb> = []
+    for fi in 0..m.faces.len() {
+        let bb = sc.Aabb.empty()
+        for v in m.faces[fi].ring.view() { bb.include(m.verts[v]) }
+        if !bb.overlaps(other, 2.0 * eps) { continue }
+        ids.push(fi)
+        boxes.push(bb)
+    }
+    (move ids, sc.bvh.build(move boxes))
+}
+
+/// One flat loop of a face: the whole face, or a triangle of a face that is not flat.
+@derive(Copy) priv struct Facet { face: u64, tool: bool, first: u64, count: u64, piece: u64 }
+
+/// An edge of one solid. `facet` is the one that speaks for it when several share it.
+/// `inner` edges have the same patch on both sides and do not bound anything.
+@derive(Copy) priv struct Edge { a: u64, b: u64, facet: u64, inner: bool }
+
+/// A flat patch that is cut as a whole: a facet, or neighbouring facets that earlier cuts split off one face.
+@derive(Copy) priv struct Piece {
+    tool: bool
+    normal: sc.V3
+    origin: sc.V3
+    /// The coordinate left out when the patch is drawn flat, and whether the other two swap places.
+    drop: u64
+    swap: bool
+    convex: bool
+    /// Narrower than the tolerance, so it has no usable direction of its own.
+    thin: bool
+}
+
+/// The faces that can meet, broken into flat patches over shared points and edges.
+priv struct Parts {
+    /// Points this close are one point.
+    eps: f64
+    /// A point this close to an edge or a patch lies on it. Far less than `eps`, so that points on an edge keep their
+    /// distance from its ends and from each other, and come in the same order from wherever one looks.
+    touch: f64
+    /// Points of A, then of B, then the ones found where they meet.
+    pts: Vec<sc.V3>
+    /// The point that stands for each point after merging.
+    rep: Vec<u64>
+    facets: Vec<Facet>
+    /// Corners of every facet back to back, and the edge that starts at each.
+    corners: Vec<u64>
+    edge_at: Vec<u64>
+    edges: Vec<Edge>
+    /// Patches on each edge, with repeats.
+    uses: Lists
+    pieces: Vec<Piece>
+    /// Facets of each patch.
+    members: Lists
+    /// First facet of each near face, one more entry than there are faces. A's faces come first.
+    of_face: Vec<u64>
+    /// Merging close points swallowed whole faces.
+    blurred: bool = false
+}
+
+@inline priv fn flat(p: sc.V3, piece: Piece) -> sc.V2 {
+    let (x, y) = if piece.drop == 0 { (p.y, p.z) } else if piece.drop == 1 { (p.z, p.x) } else { (p.x, p.y) }
+    if piece.swap { sc.v2(y, x) } else { sc.v2(x, y) }
+}
+@inline priv fn height(p: sc.V3, piece: Piece) -> f64 { p.sub(piece.origin).dot(piece.normal) }
+@inline priv fn loop_of(w: Parts, f: Facet) -> [u64] { w.corners[f.first..f.first + f.count] }
+
+priv fn make_parts(a: sc.Mesh, b: sc.Mesh, near: Near, eps: f64, regroup: bool) -> Parts {
+    let base = a.verts.len()
+    let pts: Vec<sc.V3> = Vec.with_capacity(base + b.verts.len())
+    pts.append_copy(a.verts)
+    pts.append_copy(b.verts)
+    let rep = weld_near(a, b, near, pts, eps)
+    let w = Parts {
+        eps, touch: 0.25 * eps, pts: move pts, rep: move rep, facets: [], corners: [], edge_at: [], edges: [], uses: Lists { first: [], items: [] }
+        pieces: [], members: Lists { first: [], items: [] }, of_face: [0]
+    }
+    let lens: Vec<f64> = []
+    for i in 0..near.a.len() { add_facets(mut w, a, near.a[i], near.hot_a[i], 0, false, mut lens) }
+    let split = w.facets.len()
+    for i in 0..near.b.len() { add_facets(mut w, b, near.b[i], near.hot_b[i], base, true, mut lens) }
+    link_edges(mut w, 0, split)
+    link_edges(mut w, split, w.facets.len())
+    group_facets(mut w, a, b, lens, regroup)
+    w
+}
+/// Merge the points of hot faces that lie within `eps` of each other. The lowest number wins, so A's points stay put.
+priv fn weld_near(a: sc.Mesh, b: sc.Mesh, near: Near, pts: [sc.V3], eps: f64) -> Vec<u64> {
+    let seen = Vec.filled(pts.len(), false)
+    let ids: Vec<u64> = []
+    let see: fn(sc.Mesh, [u64], [bool], u64, mut Vec<bool>, mut Vec<u64>) -> () = { m, faces, hot, base, mut seen, mut ids =>
+        for i in 0..faces.len() {
+            if !hot[i] { continue }
+            for v in m.faces[faces[i]].ring.view() {
+                if !seen[v + base] {
+                    seen[v + base] = true
+                    ids.push(v + base)
+                }
+            }
+        }
+    }
+    see(a, near.a, near.hot_a, 0, mut seen, mut ids)
+    see(b, near.b, near.hot_b, a.verts.len(), mut seen, mut ids)
+    let rep = [i for i in 0..pts.len()]
+    merge_points(pts, ids, eps, 0, mut rep)
+    rep
+}
+/// Point `rep` of each of `ids` at the lowest one within reach. Points below `fixed` never move.
+priv fn merge_points(pts: [sc.V3], ids: [u64], eps: f64, fixed: u64, mut rep: Vec<u64>) {
+    let spots = [pts[i] for i in ids]
+    let weld = sc.weld_points(spots, eps)
+    let lowest = Vec.filled(weld.verts.len(), NONE)
+    for i in 0..ids.len() { lowest[weld.to[i]] = std.num.min(lowest[weld.to[i]], ids[i]) }
+    for i in 0..ids.len() { if ids[i] >= fixed { rep[ids[i]] = lowest[weld.to[i]] } }
+}
+
+/// Add the flat loops of one face. `lens` gets twice the area of each.
+priv fn add_facets(mut w: Parts, m: sc.Mesh, fi: u64, hot: bool, base: u64, tool: bool, mut lens: Vec<f64>) {
+    if hot {
+        let first = w.corners.len()
+        let ring = m.faces[fi].ring.view()
+        for v in ring { push_corner(mut w, first, w.rep[v + base]) }
+        let n = close_loop(mut w, first)
+        if n < 3 { w.blurred = true } else {
+            if n == 3 || is_flat(w, first) {
+                add_facet(mut w, fi, tool, first, mut lens)
+            } else {
+                w.corners.truncate(first)
+                for t in m.triangulate_face_corners(fi) {
+                    let at = w.corners.len()
+                    for k in t { push_corner(mut w, at, w.rep[ring[k] + base]) }
+                    if close_loop(mut w, at) >= 3 { add_facet(mut w, fi, tool, at, mut lens) }
+                }
+            }
+        }
+    }
+    w.of_face.push(w.facets.len())
+}
+priv fn push_corner(mut w: Parts, first: u64, v: u64) {
+    if w.corners.len() > first && w.corners[w.corners.len() - 1] == v { return }
+    w.corners.push(v)
+}
+/// Drop a last corner that repeats the first, and the whole loop when it has collapsed. Answers how many are left.
+priv fn close_loop(mut w: Parts, first: u64) -> u64 {
+    while w.corners.len() > first + 1 && w.corners[w.corners.len() - 1] == w.corners[first] { w.corners.truncate(w.corners.len() - 1) }
+    if w.corners.len() < first + 3 { w.corners.truncate(first) }
+    w.corners.len() - first
+}
+priv fn is_flat(w: Parts, first: u64) -> bool {
+    let ids = w.corners[first..w.corners.len()]
+    let n = sc.loop_normal(w.pts, ids).normalized()
+    let o = w.pts[ids[0]]
+    for v in ids { if std.f64.abs(w.pts[v].sub(o).dot(n)) > 2.0 * w.eps { return false } }
+    true
+}
+priv fn add_facet(mut w: Parts, face: u64, tool: bool, first: u64, mut lens: Vec<f64>) {
+    let f = Facet { face, tool, first, count: w.corners.len() - first, piece: w.facets.len() }
+    w.facets.push(f)
+    let ids = loop_of(w, f)
+    let n = sc.loop_normal(w.pts, ids)
+    let len = n.len()
+    let longest = 0.0
+    for i in 0..ids.len() {
+        longest = larger(longest, w.pts[ids[i]].sub(w.pts[ids[if i == 0 { ids.len() - 1 } else { i - 1 }]]).len())
+    }
+    let thin = !(len > 2.0 * w.eps * longest)
+    let unit = if thin { sc.ZERO } else { n.div(len) }
+    let drop: u64 = if std.f64.abs(n.x) > std.f64.abs(n.y) && std.f64.abs(n.x) > std.f64.abs(n.z) { 0 } else if std.f64.abs(n.y) > std.f64.abs(n.z) { 1 } else { 2 }
+    let swap = (if drop == 0 { n.x } else if drop == 1 { n.y } else { n.z }) < 0.0
+    let piece = Piece { tool, normal: unit, origin: w.pts[ids[0]], drop, swap, convex: true, thin }
+    if ids.len() > 3 {
+        for i in 0..ids.len() {
+            let c = flat(w.pts[ids[i]], piece)
+            let d = flat(w.pts[ids[(i + 1) % ids.len()]], piece)
+            let e = flat(w.pts[ids[(i + 2) % ids.len()]], piece)
+            if sc.cdt.orient2d(c, d, e) < 0.0 { piece.convex = false }
+        }
+    }
+    w.pieces.push(piece)
+    lens.push(len)
+}
+
+/// Number the edges of facets `from..to`, which belong to one solid.
+priv fn link_edges(mut w: Parts, from: u64, to: u64) {
+    if from == to { return }
+    let start = w.facets[from].first
+    let sides: Vec<Side> = Vec.with_capacity(w.corners.len() - start)
+    for fi in from..to {
+        let f = w.facets[fi]
+        for i in 0..f.count { sides.push(Side { from: w.corners[f.first + i], to: w.corners[f.first + (if i + 1 < f.count { i + 1 } else { 0 })], owner: fi }) }
+    }
+    let g = group_edges(w.pts.len(), sides)
+    while w.edge_at.len() < w.corners.len() { w.edge_at.push(NONE) }
+    for r in 0..g.runs.len() - 1 {
+        let owner = NONE
+        for i in g.runs[r]..g.runs[r + 1] {
+            w.edge_at[start + g.order[i]] = w.edges.len()
+            owner = std.num.min(owner, sides[g.order[i]].owner)
+        }
+        let s = sides[g.order[g.runs[r]]]
+        w.edges.push(Edge { a: std.num.min(s.from, s.to), b: std.num.max(s.from, s.to), facet: owner, inner: false })
+    }
+}
+
+/// Join facets that earlier cuts split off one flat face, and settle which edges bound a patch.
+priv fn group_facets(mut w: Parts, a: sc.Mesh, b: sc.Mesh, lens: [f64], regroup: bool) {
+    // For each edge: how many facets run along it either way, and the last facet seen each way.
+    let fore: Vec<u64> = Vec.filled(w.edges.len(), NONE)
+    let back: Vec<u64> = Vec.filled(w.edges.len(), NONE)
+    let count: Vec<u32> = Vec.filled(w.edges.len(), 0)
+    for fi in 0..w.facets.len() {
+        let f = w.facets[fi]
+        for p in f.first..f.first + f.count {
+            let e = w.edge_at[p]
+            count[e] += 1
+            if w.edges[e].a == w.corners[p] { fore[e] = fi } else { back[e] = fi }
+        }
+    }
+    if regroup {
+        let links: Vec<(u64, u64)> = []
+        for e in 0..w.edges.len() {
+            if count[e] != 2 || fore[e] == NONE || back[e] == NONE || fore[e] == back[e] { continue }
+            let f = w.facets[fore[e]]
+            let g = w.facets[back[e]]
+            if f.face != g.face && same_origin(one_of(a, b, f.tool), f.face, g.face) {
+                links.push((fore[e], back[e]))
+                links.push((back[e], fore[e]))
+            }
+        }
+        if links.len() > 0 { join_facets(mut w, links, lens) }
+    }
+    for e in 0..w.edges.len() {
+        if count[e] == 2 && fore[e] != NONE && back[e] != NONE && w.facets[fore[e]].piece == w.facets[back[e]].piece { w.edges[e].inner = true }
+    }
+    // Number the patches that are left without gaps.
+    let to: Vec<u64> = Vec.filled(w.pieces.len(), NONE)
+    let kept: Vec<Piece> = []
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(w.facets.len())
+    for fi in 0..w.facets.len() {
+        let p = w.facets[fi].piece
+        if to[p] == NONE {
+            to[p] = kept.len()
+            kept.push(w.pieces[p])
+        } else {
+            kept[to[p]].convex = false
+        }
+        w.facets[fi].piece = to[p]
+        pairs.push((to[p], fi))
+    }
+    w.members = collect(kept.len(), pairs)
+    w.pieces = move kept
+    let uses: Vec<(u64, u64)> = Vec.with_capacity(w.corners.len())
+    for f in w.facets { for p in f.first..f.first + f.count { uses.push((w.edge_at[p], f.piece)) } }
+    w.uses = collect(w.edges.len(), uses)
+}
+/// Two faces that nothing tells apart but their outline. Corner colours and texture places would be lost by joining.
+priv fn same_origin(m: sc.Mesh, i: u64, j: u64) -> bool {
+    let f = m.faces[i]
+    let g = m.faces[j]
+    f.lineage == g.lineage && f.op_id == g.op_id && f.mat_id == g.mat_id && f.surface == g.surface && f.tags == g.tags && f.uvs.is_empty()
+        && g.uvs.is_empty() && f.colors.is_empty() && g.colors.is_empty() && m.face_smooth(i).same(m.face_smooth(j))
+}
+/// Grow each patch from its largest facet over linked facets in the same plane.
+priv fn join_facets(mut w: Parts, links: [(u64, u64)], lens: [f64]) {
+    let next = collect(w.facets.len(), links)
+    let seeds = [f for f in 0..w.facets.len() if items_of(next, f).len() > 0]
+    seeds.sort_unstable_by { x, y => if lens[x] > lens[y] { .Less } else if lens[x] < lens[y] { .Greater } else { x.cmp(y) } }
+    let taken = Vec.filled(w.facets.len(), false)
+    let todo: Vec<u64> = []
+    for s in seeds {
+        if taken[s] { continue }
+        taken[s] = true
+        let plane = w.pieces[s]
+        if plane.thin { continue }
+        todo.push(s)
+        while todo.try_pop() is .Some(at) {
+            for g in items_of(next, at) {
+                if taken[g] || (!w.pieces[g].thin && w.pieces[g].normal.dot(plane.normal) < 0.5) { continue }
+                let level = true
+                for v in loop_of(w, w.facets[g]) { if std.f64.abs(height(w.pts[v], plane)) > 2.0 * w.eps { level = false } }
+                if !level { continue }
+                taken[g] = true
+                w.facets[g].piece = s
+                todo.push(g)
+            }
+        }
+    }
+}

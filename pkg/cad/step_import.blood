@@ -1,0 +1,208 @@
+namespace sc.cad.step
+
+/// One solid of a STEP file, or one copy of it in an assembly.
+@derive(Eq) pub struct Part { pub name: str, pub mesh: sc.Mesh }
+
+/// The parts of a STEP file, and what could not be read.
+pub struct Import {
+    pub summary: sc.cad.step.Summary
+    pub parts: Vec<sc.cad.step.Part>
+    /// Faces that gave no geometry, by the kind of their surface. Not empty means the import is incomplete.
+    pub skipped_faces: Map<str, u64>
+    /// Names of parts that are missing, empty or not closed.
+    pub open_parts: Vec<str>
+    /// Edges on curves of a kind this reader does not know, drawn as straight lines.
+    pub straightened_curves: Map<str, u64>
+}
+
+/// Whether nothing was left out and every solid is closed.
+pub fn Import.is_watertight(i: sc.cad.step.Import) -> bool { i.skipped_faces.len() == 0 && i.open_parts.is_empty() }
+/// The missing faces and open parts in one line, or nothing for a complete import.
+pub fn Import.defect_summary(i: sc.cad.step.Import) -> Option<str> {
+    let notes: Vec<str> = []
+    if i.skipped_faces.len() > 0 { notes.push("${total(i.skipped_faces)} face(s) not tessellated (${listed(i.skipped_faces)})") }
+    if i.straightened_curves.len() > 0 { notes.push("${total(i.straightened_curves)} curved edge(s) drawn straight (${listed(i.straightened_curves)})") }
+    if i.open_parts.len() > 0 { notes.push("non-watertight part(s): ${std.text.join(i.open_parts, ", ")}") }
+    if notes.is_empty() { .None } else { .Some(std.text.join(notes, "; ")) }
+}
+priv fn total(m: Map<str, u64>) -> u64 {
+    let sum: u64 = 0
+    for n in m.values() { sum += n }
+    sum
+}
+priv fn listed(m: Map<str, u64>) -> str { std.text.join(["$k=$n" for (k, n) in m.entries()], ", ") }
+
+/// Work allowed for one import.
+priv const BUILD: u64 = 400_000_000
+
+/// An import while it is put together.
+struct Desk {
+    file: sc.cad.step.File
+    work: sc.cad.step.Work
+    assembly: sc.cad.step.Assembly
+    colors: std.OrderedMap<u64, sc.cad.step.Color>
+    parts: Vec<sc.cad.step.Part>
+    names: Map<str, bool>
+    skipped: Map<str, u64>
+    straightened: Map<str, u64>
+    open: Vec<str>
+    faces: u64
+    verts: u64
+}
+
+/// Read the solids of a STEP file (AP203, AP214 or AP242) with their names, colours, places and exact surfaces.
+/// Lengths come out in the unit the summary names.
+pub fn load(bytes: [u8]) -> sc.cad.step.Import fails { sc.Error } {
+    let file = File.read(bytes)?
+    let work = sc.cad.step.Work { left: BUILD }
+    let colors = file.item_colors(mut work)?
+    let assembly = file.assembly()
+    let summary = file.summary(assembly.main.symbol, colors, mut work)?
+    let d = sc.cad.step.Desk {
+        file: move file, work, assembly: move assembly, colors: move colors, parts: [], names: Map.new(), skipped: Map.new(), straightened: Map.new(), open: [], faces: 0, verts: 0
+    }
+    for solid in d.file.solids() { d.add_solid(solid)? }
+    if d.parts.is_empty() { for model in d.file.ids_of_kind(["SHELL_BASED_SURFACE_MODEL"]) { d.add_shells(model)? } }
+    if d.parts.is_empty() { d.add_loose_surfaces()? }
+    if d.parts.is_empty() { fail bad("STEP file contained no importable solids or surfaces") }
+    sc.cad.step.Import { summary: move summary, parts: std.mem.take(mut d.parts), skipped_faces: by_name(d.skipped), open_parts: std.mem.take(mut d.open), straightened_curves: by_name(d.straightened) }
+}
+
+/// A name no other part has.
+priv fn Desk.fresh_name(mut d: sc.cad.step.Desk, id: u64, fallback: str) -> str {
+    let name = d.file.name_of(id, fallback)
+    if d.names.contains(name) { name = "${name}_$id" }
+    let base = name.clone()
+    let n: u64 = 2
+    while d.names.contains(name) {
+        name = "${base}_$n"
+        n += 1
+    }
+    d.names.insert(name.clone(), true)
+    name
+}
+
+priv fn Desk.add_solid(mut d: sc.cad.step.Desk, solid: u64) fails { sc.Error } {
+    let shells = d.file.shells(solid)
+    if shells.is_empty() {
+        d.open.push(d.fresh_name(solid, "solid"))
+        return
+    }
+    d.add_body(solid, "solid", shells)?
+}
+/// `SHELL_BASED_SURFACE_MODEL(name, (#shells))`: skins without a claim to be closed.
+priv fn Desk.add_shells(mut d: sc.cad.step.Desk, model: u64) fails { sc.Error } {
+    let shells = [sc.cad.step.Shell { id, sense: true } for id in d.file.links(d.file.arg(model, 1))]
+    if shells.len() > 0 { d.add_body(model, "shell", shells)? }
+}
+
+priv fn Desk.add_body(mut d: sc.cad.step.Desk, id: u64, fallback: str, shells: [sc.cad.step.Shell]) fails { sc.Error } {
+    let home: Option<u64> = if d.assembly.home.contains(id) { .Some(d.assembly.home.get(id) ?? NEW) } else { .None }
+    let body = d.read_body(shells, d.assembly.radians(home))?
+    for (kind, n) in body.skipped.entries() { d.skipped.insert(kind.clone(), (d.skipped.get(kind) ?? 0) + n) }
+    for (kind, n) in body.wires.straightened.entries() { d.straightened.insert(kind.clone(), (d.straightened.get(kind) ?? 0) + n) }
+    if body.pieces.is_empty() {
+        d.open.push(d.fresh_name(id, fallback))
+        return
+    }
+    let sealed = is_sealed(body.pieces, true) && has_no_pinch(body.pieces)
+    let mesh = place_mesh(d.paint(body, id), STAY, d.assembly.size(home))
+    let good = sealed && mesh.signed_volume() > 0.0
+    let first = ""
+    for place in d.assembly.places(home)? {
+        d.faces += mesh.faces.len()
+        d.verts += mesh.verts.len()
+        if d.faces > MAX_FACES { fail too_many_faces() }
+        if d.verts > MAX_VERTS { fail too_many_verts() }
+        let name = if first == "" { d.fresh_name(id, fallback) } else { d.copy_name(first) }
+        if first == "" { first = name.clone() }
+        if !good { d.open.push(name.clone()) }
+        d.parts.push(sc.cad.step.Part { name: move name, mesh: place_mesh(mesh, place, 1.0) })
+    }
+}
+priv fn Desk.copy_name(mut d: sc.cad.step.Desk, first: str) -> str {
+    let n: u64 = 2
+    while d.names.contains("${first}_$n") { n += 1 }
+    d.names.insert("${first}_$n", true)
+    "${first}_$n"
+}
+
+/// Read a solid, in finer steps when border lines cross in coarse ones, and make its faces agree on where outside is.
+priv fn Desk.read_body(mut d: sc.cad.step.Desk, shells: [sc.cad.step.Shell], radians: f64) -> sc.cad.step.Body fails { sc.Error } {
+    let turn = TURN
+    let body = d.file.body(shells, radians, turn, false, mut d.work)?
+    for step in 1..4u64 {
+        if !body.crossed { break }
+        turn *= 0.5
+        body = d.file.body(shells, radians, turn, false, mut d.work)?
+    }
+    if body.crossed {
+        // No step parts these lines, so the coarse one will do.
+        body = d.file.body(shells, radians, TURN, true, mut d.work)?
+    }
+    if !is_sealed(body.pieces, false) {
+        body.part_sides(mut d.work)?
+        if !is_sealed(body.pieces, false) {
+            body.stitch()
+            body.part_sides(mut d.work)?
+        }
+    }
+    body.agree(mut d.work)?
+    if !is_sealed(body.pieces, true) || !has_no_pinch(body.pieces) { body.take_apart() }
+    if is_sealed(body.pieces, true) { body.face_out(shells.len()) } else { for kind in body.empty { count_one(mut body.skipped, kind) } }
+    body
+}
+
+/// Turn the pieces of a solid into a mesh with colours, tags and exact surfaces.
+priv fn Desk.paint(d: sc.cad.step.Desk, b: sc.cad.step.Body, solid: u64) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    m.verts = b.wires.verts.clone()
+    let own = d.colors.get_cloned(solid)
+    let used: Map<u32, u32> = Map.new()
+    let mats: Vec<(sc.cad.step.Color, u16)> = []
+    if own is .Some(c) { mats.push((c.clone(), m.add_material(material(c, 0)))) } else {
+        // Slot 0 is what faces without a colour use.
+        let painted = b.pieces.count { p => d.colors.contains(p.face) }
+        if painted > 0 && painted < b.pieces.len() { let _ = m.add_material(sc.Material.standard()) }
+    }
+    for p in b.pieces {
+        let color = d.colors.get_cloned(p.face)
+        let mat: u16 = 0
+        if color is .Some(c) {
+            if !(mats.any { x => x.0 == c }) { mats.push((c.clone(), m.add_material(material(c, mats.len())))) }
+            for (known, id) in mats { if known == c { mat = id } }
+        }
+        let surface: Option<sc.SurfaceRef> = .None
+        if p.exact is .Some(r) {
+            if !used.contains(r.id) { if b.skins[r.id.to_u64()].exact is .Some(s) { used.insert(r.id, m.add_surface(s)) } }
+            surface = .Some(sc.SurfaceRef { id: used.get(r.id) ?? 0, same_sense: r.same_sense })
+        }
+        for ring in p.rings {
+            let i = m.add_face(ring, p.number, p.tag)
+            m.faces[i].mat_id = mat
+            m.faces[i].surface = surface
+        }
+    }
+    m.compact_unused_verts()
+    m
+}
+priv fn material(c: sc.cad.step.Color, known: u64) -> sc.Material {
+    let name = if c.name.len() > 0 { c.name.clone() } else { "step_mat_$known" }
+    sc.Material { name: move name, color: [c.rgb[0].to_f32(), c.rgb[1].to_f32(), c.rgb[2].to_f32(), 1.0], metallic: 0.25, roughness: 0.45, ..sc.Material.standard() }
+}
+
+/// Surfaces without any solid or shell around them, each whole. They are sheets, so they count as open.
+priv fn Desk.add_loose_surfaces(mut d: sc.cad.step.Desk) fails { sc.Error } {
+    let ids: Vec<u64> = [e.id for e in d.file.entities if d.file.is_spline(e.id, "SURFACE")]
+    for id in ids {
+        let .Some(s) = d.file.spline_surface(id) else { continue }
+        d.work.spend(600 * (s.degree_u + 1) * (s.degree_v + 1))?
+        let mesh = place_mesh(s.tessellate(sc.cad.nurbs.TessOptions {})?, STAY, d.assembly.size(.None))
+        d.faces += mesh.faces.len()
+        d.verts += mesh.verts.len()
+        if d.faces > MAX_FACES { fail too_many_faces() }
+        if d.verts > MAX_VERTS { fail too_many_verts() }
+        d.open.push("nurbs_$id")
+        d.parts.push(sc.cad.step.Part { name: "nurbs_$id", mesh: move mesh })
+    }
+}

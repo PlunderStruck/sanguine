@@ -1,0 +1,469 @@
+namespace sc.bool
+
+/// What a check for overlapping geometry found. `Unverified` means it gave up at its work limit.
+@derive(Copy, Eq, Show, Hash) pub enum OverlapCheck { Clear, Overlap, Unverified }
+
+/// Pairs of triangles a self-intersection check may look at before it gives up.
+pub const SELF_INTERSECTION_BUDGET: u64 = 40_000_000
+
+/// A triangle in a frame where the whole mesh is one unit wide. Its corners may be off a little, so the direction
+/// of a thin one is uncertain: a point closer than `noise` to its plane may lie on either side.
+@derive(Copy) priv struct Tri { v: [sc.V3; 3], ids: [u64; 3], n: sc.V3, group: u64, slack: f64, noise: f64 }
+
+/// The part of the slack that covers mere rounding. Only what lies this close to a plane is taken to lie on it.
+priv const ROUNDING: f64 = 0.01
+/// Triangles must run through each other over at least this length.
+priv const SHORTEST_CROSSING: f64 = 1e-7
+
+/// `slack` is how far a point may be from where it belongs: booleans place points within [`REACH`].
+@derive(Copy) priv struct UnitFrame { shift: sc.V3, scale: f64, slack: f64 }
+priv fn unit_frame(bb: sc.Aabb) -> Option<UnitFrame> {
+    let s = bb.size()
+    let extent = std.f64.max(s.x, std.f64.max(s.y, s.z))
+    if !std.f64.is_finite(extent) || extent <= 0.0 { return .None }
+    let far = bb.min.neg().max(bb.max)
+    let most = std.f64.max(extent, std.f64.max(far.x, std.f64.max(far.y, far.z)))
+    .Some(UnitFrame { shift: bb.center(), scale: 1.0 / extent, slack: 2.0 * REACH * most / extent })
+}
+priv fn unit_tri(f: UnitFrame, m: sc.Mesh, ids: [u64; 3], group: u64) -> Option<Tri> {
+    for i in ids { if i >= m.verts.len() { return .None } }
+    unit_tri_at(f, [m.verts[ids[0]], m.verts[ids[1]], m.verts[ids[2]]], ids, group)
+}
+/// `.None` for a triangle without area.
+priv fn unit_tri_at(f: UnitFrame, at: [sc.V3; 3], ids: [u64; 3], group: u64) -> Option<Tri> {
+    let v = [at[0].sub(f.shift).scale(f.scale), at[1].sub(f.shift).scale(f.scale), at[2].sub(f.shift).scale(f.scale)]
+    let a = v[1].sub(v[0])
+    let b = v[2].sub(v[0])
+    let n = a.cross(b)
+    let size = std.f64.max(a.len(), b.len())
+    let len = n.len()
+    if !(len > 1e-13 * size * size) { return .None }
+    .Some(Tri { v, ids, n: n.div(len), group, slack: f.slack, noise: f.slack * (1.0 + size / (len / size)) })
+}
+priv fn box_of(t: Tri) -> sc.Aabb { sc.Aabb.of([t.v[0], t.v[1], t.v[2]]) }
+
+/// Two triangles `Overlap` when they run through each other or lie on each other. They `Touch` when each only
+/// reaches the other from the side of its material: solids behind them may overlap, or meet along an edge.
+@derive(Copy, Eq) priv enum Meeting { Apart, Touch, Overlap }
+priv fn meeting(a: Tri, b: Tri) -> Meeting {
+    let da = [a.v[0].sub(b.v[0]).dot(b.n), a.v[1].sub(b.v[0]).dot(b.n), a.v[2].sub(b.v[0]).dot(b.n)]
+    let lo_a = lesser(da[0], lesser(da[1], da[2]))
+    let hi_a = larger(da[0], larger(da[1], da[2]))
+    // Most pairs end here: wholly to one side, and not level.
+    if lo_a >= -b.noise && (hi_a > ROUNDING * a.slack || -lo_a > ROUNDING * a.slack) { return .Apart }
+    let db = [b.v[0].sub(a.v[0]).dot(a.n), b.v[1].sub(a.v[0]).dot(a.n), b.v[2].sub(a.v[0]).dot(a.n)]
+    let lo_b = lesser(db[0], lesser(db[1], db[2]))
+    let hi_b = larger(db[0], larger(db[1], db[2]))
+    let line = a.n.cross(b.n)
+    let level = ROUNDING * a.slack
+    if -lo_a <= level && hi_a <= level && -lo_b <= level && hi_b <= level && line.len_sq() < 1e-6 {
+        // Strips no wider than the slack may share it by chance.
+        return if !beside(a, b) && !beside(b, a) && box_of(a).overlaps(box_of(b), 0.0) && shared_area(a, b) > 1e-10 + 2.0 * a.slack { .Overlap } else { .Apart }
+    }
+    // Reaching the other plane from outside only touches it.
+    if lo_a >= -b.noise || lo_b >= -a.noise { return .Apart }
+    let (a0, a1) = stretch(a, da, b.noise, line)
+    let (b0, b1) = stretch(b, db, a.noise, line)
+    if !(lesser(a1, b1) - larger(a0, b0) > SHORTEST_CROSSING * line.len()) { return .Apart }
+    if hi_a <= b.noise && hi_b <= a.noise { .Touch } else { .Overlap }
+}
+/// The part of `line` that a triangle surely covers, given how far its corners lie from the other triangle's plane
+/// and how uncertain that is.
+priv fn stretch(t: Tri, d: [f64; 3], noise: f64, line: sc.V3) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for k in 0..3u64 {
+        let j = if k == 2 { 0 } else { k + 1 }
+        let near = lesser(std.f64.abs(d[k]), std.f64.abs(d[j]))
+        let gap = std.f64.abs(d[k] - d[j])
+        if gap <= noise || ((d[k] > 0.0) == (d[j] > 0.0) && near > ROUNDING * t.slack) { continue }
+        let p = t.v[k].dot(line)
+        let step = t.v[j].dot(line) - p
+        let at = p + step * std.f64.clamp(d[k] / (d[k] - d[j]), 0.0, 1.0)
+        let blur = std.f64.abs(step) * noise / gap
+        lo = lesser(lo, at + blur)
+        hi = larger(hi, at - blur)
+    }
+    (lo, hi)
+}
+/// Does `b` lie wholly beyond one side of `a`, in (nearly) the same plane?
+priv fn beside(a: Tri, b: Tri) -> bool {
+    for k in 0..3u64 {
+        let side = a.v[if k == 2 { 0 } else { k + 1 }].sub(a.v[k])
+        let out = side.cross(a.n)
+        let least = -1e-12 * side.len_sq()
+        if b.v[0].sub(a.v[k]).dot(out) >= least && b.v[1].sub(a.v[k]).dot(out) >= least && b.v[2].sub(a.v[k]).dot(out) >= least { return true }
+    }
+    false
+}
+/// Area common to two triangles in (nearly) one plane.
+priv fn shared_area(a: Tri, b: Tri) -> f64 {
+    let ref = a.v[0]
+    let u = a.v[1].sub(ref).normalized()
+    let w = a.n.cross(u)
+    let poly = [sc.v2(p.sub(ref).dot(u), p.sub(ref).dot(w)) for p in a.v]
+    let c = [sc.v2(p.sub(ref).dot(u), p.sub(ref).dot(w)) for p in b.v]
+    if c[1].sub(c[0]).cross(c[2].sub(c[0])) < 0.0 { c.reverse() }
+    for k in 0..3u64 {
+        let from = c[k]
+        let along = c[if k == 2 { 0 } else { k + 1 }].sub(from)
+        let next: Vec<sc.V2> = []
+        for i in 0..poly.len() {
+            let p = poly[i]
+            let q = poly[if i + 1 < poly.len() { i + 1 } else { 0 }]
+            let sp = along.cross(p.sub(from))
+            let sq = along.cross(q.sub(from))
+            if sp >= 0.0 { next.push(p) }
+            if (sp > 0.0 && sq < 0.0) || (sp < 0.0 && sq > 0.0) { next.push(p.lerp(q, sp / (sp - sq))) }
+        }
+        poly = move next
+        if poly.len() < 3 { return 0.0 }
+    }
+    let sum = 0.0
+    for i in 1..poly.len() - 1 { sum += poly[i].sub(poly[0]).cross(poly[i + 1].sub(poly[0])) }
+    0.5 * std.f64.abs(sum)
+}
+/// Triangles that share a corner, or a place where two unjoined corners coincide, are neighbours.
+priv fn are_neighbours(a: Tri, b: Tri) -> bool {
+    for i in a.ids { for j in b.ids { if i == j { return true } } }
+    false
+}
+priv fn corners_coincide(a: Tri, b: Tri) -> bool {
+    for p in a.v { for q in b.v { if p.sub(q).len_sq() <= 1e-10 { return true } } }
+    false
+}
+priv fn runs_through(a: Tri, b: Tri) -> bool { !are_neighbours(a, b) && meeting(a, b) is .Overlap && !corners_coincide(a, b) }
+/// Does the skin run through itself at these two? Not when a groove only comes up to a face from the inside, as one
+/// just as deep as the wall is thick does.
+priv fn crosses(tree: sc.bvh.Tree, tris: [Tri], i: u64, j: u64) -> bool {
+    runs_through(tris[i], tris[j]) && !is_groove(tree, tris, i, tris[j]) && !is_groove(tree, tris, j, tris[i])
+}
+/// Is triangle `i` one side of a groove with its bottom in the plane of `wall`, and all of the groove behind it?
+priv fn is_groove(tree: sc.bvh.Tree, tris: [Tri], i: u64, wall: Tri) -> bool {
+    let above: fn(Tri, sc.V3) -> f64 = { plane, p => p.sub(plane.v[0]).dot(plane.n) }
+    let t = tris[i]
+    let top = NONE
+    for k in 0..3u64 {
+        let d = above(wall, t.v[k])
+        if d > wall.noise || (d < -wall.noise && top != NONE) { return false }
+        if d < -wall.noise { top = k }
+    }
+    if top == NONE { return false }
+    let (u, v) = (t.ids[(top + 1) % 3], t.ids[(top + 2) % 3])
+    let others: u64 = 0
+    let ends = tree.any_near_box(tree.box_of(i), 0.0) { j =>
+        for k in 0..3u64 {
+            let (p, q) = (tris[j].ids[(k + 1) % 3], tris[j].ids[(k + 2) % 3])
+            if j == i || !((p == v && q == u) || (p == u && q == v)) { continue }
+            if above(wall, tris[j].v[k]) >= -wall.noise || above(t, tris[j].v[k]) <= t.noise { return true }
+            others += 1
+        }
+        false
+    }
+    others > 0 && !ends
+}
+
+/// Does any part of the skin run through another part?
+pub fn has_self_intersections(m: sc.Mesh) -> bool needs { std.tasks.Tasks } { sc.bool.check_self_intersections(m, std.u64.MAX) == .Overlap }
+/// Like [`has_self_intersections`], but gives up after looking at `budget` pairs of triangles.
+pub fn check_self_intersections(m: sc.Mesh, budget: u64) -> sc.bool.OverlapCheck needs { std.tasks.Tasks } { sc.bool.check_self_intersections_with_witness(m, budget).0 }
+/// Also answers a point between the first two triangles found to run through each other.
+pub fn check_self_intersections_with_witness(m: sc.Mesh, budget: u64) -> (sc.bool.OverlapCheck, Option<sc.V3>) needs { std.tasks.Tasks } {
+    if m.certified().0 { return (.Clear, .None) }
+    let .Some(frame) = unit_frame(m.aabb()) else { return (.Clear, .None) }
+    let tris: Vec<Tri> = Vec.with_capacity(m.faces.len() * 2)
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        for c in cuts { if unit_tri(frame, m, ring_corners(m, fi, c), fi) is .Some(x) { tris.push(x) } }
+    }
+    if any_through(frame, m, tris, budget / 4) == .Some(false) { return (.Clear, .None) }
+    let r = first_crossing(tris, budget / 4)
+    if r.0 is .Unverified {
+        lay_along_edges(mut tris)
+        r = first_crossing(tris, budget)
+    }
+    if r.0 != .Overlap { return (r.0, .None) }
+    let sum = sc.ZERO
+    for t in [tris[r.1], tris[r.2]] { for v in t.ids { sum = sum.add(m.verts[v]) } }
+    (r.0, .Some(sum.div(6.0)))
+}
+@inline priv fn ring_corners(m: sc.Mesh, fi: u64, c: [u64; 3]) -> [u64; 3] {
+    let ring = m.faces[fi].ring.view()
+    [ring[c[0]], ring[c[1]], ring[c[2]]]
+}
+/// Whether any two of some triangles of `m` run through each other. Planes tell most pairs apart, eight at a time. `.None`
+/// when that does not work here or takes more than `budget`.
+priv fn any_through(frame: UnitFrame, m: sc.Mesh, tris: [Tri], budget: u64) -> Option<bool> needs { std.tasks.Tasks } {
+    // What lies on another triangle as far as anyone can tell is no further from it than this.
+    let level = ROUNDING * frame.slack
+    let .Some(all) = sc.check.shoal([p.sub(frame.shift).scale(frame.scale) for p in m.verts], [[t.ids[0].to_u32(), t.ids[1].to_u32(), t.ids[2].to_u32()] for t in tris], level) else { return .None }
+    let seen = std.tasks.par_map_dynamic(all.shares(), 1) { k =>
+        all.prove_with(k, [], { _, _ => false }) { i, j => runs_through(tris[i], tris[j]) && box_of(tris[i]).overlaps(box_of(tris[j]), 0.0) }
+    }
+    let sum: u64 = 0
+    for n in seen { sum += n ?? { return .Some(true) } }
+    if 2 * sum + tris.len < budget { .Some(false) } else { .None }
+}
+/// Parts of the search for near pairs of `n` triangles, each worth a thread's while.
+priv fn shares(tree: sc.bvh.Tree, n: u64) -> Vec<(u32, u32)> { if n < 4 * FACES_AT_ONCE { [(0, 0)] } else { tree.self_pair_parts(0.0, n / FACES_AT_ONCE) } }
+/// The lowest triangle that runs through a later one, and the first such one, in case of an overlap.
+priv fn first_crossing(tris: [Tri], budget: u64) -> (sc.bool.OverlapCheck, u64, u64) needs { std.tasks.Tasks } {
+    let tree = sc.bvh.build_wide([box_of(t) for t in tris])
+    // One after the other first. That is enough for a small mesh, and for one that is broken from the start.
+    let taste = std.num.min(budget, 4096)
+    let work: u64 = 0
+    for i in 0..tris.len + 1 {
+        if i == tris.len { return (.Clear, 0, 0) }
+        let hit = NONE
+        let _ = tree.any_near_box(tree.box_of(i), 0.0) { j =>
+            work += 1
+            if j > i && crosses(tree, tris, i, j) { hit = j }
+            hit != NONE || work > taste
+        }
+        if hit != NONE { return (.Overlap, i, hit) }
+        if work > taste { break }
+    }
+    if work > budget { return (.Unverified, 0, 0) }
+    // The budget counts a pair from both its sides, and every triangle once more.
+    let most = (budget - std.num.min(budget, tris.len)) / 2
+    let parts = shares(tree, tris.len)
+    let allowed = sc.bvh.allow(most, parts.len())
+    let seen = std.tasks.par_map_dynamic([k for k in 0..parts.len()], 1) { k =>
+        let count: u64 = 0
+        let low = NONE
+        let _ = tree.any_pair_under(parts[k], 0.0) { i, j =>
+            count += 1
+            if i < low && crosses(tree, tris, i, j) { low = i }
+            allowed.is_spent(k, count)
+        }
+        (count, low)
+    }
+    allowed.close()
+    let count: u64 = 0
+    let low = NONE
+    for s in seen {
+        count += s.0
+        if count > most { break }
+        low = std.num.min(low, s.1)
+    }
+    if low == NONE { return (if count > most { .Unverified } else { .Clear }, 0, 0) }
+    let hit = NONE
+    let _ = tree.any_near_box(tree.box_of(low), 0.0) { j =>
+        if j > low && crosses(tree, tris, low, j) { hit = j }
+        hit != NONE
+    }
+    (.Overlap, low, hit)
+}
+/// Turn the triangles so that their longest edges run along the axes. The boxes of slanted slivers all overlap;
+/// laid straight they come apart.
+priv fn lay_along_edges(mut tris: Vec<Tri>) {
+    let x = sc.ZERO
+    for t in tris { for k in 0..3u64 { let e = t.v[(k + 1) % 3].sub(t.v[k]); if e.len_sq() > x.len_sq() { x = e } } }
+    x = x.normalized()
+    let y = sc.ZERO
+    for t in tris { for k in 0..3u64 { let e = t.v[k].sub(t.v[(k + 1) % 3]); e = e.sub(x.scale(e.dot(x))); if e.len_sq() > y.len_sq() { y = e } } }
+    y = y.normalized()
+    let z = x.cross(y)
+    for t in mut tris {
+        for k in 0..3u64 { t.v[k] = sc.v3(t.v[k].dot(x), t.v[k].dot(y), t.v[k].dot(z)) }
+        t.n = sc.v3(t.n.dot(x), t.n.dot(y), t.n.dot(z))
+    }
+}
+/// Do faces that came near the other solid run through each other in the result? They only can in `shared`, the
+/// box where both solids have material: elsewhere they cover what they did before.
+priv fn runs_into_itself(r: Built, shared: sc.Aabb) -> bool needs { std.tasks.Tasks } {
+    let .Some(frame) = unit_frame(r.mesh.aabb()) else { return false }
+    let ids = [fi for fi in 0..r.near.len() if r.near[fi]]
+    let parts = std.tasks.par_map_dynamic(ids, FACES_AT_ONCE) { fi =>
+        let out: Vec<Tri> = []
+        let cuts: Vec<[u64; 3]> = []
+        r.mesh.triangulate_face_into(fi, mut cuts)
+        for c in cuts {
+            let t = ring_corners(r.mesh, fi, c)
+            if !sc.Aabb.of([r.mesh.verts[t[0]], r.mesh.verts[t[1]], r.mesh.verts[t[2]]]).overlaps(shared, 0.0) { continue }
+            if unit_tri(frame, r.mesh, t, fi) is .Some(x) { out.push(x) }
+        }
+        out
+    }
+    let tris: Vec<Tri> = []
+    for part in parts { tris.append_copy(part) }
+    if any_through(frame, r.mesh, tris, std.u64.MAX) is .Some(hit) { return hit }
+    let tree = sc.bvh.build_wide([box_of(t) for t in tris])
+    let parts = shares(tree, tris.len())
+    std.tasks.par_map_dynamic([k for k in 0..parts.len()], 1) { k => tree.any_pair_under(parts[k], 0.0) { i, j => runs_through(tris[i], tris[j]) } }.contains(true)
+}
+priv const FACES_AT_ONCE: u64 = 1024
+
+/// The faces of each separate skin, skins in the order of their first face.
+pub fn connected_face_groups(m: sc.Mesh) -> Vec<Vec<u64>> {
+    let sides: Vec<Side> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        for i in 0..ring.len() { if ring[i] != m.faces[fi].ring.after(i) { sides.push(Side { from: ring[i], to: m.faces[fi].ring.after(i), owner: fi }) } }
+    }
+    let up = [i for i in 0..m.faces.len()]
+    let g = group_edges(m.verts.len(), sides)
+    for r in 0..g.runs.len() - 1 {
+        for i in g.runs[r] + 1..g.runs[r + 1] {
+            let a = top_of(mut up, sides[g.order[i - 1]].owner)
+            let b = top_of(mut up, sides[g.order[i]].owner)
+            if a < b { up[b] = a } else { up[a] = b }
+        }
+    }
+    let slot = Vec.filled(m.faces.len(), NONE)
+    let out: Vec<Vec<u64>> = []
+    for fi in 0..m.faces.len() {
+        let r = top_of(mut up, fi)
+        if slot[r] == NONE {
+            slot[r] = out.len()
+            out.push([])
+        }
+        out[slot[r]].push(fi)
+    }
+    out
+}
+
+/// The separate skins of a mesh as triangles in one unit frame.
+priv struct Shells {
+    tris: Vec<Tri>
+    /// Largest triangle of each skin, or NONE.
+    main: Vec<u64>
+    /// Volume of each skin compared with its size: positive for a solid, negative for a hole in one, near zero for neither.
+    volume: Vec<f64>
+}
+priv const FLAT_VOLUME: f64 = 1e-12
+/// `.None` for a mesh with at most one skin.
+priv fn find_shells(m: sc.Mesh) -> Option<Shells> {
+    let groups = sc.bool.connected_face_groups(m)
+    if groups.len() < 2 { return .None }
+    let .Some(frame) = unit_frame(m.aabb()) else { return .None }
+    let s = Shells { tris: [], main: [], volume: [] }
+    for g in 0..groups.len() {
+        // Measured in the skin's own size, so that tiny parts count like large ones.
+        let own = sc.Aabb.empty()
+        for fi in groups[g] { for v in m.faces[fi].ring.view() { own.include(m.verts[v]) } }
+        let k = 1.0 / own.size().len()
+        let volume = 0.0
+        let area = 0.0
+        let main = NONE
+        let largest = 0.0
+        for fi in groups[g] {
+            for t in m.triangulate_face(fi) {
+                let a = m.verts[t[0]].sub(own.min).scale(k)
+                let n = m.verts[t[1]].sub(m.verts[t[0]]).scale(k).cross(m.verts[t[2]].sub(m.verts[t[0]]).scale(k))
+                volume += a.dot(n)
+                area += n.len()
+                let .Some(x) = unit_tri(frame, m, t, g) else { continue }
+                if n.len() > largest {
+                    largest = n.len()
+                    main = s.tris.len()
+                }
+                s.tris.push(x)
+            }
+        }
+        s.main.push(main)
+        s.volume.push(if area > 0.0 && std.f64.is_finite(volume) { volume / 6.0 / std.f64.pow(0.5 * area, 1.5) } else { 0.0 })
+    }
+    .Some(move s)
+}
+/// Only the skins whose boxes meet another's: the others can neither overlap nor lie in each other. `.None` when no two meet.
+priv fn close_shells(s: Shells) -> Option<Shells> {
+    let boxes = Vec.filled(s.main.len(), sc.Aabb.empty())
+    for t in s.tris { for v in t.v { boxes[t.group].include(v) } }
+    let close = Vec.filled(s.main.len(), false)
+    sc.bvh.build(boxes.clone()).each_self_pair(0.0) { g, h =>
+        close[g] = true
+        close[h] = true
+    }
+    if !close.contains(true) { return .None }
+    let out = Shells { tris: [], main: Vec.filled(s.main.len(), NONE), volume: s.volume.clone() }
+    for i in 0..s.tris.len() {
+        let g = s.tris[i].group
+        if !close[g] { continue }
+        if s.main[g] == i { out.main[g] = out.tris.len() }
+        out.tris.push(s.tris[i])
+    }
+    .Some(move out)
+}
+/// How deep `p` lies in each skin that has it inside.
+priv fn depths_at(s: Shells, tree: sc.bvh.Tree, p: sc.V3, mut work: u64) -> Map<u64, i64> {
+    let out: Map<u64, i64> = Map.new()
+    let sight = sight_from(p, 0)
+    let _ = tree.any_on_ray(p, sight.dir, std.f64.INFINITY) { i =>
+        work += 1
+        let by = passes(sight, s.tris[i].v[0], s.tris[i].v[1], s.tris[i].v[2], 0.0)
+        if by != 0 { out.insert(s.tris[i].group, (out.get(s.tris[i].group) ?? 0) + by) }
+        false
+    }
+    out
+}
+/// How deep skin `g` lies in all the others together. Loose sheets do not count.
+priv fn depth_round(s: Shells, tree: sc.bvh.Tree, g: u64, mut work: u64) -> i64 {
+    let depth: i64 = 0
+    for (h, by) in depths_at(s, tree, middle(s.tris[s.main[g]]), mut work).entries() { if h != g && std.f64.abs(s.volume[h]) > FLAT_VOLUME { depth += by } }
+    depth
+}
+priv fn middle(t: Tri) -> sc.V3 { t.v[0].add(t.v[1]).add(t.v[2]).div(3.0) }
+
+/// Do two separate solids of one mesh overlap, or does one lie inside another? A hole that is part of a solid does not count.
+pub fn has_overlapping_components(m: sc.Mesh) -> bool { sc.bool.check_overlapping_components(m) == .Overlap }
+pub fn check_overlapping_components(m: sc.Mesh) -> sc.bool.OverlapCheck {
+    let .Some(all) = find_shells(m) else { return .Clear }
+    let .Some(s) = close_shells(all) else { return .Clear }
+    let found = shells_overlap(s, sc.bool.SELF_INTERSECTION_BUDGET / 4)
+    if found != .Unverified { return found }
+    lay_along_edges(mut s.tris)
+    shells_overlap(s, sc.bool.SELF_INTERSECTION_BUDGET)
+}
+priv fn shells_overlap(s: Shells, budget: u64) -> sc.bool.OverlapCheck {
+    let tree = sc.bvh.build([box_of(t) for t in s.tris])
+    let work = s.tris.len()
+    let touching: Vec<(u64, u64)> = []
+    let hit = false
+    let _ = tree.any_self_pair(0.0) { i, j =>
+        work += 2
+        let g = s.tris[i].group
+        let h = s.tris[j].group
+        if g != h {
+            match meeting(s.tris[i], s.tris[j]) {
+                .Apart => {}
+                .Overlap => { hit = true }
+                .Touch => { if s.volume[g] > 0.0 && s.volume[h] > 0.0 { touching.push((i, j)) } }
+            }
+        }
+        hit || work > budget
+    }
+    if hit { return .Overlap }
+    if work > budget { return .Unverified }
+    for (i, j) in touching {
+        if (depths_at(s, tree, middle(s.tris[i]), mut work).get(s.tris[j].group) ?? 0) > 0 || (depths_at(s, tree, middle(s.tris[j]), mut work).get(s.tris[i].group) ?? 0) > 0 { return .Overlap }
+        if work > budget { return .Unverified }
+    }
+    for g in 0..s.main.len() {
+        if s.volume[g] <= FLAT_VOLUME || s.main[g] == NONE { continue }
+        // Free in a hollow, a solid lies in the one round it and in the hole's skin, which cancel out.
+        if depth_round(s, tree, g, mut work) > 0 { return .Overlap }
+        if work > budget { return .Unverified }
+    }
+    .Clear
+}
+/// Is a skin turned inside out without lying in a solid, where it would be a hole?
+pub fn has_inverted_outer_shell(m: sc.Mesh) -> bool { count_inward(m).1 > 0 }
+/// How many skins bound a sealed hole inside the mesh's own material.
+pub fn count_sealed_cavities(m: sc.Mesh) -> u64 { count_inward(m).0 }
+/// How many skins that face inward lie in material, and how many do not.
+priv fn count_inward(m: sc.Mesh) -> (u64, u64) {
+    let .Some(s) = find_shells(m) else { return (0, 0) }
+    if !s.volume.any({ v => v < -FLAT_VOLUME }) { return (0, 0) }
+    let tree = sc.bvh.build([box_of(t) for t in s.tris])
+    let work: u64 = 0
+    let holes: u64 = 0
+    let loose: u64 = 0
+    for g in 0..s.main.len() {
+        if s.volume[g] >= -FLAT_VOLUME || s.main[g] == NONE { continue }
+        if depth_round(s, tree, g, mut work) > 0 { holes += 1 } else { loose += 1 }
+    }
+    (holes, loose)
+}

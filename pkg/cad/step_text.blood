@@ -1,0 +1,218 @@
+namespace sc.cad.step
+
+/// Largest STEP file that is read.
+pub const MAX_BYTES: u64 = 32 * 1024 * 1024
+/// Most entities a STEP file may hold.
+pub const MAX_ENTITIES: u64 = 500_000
+
+fn bad(msg: str) -> sc.Error { sc.err("STEP parse error: $msg") }
+
+/// A piece of the file's text.
+@derive(Copy, Eq, Show) struct Span { at: u64, len: u64 }
+
+/// One `#id = KIND(field, field, ...)`. An entity made of several records has the kind `COMPLEX`
+/// and one field per record.
+@derive(Copy) struct Entity { id: u64, kind: u64, first: u64, count: u64 }
+
+/// The entities of a STEP file, ordered by number. Fields are found once and read when someone asks.
+struct File {
+    text: Vec<u8>
+    schema: str
+    entities: Vec<sc.cad.step.Entity>
+    fields: Vec<sc.cad.step.Span>
+    kinds: Vec<str>
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) || b == 0 }
+priv fn is_name(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// The text without its comments. Quotes hide the start of a comment, so strings stay whole.
+priv fn without_comments(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let quoted = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !quoted && b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' {
+            i = std.num.min(std.bytes.find(bytes, i + 2, bytes.len(), b"*/") + 2, bytes.len())
+            out.push(' ')
+            continue
+        }
+        if b == '\'' { quoted = !quoted }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+/// Where the entities of a section start: just after a `DATA;` or `DATA(...);` that begins a statement.
+priv fn data_start(text: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        let at = std.bytes.find(text, i, text.len(), b"DATA")
+        if at == text.len() { return .None }
+        i = at + 4
+        let before = at
+        while before > 0 && is_space(text[before - 1]) { before -= 1 }
+        if before > 0 && text[before - 1] != ';' { continue }
+        let after = at + 4
+        while after < text.len() && is_space(text[after]) { after += 1 }
+        if after == text.len() { return .None }
+        if text[after] == ';' { return .Some(after + 1) }
+        if text[after] == '(' {
+            let end = text.find_byte(after, text.len(), ';')
+            if end < text.len() { return .Some(end + 1) }
+        }
+    }
+    .None
+}
+
+priv fn header_schema(head: [u8]) -> Option<str> {
+    let at = std.bytes.find(head, 0, head.len(), b"FILE_SCHEMA")
+    let open = head.find_byte(at, head.len(), '\'')
+    if open == head.len() { return .None }
+    let close = head.find_byte(open + 1, head.len(), '\'')
+    if close == head.len() { return .None }
+    .Some(plain(head[open + 1..close]))
+}
+/// Text as UTF-8. Bytes from an older system are read as Western European letters.
+priv fn plain(d: [u8]) -> str {
+    if std.bytes.is_valid_utf8(d) { std.text.from_utf8_lossy(d) } else { std.text.from_windows_1252(d) }
+}
+
+/// Read the entities of a STEP file.
+fn File.read(bytes: [u8]) -> sc.cad.step.File fails { sc.Error } {
+    if bytes.len() > MAX_BYTES { fail bad("STEP input exceeds max size ($MAX_BYTES bytes)") }
+    let text = without_comments(bytes)
+    let mark = std.bytes.find(text, 0, text.len(), b"ISO-10303-21")
+    let start: Option<u64> = if mark < text.len() { data_start(text, 0) } else { .None }
+    let .Some(first) = start else { fail bad("missing ISO-10303-21 header or DATA section") }
+    let schema = header_schema(text[..first]) ?? "UNKNOWN"
+    let f = sc.cad.step.File { text: [], schema: move schema, entities: [], fields: [], kinds: [] }
+    let known: Map<str, u64> = Map.new()
+    let next: Option<u64> = .Some(first)
+    while next is .Some(at) {
+        let end = f.read_section(text, at, mut known)?
+        next = data_start(text, end)
+    }
+    if f.entities.is_empty() { fail bad("no entities found in DATA section") }
+    f.text = move text
+    f.kinds = known.keys()
+    f.sort_by_id()
+    f
+}
+
+/// Read statements until `ENDSEC` and give the place after it.
+priv fn File.read_section(mut f: sc.cad.step.File, text: [u8], from: u64, mut known: Map<str, u64>) -> u64 fails { sc.Error } {
+    let i = from
+    while i < text.len() {
+        while i < text.len() && is_space(text[i]) { i += 1 }
+        if i == text.len() { break }
+        if text[i] == '#' {
+            i = f.read_entity(text, i + 1, mut known)?
+            continue
+        }
+        let end = statement_end(text, i)
+        if std.bytes.starts_with(text[i..], b"ENDSEC") { return end }
+        i = end
+    }
+    i
+}
+priv fn statement_end(text: [u8], from: u64) -> u64 {
+    let quoted = false
+    for i in from..text.len() {
+        if text[i] == '\'' { quoted = !quoted }
+        if text[i] == ';' && !quoted { return i + 1 }
+    }
+    text.len()
+}
+
+/// Read one entity from just after its `#` to just after its `;`. Anything malformed is stepped over.
+priv fn File.read_entity(mut f: sc.cad.step.File, text: [u8], from: u64, mut known: Map<str, u64>) -> u64 fails { sc.Error } {
+    let i = from
+    let id: u64 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' && i - from < 18 {
+        id = id * 10 + (text[i] - '0').to_u64()
+        i += 1
+    }
+    if i == from { return statement_end(text, i) }
+    while i < text.len() && is_space(text[i]) { i += 1 }
+    if i == text.len() || text[i] != '=' { return statement_end(text, i) }
+    i += 1
+    while i < text.len() && is_space(text[i]) { i += 1 }
+    let name = i
+    while i < text.len() && is_name(text[i]) { i += 1 }
+    let kind = if i == name { "COMPLEX" } else { std.text.ascii_upper_str(plain(text[name..i])) }
+    while i < text.len() && is_space(text[i]) { i += 1 }
+    if i == text.len() || text[i] != '(' { return statement_end(text, i) }
+    let e = sc.cad.step.Entity { id, kind: known.index_of_str_opt(kind) ?? NEW, first: f.fields.len(), count: 0 }
+    let several = i == name
+    let depth: u64 = 1
+    let quoted = false
+    let start = i + 1
+    let closed = false
+    i += 1
+    while i < text.len() {
+        let b = text[i]
+        i += 1
+        if b == '\'' {
+            quoted = !quoted
+            continue
+        }
+        if quoted { continue }
+        if b == ';' { break }
+        if closed { continue }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth -= 1
+            closed = depth == 0
+        }
+        // Records of a complex entity follow one another without commas.
+        let cut = if several { b == ')' && depth == 1 } else { b == ',' && depth == 1 }
+        if cut || closed {
+            let field = trimmed(text, start, if several && !closed { i } else { i - 1 })
+            // An empty last field only means the list ended.
+            if cut || field.len > 0 { f.fields.push(field) }
+            start = i
+        }
+    }
+    if i == text.len() && text[i - 1] != ';' { return i }
+    e.count = f.fields.len() - e.first
+    if e.kind == NEW { e.kind = known.put(move kind, 0) }
+    if f.entities.len() >= MAX_ENTITIES { fail bad("STEP input exceeds max entity budget ($MAX_ENTITIES)") }
+    f.entities.push(e)
+    i
+}
+priv const NEW: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn trimmed(text: [u8], from: u64, to: u64) -> sc.cad.step.Span {
+    let (a, b) = (from, std.num.max(from, to))
+    while a < b && is_space(text[a]) { a += 1 }
+    while b > a && is_space(text[b - 1]) { b -= 1 }
+    sc.cad.step.Span { at: a, len: b - a }
+}
+
+/// Order entities by number. Of two with the same number the later one counts.
+priv fn File.sort_by_id(mut f: sc.cad.step.File) {
+    let rising = true
+    for i in 1..f.entities.len() { rising = rising && f.entities[i - 1].id < f.entities[i].id }
+    if rising { return }
+    let order = [(f.entities[i].id, i) for i in 0..f.entities.len()]
+    order.sort_unstable()
+    let out: Vec<sc.cad.step.Entity> = Vec.with_capacity(order.len())
+    for k in 0..order.len() {
+        if k + 1 < order.len() && order[k + 1].0 == order[k].0 { continue }
+        out.push(f.entities[order[k].1])
+    }
+    f.entities = move out
+}
+
+/// The place of an entity in the table.
+fn File.slot(f: sc.cad.step.File, id: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, f.entities.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.entities[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < f.entities.len() && f.entities[lo].id == id { .Some(lo) } else { .None }
+}

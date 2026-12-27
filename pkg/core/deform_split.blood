@@ -1,0 +1,244 @@
+namespace sc.deform
+
+/// The straight line a deform runs along.
+@derive(Copy, Eq, Show) pub enum Axis { X, Y, Z }
+
+/// Read `x`, `y` or `z`, in either case.
+pub fn Axis.parse(s: str) -> sc.deform.Axis fails { sc.Error } {
+    match s {
+        "x" | "X" => .X
+        "y" | "Y" => .Y
+        "z" | "Z" => .Z
+        _ => { fail sc.err("invalid deform axis '$s' (use x, y, z)") }
+    }
+}
+/// How far `p` lies along the axis.
+@inline pub fn Axis.of(a: sc.deform.Axis, p: sc.V3) -> f64 {
+    match a {
+        .X => p.x
+        .Y => p.y
+        .Z => p.z
+    }
+}
+/// `p` moved to the place `t` along the axis.
+@inline pub fn Axis.put(a: sc.deform.Axis, p: sc.V3, t: f64) -> sc.V3 {
+    match a {
+        .X => sc.v3(t, p.y, p.z)
+        .Y => sc.v3(p.x, t, p.z)
+        .Z => sc.v3(p.x, p.y, t)
+    }
+}
+/// `x`, `y` or `z`.
+pub fn Axis.letter(a: sc.deform.Axis) -> str {
+    match a {
+        .X => "x"
+        .Y => "y"
+        .Z => "z"
+    }
+}
+
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// Cutting for a deform stops before it would pass this many triangles.
+priv const MAX_TRIANGLES: u64 = 40_000
+/// More slices than this never help: even at ten turns each still turns by less than 15 degrees.
+priv const MAX_SLICES: u64 = 256
+
+/// The parts of `m` that a deform keeps: materials, shading, notes, but no exact surfaces.
+/// Its faces are all new, so their lineage starts again.
+priv fn blank(m: sc.Mesh) -> sc.Mesh {
+    let out = m.without_geometry()
+    out.surfaces = []
+    out.next_lineage = 1
+    out
+}
+
+/// A corner of a new triangle: its vertex, and where it lies in the old one as shares of the three corners.
+@derive(Copy) priv struct Part { id: u64, share: [f64; 3] }
+priv const CORNERS: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+priv fn blend(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+/// Add triangle `t`, a piece of triangle `f`, with the texture coordinates and colours that belong there.
+priv fn add_piece(mut out: sc.Mesh, f: sc.Face, t: [Part; 3], op_id: u32) {
+    let g = f.with_ring(sc.Ring.tri(t[0].id, t[1].id, t[2].id))
+    g.lineage = out.alloc_lineage()
+    g.op_id = op_id
+    for p in t {
+        let s = p.share
+        // First between the corners 0 and 1, then from there towards corner 2.
+        let side = if s[2] < 1.0 { s[1] / (s[0] + s[1]) } else { 0.0 }
+        if f.has_uvs() { g.uvs.push(sc.lerp_uv(sc.lerp_uv(f.uvs[0], f.uvs[1], side), f.uvs[2], s[2])) }
+        if f.has_colors() { g.colors.push(sc.lerp_color(sc.lerp_color(f.colors[0], f.colors[1], side), f.colors[2], s[2])) }
+    }
+    out.faces.push(move g)
+}
+
+/// `m` cut into triangles, all new faces and without exact surfaces.
+priv fn fresh_triangles(m: sc.Mesh, op_id: u32) -> sc.Mesh {
+    let out = blank(m)
+    out.verts = m.verts.clone()
+    let tris = m.triangulated()
+    let id: u64 = 0
+    for f in mut tris.faces {
+        id += 1
+        f.lineage = id
+        f.op_id = op_id
+        f.surface = .None
+    }
+    out.next_lineage = id + 1
+    out.faces = move tris.faces
+    out.smooth_spans = move tris.smooth_spans
+    out
+}
+
+/// Cut every edge in half, again and again, until none is longer than about one of `steps` equal parts of the
+/// size along `axis`. Closed skins stay closed. Made for deforms that bend every direction, such as a lattice.
+pub fn subdivide(m: sc.Mesh, axis: sc.deform.Axis, steps: u64, op_id: u32) -> sc.Mesh {
+    let size = m.aabb().size()
+    halve_down(m, std.f64.max(axis.of(size) / std.num.clamp(steps, 1, 24).to_f64(), 1e-4 * size.largest()), 4, op_id)
+}
+/// Halve all edges at most `times` times, stopping when none is much longer than `target`.
+priv fn halve_down(m: sc.Mesh, target: f64, times: u64, op_id: u32) -> sc.Mesh {
+    let cur = fresh_triangles(m, op_id)
+    for _ in 0..times {
+        let longest = 0.0
+        for f in cur.faces { for k in 0..3 { longest = std.f64.max(longest, cur.verts[f.ring.at(k)].sub(cur.verts[f.ring.at((k + 1) % 3)]).len()) } }
+        if longest <= target * 1.15 || cur.faces.len() * 4 > MAX_TRIANGLES { break }
+        cur = halved(cur, op_id)
+    }
+    cur
+}
+/// Every triangle cut into four through the middles of its sides.
+priv fn halved(m: sc.Mesh, op_id: u32) -> sc.Mesh {
+    let out = blank(m)
+    out.verts = m.verts.clone()
+    let middles: Map<(u64, u64), u64> = Map.new()
+    let half: [[f64; 3]; 3] = [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5]]
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let p: Vec<Part> = []
+        for k in 0..3 { p.push(Part { id: f.ring.at(k), share: CORNERS[k] }) }
+        for k in 0..3 {
+            let (a, b) = (f.ring.at(k), f.ring.at((k + 1) % 3))
+            let key = sc.edge_key(a, b)
+            let id = middles.get(key) ?? NONE
+            if id == NONE {
+                id = out.add_vert(m.verts[a].add(m.verts[b]).scale(0.5))
+                middles.insert(key, id)
+            }
+            p.push(Part { id, share: half[k] })
+        }
+        for t in [[p[0], p[3], p[5]], [p[3], p[1], p[4]], [p[5], p[4], p[2]], [p[3], p[4], p[5]]] { add_piece(mut out, f, t, op_id) }
+        if m.smooth_spans.len() > 0 { sc.push_span(mut out.smooth_spans, out.faces.len(), m.face_smooth(fi)) }
+    }
+    out
+}
+
+/// Cut `m` at `steps - 1` evenly spaced planes across `axis`, or fewer when that would make too many triangles.
+///
+/// Twist, bend, taper and curve move each slice between two planes as one flat piece, so straight edges within
+/// a slice stay straight and need no cuts of their own.
+priv fn slice(m: sc.Mesh, axis: Axis, steps: u64, op_id: u32) -> sc.Mesh {
+    let bb = m.aabb()
+    let lo = axis.of(bb.min)
+    let len = axis.of(bb.size())
+    let cur = fresh_triangles(m, op_id)
+    let slabs = std.num.clamp(steps, 1, MAX_SLICES)
+    while slabs > 1 {
+        let planes = [lo + len * k.to_f64() / slabs.to_f64() for k in 1..slabs]
+        let n = count_pieces(cur, axis, planes)
+        if n <= MAX_TRIANGLES { return slice_at(cur, axis, planes, op_id) }
+        // Far over the limit: jump close to a count that fits instead of walking down.
+        slabs = if slabs > 24 { std.num.clamp(slabs * MAX_TRIANGLES / n, 24, slabs - 1) } else { slabs - 1 }
+    }
+    cur
+}
+/// How many triangles `slice_at` makes at most.
+priv fn count_pieces(m: sc.Mesh, axis: Axis, planes: [f64]) -> u64 {
+    let slack = slack_along(m, axis)
+    let n: u64 = 0
+    for f in m.faces {
+        let t = [axis.of(m.verts[f.ring.at(0)]), axis.of(m.verts[f.ring.at(1)]), axis.of(m.verts[f.ring.at(2)])]
+        let (from, to) = between(planes, least3(t), most3(t), slack)
+        n += 2 * (to - from) + 1
+    }
+    n
+}
+/// A plane this close to a vertex counts as passing through it.
+priv fn slack_along(m: sc.Mesh, axis: Axis) -> f64 { 1e-9 * axis.of(m.aabb().size()) }
+priv fn least3(t: [f64; 3]) -> f64 { std.f64.min(std.f64.min(t[0], t[1]), t[2]) }
+priv fn most3(t: [f64; 3]) -> f64 { std.f64.max(std.f64.max(t[0], t[1]), t[2]) }
+/// The planes strictly between `a` and `b`, as a range of `planes`, which rise.
+priv fn between(planes: [f64], a: f64, b: f64, slack: f64) -> (u64, u64) {
+    let from = planes_below(planes, std.f64.min(a, b) + slack, true)
+    let to = planes_below(planes, std.f64.max(a, b) - slack, false)
+    (from, std.num.max(from, to))
+}
+/// How many planes lie below `t`, or up to it when `with` is set.
+priv fn planes_below(planes: [f64], t: f64, with: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = planes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if planes[mid] < t || (with && planes[mid] == t) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// A point on the outline of a triangle being cut, with its place along the axis.
+@derive(Copy) priv struct Stop { part: Part, t: f64 }
+
+/// Cut a mesh of triangles at rising places along `axis`. The new points of an edge lie exactly on the planes
+/// and are shared by both its faces, so a closed skin stays closed.
+priv fn slice_at(move m: sc.Mesh, axis: Axis, planes: [f64], op_id: u32) -> sc.Mesh {
+    if planes.is_empty() { return move m }
+    let slack = slack_along(m, axis)
+    let out = blank(m)
+    out.verts = m.verts.clone()
+    // The first new vertex of each cut edge. The others follow it, rising along the axis.
+    let first_cut: Map<(u64, u64), u64> = Map.new()
+    let rim: Vec<Stop> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let t = [axis.of(m.verts[f.ring.at(0)]), axis.of(m.verts[f.ring.at(1)]), axis.of(m.verts[f.ring.at(2)])]
+        let (from, to) = between(planes, least3(t), most3(t), slack)
+        rim.clear()
+        for k in 0..3 {
+            let j = (k + 1) % 3
+            rim.push(Stop { part: Part { id: f.ring.at(k), share: CORNERS[k] }, t: t[k] })
+            let (c0, c1) = between(planes, t[k], t[j], slack)
+            if c0 == c1 { continue }
+            let first = cut_edge(mut out, mut first_cut, axis, f.ring.at(k), f.ring.at(j), planes[c0..c1])
+            for i in 0..c1 - c0 {
+                let q = if t[k] <= t[j] { c0 + i } else { c1 - 1 - i }
+                let share = blend(CORNERS[k], CORNERS[j], (planes[q] - t[k]) / (t[j] - t[k]))
+                rim.push(Stop { part: Part { id: first + q - c0, share }, t: planes[q] })
+            }
+        }
+        // Each slab holds the outline points within it, in order: a convex piece, cut as a fan.
+        let piece: Vec<Part> = []
+        for s in from..to + 1 {
+            let lo = if s == from { least3(t) } else { planes[s - 1] }
+            let hi = if s == to { most3(t) } else { planes[s] }
+            piece.clear()
+            for x in rim { if x.t >= lo - slack && x.t <= hi + slack { piece.push(x.part) } }
+            for i in 2..piece.len() { add_piece(mut out, f, [piece[0], piece[i - 1], piece[i]], op_id) }
+        }
+        if m.smooth_spans.len() > 0 { sc.push_span(mut out.smooth_spans, out.faces.len(), m.face_smooth(fi)) }
+    }
+    out
+}
+/// The points where `planes` cross the edge from `a` to `b`, made once per edge. Returns the first.
+priv fn cut_edge(mut out: sc.Mesh, mut first_cut: Map<(u64, u64), u64>, axis: Axis, a: u64, b: u64, planes: [f64]) -> u64 {
+    let key = sc.edge_key(a, b)
+    let known = first_cut.get(key) ?? NONE
+    if known != NONE { return known }
+    let first = out.verts.len()
+    let up = axis.of(out.verts[a]) <= axis.of(out.verts[b])
+    let p = if up { out.verts[a] } else { out.verts[b] }
+    let q = if up { out.verts[b] } else { out.verts[a] }
+    for t in planes { out.verts.push(axis.put(p.lerp(q, (t - axis.of(p)) / (axis.of(q) - axis.of(p))), t)) }
+    first_cut.insert(key, first)
+    first
+}

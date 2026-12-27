@@ -1,0 +1,213 @@
+namespace sc.spatial
+
+/// The surface of a mesh, ready for questions about distance, inside and rays. Faces with broken
+/// corners are left out.
+pub struct Shape {
+    pub bounds: sc.Aabb
+    /// Triangles, and the face each was cut from.
+    pub tris: Vec<[sc.V3; 3]>
+    pub face_of: Vec<u32>
+    pub tree: sc.bvh.Tree
+    /// One triangle of each connected piece.
+    pieces: Vec<u32>
+    /// Whether the skin is closed, so that inside is exact.
+    sealed: bool
+}
+pub fn shape(m: sc.Mesh) -> sc.spatial.Shape needs { std.tasks.Tasks } {
+    let t = sc.check.topology(m)
+    let seen = Vec.filled(t.components, false)
+    let s = sc.spatial.Shape { bounds: m.aabb(), tris: [], face_of: [], tree: sc.bvh.build([]), pieces: [], sealed: t.is_sealed(m) }
+    s.tris.reserve(m.faces.len() * 2)
+    s.face_of.reserve(m.faces.len() * 2)
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        if !sc.check.is_sound(m, fi) { continue }
+        let ring = m.faces[fi].ring.view()
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        if cuts.len() > 0 && !seen[t.group[fi].to_u64()] {
+            seen[t.group[fi].to_u64()] = true
+            s.pieces.push(s.tris.len().to_u32())
+        }
+        for c in cuts {
+            s.tris.push([m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]])
+            s.face_of.push(fi.to_u32())
+        }
+    }
+    s.tree = sc.bvh.build_wide([sc.tri_box(p) for p in s.tris])
+    s
+}
+/// The shapes of some meshes, side by side when they are large.
+pub fn shapes(all: [view sc.Mesh]) -> Vec<sc.spatial.Shape> needs { std.tasks.Tasks } {
+    if !(all.any { m => m.faces.len() > 512 }) { return [sc.spatial.shape(m) for m in all] }
+    std.tasks.par_map_dynamic(all, 1) { m => sc.spatial.shape(m) }
+}
+/// The same shape somewhere else.
+pub fn Shape.moved(s: sc.spatial.Shape, to: (sc.V3) -> sc.V3) -> sc.spatial.Shape {
+    let tris: Vec<[sc.V3; 3]> = [[to(p[0]), to(p[1]), to(p[2])] for p in s.tris]
+    let tree = sc.bvh.build([sc.tri_box(p) for p in tris])
+    sc.spatial.Shape { bounds: tree.bounds(), tris: move tris, face_of: s.face_of.clone(), tree: move tree, pieces: s.pieces.clone(), sealed: s.sealed }
+}
+/// How large a typical error in the coordinates is.
+@inline priv fn rounding(s: sc.spatial.Shape) -> f64 { 8.0 * std.f64.EPSILON * std.f64.max(s.bounds.min.largest(), s.bounds.max.largest()) }
+
+@derive(Copy, Eq, Show) pub enum Side { Inside, Outside, On }
+/// Where a point is, exactly when the skin is closed. A point is inside wherever the skin winds around
+/// it, whichever way it turns.
+pub fn Shape.side(s: sc.spatial.Shape, p: sc.V3) -> sc.spatial.Side {
+    if (s.tree.any_near_box(sc.Aabb { min: p, max: p }, 0.0) { i => sc.on_triangle(s.tris[i][0], s.tris[i][1], s.tris[i][2], p) }) { return .On }
+    if s.contains(p) { .Inside } else { .Outside }
+}
+/// Whether a point that is not on the skin is inside. A skin with holes counts when it covers more than half of the view.
+pub fn Shape.contains(s: sc.spatial.Shape, p: sc.V3) -> bool {
+    if !s.bounds.overlaps(sc.Aabb { min: p, max: p }, 0.0) { return false }
+    if !s.sealed {
+        let seen = 0.0
+        for t in s.tris { seen += sc.solid_angle(t[0], t[1], t[2], p) }
+        return std.f64.abs(seen) > 2.0 * std.f64.PI
+    }
+    let turns: i64 = 0
+    let _ = s.tree.any_on_ray(p, sc.AXIS_Z, std.f64.INFINITY) { i =>
+        turns += sc.crossing_above(s.tris[i][0], s.tris[i][1], s.tris[i][2], p)
+        false
+    }
+    turns != 0
+}
+
+/// Where a ray meets a shape: distance in units of `dir`'s length, the triangle and its face.
+@derive(Copy, Eq, Show) pub struct RayHit { pub t: f64, pub tri: u64, pub face: u64 }
+/// The first triangle a ray meets further than `after` along it, from either side.
+pub fn Shape.cast(s: sc.spatial.Shape, o: sc.V3, dir: sc.V3, after: f64 = 0.0) -> Option<sc.spatial.RayHit> {
+    let hit = s.tree.first_hit(o, dir, std.f64.INFINITY) { i, limit =>
+        if sc.ray_triangle(o, dir, s.tris[i][0], s.tris[i][1], s.tris[i][2]) is .Some(h) {
+            if h.t >= after && h.t <= limit { return .Some(h.t) }
+        }
+        .None
+    }
+    if hit is .Some(h) { .Some(sc.spatial.RayHit { t: h.t, tri: h.item, face: s.face_of[h.item].to_u64() }) } else { .None }
+}
+/// The point of the skin nearest to `p`, and its triangle.
+pub fn Shape.nearest(s: sc.spatial.Shape, p: sc.V3) -> Option<(sc.V3, u64)> {
+    let found = s.tree.nearest(p, std.f64.INFINITY) { i => sc.closest_on_triangle(p, s.tris[i][0], s.tris[i][1], s.tris[i][2]).sub(p).len_sq() }
+    if found is .Some(h) { .Some((sc.closest_on_triangle(p, s.tris[h.item][0], s.tris[h.item][1], s.tris[h.item][2]), h.item)) } else { .None }
+}
+/// Whether the skin comes within `r` of `p`.
+pub fn Shape.near(s: sc.spatial.Shape, p: sc.V3, r: f64) -> bool {
+    s.tree.any_near_box(sc.Aabb { min: p, max: p }, r) { i => sc.closest_on_triangle(p, s.tris[i][0], s.tris[i][1], s.tris[i][2]).sub(p).len_sq() <= r * r }
+}
+
+/// The nearest points of two shapes, and how far apart they are.
+@derive(Copy) pub struct Gap { pub dist: f64, pub a: sc.V3, pub b: sc.V3 }
+/// The smallest gap between the skins, or `.None` when it is more than `limit`. Stops looking at `enough` or less.
+pub fn Shape.gap(a: sc.spatial.Shape, b: sc.spatial.Shape, limit: f64, enough: f64) -> Option<sc.spatial.Gap> {
+    let near = a.tree.closest_pair(b.tree, limit) { i, j, far =>
+        if sc.surely_apart(a.tris[i], b.tris[j], far) { return std.f64.INFINITY }
+        let (p, q) = sc.closest_between_triangles(a.tris[i], b.tris[j])
+        let d = p.sub(q).len_sq()
+        if d <= enough * enough { 0.0 } else { d }
+    }
+    let .Some(n) = near else { return .None }
+    let (p, q) = sc.closest_between_triangles(a.tris[n.a], b.tris[n.b])
+    .Some(sc.spatial.Gap { dist: p.sub(q).len(), a: p, b: q })
+}
+
+/// Whether some piece of `a` is inside `b`. The skins must not touch, so one point of each piece speaks for all of it.
+priv fn holds_piece(b: sc.spatial.Shape, a: sc.spatial.Shape) -> bool { a.pieces.any { i => b.contains(a.tris[i.to_u64()][0]) } }
+
+/// Parts that sink into each other by less than this share of their size only touch.
+priv const FLUSH: f64 = 1e-4
+/// Whether `p` is inside and clear of the skin.
+priv fn holds(s: sc.spatial.Shape, p: sc.V3, clear: f64) -> bool { !s.near(p, clear) && s.contains(p) }
+/// Whether the skins cross somewhere and go on into the other solid from there. `skip` names triangles and places that do not count.
+priv fn skins_sink(a: sc.spatial.Shape, b: sc.spatial.Shape, scale: f64, skip: (u64, u64, sc.V3) -> bool) -> bool {
+    let depth = FLUSH * scale
+    let clear = 0.25 * depth
+    a.tree.any_pair(b.tree, 0.0) { i, j =>
+        let x = sc.flat_tri(a.tris[i])
+        let y = sc.flat_tri(b.tris[j])
+        if x.twice == 0.0 || y.twice == 0.0 { return false }
+        let hy = x.heights(y)
+        let hx = y.heights(x)
+        if hx.lo > 0.0 || hx.hi < 0.0 || hy.lo > 0.0 || hy.hi < 0.0 || (hx.lo > -depth && hy.lo > -depth) { return false }
+        let .Some(ends) = x.stretch(hx, y, hy, 0.0) else { return false }
+        let from = ends.0.lerp(ends.1, 0.5)
+        if skip(i, j, from) { return false }
+        // Step along each skin into the other solid.
+        (hx.lo <= -depth && holds(b, step_in(x, y.n, from, 2.0 * depth), clear)) || (hy.lo <= -depth && holds(a, step_in(y, x.n, from, 2.0 * depth), clear))
+    }
+}
+/// Whether the space just under some triangle of `a` is inside `b`.
+priv fn lies_in(a: sc.spatial.Shape, b: sc.spatial.Shape, depth: f64) -> bool {
+    a.tris.any { t =>
+        if !sc.tri_box(t).overlaps(b.bounds, 0.0) { return false }
+        let f = sc.flat_tri(t)
+        f.twice != 0.0 && holds(b, sc.tri_middle(t).sub(f.n.scale(2.0 * depth)), 0.25 * depth)
+    }
+}
+/// Whether the skin of one shape goes clearly inside the other, or both fill the same space. `scale` is their size.
+priv fn sinks_in(a: sc.spatial.Shape, b: sc.spatial.Shape, scale: f64) -> bool {
+    // Without a crossing, one lies in the other or their skins run together.
+    (skins_sink(a, b, scale) { _, _, _ => false }) || lies_in(a, b, FLUSH * scale) || lies_in(b, a, FLUSH * scale)
+}
+/// From `at`, a step inside triangle `t` away from the outer side `out` of another surface, at most
+/// `step` long and at most half way to the rim.
+priv fn step_in(t: sc.FlatTri, out: sc.V3, at: sc.V3, step: f64) -> sc.V3 {
+    let dir = t.n.scale(out.dot(t.n)).sub(out).normalized()
+    let far = 2.0 * step
+    for k in 0..3u64 {
+        let side = t.p[if k == 2 { 0 } else { k + 1 }].sub(t.p[k])
+        let in = t.n.cross(side).normalized()
+        let closing = -dir.dot(in)
+        if closing > 1e-12 { far = std.f64.min(far, std.f64.max(at.sub(t.p[k]).dot(in), 0.0) / closing) }
+    }
+    at.add(dir.scale(0.5 * far))
+}
+/// Whether one box must move by more than `depth` along every axis to leave the other. A part thinner
+/// than `depth` can still be deep inside.
+priv fn boxes_sink(a: sc.Aabb, b: sc.Aabb, depth: f64) -> bool {
+    let free = a.max.sub(b.min).min(b.max.sub(a.min))
+    free.x > depth && free.y > depth && free.z > depth
+}
+
+/// Two shapes: apart, touching, or one in the other.
+@derive(Copy) priv struct Meeting { dist: f64, a: sc.V3, b: sc.V3, sunk: bool, touch: bool }
+priv fn meet(a: sc.spatial.Shape, b: sc.spatial.Shape) -> Meeting {
+    let scale = std.f64.max(std.f64.max(a.bounds.size().len(), b.bounds.size().len()), 1e-300)
+    let touch = 1e-12 * scale + std.f64.max(rounding(a), rounding(b))
+    let .Some(g) = a.gap(b, std.f64.INFINITY, 0.0) else { return Meeting { dist: std.f64.INFINITY, a: sc.ZERO, b: sc.ZERO, sunk: false, touch: false } }
+    let touching = g.dist <= touch
+    let sunk = if touching { boxes_sink(a.bounds, b.bounds, FLUSH * scale) && sinks_in(a, b, scale) } else { holds_piece(a, b) || holds_piece(b, a) }
+    Meeting { dist: if touching || sunk { 0.0 } else { g.dist }, a: g.a, b: g.b, sunk, touch: touching && !sunk }
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum ContactKind { Intersecting, FlushContact, NearGap, Disjoint }
+pub fn ContactKind.as_str(k: sc.spatial.ContactKind) -> str {
+    match k { .Intersecting => "INTERSECTING", .FlushContact => "CONTACT", .NearGap => "NEAR_GAP", .Disjoint => "DISJOINT" }
+}
+/// Two named parts of a scene and how they meet.
+@derive(Eq, Show, std.Json) pub struct PartContact { pub a: str, pub b: str, pub kind: sc.spatial.ContactKind, pub min_distance: f64 }
+
+/// How two parts meet, and their distance. They are near when the gap is less than `grazing_ratio`
+/// of their joint size, or than `tolerance` in model units when that is given. `exact: false` allows
+/// any distance past that for parts further apart.
+pub fn contact(a: sc.spatial.Shape, b: sc.spatial.Shape, grazing_ratio: f64, tolerance: Option<f64>, exact: bool = true) -> (sc.spatial.ContactKind, f64) {
+    if !a.bounds.is_valid() || !b.bounds.is_valid() { return (.Disjoint, std.f64.INFINITY) }
+    let scale = a.bounds.join(b.bounds).size().len()
+    let near = if tolerance is .Some(t) { std.f64.max(t, 1e-12) } else { grazing_ratio * scale }
+    let apart = sc.bvh.box_gap(a.bounds, b.bounds)
+    if apart > near { return (.Disjoint, apart) }
+    let touch = std.f64.min(1e-5 * std.f64.max(a.bounds.size().len(), b.bounds.size().len()), 1e-5)
+    let limit = if exact { std.f64.INFINITY } else { std.f64.max(near, touch) * (1.0 + 1e-9) }
+    let gap = a.gap(b, limit, touch)
+    let dist = if gap is .Some(g) { g.dist } else { limit }
+    if dist > touch {
+        if a.bounds.overlaps(b.bounds, 0.0) && (holds_piece(a, b) || holds_piece(b, a)) { return (.Intersecting, 0.0) }
+        return (if dist < near { .NearGap } else { .Disjoint }, dist)
+    }
+    (if boxes_sink(a.bounds, b.bounds, FLUSH * scale) && sinks_in(a, b, scale) { .Intersecting } else { .FlushContact }, 0.0)
+}
+/// `contact` of two meshes.
+pub fn classify_contact(a: sc.Mesh, b: sc.Mesh, grazing_ratio: f64, tolerance: Option<f64>) -> (sc.spatial.ContactKind, f64) needs { std.tasks.Tasks } {
+    let s = sc.spatial.shapes([a, b])
+    sc.spatial.contact(s[0], s[1], grazing_ratio, tolerance)
+}

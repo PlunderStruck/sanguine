@@ -1,0 +1,165 @@
+namespace sc.mcp
+
+/// A picture given back in an answer. The size is what the journal says about it.
+pub struct Picture { pub mime: str, pub bytes: Vec<u8>, pub width: u64, pub height: u64 }
+/// What a tool says.
+pub struct Said {
+    pub text: str
+    pub bad: bool = false
+    pub pictures: Vec<Picture> = []
+    /// The session is no longer what it was, even if the call then failed.
+    pub changed: bool = false
+}
+
+/// The scene of one client and the tools that work on it.
+pub struct Engine { stage: sc.script.Stage, table: sc.lang.Table, rules: sc.stdio.Rules, known: Vec<Known> }
+
+pub fn Engine.new(move rules: sc.stdio.Rules) -> Engine { Engine { stage: sc.script.Stage.on(rules.scene()), table: sc.lang.Table.new(), rules, known: known_arguments() } }
+
+/// Run a tool. `again` runs a call a second time to get back to a scene that was lost: it writes no files.
+pub fn Engine.call(mut e: Engine, tool: str, args: std.json.Value, again: bool = false) -> Said needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let said = Said { text: "" }
+    let done = try e.run(tool, args, again, mut said)
+    if done is .Err(x) { said = Said { text: "ERR: ${x.msg}", bad: true, changed: said.changed } }
+    said
+}
+priv fn Engine.run(mut e: Engine, tool: str, args: std.json.Value, again: bool, mut said: Said) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    if !args.is_object() && !args.is_null() { fail sc.err("tool arguments must be an object") }
+    check_known(e.known, tool, args)?
+    match tool {
+        "eval" => {
+            let code = script(args)?
+            let paths = out_paths(args)?
+            e.may_write(paths)?
+            let w = wanted(args, paths)?
+            e.stage.scene.strict_manifold = strict(args)?
+            let seen = e.stage.eval(e.table, .Pipe, code) catch { x => fail sc.err(x.text()) }
+            said.changed = true
+            let lines: Vec<str> = [seen.text.clone()]
+            if e.stage.scene.lint(sc.check.LintOptions {}).critique_text() is .Some(t) { lines.push(t) }
+            if w.paths.is_empty() || again { said.text = std.text.join(lines, "\n") } else { e.write_all(w, move lines, mut said) }
+        }
+        "inspect" => { said.text = e.show(look(args)?)? }
+        "tx" => {
+            said.text = e.turn(step(args)?)?
+            said.changed = true
+        }
+        "export" => {
+            let paths = export_paths(args)?
+            e.may_write(paths)?
+            let w = wanted(args, paths)?
+            if again { said.changed = true } else { e.write_all(w, [], mut said) }
+        }
+        _ => fail sc.err("unknown tool '$tool' (valid: eval, inspect, tx, export)")
+    }
+}
+priv fn Engine.may_write(e: Engine, paths: Vec<str>) needs { std.sys.Fs } fails { sc.Error } { for p in paths { sc.roots.check_inside_roots(e.rules.roots, p, "output path")? } }
+
+priv fn Engine.show(mut e: Engine, l: Look) -> str needs { std.tasks.Tasks } fails { sc.Error } {
+    if l.topic is .Some(t) { return sc.lang.spec_topic(t) catch { x => fail sc.err(x.text()) } }
+    if l.lint { return e.stage.scene.lint(sc.check.LintOptions {}).full_text() }
+    if l.part is .Some(p) {
+        let text = e.stage.scene.observe_part(p) catch { x => fail sc.err(x.text()) }
+        if (try e.stage.scene.features(.Some(p.clone()))) is .Ok((name, found)) { text.push("\n${found.summary(name, e.stage.scene.now.unit)}") }
+        return text
+    }
+    let text = e.stage.scene.observe(0.0).text.clone()
+    if !text.contains("\nsync: ") && e.stage.scene.sync_status() is .Some(sync) { text.push("\n$sync") }
+    text
+}
+
+priv fn Engine.turn(mut e: Engine, s: Step) -> str needs { std.tasks.Tasks } fails { sc.Error } {
+    match s.action {
+        "checkpoint" => {
+            let tag = s.tag ?? "default"
+            e.stage.scene.checkpoint(tag)
+            "OK checkpoint '$tag' saved (parts=${e.stage.scene.part_names().len()}, rev=r${e.stage.scene.revision()})"
+        }
+        "rollback" => {
+            let tag = if s.tag is .Some(t) {
+                e.stage.scene.rollback(t) catch { x => fail sc.err(x.text()) }
+                t.clone()
+            } else { e.stage.scene.rollback_latest() catch { x => fail sc.err(x.text()) } }
+            "OK rolled back to '$tag'\n${e.stage.scene.observe(0.0).text}"
+        }
+        "undo" => {
+            e.stage.scene.undo() catch { x => fail sc.err(x.text()) }
+            "OK undo\n${e.stage.scene.observe(0.0).text}"
+        }
+        "reset" => {
+            e.stage = sc.script.Stage.on(e.rules.scene())
+            "OK scene reset"
+        }
+        _ => fail sc.err("unknown tx action '${s.action}' (valid: checkpoint, rollback, undo, reset)")
+    }
+}
+
+/// Write every file wanted, after the lines that a script already earned. The first that fails ends it; those before it stay.
+priv fn Engine.write_all(mut e: Engine, w: Wanted, move lines: Vec<str>, mut said: Said) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let after = if lines.is_empty() { "" } else { " after eval succeeded (scene at r${e.stage.scene.revision()})" }
+    for p in w.paths {
+        match try e.write_one(w, p) {
+            .Ok((line, picture)) => {
+                said.changed = true
+                lines.push(line.clone())
+                if picture is .Some(x) && w.inline { said.pictures.push(Picture { mime: x.mime.clone(), bytes: x.bytes.clone(), width: x.width, height: x.height }) }
+            }
+            .Err(x) => {
+                lines.push("ERR: export '$p' failed$after: ${x.msg}")
+                said.bad = true
+                said.pictures = []
+                break
+            }
+        }
+    }
+    if !said.bad { e.stage.scene.left_out(w, mut lines) }
+    said.text = std.text.join(lines, "\n")
+}
+/// Say which parts are missing from the files, or are in them by accident.
+priv fn sc.scene.Scene.left_out(s: sc.scene.Scene, w: Wanted, mut lines: Vec<str>) {
+    if w.scene {
+        let helpers = s.consumed_helper_names()
+        if !helpers.is_empty() { lines.push("note: scene includes ${helpers.len()} consumed helper(s) [${std.text.join(helpers, ", ")}]; prefix with '_' or del() to omit") }
+        return
+    }
+    if w.part.is_some() { return }
+    let .Some((last, names, count)) = s.implicit_single_export_omitted() else { return }
+    let copies = s.total_instance_count()
+    let all = if copies == 0 { "parts=${s.part_names().len()}" } else { "parts=${s.part_names().len()}, instances=$copies" }
+    let more = if count > names.len() { ", ... (+${count - names.len()} more)" } else { "" }
+    lines.push("NOTE: exported last part '$last' only ($all); pass scene=true for all parts [omitted: ${std.text.join(names, ", ")}$more]")
+}
+
+priv fn Engine.write_one(mut e: Engine, w: Wanted, path: str) -> (str, Option<Picture>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let dir = (std.path.parent(path) ?? "")
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { x => fail sc.err(sc.stdio.io_text(x.kind)) } }
+    let what: sc.scene.Pick = if w.scene { .All } else if w.part is .Some(p) { .One { name: p.clone() } } else { .Newest }
+    let started = std.perf.now_ns()
+    let parts = e.stage.scene.part_names().len()
+    if sc.render.Format.of_path(path) is .Some(format) {
+        let drawn = e.stage.scene.picture(what, w.view, sc.render.Options { size: w.size, mode: w.mode }) catch { x => fail sc.err(x.text()) }
+        let bytes = drawn.encode(format)?
+        save(path, bytes)?
+        e.stage.scene.mark_rendered()
+        let side = sc.render.picture_size(w.size)
+        let mode = if w.mode == .Shaded { "" } else { " [${w.mode.name()}]" }
+        let line = "OK rendered ${side}x$side ${if w.scene { "scene " } else { "" }}${w.view}$mode preview '$path'${if w.scene { " (parts=$parts)" } else { "" }} [${ms_since(started)}ms]"
+        return (line, .Some(Picture { mime: format.mime(), bytes, width: drawn.w, height: drawn.h }))
+    }
+    let line = if std.text.ascii_lower_str(std.path.extension(path) ?? "") == "svg" {
+        let drawing = e.stage.scene.blueprint_svg(what) catch { x => fail sc.err(x.text()) }
+        save(path, std.bytes.of_str(drawing))?
+        if w.scene { "OK drew scene engineering blueprint '$path' (parts=$parts) [${ms_since(started)}ms]" } else { "OK drew engineering blueprint '$path' [${ms_since(started)}ms]" }
+    } else if w.scene {
+        let size = e.stage.scene.export_scene_file(path, sc.io.WriteOptions {}, e.rules.blender_of()) catch { x => fail sc.err(x.text()) }
+        "OK exported multi-node scene '$path' ($size bytes, parts=$parts)"
+    } else {
+        let _ = e.stage.scene.export_part_file(w.part, path, sc.io.WriteOptions {}, e.rules.blender_of()) catch { x => fail sc.err(x.text()) }
+        let i = e.stage.scene.measured(what) catch { x => fail sc.err(x.text()) }
+        "OK exported '$path' V=${i.verts} F=${i.faces} WT=${if i.watertight { "ok" } else { "BAD" }} NM=${i.non_manifold_edges} vol=${sc.check.volume_text(i.volume)}"
+    }
+    e.stage.scene.mark_exported()
+    (line, .None)
+}
+priv fn ms_since(ns: u64) -> str { sc.fixed((std.perf.now_ns() - ns).to_f64() / 1e6, 2) }
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { sc.Error } { sc.io.write_file(path, bytes) catch { x => fail sc.err(sc.stdio.io_text(x.kind)) } }

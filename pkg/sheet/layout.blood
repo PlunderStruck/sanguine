@@ -1,0 +1,81 @@
+namespace sc.sheet
+
+/// The widest slit between two flanges that meet at a corner, on each side of the corner.
+priv const RELIEF: f64 = 0.25
+/// Larger parts than this are taken for a mistake in the unit.
+priv const MAX_SIZE: f64 = 1e6
+
+/// Where everything of a part lies. The flat drawing and the folded part both come from this, so they agree.
+struct Layout {
+    k: f64
+    /// Corners of the part of the plate that stays flat, from the south-west one counter-clockwise.
+    corners: [sc.V2; 4]
+    /// The flange of the side after each corner: south, east, north, west.
+    sides: [Option<Strip>; 4]
+    /// The side of each flange in the order they were given.
+    order: Vec<u64>
+}
+/// One flange: a bend and the straight leg after it, between two places along its side.
+@derive(Copy) struct Strip { edge: sc.sheet.FlangeEdge, bend: sc.sheet.BendCalc, up: bool, leg: f64, length: f64, from: f64, to: f64 }
+/// How far the flat sheet reaches past the outside of the plate.
+fn Strip.reach(s: Strip) -> f64 { s.length - s.bend.bend_deduction }
+/// How far the flat sheet reaches past the start of the bend.
+fn Strip.flat(s: Strip) -> f64 { s.bend.bend_allowance + s.leg }
+
+priv fn side_of(e: sc.sheet.FlangeEdge) -> u64 { match e { .South => 0, .East => 1, .North => 2, .West => 3 } }
+/// Along each side, counter-clockwise, and out of it.
+priv const ALONG: [sc.V2; 4] = [sc.V2 { x: 1.0, y: 0.0 }, sc.V2 { x: 0.0, y: 1.0 }, sc.V2 { x: -1.0, y: 0.0 }, sc.V2 { x: 0.0, y: -1.0 }]
+priv const OUT: [sc.V2; 4] = [sc.V2 { x: 0.0, y: -1.0 }, sc.V2 { x: 1.0, y: 0.0 }, sc.V2 { x: 0.0, y: 1.0 }, sc.V2 { x: -1.0, y: 0.0 }]
+
+priv fn size_ok(x: f64) -> bool { std.f64.is_finite(x) && x > 1e-3 }
+fn Part.layout(p: sc.sheet.Part) -> Layout fails { sc.Error } {
+    if !size_ok(p.width) || !size_ok(p.depth) { fail invalid("width and depth must be > 0") }
+    if !size_ok(p.thickness) { fail invalid("thickness must be > 0") }
+    if !size_ok(p.bend_radius) { fail invalid("bend_radius must be > 0") }
+    for x in [p.width, p.depth, p.thickness, p.bend_radius] { check_large(x)? }
+    let k = p.effective_k_factor()?
+    let sides: [Option<Strip>; 4] = [.None, .None, .None, .None]
+    let order: Vec<u64> = []
+    for f in p.flanges {
+        let bend = sc.sheet.compute_bend(p.thickness, f.bend_radius ?? p.bend_radius, f.angle_deg, k)?
+        if !(std.f64.is_finite(f.length) && f.length > bend.outside_setback + 1e-3) {
+            fail invalid("flange on ${f.edge.label()} length ${sc.fixed(f.length, 3)} must exceed outside setback ${sc.fixed(bend.outside_setback, 3)}")
+        }
+        check_large(f.length)?
+        let side = side_of(f.edge)
+        if sides[side].is_some() { fail invalid("there are two flanges on ${f.edge.label()}, a side can have only one") }
+        sides[side] = .Some(Strip { edge: f.edge, bend, up: f.angle_deg > 0.0, leg: f.length - bend.outside_setback, length: f.length, from: 0.0, to: 0.0 })
+        order.push(side)
+    }
+    let cut = [match s { .Some(s) => s.bend.outside_setback, .None => 0.0 } for s in sides]
+    let lo = sc.v2(cut[3] - 0.5 * p.width, cut[0] - 0.5 * p.depth)
+    let hi = sc.v2(0.5 * p.width - cut[1], 0.5 * p.depth - cut[2])
+    if !(hi.x - lo.x > 0.1 && hi.y - lo.y > 0.1) { fail sc.err("geometry error: base plate is too narrow for the requested bend radii/setbacks") }
+    for i in order {
+        let .Some(s) = sides[i] else { continue }
+        let span = if i % 2 == 0 { hi.x - lo.x } else { hi.y - lo.y }
+        s.from = if sides[(i + 3) % 4].is_some() { RELIEF } else { 0.0 }
+        s.to = if sides[(i + 1) % 4].is_some() { span - RELIEF } else { span }
+        if s.to - s.from < 0.1 { fail sc.err("geometry error: nothing is left of the flange on ${s.edge.label()} between its neighbours") }
+        sides[i] = .Some(s)
+    }
+    p.check_holes(lo, hi)?
+    Layout { k, corners: [lo, sc.v2(hi.x, lo.y), hi, sc.v2(lo.x, hi.y)], sides, order }
+}
+priv fn check_large(x: f64) fails { sc.Error } { if x > MAX_SIZE { fail invalid("a size of ${sc.num(x)} mm is more than ${sc.num(MAX_SIZE)} mm") } }
+
+/// A hole over a bend or over the edge would be cut in the flat sheet and come out as something else once bent.
+priv fn Part.check_holes(p: sc.sheet.Part, lo: sc.V2, hi: sc.V2) fails { sc.Error } {
+    for h in p.holes { if !size_ok(h.diameter) { fail invalid("hole diameter must be > 0") } }
+    for i in 0..p.holes.len() {
+        let h = p.holes[i]
+        let r = 0.5 * h.diameter + 1e-3
+        if !(h.x - r >= lo.x && h.x + r <= hi.x && h.y - r >= lo.y && h.y + r <= hi.y) {
+            fail invalid("hole ${i + 1} at (${sc.num(h.x)}, ${sc.num(h.y)}) with diameter ${sc.num(h.diameter)} does not fit on the flat part of the plate, x ${sc.fixed(lo.x, 3)} to ${sc.fixed(hi.x, 3)}, y ${sc.fixed(lo.y, 3)} to ${sc.fixed(hi.y, 3)}")
+        }
+        for j in 0..i {
+            let o = p.holes[j]
+            if std.f64.hypot(h.x - o.x, h.y - o.y) < r + 0.5 * o.diameter { fail invalid("holes ${j + 1} and ${i + 1} overlap") }
+        }
+    }
+}

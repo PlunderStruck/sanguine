@@ -1,0 +1,85 @@
+namespace sc.import
+
+/// A `.gltf` document with its bytes in files called `shape` and `look`.
+fn split_box(shape: str, look: str) -> (str, Vec<u8>) needs { std.tasks.Tasks } fails { sc.Error, std.Malformed, std.json.Bad } {
+    let (json, bin) = sc.export.split_glb(sc.export.glb(sc.export.textured_box(), .{})?)?
+    let shape_uri = std.json.encode(shape)
+    let look_uri = std.json.encode(look)
+    for (path, to) in [("buffers.0.uri", shape_uri), ("images.0.bufferView", ""), ("images.0.uri", look_uri)] { json = sc.export.with(std.json.Value.parse(json)?, path, to) }
+    (json, bin)
+}
+test "a gltf file brings the files beside it" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/model/parts dir")?
+            let (json, bin) = split_box("parts%20dir/shape.bin", "./look.png")?
+            std.sys.Fs.write("/model/box.gltf", std.bytes.of_str(json))?
+            std.sys.Fs.write("/model/parts dir/shape.bin", bin)?
+            std.sys.Fs.write("/model/look.png", sc.export.TINY_PNG.to_vec())?
+            let (m, note) = gltf_file("/model/box.gltf", .{})?
+            assert m.faces.len() == 6 && note == .None
+            assert m.materials[0].base_color_tex is .Some(t) && t.data == sc.export.TINY_PNG.to_vec() && m.materials[0].emissive_tex.is_some()
+            assert gltf_parts_file("/model/box.gltf", .{})?.parts.len() == 1 && sc.io.read_mesh_file("/model/box.gltf", .{})? == m
+            // Bytes alone do not say where to look.
+            assert refusal(try { gltf(std.bytes.of_str(json), .{})? }) == "glTF external URI 'parts%20dir/shape.bin' cannot be loaded from raw bytes; embed as a data URI or load from a file path"
+            // A lost picture costs the picture, a lost shape the file.
+            std.sys.Fs.remove("/model/look.png")?
+            let (plain, lost) = gltf_file("/model/box.gltf", .{})?
+            assert plain.faces.len() == 6 && plain.materials[0].base_color_tex.is_none() && lost == .Some("GLB features not kept on import: base-color images")
+            std.sys.Fs.remove("/model/parts dir/shape.bin")?
+            assert refusal(try { gltf_file("/model/box.gltf", .{})?.0 }) == "read /model/parts dir/shape.bin: no such file"
+            assert refusal(try { gltf_file("/model/none.gltf", .{})?.0 }) == "read /model/none.gltf: no such file"
+        }
+    }
+}
+test "a gltf file cannot reach outside its folder or bring too much" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/model")?
+            std.sys.Fs.write("/secret.bin", Vec.filled(4096, 7))?
+            for uri in ["../secret.bin", "%2e%2e/secret.bin", "a/../../secret.bin", "/secret.bin", "..\\secret.bin", "C:/secret.bin", "http://host/secret.bin", "", "a%00b"] {
+                std.sys.Fs.write("/model/box.gltf", std.bytes.of_str(split_box(uri, "look.png")?.0))?
+                assert refusal(try { gltf_file("/model/box.gltf", .{})?.0 }) == "glTF external URI '$uri' must be a safe relative path"
+            }
+            // The same goes for a picture, which is then left out.
+            let (json, bin) = split_box("shape.bin", "../secret.bin")?
+            std.sys.Fs.write("/model/box.gltf", std.bytes.of_str(json))?
+            std.sys.Fs.write("/model/shape.bin", bin)?
+            assert gltf_file("/model/box.gltf", .{})?.0.materials[0].base_color_tex.is_none()
+            assert refusal(try { gltf_file("/model/box.gltf", max_bytes: 600)?.0 }).starts_with("read /model/")
+            assert refusal(try { sc.io.read_mesh_file("/model/none.glb", .{})? }) == "read /model/none.glb: no such file"
+        }
+    }
+}
+
+test "files beside a gltf share one size limit" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/model")?
+            let (json, bin) = split_box("shape.bin", "look.png")?
+            std.sys.Fs.write("/model/shape.bin", bin)?
+            let padded: fn([u8]) -> Vec<u8> = { b => let v = b.to_vec(); while v.len() < 2000 { v.push(0) }; v }
+            std.sys.Fs.write("/model/look.png", padded(sc.export.TINY_PNG))?
+            std.sys.Fs.write("/model/glow.jpg", padded(sc.export.TINY_JPEG))?
+            for (path, to) in [("images.1.bufferView", ""), ("images.1.uri", "\"glow.jpg\"")] { json = sc.export.with(std.json.Value.parse(json)?, path, to) }
+            std.sys.Fs.write("/model/box.gltf", std.bytes.of_str(json))?
+            let both = gltf_file("/model/box.gltf", .{})?.0.materials[0].clone()
+            assert both.base_color_tex.is_some() && both.emissive_tex.is_some()
+            let one = gltf_file("/model/box.gltf", max_bytes: 3500)?.0.materials[0].clone()
+            assert one.base_color_tex.is_some() && one.emissive_tex.is_none()
+            // A picture for a second set of texture coordinates cannot be kept, so it takes no room either.
+            std.sys.Fs.write("/model/box.gltf", std.bytes.of_str(sc.export.with(std.json.Value.parse(json)?, "materials.0.pbrMetallicRoughness.baseColorTexture.texCoord", "1")))?
+            let other = gltf_file("/model/box.gltf", max_bytes: 3500)?.0.materials[0].clone()
+            assert other.base_color_tex.is_none() && other.emissive_tex.is_some()
+
+            std.sys.Fs.write("/model/more.bin", Vec.filled(3000, 0))?
+            std.sys.Fs.write("/model/box.gltf", std.bytes.of_str(sc.export.with(std.json.Value.parse(json)?, "buffers.1", "{\"byteLength\":3000,\"uri\":\"more.bin\"}")))?
+            assert refusal(try { gltf_file("/model/box.gltf", max_bytes: 3500)?.0 }) == "read /model/more.bin: not a plain file of at most ${3500 - bin.len()} bytes"
+        }
+    }
+}
+test "an unknown format is named with what can be read" {
+    assert unsupported_extension(".IGES").msg == "unsupported import extension '.iges' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+    assert (try readable("STP")) is .Err(e) && e.msg == unsupported_extension("stp").msg && e.msg.contains("part.stp")
+    assert unsupported_extension("STEP").msg.ends_with(".svg). Convert STEP with the optional CLI `sanguine-cad import-step part.step --out part.glb`, then use load(\"part.glb\")")
+}

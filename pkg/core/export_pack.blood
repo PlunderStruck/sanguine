@@ -1,0 +1,233 @@
+namespace sc.export
+
+/// How model space becomes glTF space: Z-up units to Y-up metres.
+@derive(Copy) struct Space { yup: bool, metres: f64 }
+@inline fn Space.dir(s: Space, d: sc.V3) -> sc.V3 { if s.yup { sc.v3(d.x, d.z, -d.y) } else { d } }
+@inline fn Space.point(s: Space, p: sc.V3) -> sc.V3 { s.dir(p.scale(s.metres)) }
+fn Space.up(s: Space) -> [f32; 3] { if s.yup { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] } }
+
+/// One glTF primitive: the triangles of one material, with equal corners merged into vertices.
+struct Prim {
+    /// Which of the mesh's materials draws it.
+    slot: u64
+    points: Vec<[f32; 3]> = []
+    normals: Vec<[f32; 3]> = []
+    uvs: Vec<[f32; 2]> = []
+    tangents: Vec<[f32; 4]> = []
+    colors: Vec<[u16; 4]> = []
+    tris: Vec<[u32; 3]> = []
+    /// Runs of triangles on one exact surface: how many, and the surface's id plus one, negative
+    /// when the face looks the other way, 0 for none.
+    surfaces: Vec<(u64, i64)> = []
+    /// Runs of triangle pairs that were four-cornered faces: first triangle and number of pairs.
+    quads: Vec<(u64, u64)> = []
+    lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    see_through: bool = false
+}
+
+/// What must agree, besides the place, before two corners become one vertex.
+@derive(Copy, Eq) priv struct Look { normal: u64, uv: u64, color: u64 }
+/// `last` has the newest vertex of each place, and `older` leads from each vertex to the one before it at its place.
+priv struct Group { prim: Prim, looks: Vec<Look>, older: Vec<u32>, last: Vec<u32>, has_uvs: bool, has_colors: bool }
+priv const NO_VERTEX: u32 = 0xFFFFFFFF
+/// The vertex of a place with this look, or `.None` when it has none yet.
+@inline priv fn Group.find(g: Group, place: u64, look: Look) -> Option<u32> {
+    if place >= g.last.len() { return .None }
+    let v = g.last[place]
+    while v != NO_VERTEX {
+        if g.looks[v.to_u64()] == look { return .Some(v) }
+        v = g.older[v.to_u64()]
+    }
+    .None
+}
+priv fn Group.note(mut g: Group, place: u64, look: Look) {
+    while g.last.len() <= place { g.last.push(NO_VERTEX) }
+    g.older.push(g.last[place])
+    g.last[place] = g.looks.len().to_u32()
+    g.looks.push(look)
+}
+
+/// The places a mesh has corners at. Points that are the same as written are one place, and no others: when some of the
+/// faces that meet in a point get its neighbour's place, a crack opens between them and the rest.
+priv struct Places { seen: Map<(u32, u32, u32), ()>, of_vert: Vec<u32> }
+@inline priv fn Places.at(mut s: Places, vert: u64, p: [f32; 3]) -> u64 {
+    if s.of_vert[vert] == NO_VERTEX { s.of_vert[vert] = s.seen.ensure((bits_of(p[0]), bits_of(p[1]), bits_of(p[2])), ()).to_u32() }
+    s.of_vert[vert].to_u64()
+}
+
+/// The bits of a number, the same for both zeros.
+@inline priv fn bits_of(x: f32) -> u32 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+/// The frame turned metal is unrolled in: distance from the axis, and angle round it.
+@derive(Copy) priv struct Lathe { origin: sc.V3, axis: sc.V3, side: sc.V3, front: sc.V3 }
+priv fn Lathe.of(m: sc.Mesh, metres: f64) -> Option<Lathe> {
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        let a = if axis.len_sq() > 1e-18 { axis.normalized() } else { sc.AXIS_Z }
+        let side = sc.ortho_ref_dir(a, .None)
+        return .Some(Lathe { origin: origin.scale(metres), axis: a, side, front: a.cross(side).normalized() })
+    }
+    .None
+}
+priv fn Lathe.uv(l: Lathe, p: sc.V3) -> [f32; 2] {
+    let d = p.sub(l.origin)
+    let x = d.dot(l.side)
+    let y = d.dot(l.front)
+    let r = std.f64.hypot(x, y)
+    let turn = if r > 1e-9 { (std.f64.atan2(y, x) + std.f64.PI) / (2.0 * std.f64.PI) } else { 0.0 }
+    [r.to_f32(), (turn + d.dot(l.axis)).to_f32()]
+}
+/// Texture coordinates taken from the two axes a face looks along least.
+priv fn box_uv(p: sc.V3, n: sc.V3) -> [f32; 2] {
+    let x = std.f64.abs(n.x)
+    let y = std.f64.abs(n.y)
+    let z = std.f64.abs(n.z)
+    if z >= x && z >= y { [p.x.to_f32(), p.y.to_f32()] } else if x >= y { [p.y.to_f32(), p.z.to_f32()] } else { [p.x.to_f32(), p.z.to_f32()] }
+}
+
+/// `d` as a unit vector of 32-bit numbers, or `.None` when it has no direction.
+priv fn unit_f32(d: sc.V3) -> Option<[f32; 3]> {
+    let a = d.to_f32_array()
+    let v = sc.v3(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+    let l2 = v.len_sq()
+    if !v.is_finite() || !(l2 > 1e-12) { return .None }
+    .Some(v.scale(1.0 / std.f64.sqrt(l2)).to_f32_array())
+}
+@inline priv fn normal_key(n: [f32; 3]) -> u64 {
+    let q: fn(f32) -> u64 = { x => (std.f64.round(x.to_f64() * 1e4).to_i64() + 32768).to_u64() }
+    q(n[0]) | (q(n[1]) << 16) | (q(n[2]) << 32)
+}
+@inline priv fn uv_key(uv: [f32; 2]) -> u64 {
+    let q: fn(f32) -> u64 = { x => if x == 0.0 { 0 } else { x.to_bits().to_u64() } }
+    q(uv[0]) | (q(uv[1]) << 32)
+}
+priv const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+/// A corner's colour as light, for programs that multiply it by the light of the material's colour `base`. The model
+/// multiplies the colours themselves, which gives more in the dark, so the difference goes in here.
+priv fn color_u16(c: [f32; 4], base: [f32; 4]) -> [u16; 4] {
+    let q: fn(f32) -> u16 = { x => std.f64.round(std.f64.clamp(x.to_f64(), 0.0, 1.0) * 65535.0).to_u16() }
+    let out = [0u16; 4]
+    for k in 0..4u64 {
+        let own = if std.f32.is_finite(c[k]) { c[k] } else { 1.0 }
+        out[k] = q(if k == 3 { own } else { tint_to_light(own, base[k]) })
+    }
+    out
+}
+
+priv fn groups_of(m: sc.Mesh) -> Vec<Group> {
+    let n = std.num.max(m.materials.len(), 1)
+    let groups = [Group { prim: Prim { slot }, looks: [], older: [], last: [], has_uvs: m.tangent_mode.is_some(), has_colors: false } for slot in 0..n]
+    for f in m.faces {
+        let g = std.num.min(f.mat_id.to_u64(), n - 1)
+        if f.has_uvs() { groups[g].has_uvs = true }
+        if f.has_colors() { groups[g].has_colors = true }
+    }
+    groups
+}
+
+/// Cut `m` into triangles, one primitive per material in slot order. Slots without triangles are left out.
+///
+/// Corners at the same place with the same normal, texture coordinate and colour become one vertex. `by_corner` keeps the
+/// corners of different faces apart instead.
+fn pack(m: sc.Mesh, space: Space, by_corner: bool) -> Vec<Prim> needs { std.tasks.Tasks } fails { sc.Error } {
+    let groups = groups_of(m)
+    let last = groups.len() - 1
+    let places = Places { seen: Map.new(), of_vert: if by_corner { [] } else { Vec.filled(m.verts.len(), NO_VERTEX) } }
+    let lathe = Lathe.of(m, space.metres)
+    let shading = m.corner_normals_parallel()
+    let valid = [s.is_valid() for s in m.surfaces]
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let g = std.num.min(f.mat_id.to_u64(), last)
+        let has_uvs = groups[g].has_uvs
+        let has_colors = groups[g].has_colors
+        let own_uvs = f.has_uvs()
+        let own_colors = f.has_colors()
+        // Without a material the plain look must be told by the corners once any of them has a colour.
+        let base = if m.materials.is_empty() { WHITE } else { m.materials[g].color }
+        let bare = if m.materials.is_empty() { sc.Material.standard().color } else { WHITE }
+        let boxed = has_uvs && !own_uvs && lathe.is_none()
+        let ids = f.ring.view()
+        let normals = shading.of(fi)
+        let surface: i64 = 0
+        if f.surface is .Some(r) {
+            if r.id.to_u64() < valid.len() && valid[r.id.to_u64()] { surface = if r.same_sense { r.id.to_i64() + 1 } else { -r.id.to_i64() - 1 } }
+        }
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        let first = groups[g].prim.tris.len()
+        if by_corner { groups[g].last.clear() }
+        for cut in cuts {
+            let facing = sc.ZERO
+            if boxed {
+                facing = m.face_normal(fi)
+                if facing.len_sq() <= 1e-18 { facing = cut_normal(m, ids, cut) }
+                if facing.len_sq() <= 1e-18 { facing = normals[cut[0]] }
+            }
+            let tri: [u32; 3] = [0, 0, 0]
+            for k in 0..3u64 {
+                let c = cut[k]
+                let world = m.verts[ids[c]].scale(space.metres)
+                let p = space.dir(world).to_f32_array()
+                let n = unit_f32(space.dir(normals[c])) ?? unit_f32(space.dir(cut_normal(m, ids, cut))) ?? unit_f32(space.dir(m.face_normal(fi))) ?? space.up()
+                let uv: [f32; 2] = [0.0, 0.0]
+                if has_uvs {
+                    uv = if own_uvs { f.uvs[c] } else if lathe is .Some(l) { l.uv(world) } else { box_uv(world, facing) }
+                    // glTF counts V downwards from the top of the picture.
+                    uv = [if std.f32.is_finite(uv[0]) { uv[0] } else { 0.0 }, 1.0 - (if std.f32.is_finite(uv[1]) { uv[1] } else { 0.0 })]
+                }
+                let color: [u16; 4] = if has_colors { color_u16(if own_colors { f.colors[c] } else { bare }, base) } else { [65535, 65535, 65535, 65535] }
+                let color_key = color[0].to_u64() | (color[1].to_u64() << 16) | (color[2].to_u64() << 32) | (color[3].to_u64() << 48)
+                let look = Look { normal: normal_key(n), uv: uv_key(uv), color: color_key }
+                let place = if by_corner { c } else { places.at(ids[c], p) }
+                let v = groups[g].prim.points.len().to_u32()
+                if groups[g].find(place, look) is .Some(old) { v = old } else {
+                    groups[g].note(place, look)
+                    if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                        fail sc.err("cannot export to GLB: vertex ${ids[c]} is not a finite 32-bit position")
+                    }
+                    groups[g].prim.add_vertex(p, n)
+                    if has_uvs { groups[g].prim.uvs.push(uv) }
+                    if has_colors {
+                        groups[g].prim.colors.push(color)
+                        if color[3] < 65535 { groups[g].prim.see_through = true }
+                    }
+                }
+                tri[k] = v
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] { continue }
+            groups[g].prim.tris.push(tri)
+            groups[g].prim.add_surface(surface)
+        }
+        if ids.len() == 4 && groups[g].prim.tris.len() == first + 2 { groups[g].prim.add_quad(first) }
+    }
+    let out: Vec<Prim> = []
+    for g in move groups {
+        if g.prim.tris.is_empty() { continue }
+        let p = move g.prim
+        if g.has_uvs { p.tangents = tangents(p, m.tangent_mode, space) }
+        out.push(move p)
+    }
+    out
+}
+priv fn cut_normal(m: sc.Mesh, ids: [u64], cut: [u64; 3]) -> sc.V3 {
+    let a = m.verts[ids[cut[0]]]
+    m.verts[ids[cut[1]]].sub(a).cross(m.verts[ids[cut[2]]].sub(a)).normalized()
+}
+priv fn Prim.add_vertex(mut p: Prim, at: [f32; 3], normal: [f32; 3]) {
+    for k in 0..3u64 {
+        p.lo[k] = std.f32.min(p.lo[k], at[k])
+        p.hi[k] = std.f32.max(p.hi[k], at[k])
+    }
+    p.points.push(at)
+    p.normals.push(normal)
+}
+priv fn Prim.add_surface(mut p: Prim, code: i64) {
+    let n = p.surfaces.len()
+    if n > 0 && p.surfaces[n - 1].1 == code { p.surfaces[n - 1].0 += 1 } else { p.surfaces.push((1, code)) }
+}
+priv fn Prim.add_quad(mut p: Prim, first: u64) {
+    let n = p.quads.len()
+    if n > 0 && p.quads[n - 1].0 + p.quads[n - 1].1 * 2 == first { p.quads[n - 1].1 += 1 } else { p.quads.push((first, 1)) }
+}

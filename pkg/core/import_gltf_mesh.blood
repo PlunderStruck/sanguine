@@ -1,0 +1,334 @@
+namespace sc.import
+
+/// One primitive of a file where it stands in model space, before equal points are joined.
+struct Piece {
+    /// The points its triangles use, in file order, with a texture coordinate and a colour for each
+    /// when the file has them.
+    points: Vec<sc.V3>, uvs: Vec<[f32; 2]>, colors: Vec<[f32; 4]>
+    tris: Vec<[u32; 3]>
+    slot: u16
+    /// Exact surface of each triangle, or empty when none has one.
+    surfaces: Vec<Option<sc.SurfaceRef>>
+    /// The other half of a former quad for each triangle, or `ALONE`. Empty when there are no quads.
+    halves: Vec<u32>
+}
+priv const ALONE: u32 = 0xFFFFFFFF
+
+/// What reading one file may still do, and scratch space for its vertices.
+struct Allowance {
+    max_faces: u64
+    faces: u64 = 0
+    points: u64 = 0
+    /// Triangles that may still be looked at. Many small nodes can show one large mesh whose
+    /// triangles all fall flat, and flat triangles do not count as faces.
+    looks: u64
+    /// For each vertex of the primitive being read: the round it was last used in, and its place in the piece.
+    round: u32 = 0
+    used_in: Vec<u32> = []
+    seat: Vec<u32> = []
+}
+fn Allowance.new(max_faces: u64) -> Allowance { Allowance { max_faces, looks: std.num.max(max_faces, 4096) * 16 } }
+fn Allowance.too_many(a: Allowance) -> sc.Error { sc.err("GLB exceeds max face budget (${a.max_faces})") }
+fn Allowance.look_at(mut a: Allowance, n: u64) fails { sc.Error } {
+    if n > a.looks { fail a.too_many() }
+    a.looks -= n
+}
+
+/// How many triangles `n` corners make in a mode, or 0 for modes that draw points and lines.
+priv fn triangle_count(mode: u64, n: u64) -> u64 { if mode == 4 { n / 3 } else if mode == 5 || mode == 6 { std.num.max(n, 2) - 2 } else { 0 } }
+/// The three corners of triangle `i`. Every second one of a strip runs the other way round.
+@inline priv fn corners_of(mode: u64, i: u64) -> [u64; 3] {
+    if mode == 4 { [3 * i, 3 * i + 1, 3 * i + 2] } else if mode == 6 { [0, i + 1, i + 2] } else if i % 2 == 0 { [i, i + 1, i + 2] } else { [i, i + 2, i + 1] }
+}
+
+/// Read primitive `p` as it stands at `at`. `.None` when it draws no triangles.
+fn Gltf.piece(g: Gltf, bin: Bin, p: Primitive, at: Affine, yup: bool, slot: u16, base: [f32; 4], place: UvPlace, quads: bool, mut allow: Allowance) -> Option<Piece> fails { sc.Error } {
+    let .Some(position) = p.position else { return .None }
+    let pos = g.accessor(position, "POSITION")?
+    if pos.component == 0 { pos.component = 5126 }
+    if component_size(pos.component) == 0 || pos.component == 5125 { fail sc.err("GLB unsupported POSITION componentType ${pos.component}") }
+    if pos.sparse { fail sc.err("GLB POSITION uses a sparse accessor, which this importer cannot decode") }
+    let .Some(from) = g.lane(bin, pos, "POSITION", 3, false)? else { fail sc.err("GLB POSITION buffer slice out of bounds") }
+    let max_points = allow.max_faces * 3
+    if from.count > max_points { fail sc.err("GLB POSITION vertex count (${from.count}) exceeds vertex budget ($max_points, derived from max face budget ${allow.max_faces}; raise with --max-faces or SANGUINE_MAX_FACES)") }
+
+    let ids: Option<Lane> = .None
+    let n = from.count
+    if p.indices is .Some(i) {
+        let a = g.accessor(i, "indices")?
+        if a.component == 0 { a.component = 5123 }
+        if a.component != 5121 && a.component != 5123 && a.component != 5125 { fail sc.err("GLB unsupported index componentType ${a.component}") }
+        if a.sparse { fail sc.err("GLB indices use a sparse accessor, which this importer cannot decode") }
+        if a.count == 0 { return .None }
+        let .Some(l) = g.lane(bin, a, "indices", 1, true)? else { fail sc.err("GLB indices buffer out of bounds") }
+        if l.count > max_points + 3 { fail allow.too_many() }
+        n = l.count
+        ids = .Some(Lane { normalized: false, ..l })
+    }
+    let count = triangle_count(p.mode, n)
+    allow.look_at(count + n / 16)?
+    if count == 0 { return .None }
+
+    // Only the vertices the triangles name are read: many primitives may share one long list.
+    if allow.round == std.u32.MAX { allow = Allowance { round: 0, used_in: [], seat: [], ..allow } }
+    allow.round += 1
+    while allow.used_in.len() < from.count {
+        allow.used_in.push(0)
+        allow.seat.push(0)
+    }
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(count)
+    let used: Vec<u32> = []
+    let mirrored = at.volume() < 0.0
+    for t in 0..count {
+        let c = corners_of(p.mode, t)
+        if mirrored { c = [c[0], c[2], c[1]] }
+        let tri: [u32; 3] = [0, 0, 0]
+        for k in 0..3u64 {
+            let v = if ids is .Some(l) { l.number(bin.data, c[k], 0).to_u64() } else { c[k] }
+            if v >= from.count { fail sc.err("GLB index exceeds POSITION count") }
+            tri[k] = v.to_u32()
+            if allow.used_in[v] != allow.round {
+                allow.used_in[v] = allow.round
+                used.push(v.to_u32())
+            }
+        }
+        tris.push(tri)
+    }
+    used.sort()
+    allow.points += used.len()
+    if allow.points > max_points { fail sc.err("GLB scene exceeds total position budget ($max_points vertices from max face budget ${allow.max_faces}; raise with --max-faces or SANGUINE_MAX_FACES)") }
+    let out = Piece { points: Vec.with_capacity(used.len()), uvs: [], colors: [], tris: move tris, slot, surfaces: [], halves: [] }
+    for i in 0..used.len() {
+        let v = used[i].to_u64()
+        allow.seat[v] = i.to_u32()
+        let w = at.point(sc.v3(from.number(bin.data, v, 0), from.number(bin.data, v, 1), from.number(bin.data, v, 2)))
+        if !w.is_finite() { fail sc.err("GLB contains non-finite vertex") }
+        out.points.push(if yup { z_up(w) } else { w })
+    }
+    for t in mut out.tris { t = [allow.seat[t[0].to_u64()], allow.seat[t[1].to_u64()], allow.seat[t[2].to_u64()]] }
+    out.uvs = g.uvs_of(bin, p, from.count, used, place)?
+    out.colors = g.colors_of(bin, p, base, from.count, used)?
+    if quads && p.mode == 4 { out.halves = halves_of(p, count) }
+    .Some(move out)
+}
+
+/// Texture coordinates of the vertices `used`, laid out as the material's picture is, with V counted
+/// upwards. Empty when the file has none in a form that can be read.
+priv fn Gltf.uvs_of(g: Gltf, bin: Bin, p: Primitive, count: u64, used: [u32], place: UvPlace) -> Vec<[f32; 2]> fails { sc.Error } {
+    let out: Vec<[f32; 2]> = []
+    let .Some(id) = p.uv else { return out }
+    let a = g.accessor(id, "TEXCOORD_0")?
+    // Without a view the values are zeros or sparse.
+    if a.view_id.is_none() || a.sparse || a.lanes != 2 || a.count != count { return out }
+    if !(a.component == 5126 || a.normalized && (a.component == 5121 || a.component == 5123)) { return out }
+    let .Some(l) = g.lane(bin, a, "TEXCOORD_0", 2, false)? else { return out }
+    let finite: fn(f64) -> f32 = { x => if std.f32.is_finite(x.to_f32()) { x.to_f32() } else { 0.0 } }
+    out.reserve(used.len())
+    for i in used {
+        let u = finite(l.number(bin.data, i.to_u64(), 0)).to_f64()
+        let v = finite(l.number(bin.data, i.to_u64(), 1)).to_f64()
+        out.push([finite(place.u[0] * u + place.u[1] * v + place.u[2]), 1.0 - finite(place.v[0] * u + place.v[1] * v + place.v[2])])
+    }
+    out
+}
+/// Vertex colours of the vertices `used`, as the sRGB that `base`, the material's colour, is multiplied by. Empty when the file has none in a form that can be read.
+priv fn Gltf.colors_of(g: Gltf, bin: Bin, p: Primitive, base: [f32; 4], count: u64, used: [u32]) -> Vec<[f32; 4]> fails { sc.Error } {
+    let out: Vec<[f32; 4]> = []
+    let .Some(id) = p.color else { return out }
+    let a = g.accessor(id, "COLOR_0")?
+    if a.component == 0 { a.component = 5126 }
+    if a.sparse || a.count != count || a.lanes < 3 || a.component != 5121 && a.component != 5123 && a.component != 5126 { return out }
+    // glTF asks for normalized integers here; files that forget to say so mean them too.
+    a.normalized = true
+    let .Some(l) = g.lane(bin, a, "COLOR_0", a.lanes, false)? else { return out }
+    out.reserve(used.len())
+    for i in used {
+        let c: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+        for k in 0..a.lanes {
+            let x = l.number(bin.data, i.to_u64(), k).to_f32()
+            if std.f32.is_finite(x) { c[k] = x }
+        }
+        out.push([sc.export.tint_from_light(c[0], base[0]), sc.export.tint_from_light(c[1], base[1]), sc.export.tint_from_light(c[2], base[2]), std.f32.clamp(c[3], 0.0, 1.0)])
+    }
+    out
+}
+
+/// Which triangles were one quad before the file was written.
+priv fn halves_of(p: Primitive, count: u64) -> Vec<u32> {
+    if p.quad_runs.is_empty() && p.quad_pairs.is_empty() { return [] }
+    let out: Vec<u32> = Vec.filled(count, ALONE)
+    for (first, pairs) in p.quad_runs {
+        // Runs come in order, so the rest lie past the end too.
+        if first + 1 >= count { break }
+        let t = first
+        for _ in 0..pairs {
+            if t + 1 >= count { break }
+            out[t] = (t + 1).to_u32()
+            out[t + 1] = t.to_u32()
+            t += 2
+        }
+    }
+    let tried: u64 = 0
+    for (a, b) in p.quad_pairs {
+        if tried == count { break }
+        tried += 1
+        if a < count && b < count && a != b && out[a] == ALONE && out[b] == ALONE {
+            out[a] = b.to_u32()
+            out[b] = a.to_u32()
+        }
+    }
+    out
+}
+
+/// Exact surface of each triangle of a primitive. Surfaces are added to `m` the first time a triangle names them.
+fn FileMesh.surfaces_of(f: FileMesh, p: Primitive, count: u64, at: Affine, yup: bool, mut m: sc.Mesh, mut ids: Map<u64, Option<u32>>) -> Vec<Option<sc.SurfaceRef>> {
+    let out: Vec<Option<sc.SurfaceRef>> = []
+    if p.mode != 4 || f.surfaces.is_empty() || p.surfaces.is_empty() { return out }
+    out.reserve(count)
+    for (n, code) in p.surfaces {
+        if out.len() >= count { break }
+        let one: Option<sc.SurfaceRef> = .None
+        let place = if code == std.i64.MIN { 0 } else { std.i64.abs(code).to_u64() }
+        if place > 0 && place <= f.surfaces.len() {
+            let known = ids.lookup(place)
+            if known.is_none() {
+                let id: Option<u32> = .None
+                if f.surfaces[place - 1] is .Some(note) { if note.placed(at, yup) is .Some(s) { id = .Some(m.add_surface(s)) } }
+                ids.insert(place, id)
+                known = .Some(id)
+            }
+            if (known ?? .None) is .Some(id) { one = .Some(sc.SurfaceRef { id, same_sense: code > 0 }) }
+        }
+        for _ in 0..std.num.min(n, count - out.len()) { out.push(one) }
+    }
+    out
+}
+
+/// Grid steps per metre that keep the details of a piece this size apart: 10 micrometres, finer in pieces under a metre.
+priv fn steps_for(pieces: [Piece]) -> f64 {
+    let least = 1.0
+    for p in pieces {
+        let size = sc.Aabb.of(p.points).size().len()
+        if size > 0.0 && size < least { least = size }
+    }
+    std.f64.min(1e5 / least, 1e12)
+}
+/// Grid step number of `x`. Far out, where numbers are coarser than the grid, their own bits tell them apart.
+@inline priv fn grid_step(x: f64, steps: f64) -> u64 {
+    let s = std.f64.round(x * steps)
+    if std.f64.abs(s) < 4503599627370496.0 { s.to_i64().to_u64() } else { x.to_bits() }
+}
+
+/// A face to be made: which piece it is from, the first triangle in it, and its corners as points of
+/// the piece. A triangle has `NOWHERE` for a fourth.
+@derive(Copy) priv struct Drawn { piece: u32, tri: u32, corners: [u32; 4] }
+priv const NOWHERE: u32 = 0xFFFFFFFF
+/// Some triangles of a piece, and where the ids of its points start.
+@derive(Copy) priv struct Stretch { piece: u64, ids_at: u64, from: u64, to: u64 }
+
+/// Join the pieces into `m`: near points become one vertex, and triangle pairs that were quads become quads again.
+fn assemble(mut m: sc.Mesh, pieces: [Piece], h: Hash, mut allow: Allowance) needs { std.tasks.Tasks } fails { sc.Error } {
+    let steps = steps_for(pieces)
+    let points: Vec<sc.V3> = []
+    let jobs: Vec<Stretch> = []
+    for i in 0..pieces.len {
+        for (from, to) in sc.shares(pieces[i].tris.len(), SHARE) { jobs.push(Stretch { piece: i, ids_at: points.len(), from, to }) }
+        points.append_copy(pieces[i].points)
+    }
+    let spots: Vec<Spot> = Vec.filled(points.len(), Spot { x: 0, y: 0, z: 0 })
+    std.tasks.par_for_chunks_mut(mut spots, SHARE) { s, mut part =>
+        for i in 0..part.len {
+            let q = points[s * SHARE + i]
+            part[i] = Spot { x: grid_step(q.x, steps), y: grid_step(q.y, steps), z: grid_step(q.z, steps) }
+        }
+    }
+    let ids = firsts(spots, h)
+    for i in 0..ids.len() {
+        let first = ids[i].to_u64()
+        ids[i] = if first == i { m.add_vert(points[i]).to_u32() } else { ids[first] }
+    }
+    let drawn = std.tasks.par_map_dynamic(jobs, 1) { j => draw(m.verts, pieces[j.piece], ids.view_of()[j.ids_at..], j) }
+    let count: u64 = 0
+    for d in drawn { count += d.len() }
+    if count > allow.max_faces - allow.faces { fail allow.too_many() }
+    allow.faces += count
+    // Where the faces of each stretch start.
+    let all: Vec<(Drawn, u64)> = Vec.with_capacity(count)
+    for i in 0..jobs.len() { for d in drawn[i] { all.push((d, jobs[i].ids_at)) } }
+    let first = m.next_lineage
+    m.next_lineage += count
+    m.faces = std.tasks.par_map_dynamic([f for f in 0..count], 4096) { f =>
+        let (d, at) = all[f]
+        face_of(pieces[d.piece.to_u64()], ids.view_of()[at..], d, first + f)
+    }
+}
+/// The faces that some triangles of a piece make, without the flat ones.
+priv fn draw(verts: [sc.V3], p: Piece, ids: [u32], j: Stretch) -> Vec<Drawn> {
+    let out: Vec<Drawn> = Vec.with_capacity(j.to - j.from)
+    let piece = j.piece.to_u32()
+    for t in j.from..j.to {
+        let c = p.tris[t]
+        if is_flat(ids, c) { continue }
+        if p.halves.len() > 0 && p.halves[t] != ALONE {
+            let other = p.halves[t].to_u64()
+            // The earlier of two halves draws the quad.
+            if quad_of(verts, p, ids, std.num.min(t, other), std.num.max(t, other)) is .Some(q) {
+                if t < other { out.push(Drawn { piece, tri: t.to_u32(), corners: q }) }
+                continue
+            }
+        }
+        out.push(Drawn { piece, tri: t.to_u32(), corners: [c[0], c[1], c[2], NOWHERE] })
+    }
+    out
+}
+@inline priv fn is_flat(ids: [u32], c: [u32; 3]) -> bool {
+    let a = ids[c[0].to_u64()]
+    let b = ids[c[1].to_u64()]
+    let d = ids[c[2].to_u64()]
+    a == b || b == d || d == a
+}
+priv fn face_of(p: Piece, ids: [u32], d: Drawn, lineage: u64) -> sc.Face {
+    let id: fn([u32], u32) -> u64 = { ids, c => ids[c.to_u64()].to_u64() }
+    let c = d.corners
+    let used = if c[3] == NOWHERE { c[0..3] } else { c[0..4] }
+    let ring = if c[3] == NOWHERE { sc.Ring.tri(id(ids, c[0]), id(ids, c[1]), id(ids, c[2])) } else { sc.Ring.quad(id(ids, c[0]), id(ids, c[1]), id(ids, c[2]), id(ids, c[3])) }
+    let f = sc.Face { ring: move ring, lineage, tags: sc.Tags.one("imported"), mat_id: p.slot }
+    if d.tri.to_u64() < p.surfaces.len() { f.surface = p.surfaces[d.tri.to_u64()] }
+    if p.colors.len() > 0 { f.colors = [p.colors[c.to_u64()] for c in used] }
+    if p.uvs.len() > 0 { f.uvs = [p.uvs[c.to_u64()] for c in used] }
+    f
+}
+
+/// The corners of the quad that two triangles make, when they lie on one surface, share a side, agree on its
+/// texture coordinates, and cutting the quad the other way gives two good triangles too.
+priv fn quad_of(verts: [sc.V3], p: Piece, ids: [u32], t0: u64, t1: u64) -> Option<[u32; 4]> {
+    if p.surfaces.len() > 0 && p.surfaces[t0] != p.surfaces[t1] { return .None }
+    let c0 = p.tris[t0]
+    let c1 = p.tris[t1]
+    if is_flat(ids, c0) || is_flat(ids, c1) { return .None }
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            let a = c0[i]
+            let b = c0[(i + 1) % 3]
+            if ids[c1[j].to_u64()] != ids[b.to_u64()] || ids[c1[(j + 1) % 3].to_u64()] != ids[a.to_u64()] { continue }
+            let c = c0[(i + 2) % 3]
+            let d = c1[(j + 2) % 3]
+            if ids[c.to_u64()] == ids[d.to_u64()] { return .None }
+            if p.uvs.len() > 0 && !(near_uv(p.uvs[a.to_u64()], p.uvs[c1[(j + 1) % 3].to_u64()]) && near_uv(p.uvs[b.to_u64()], p.uvs[c1[j].to_u64()])) { return .None }
+            let pa = verts[ids[a.to_u64()].to_u64()]
+            let pb = verts[ids[b.to_u64()].to_u64()]
+            let pc = verts[ids[c.to_u64()].to_u64()]
+            let pd = verts[ids[d.to_u64()].to_u64()]
+            let n0 = pb.sub(pa).cross(pc.sub(pa))
+            let n1 = pa.sub(pb).cross(pd.sub(pb))
+            let n = n0.add(n1)
+            let size = pb.sub(pa).len_sq() + pc.sub(pa).len_sq() + pd.sub(pb).len_sq()
+            let least = 1e-20 * size * size
+            if !(n0.len_sq() > least && n1.len_sq() > least && n.len_sq() > least) { return .None }
+            if !(pd.sub(pa).cross(pc.sub(pa)).dot(n) > 0.0 && pc.sub(pb).cross(pd.sub(pb)).dot(n) > 0.0) { return .None }
+            return .Some([a, d, b, c])
+        }
+    }
+    .None
+}
+priv fn near_uv(a: [f32; 2], b: [f32; 2]) -> bool { std.f32.abs(a[0] - b[0]) <= 1e-6 && std.f32.abs(a[1] - b[1]) <= 1e-6 }

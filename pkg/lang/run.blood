@@ -1,0 +1,160 @@
+namespace sc.lang
+
+/// Runs a script from its first statement to its last. An error stops it there; undoing what it did to
+/// the scene is up to the caller.
+priv fn run_pipe(table: sc.lang.Table, src: str) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let env = Env.new()
+    env.reset_vars(sc.lang.Host.scalars(), sc.lang.Host.forms())?
+    run_text(table, mut env, src)?
+    if env.lone is .Some(l) {
+        let instead = sc.lang.Host.last_part() ?? "none"
+        let what = "line ${l.line}: '${l.name} = ${l.word}' evaluates to selector keyword '${l.word}', not a part"
+        if sc.lang.Host.settings().strict { fail bad("$what (no part '${l.name}' was created; export would fall back to '$instead')") }
+        sc.lang.Host.warn("$what; exporting '$instead'")
+    }
+    for (line, name) in env.drafts {
+        if !(env.vars.get_view(name) is .Some(slot) && slot.value.is_form()) { continue }
+        sc.lang.Host.warn("line $line: '$name' is a form, which is not a scene part and is not exported; draw it with '$name = $name | mesh()', or name it '_$name' if it is a helper")
+    }
+    sc.lang.Host.finish()
+}
+
+/// Runs the statements of one text.
+priv fn run_text(table: sc.lang.Table, mut env: sc.lang.Env, src: str) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let toks = tokenize(src)?
+    if env.code.nodes.len() + toks.len() > MAX_NODES { fail bad("the script and its includes are longer than $MAX_NODES symbols") }
+    let p = Parser.new(move toks)
+    let most = sc.lang.Host.settings().max_statements
+    while !p.at_end() {
+        env.statements += 1
+        if most > 0 && env.statements > most {
+            fail bad("script exceeds maximum statement limit ($most). Use list comprehensions, at=[...], inst(), or split across multiple eval calls")
+        }
+        let taken = Taken { not_: is_taken(env, "not"), if_: env.vars.contains("if") || sc.lang.Host.has_part("if") }
+        p.code = std.mem.replace(mut env.code, .{})
+        let s = p.statement(taken, table)
+        env.code = std.mem.replace(mut p.code, .{})
+        run_statement(table, mut env, s)?
+        if env.includes.len() == 0 {
+            let (meshes, forms) = env.live()
+            sc.lang.Host.keep(meshes, forms)
+        }
+    }
+}
+
+priv fn is_taken(env: sc.lang.Env, name: str) -> bool needs { sc.lang.Host } {
+    env.vars.contains(name) || env.macros.contains(name) || sc.lang.Host.has_part(name) || env.local(name) is .Some(_)
+}
+
+/// Runs the script at `path` as if it stood here, but with paths that start from its own folder.
+priv fn run_include(table: sc.lang.Table, mut env: sc.lang.Env, path: str, ctx: str, depth: u64,
+) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    if env.includes.len() >= MAX_INCLUDE_DEPTH { fail bad("$ctx: include depth exceeds limit ($MAX_INCLUDE_DEPTH)") }
+    let script = sc.lang.Host.include(path, env.dir) catch { e => fail placed(ctx, e) }
+    if env.includes.contains(script.key) { fail bad("$ctx: include cycle detected for '$path'") }
+    env.includes.push(script.key.clone())
+    let dir = std.mem.replace(mut env.dir, script.dir.clone())
+    let now = std.mem.replace(mut env.now, .{})
+    env.base += depth
+    run_text(table, mut env, script.text) catch { e => fail placed("$ctx: in '$path'", e) }
+    env.base -= depth
+    env.now = move now
+    env.dir = move dir
+    let _ = env.includes.try_pop()
+}
+
+priv fn run_statement(table: sc.lang.Table, mut env: sc.lang.Env, s: sc.lang.Statement) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    env.now = .{}
+    env.lone = .None
+    match s.action {
+        .Bad(w) => fail bad(env.code.words[w].clone())
+        .Def { word, params, body } => {
+            let name = env.code.words[word].clone()
+            env.macros.insert(name, sc.lang.Macro { params, body })
+        }
+        .Assert { lhs, op, rhs, msg } => run_assert(table, mut env, s.line, lhs, op, rhs, msg)?
+        .Assign { word, value, lone } => {
+            let name = env.code.words[word].clone()
+            env.now.target = .Some(name.clone())
+            let v = eval(table, mut env, value)?
+            if lone != NONE {
+                let sel = env.code.words[lone].clone()
+                if is_selector_word(sel) && v is .Str(t) | .Axis(t) && t == sel { env.lone = .Some(.{ line: s.line, name: name.clone(), word: sel }) }
+            }
+            assign(mut env, s.line, name, move v)?
+        }
+        .Run { value, lead } => {
+            let v = eval(table, mut env, value)?
+            keep_result(mut env, s.line, v, lead)?
+        }
+    }
+    if env.now.late != NONE { fail bad(env.code.words[env.now.late].clone()) }
+    if s.tail != NONE { fail bad(env.code.words[s.tail].clone()) }
+}
+
+/// `name = v`: a mesh becomes a part, a number or a form a variable the scene remembers. Names that start with
+/// `_` are only variables.
+priv fn assign(mut env: sc.lang.Env, line: u64, name: str, move v: sc.lang.Val) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    if !name.starts_with("_") {
+        if v is .Mesh(id) {
+            let group = std.mem.replace(mut env.now.group, .None)
+            store(mut env, line, name, id, move group)?
+            env.drop_var(name)
+            return
+        }
+        if v is .Num(n) && std.f64.is_finite(n) { sc.lang.Host.set_scalar(name, n) }
+        if v is .Form(id) {
+            sc.lang.Host.set_form(name, id)
+            env.drafts = [d.clone() for d in env.drafts if d.1 != name]
+            env.drafts.push((line, name.clone()))
+        }
+        if v is .List(_) && v.has_mesh() {
+            let old = if sc.lang.Host.has_part(name) { "; the earlier part '$name' is still in the scene and will be exported" } else { "" }
+            sc.lang.Host.warn("line $line: '$name' holds a list of meshes, which is not a scene part and is not exported; use '$name = union([...])' for one part, or name it '_$name' if it is a helper$old")
+        }
+    }
+    env.set_var(name, move v)?
+}
+
+priv fn store(mut env: sc.lang.Env, line: u64, name: str, mesh: u64, move group: Option<sc.lang.Membership>,
+) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = "line $line"
+    let origin = Origin { ctx: ctx.clone(), consumed: std.mem.take(mut env.now.consumed), refined: std.mem.take(mut env.now.refined), group: move group }
+    sc.lang.Host.store(name, mesh, origin) catch { e => fail placed(ctx, e) }
+}
+
+/// A statement without a name. Its mesh becomes the part `result` of an empty scene; otherwise it would
+/// be lost, which is an error.
+priv fn keep_result(mut env: sc.lang.Env, line: u64, v: sc.lang.Val, lead: sc.lang.Lead) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    if v is .List(_) && v.has_mesh() {
+        fail bad("line $line: standalone mesh list would be discarded. Assign it to a variable or combine it with 'part = union([...])'.")
+    }
+    if v.is_form() { fail bad("line $line: standalone form would be discarded. Draw it and keep it: 'name = ... | mesh()'") }
+    let .Mesh(id) = v else { return }
+    if sc.lang.Host.last_part() is .None { return store(mut env, line, "result", id, .None)? }
+    if lead is .Name(w) && sc.lang.Host.has_part(env.code.words[w]) { return }
+    let fix = if lead is .Piped { word, op, chained } {
+        let part = env.code.words[word].clone()
+        "prefix the statement with '$part = ' (e.g. '$part = $part | ${env.code.words[op]}(...)${if chained { " | ..." } else { "" }}')"
+    } else { "assign it to a part (e.g. 'name = ...')" }
+    fail bad("line $line: standalone mesh expression would be discarded. To keep it, $fix")
+}
+
+priv fn run_assert(table: sc.lang.Table, mut env: sc.lang.Env, line: u64, lhs: u64, op: sc.lang.BinOp, rhs: u64, msg: u64,
+) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = "line $line: assert"
+    let left = eval(table, mut env, lhs)?
+    let holds = true
+    let detail = "condition evaluated to false"
+    if rhs == NONE { holds = left.flag(ctx)? } else {
+        let mark = env.held
+        let _ = env.hold(left)?
+        let right = eval(table, mut env, rhs)?
+        env.held = mark
+        holds = compare(op, left, right, ctx)?
+        detail = comparison_text(op, left, right)
+    }
+    let said: Option<str> = if msg == NONE { .None } else { .Some(eval(table, mut env, msg)?.text(ctx)?) }
+    if holds { return }
+    fail .Invariant { context: "line $line", part: "assert", reason: if said is .Some(m) { "$m ($detail)" } else { detail } }
+}

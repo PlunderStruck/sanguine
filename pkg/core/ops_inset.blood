@@ -1,0 +1,424 @@
+namespace sc.ops
+
+/// Texture places and colours over a flat group of faces, for new corners inside it.
+priv struct Paint { uvs: bool, colors: bool, tris: Vec<(u64, [u64; 3])> }
+
+priv fn paint_of(m: sc.Mesh, group: [u64], adj: sc.EdgeAdjacency) -> Paint {
+    let out = Paint { uvs: true, colors: true, tris: [] }
+    for fi in group {
+        out.uvs = out.uvs && m.faces[fi].has_uvs()
+        out.colors = out.colors && m.faces[fi].has_colors()
+    }
+    if out.uvs { out.uvs = is_one_chart(m, group, adj) }
+    if !out.uvs && !out.colors { return out }
+    let cut: Vec<[u64; 3]> = []
+    for fi in group {
+        cut.clear()
+        m.triangulate_face_into(fi, mut cut)
+        for t in cut { out.tris.push((fi, t)) }
+    }
+    out
+}
+/// Whether the picture runs on over every edge inside the group. Across a seam there is nothing to blend.
+priv fn is_one_chart(m: sc.Mesh, group: [u64], adj: sc.EdgeAdjacency) -> bool {
+    for e in 0..adj.len() {
+        let sides = adj.sides(e)
+        let a = ends_of(m, group, sides[0])
+        for s in sides {
+            let b = ends_of(m, group, s)
+            for k in 0..2u64 { if std.f32.abs(a.0[k] - b.0[k]) > 1e-5 || std.f32.abs(a.1[k] - b.1[k]) > 1e-5 { return false } }
+        }
+    }
+    true
+}
+/// The texture places at the lower and the higher vertex of a side.
+priv fn ends_of(m: sc.Mesh, group: [u64], s: sc.Side) -> ([f32; 2], [f32; 2]) {
+    let uvs = m.faces[group[s.face.to_u64()]].uvs.clone()
+    let i = s.pos.to_u64()
+    let j = (i + 1) % uvs.len()
+    if s.forward { (uvs[i], uvs[j]) } else { (uvs[j], uvs[i]) }
+}
+/// Give corner after corner of `f` the values at `p`.
+priv fn paint_corner(paint: Paint, m: sc.Mesh, p: sc.V3, mut f: sc.Face) {
+    let best = std.f64.INFINITY
+    let at: u64 = 0
+    let w = [1.0f64, 0.0, 0.0]
+    for i in 0..paint.tris.len() {
+        let (fi, t) = paint.tris[i]
+        let ring = m.faces[fi].ring.view()
+        if sc.closest_weights(p, [m.verts[ring[t[0]]], m.verts[ring[t[1]]], m.verts[ring[t[2]]]]) is .Some(hit) {
+            if hit.0 < best {
+                best = hit.0
+                at = i
+                w = hit.1
+            }
+        }
+    }
+    if paint.tris.is_empty() { return }
+    let (fi, t) = paint.tris[at]
+    let src = m.faces[fi]
+    if paint.colors { f.colors.push(sc.mix_colors(w, [src.colors[t[0]], src.colors[t[1]], src.colors[t[2]]])) }
+    if paint.uvs {
+        let blend: fn([f64; 3], [[f32; 2]; 3], u64) -> f32 = { w, c, k => (w[0] * c[0][k].to_f64() + w[1] * c[1][k].to_f64() + w[2] * c[2][k].to_f64()).to_f32() }
+        let c = [src.uvs[t[0]], src.uvs[t[1]], src.uvs[t[2]]]
+        f.uvs.push([blend(w, c, 0), blend(w, c, 1)])
+    }
+}
+
+/// A corner of an outline: the face it belongs to and the place in that face's loop.
+@derive(Copy) priv struct Spot { face: u64, at: u64 }
+
+/// One outline of a flat group of faces, moved towards the inside of the group.
+priv struct Border {
+    /// The old corners from each true corner of the outline to the next, both included.
+    chains: Vec<Vec<Spot>>
+    /// Where the true corners go, in space before any push along the normal, and in the plane.
+    inner: Vec<sc.V3>
+    flat: Vec<sc.V2>
+    ids: Vec<u64>
+}
+
+/// How the errors of an inset name what they are about.
+priv struct InsetWords { one: bool, face: u64, amount: f64 }
+priv fn InsetWords.misfit(w: InsetWords, why: str) -> sc.Error {
+    let what = if w.one { "face ${w.face}" } else { "region at face ${w.face}" }
+    sc.err("inset: amount ${sc.num(w.amount)} does not fit $what ($why)")
+}
+priv fn InsetWords.degenerate(w: InsetWords, why: str) -> sc.Error {
+    sc.err(if w.one { "inset: face ${w.face} is degenerate ($why)" } else { "inset: region starting at face ${w.face} is degenerate ($why)" })
+}
+
+/// The outlines of a group of faces, each as the corners its sides start from. A corner where the group only touches
+/// itself is passed once per part.
+priv fn outlines_of(m: sc.Mesh, group: [u64], adj: sc.EdgeAdjacency) -> Vec<Vec<Spot>> {
+    let across: fn(sc.EdgeAdjacency, sc.Mesh, [u64], u64, u64) -> Option<sc.Side> = { adj, m, group, k, i => adj.side(m.faces[group[k]].ring.after(i), m.faces[group[k]].ring.at(i)) }
+    let starts: Vec<(u64, u64, u64, u64)> = []
+    for k in 0..group.len() {
+        let ring = m.faces[group[k]].ring.view()
+        for i in 0..ring.len() { if across(adj, m, group, k, i).is_none() { starts.push((ring[i], ring[(i + 1) % ring.len()], k, i)) } }
+    }
+    // One face alone keeps the order of its loop.
+    if group.len() > 1 { starts.sort() }
+    let seen: Set<(u64, u64)> = Set.new()
+    let out: Vec<Vec<Spot>> = []
+    for s in starts {
+        let k = s.2
+        let i = s.3
+        let line: Vec<Spot> = []
+        while seen.insert((k, i)) {
+            line.push(Spot { face: group[k], at: i })
+            i = (i + 1) % m.faces[group[k]].ring.len()
+            // Turn round the corner through the group until a side with nothing beyond it.
+            let turns: u64 = 0
+            while across(adj, m, group, k, i) is .Some(b) {
+                k = b.face.to_u64()
+                i = (b.pos.to_u64() + 1) % m.faces[group[k]].ring.len()
+                turns += 1
+                if turns > adj.len() { break }
+            }
+        }
+        if line.len() > 2 { out.push(move line) }
+    }
+    out
+}
+
+/// Move an outline by `amount` to its left, seen against `n`. Every side moves by exactly that much.
+priv fn border_of(m: sc.Mesh, move line: Vec<Spot>, n: sc.V3, frame: PlaneFrame, w: InsetWords) -> Border fails { sc.Error } {
+    let count = line.len()
+    let at: fn(sc.Mesh, Spot) -> sc.V3 = { m, s => m.verts[m.faces[s.face].ring.at(s.at)] }
+    let dirs: Vec<sc.V3> = []
+    for i in 0..count {
+        let e = at(m, line[(i + 1) % count]).sub(at(m, line[i]))
+        // The face may be slightly bent, so take the side as seen along the normal.
+        let flat = e.sub(n.scale(e.dot(n)))
+        if !(flat.len() >= 1e-12 * frame.size) { fail w.degenerate("zero-length edge or zero area") }
+        dirs.push(flat.normalized())
+    }
+    // Points in the middle of a straight side, as cuts leave them, are no corners.
+    let corners: Vec<u64> = []
+    for i in 0..count {
+        let back = at(m, line[(i + count - 1) % count]).sub(at(m, line[i]))
+        let on = at(m, line[(i + 1) % count]).sub(at(m, line[i]))
+        let off = std.f64.abs(back.cross(on).dot(n)) / on.sub(back).len()
+        if back.dot(on) > 0.0 || !(off <= 1e-10 * frame.size) { corners.push(i) }
+    }
+    if corners.len() < 3 { corners = [i for i in 0..count] }
+    let out = Border { chains: [], inner: [], flat: [], ids: [] }
+    let nc = corners.len()
+    let miters: Vec<sc.V3> = []
+    for c in 0..nc {
+        let i = corners[c]
+        let next = corners[(c + 1) % nc]
+        let chain: Vec<Spot> = [line[i]]
+        while i != next {
+            i = (i + 1) % count
+            chain.push(line[i])
+        }
+        out.chains.push(move chain)
+        let before = n.cross(dirs[(corners[c] + count - 1) % count])
+        let after = n.cross(dirs[corners[c]])
+        let open = 1.0 + before.dot(after)
+        if open < 1e-6 {
+            let what = if w.one { "face" } else { "region at face" }
+            fail sc.err("inset: $what ${w.face} has a corner that folds back on itself; it cannot be offset")
+        }
+        miters.push(before.add(after).scale(1.0 / open))
+    }
+    let most = std.f64.INFINITY
+    for c in 0..nc {
+        let d = dirs[corners[c]]
+        let len = at(m, line[corners[(c + 1) % nc]]).sub(at(m, line[corners[c]])).dot(d)
+        let rate = miters[(c + 1) % nc].sub(miters[c]).dot(d)
+        if rate < -1e-12 { most = std.f64.min(most, len / -rate) }
+    }
+    if w.amount >= most * (1.0 - 1e-9) { fail w.misfit("a uniform border on it must be narrower than ${sc.fixed(most, 6)}") }
+    for c in 0..nc {
+        let p = at(m, line[corners[c]]).add(miters[c].scale(w.amount))
+        out.inner.push(p)
+        out.flat.push(flat_of(frame, p))
+    }
+    out
+}
+
+/// A plane with two directions in it, for work on flat faces.
+@derive(Copy) priv struct PlaneFrame { o: sc.V3, u: sc.V3, v: sc.V3, size: f64 }
+priv fn plane_frame(o: sc.V3, n: sc.V3, size: f64) -> PlaneFrame {
+    let u = (if std.f64.abs(n.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_X }).cross(n).normalized()
+    PlaneFrame { o, u, v: n.cross(u).normalized(), size }
+}
+priv fn flat_of(f: PlaneFrame, p: sc.V3) -> sc.V2 {
+    let d = p.sub(f.o)
+    sc.v2(d.dot(f.u), d.dot(f.v))
+}
+priv fn up_of(f: PlaneFrame, p: sc.V2) -> sc.V3 { f.o.add(f.u.scale(p.x)).add(f.v.scale(p.y)) }
+
+/// The numbers of two outlines, or of one twice, where they cross or come closer than `eps`.
+priv fn outlines_that_meet(loops: [Vec<sc.V2>], eps: f64) -> Option<(u64, u64)> {
+    let of: Vec<(u64, u64)> = []
+    let boxes: Vec<sc.Aabb> = []
+    for l in 0..loops.len() {
+        for i in 0..loops[l].len() {
+            of.push((l, i))
+            boxes.push(sc.Aabb.of([loops[l][i].at_z(0.0), loops[l][(i + 1) % loops[l].len()].at_z(0.0)]))
+        }
+    }
+    let found: Option<(u64, u64)> = .None
+    let _ = sc.bvh.build(move boxes).any_self_pair(eps) { x, y =>
+        let (a, i) = of[x]
+        let (b, j) = of[y]
+        let na = loops[a].len()
+        let nb = loops[b].len()
+        if a == b && ((i + 1) % na == j || (j + 1) % na == i) { return false }
+        if sc.sketch.segments_touch(loops[a][i], loops[a][(i + 1) % na], loops[b][j], loops[b][(j + 1) % nb], eps) {
+            found = .Some((std.num.min(a, b), std.num.max(a, b)))
+            return true
+        }
+        false
+    }
+    found
+}
+
+/// Give each hole its outer outline and refuse outlines that run into each other.
+priv fn place_holes(loops: [Vec<sc.V2>], outer: [bool], eps: f64, w: InsetWords) -> Vec<Vec<u64>> fails { sc.Error } {
+    let reaches = "offset hole reaches outer border"
+    if outlines_that_meet(loops, eps) is .Some(hit) {
+        let (a, b) = hit
+        fail w.misfit(if a == b || (outer[a] && outer[b]) { "offset boundary collapses or self-intersects" }
+            else if outer[a] || outer[b] { reaches } else { "offset holes overlap" })
+    }
+    let held: Vec<Vec<u64>> = [[] for _ in loops]
+    for h in 0..loops.len() {
+        if outer[h] { continue }
+        let best: Option<u64> = .None
+        for o in 0..loops.len() {
+            if !sc.sketch.point_in_loop(loops[h][0], loops[o]) || o == h { continue }
+            if !outer[o] { fail w.misfit("offset holes overlap") }
+            if best is .Some(b) { if std.f64.abs(sc.sketch.signed_area(loops[b])) <= std.f64.abs(sc.sketch.signed_area(loops[o])) { continue } }
+            best = .Some(o)
+        }
+        let .Some(o) = best else { fail w.misfit(reaches) }
+        held[o].push(h)
+    }
+    held
+}
+
+/// Replace a flat group of faces by a border `amount` wide and what is left inside it.
+priv fn inset_group(m: sc.Mesh, group: [u64], amount: f64, depth: f64, op_id: u32, mut out: sc.Mesh, mut spans: Vec<sc.SmoothSpan>) fails { sc.Error } {
+    let w = InsetWords { one: group.len() == 1, face: group[0], amount }
+    let rep = m.faces[group[0]]
+    let sum = sc.ZERO
+    let box = sc.Aabb.empty()
+    for fi in group {
+        sum = sum.add(sc.loop_normal(m.verts, m.faces[fi].ring.view()))
+        for v in m.faces[fi].ring.view() { box.include(m.verts[v]) }
+    }
+    let n = sum.normalized()
+    let size = box.size().len()
+    if !(n.len_sq() >= 0.5) || !(sum.len() > 1e-14 * size * size) { fail w.degenerate("zero-length edge or zero area") }
+    let frame = plane_frame(m.face_centroid(group[0]), n, size)
+    let adj = sc.EdgeAdjacency.from_loops([m.faces[fi].ring.clone() for fi in group])
+    let borders: Vec<Border> = []
+    let outer: Vec<bool> = []
+    for want_outer in [true, false] {
+        for line in outlines_of(m, group, adj) {
+            let area = sc.sketch.signed_area([flat_of(frame, m.verts[m.faces[s.face].ring.at(s.at)]) for s in line])
+            if (area > 0.0) != want_outer { continue }
+            borders.push(border_of(m, line.clone(), n, frame, w)?)
+            outer.push(want_outer)
+        }
+    }
+    if !outer.contains(true) { fail sc.err("inset: region at face ${w.face} has no valid outer boundary") }
+    let held = place_holes([b.flat.clone() for b in borders], outer, 1e-9 * size, w)?
+
+    let paint = paint_of(m, group, adj)
+    let smooth = m.face_smooth(group[0])
+    let plane = rep.surface is .Some(r) && r.id.to_u64() < m.surfaces.len() && m.surfaces[r.id.to_u64()].shape is .Plane
+    let push = n.scale(depth)
+    for b in mut borders { b.ids = [out.add_vert(p.add(push)) for p in b.inner] }
+    for b in borders {
+        for c in 0..b.chains.len() {
+            let next = (c + 1) % b.chains.len()
+            let ids: Vec<u64> = [b.ids[c]]
+            for s in b.chains[c] { ids.push(m.faces[s.face].ring.at(s.at)) }
+            ids.push(b.ids[next])
+            let k = out.add_face(ids, op_id, "rim")
+            let f = sc.Face { ring: sc.Ring.new() }
+            paint_corner(paint, m, b.inner[c], mut f)
+            for s in b.chains[c] {
+                if paint.uvs { f.uvs.push(m.faces[s.face].uvs[s.at]) }
+                if paint.colors { f.colors.push(m.faces[s.face].colors[s.at]) }
+            }
+            paint_corner(paint, m, b.inner[next], mut f)
+            out.faces[k].uvs = std.mem.take(mut f.uvs)
+            out.faces[k].colors = std.mem.take(mut f.colors)
+            out.faces[k].mat_id = rep.mat_id
+            if plane { if depth == 0.0 { out.faces[k].surface = rep.surface } else { sc.prim.tag_flat(mut out, k) } }
+        }
+    }
+    let tags = rep.tags.clone()
+    tags.add("inner")
+    // All triangles of what is left lie in one plane.
+    let floor: Option<sc.SurfaceRef> = if !plane || depth == 0.0 { if plane { rep.surface } else { .None } } else {
+        .Some(sc.SurfaceRef { id: out.add_surface(sc.Surface.plane(borders[0].inner[0].add(push), n)), same_sense: true })
+    }
+    for o in 0..borders.len() {
+        if !outer[o] { continue }
+        let b = borders[o]
+        let pieces: Vec<Vec<u64>> = if held[o].is_empty() { [b.ids.clone()] } else {
+            let holes = [sc.sketch.Outline { points: borders[h].flat.clone(), ids: borders[h].ids.clone() } for h in held[o]]
+            [[t[0], t[1], t[2]] for t in sc.sketch.triangulate_with_holes(sc.sketch.Outline { points: b.flat.clone(), ids: b.ids.clone() }, holes)]
+        }
+        if pieces.is_empty() { fail sc.err("inset: failed to triangulate offset region at face ${w.face}") }
+        for ids in pieces {
+            let k = out.add_face_with_tags(ids, op_id, .Some(rep.lineage), tags)
+            let f = sc.Face { ring: sc.Ring.new() }
+            for v in ids { paint_corner(paint, m, out.verts[v].sub(push), mut f) }
+            out.faces[k].uvs = std.mem.take(mut f.uvs)
+            out.faces[k].colors = std.mem.take(mut f.colors)
+            out.faces[k].mat_id = rep.mat_id
+            out.faces[k].surface = floor
+        }
+    }
+    sc.push_span(mut spans, out.faces.len(), smooth)
+}
+
+/// Chosen faces that share an edge and a plane, together. Each group starts with its first face. With `one_material`,
+/// a border between materials keeps them apart.
+priv fn flat_groups(m: sc.Mesh, chosen: [u64], one_material: bool) -> Vec<Vec<u64>> {
+    let near = 1e-5 * std.f64.max(m.aabb().size().len(), 1e-6)
+    let adj = sc.EdgeAdjacency.from_loops([m.faces[fi].ring.clone() for fi in chosen])
+    let normals = [m.face_normal(fi) for fi in chosen]
+    let middles = [m.face_centroid(fi) for fi in chosen]
+    let seen = Vec.filled(chosen.len(), false)
+    let out: Vec<Vec<u64>> = []
+    for start in 0..chosen.len() {
+        if seen[start] { continue }
+        seen[start] = true
+        let group: Vec<u64> = [start]
+        let head: u64 = 0
+        while head < group.len() {
+            let ring = m.faces[chosen[group[head]]].ring.view()
+            head += 1
+            for i in 0..ring.len() {
+                let .Some(e) = adj.find(ring[i], ring[(i + 1) % ring.len()]) else { continue }
+                for s in adj.sides(e) {
+                    let g = s.face.to_u64()
+                    if seen[g] || s.forward != (ring[i] > ring[(i + 1) % ring.len()]) || (one_material && m.faces[chosen[g]].mat_id != m.faces[chosen[start]].mat_id) { continue }
+                    if normals[start].dot(normals[g]) > 0.9999 && std.f64.abs(middles[g].sub(middles[start]).dot(normals[start])) < near {
+                        seen[g] = true
+                        group.push(g)
+                    }
+                }
+            }
+        }
+        out.push([chosen[k] for k in group])
+    }
+    out
+}
+
+/// A copy without faces, ready to take the inset ones.
+priv fn frame_for(m: sc.Mesh) -> sc.Mesh {
+    let out = m.without_geometry()
+    out.verts = m.verts.clone()
+    out
+}
+priv fn finish_inset(move out: sc.Mesh, m: sc.Mesh, move spans: Vec<sc.SmoothSpan>, depth: f64, who: str) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if spans.len() > 1 { out.smooth_spans = move spans } else if spans.len() == 1 { out.smooth = spans[0].smooth }
+    let old: Set<u64> = Set.new()
+    for f in m.faces { let _ = old.insert(f.lineage) }
+    out.compact_unused_verts()
+    let _ = out.ensure_outward_winding()
+    if depth != 0.0 {
+        let fresh = [f.tags.has("inner") || !old.contains(f.lineage) for f in out.faces]
+        if newly_crossed(mut out, m) || lies_against(out, fresh) {
+            fail sc.err("$who: depth ${sc.num(depth)} moves the inner faces through other faces of the part")
+        }
+    }
+    out
+}
+
+/// Give the chosen faces a border `amount` wide on every side, called `rim`, and move what is left inside it by
+/// `depth` along the normal. Chosen faces that share an edge in one plane count as one face. What is left keeps its
+/// names and gets `inner`.
+pub fn inset_faces(m: sc.Mesh, sel: sc.sel.Face, amount: f64, depth: f64, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let chosen = check_inset(m, sel, amount, depth, "inset")?
+    let out = frame_for(m)
+    let spans: Vec<sc.SmoothSpan> = []
+    let mine = Vec.filled(m.faces.len(), false)
+    for fi in chosen { mine[fi] = true }
+    for fi in 0..m.faces.len() {
+        if mine[fi] { continue }
+        out.faces.push(m.faces[fi].clone())
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+    }
+    for group in flat_groups(m, chosen, true) { inset_group(m, group, amount, depth, op_id, mut out, mut spans)? }
+    finish_inset(move out, m, move spans, depth, "inset")?
+}
+
+/// Like [`inset_faces`], but each chosen face gets its own border, also next to another one in the same plane. Faces
+/// stay in order: each chosen one becomes its border and then what is left inside.
+pub fn inset_individual_faces(m: sc.Mesh, sel: sc.sel.Face, amount: f64, depth: f64, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let chosen = check_inset(m, sel, amount, depth, "inset_individual_faces")?
+    let out = frame_for(m)
+    let spans: Vec<sc.SmoothSpan> = []
+    let next: u64 = 0
+    for fi in 0..m.faces.len() {
+        if next < chosen.len() && chosen[next] == fi {
+            next += 1
+            inset_group(m, [fi], amount, depth, op_id, mut out, mut spans)?
+        } else {
+            out.faces.push(m.faces[fi].clone())
+            sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+        }
+    }
+    finish_inset(move out, m, move spans, depth, "inset_individual_faces")?
+}
+priv fn check_inset(m: sc.Mesh, sel: sc.sel.Face, amount: f64, depth: f64, who: str) -> Vec<u64> fails { sc.Error } {
+    let chosen = sel.select(m)
+    if chosen.is_empty() { fail sc.err("$who: face selector matched 0 faces") }
+    if !std.f64.is_finite(amount) || amount <= 0.0 { fail sc.err("$who: amount must be a finite distance > 0 (got ${sc.num(amount)})") }
+    if !std.f64.is_finite(depth) { fail sc.err("$who: depth must be finite (got ${sc.num(depth)})") }
+    need_in_reach(m, amount, "$who: amount", true)?
+    need_in_reach(m, depth, "$who: depth", true)?
+    chosen
+}

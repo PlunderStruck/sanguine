@@ -1,0 +1,199 @@
+namespace sc.cli
+
+test "convert explains itself and refuses a wrong command line" {
+    provide { Desk } {
+        let r = sanguine(["help", "convert"])?
+        assert r.code == 0 && r.out.contains("sanguine convert") && r.out.contains("--from-unit") && r.out.contains("--to-up")
+        for line in ["convert", "convert --bogus-flag a.stl b.glb", "convert a.stl", "convert a.stl b.stl c.stl", "convert a.stl -o", "convert --voxel-res 3 a.stl b.vox", "convert --from-unit x a.stl b.stl"] {
+            let bad = sanguine(split(line))?
+            assert bad.code == 2 && bad.out == "" && bad.err.starts_with("ERR: ")
+        }
+    }
+}
+
+const ASSEMBLY: str = "units(\"mm\")\nbase = box(40, 30, 5, z0=0)\npin = cyl(4, 12, z0=5)\n"
+test "a model goes through every format with its parts, unit and size" {
+    provide { Desk } {
+        std.sys.Fs.write("/s.sang", std.bytes.of_str(ASSEMBLY))?
+        assert sanguine(split("eval --scene --out /a.3mf /s.sang"))?.code == 0
+        let first = sanguine(split("convert /a.3mf /a.glb"))?
+        assert first.code == 0 && first.out.contains("3mf -> glb") && first.out.contains("parts=2") && first.out.contains("WT=ok")
+
+        let many = sanguine(split("convert --to-unit mm --pivot base --smooth 35 --size 128 --view iso --json -o /a.gltf,/a.ply,/a.off,/a.step,/a.svg,/a.png,/a.jpg,/a.jpeg,/a.pdf /a.glb"))?
+        let outputs = find(std.json.Value.parse(many.out)?, "outputs")
+        assert many.code == 0 && shown(many.out, "ok")? == "true" && outputs.len() == 9
+        for i in 0..9u64 {
+            assert find(outputs, "$i.target_unit").as_str() == .Some("mm") && find(outputs, "$i.parts").as_u64() == .Some(2)
+            assert find(outputs, "$i.watertight").as_bool() == .Some(true) && (find(outputs, "$i.bytes_written").as_u64() ?? 0) > 0
+        }
+        for path in ["/a.3mf", "/a.gltf", "/a.ply", "/a.off"] {
+            let r = sanguine(["inspect", "--unit", "mm", "--json", path.clone()])?
+            assert r.code == 0 && shown(r.out, "ok")? == "true" && shown(r.out, "invariants.watertight")? == "true"
+            assert std.f64.abs((find(std.json.Value.parse(r.out)?, "invariants.size.0").as_f64() ?? 0.0) - 40.0) < 1e-4
+        }
+
+        let merged = sanguine(split("convert --merge --json /a.gltf /merged.glb"))?
+        assert merged.code == 0 && shown(merged.out, "ok")? == "true" && shown(merged.out, "parts")? == "1"
+
+        // A format nobody can write is refused before the first file is written.
+        assert sanguine(split("convert -o /never.stl,/bad.3ds /a.glb"))?.code == 1 && !exists("/never.stl")
+
+        let script = sanguine(split("convert --ascii --voxel-res 16 --json -o /f.usda,/f.usdz,/f.dae,/f.amf,/f.x3d,/f.wrl,/f.vox,/f.stl,/f.dxf /s.sang"))?
+        assert script.code == 0 && shown(script.out, "ok")? == "true" && find(std.json.Value.parse(script.out)?, "outputs").len() == 9
+        assert text_of("/f.stl")?.starts_with("solid ")
+
+        // A slice of it, made thick again.
+        assert sanguine(split("convert --section 2.5 /s.sang /slice.dxf"))?.code == 0
+        let thick = sanguine(split("convert --extrude 10 --json /slice.dxf /thick.glb"))?
+        assert thick.code == 0 && shown(thick.out, "watertight")? == "true"
+    }
+}
+test "converting a script keeps its warnings and starts its includes from its folder" {
+    provide { Desk } {
+        std.sys.Fs.make_dir_all("/in/lib")?
+        std.sys.Fs.write("/in/lib/knob.sang", std.bytes.of_str("def knob(r) = cyl(r, r)\n"))?
+        for e in sc.lang.ENDINGS {
+            std.sys.Fs.write("/in/part.$e", std.bytes.of_str("include(\"lib/knob.sang\")\nposts = [cyl(1, 1), cyl(2, 1)]\nk = knob(2)\n"))?
+            for more in ["", "--from $e "] {
+                let r = sanguine(split("convert $more/in/part.$e /k.stl"))?
+                assert r.code == 0 && r.err.contains("WARN: ") && r.err.contains("holds a list of meshes")
+            }
+            let j = sanguine(split("convert --json /in/part.$e /k.stl"))?
+            assert j.code == 0 && j.err == "" && shown(j.out, "warnings")?.contains("holds a list of meshes")
+        }
+    }
+}
+
+test "inspect measures every part of a file on its own" {
+    provide { Desk } {
+        // Two bodies whose middle points meet at (0, 0, 1). Each is closed. Welded into one mesh, that point would not be sound.
+        assert sanguine(split("eval --strict --scene --out /stack.glb -"), "a = revolve([(4,0),(4,1)],segs=16)\nb = revolve([(2,1),(2,3)],segs=16)\n")?.code == 0
+        let r = sanguine(split("inspect --json /stack.glb"))?
+        assert shown(r.out, "invariants.watertight")? == "true" && shown(r.out, "invariants.non_manifold_verts")? == "0" && shown(r.out, "invariants.components")? == "2" && shown(r.out, "invariants.verts")? == "68"
+        assert find(std.json.Value.parse(r.out)?, "parts").len() == 2 && says(r.out, "parts.0.name")? == "a" && says(r.out, "parts.1.name")? == "b"
+        for i in 0..2u64 { assert shown(r.out, "parts.$i.invariants.watertight")? == "true" && shown(r.out, "parts.$i.invariants.components")? == "1" }
+        let text = sanguine(split("inspect /stack.glb"))?.out
+        assert text.contains("\n  - a: V=34 F=48 WT=ok NM=0 B=0") && text.contains("\n  - b: V=34 F=48 WT=ok NM=0 B=0") && std.text.split(text, "tags:").len() == 2
+        // A hull made for collisions does not come back because only one other part is left.
+        assert sanguine(split("eval --strict --scene --out /stack.glb -"), "base = box(1,1,1)\nUCX_base = box(2,2,2)\n")?.code == 0
+        let one = sanguine(split("inspect --json /stack.glb"))?
+        assert shown(one.out, "invariants.verts")? == "8" && shown(one.out, "parts")? == "null"
+    }
+}
+test "inspect measures in the unit asked for" {
+    provide { Desk } {
+        for (ext, unit, width, volume) in [("glb", "mm", 12.0f64, 960.0f64), ("glb", "m", 0.012, 9.60e-7), ("obj", "mm", 12.0, 960.0), ("stl", "mm", 12.0, 960.0)] {
+            assert sanguine(split("eval --out /b.$ext -"), "units(\"mm\")\nb = box(12, 10, 8)\n")?.code == 0
+            let r = sanguine(split("inspect --unit $unit --json /b.$ext"))?
+            assert r.code == 0 && says(r.out, "unit")? == unit
+            let seen = std.json.Value.parse(r.out)?
+            for field in ["features", "invariants"] { assert std.f64.abs((find(seen, "$field.size.0").as_f64() ?? 0.0) - width) < width * 1e-6 }
+            assert std.f64.abs((find(seen, "invariants.volume").as_f64() ?? 0.0) - volume) < volume * 1e-6
+        }
+    }
+}
+test "inspect says why a mesh is not closed" {
+    provide { Desk } {
+        let tetra = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\n"
+        let bow = "f 2 3 4\nv -1 0 0\nv 0 -1 0\nv 0 0 -1\nf 1 5 6\nf 1 7 5\nf 1 6 7\nf 5 7 6\n"
+        // Two closed bodies that share one point, one face wound the wrong way, and a sound one.
+        for (more, line) in [(bow, " WT=BAD NM=0 B=0 NMV=1 g=0 "), ("f 2 4 3\n", " WT=BAD NM=0 B=0 CW=BAD g=0 "), ("f 2 3 4\n", " WT=ok NM=0 B=0 g=0 ")] {
+            std.sys.Fs.write("/t.obj", std.bytes.of_str("$tetra$more"))?
+            let r = sanguine(split("inspect /t.obj"))?
+            assert r.code == 0 && std.text.lines(r.out)[1].contains(line)
+        }
+    }
+}
+
+/// How a colour value of a screen is written in a GLB file.
+priv fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+priv fn close(v: std.json.Value, path: str, want: f64) -> bool { std.f64.abs((find(v, path).as_f64() ?? -9.0) - want) < 1e-5 }
+priv fn alike(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1e-4 }
+priv fn made(script: str) -> sc.scene.Scene needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let st = sc.script.Stage.on(sc.scene.Scene.new())
+    let seen = st.eval(sc.lang.Table.new(), .Pipe, script, .None) catch { e => fail sc.err(e.text()) }
+    if !seen.ok { fail sc.err(seen.text) }
+    std.mem.replace(mut st.scene, sc.scene.Scene.new())
+}
+/// The first material of a part after it went through a GLB file.
+priv fn reread(s: sc.scene.Scene, name: str) -> sc.Material needs { std.tasks.Tasks } fails { sc.Error, sc.scene.Error } {
+    sc.import.glb(sc.export.glb(s.get_part(name)?, sc.export.GlbOptions { yup: true })?, .{})?.materials[0].clone()
+}
+test "materials reach a GLB file and come back" {
+    provide { Desk } {
+        let s = made("""
+            roof = box(4, 3, 0.2, z0=2.0)
+              | mat("slate_roof", color=(0.20, 0.22, 0.25), roughness=0.7)
+            steam = sphere(0.4, at=(0, 0, 1.0))
+              | mat("steam", color=(0.95, 0.96, 1.0), alpha=0.25, roughness=0.9, double_sided=true)
+            water = box(2, 2, 0.3, at=(0, 0, 0.15))
+              | mat("onsen_water", color=(0.35, 0.68, 0.78, 0.85), roughness=0.1, transmission=0.85, ior=1.33)
+            lantern = box(0.3, 0.3, 0.4, at=(2.5, 0, 0.8))
+              | mat("shoji_glow", color=(0.95, 0.88, 0.72), emissive=(1.0, 0.75, 0.40), emissive_strength=2.5)
+            mist = sphere(0.25, at=(0.5, 0, 1.5)) | color(1.0, 1.0, 1.0, 0.35)
+            """)?
+        let roof = s.get_part("roof")?
+        assert roof.materials.len() == 1 && roof.materials[0].metallic == 0.0 && alike(roof.materials[0].color[0], 0.20)
+        let mist = s.get_part("mist")?
+        assert alike(mist.materials[0].color[3], 0.35) && mist.materials[0].metallic == 0.0
+
+        let back = reread(s, "roof")?
+        for (i, x) in [(0u64, 0.20f32), (1, 0.22), (2, 0.25), (3, 1.0)] { assert alike(back.color[i], x) }
+        assert alike(reread(s, "steam")?.color[3], 0.25) && reread(s, "steam")?.double_sided
+        assert alike(reread(s, "water")?.transmission, 0.85) && alike(reread(s, "water")?.ior, 1.33)
+        assert alike(reread(s, "lantern")?.emissive[1], 0.75) && alike(reread(s, "lantern")?.emissive_strength, 2.5)
+
+        std.sys.Fs.write("/s.glb", s.glb(sc.export.GlbOptions { yup: true })?)?
+        let doc = glb_of("/s.glb")?
+        for i in 0..find(doc, "materials").len() {
+            let m = find(doc, "materials.$i")
+            match find(m, "name").as_str() ?? "" {
+                "slate_roof" => assert close(m, "pbrMetallicRoughness.baseColorFactor.0", linear(0.20)) && find(m, "alphaMode").is_null()
+                "steam" => assert find(m, "alphaMode").as_str() == .Some("BLEND") && find(m, "doubleSided").as_bool() == .Some(true) && close(m, "pbrMetallicRoughness.baseColorFactor.3", 0.25)
+                "onsen_water" => assert find(m, "alphaMode").as_str() == .Some("BLEND") && close(m, "extensions.KHR_materials_transmission.transmissionFactor", 0.85) && close(m, "extensions.KHR_materials_ior.ior", 1.33)
+                "shoji_glow" => assert close(m, "emissiveFactor.1", linear(0.75)) && close(m, "extensions.KHR_materials_emissive_strength.emissiveStrength", 2.5)
+                _ => {}
+            }
+        }
+        assert find(doc, "materials").len() == 5
+        for name in ["KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_emissive_strength"] { assert find(doc, "extensionsUsed").encode().contains("\"$name\"") }
+        let png = s.picture(.All, "quad", sc.render.Options { size: 256 })?.png()
+        assert png.len() > 1000 && png.view_of().starts_with(PNG)
+    }
+}
+test "formats other than GLB hold every part of a scene too" {
+    provide { Desk } {
+        let script = "units(\"mm\")\nbase = box(40, 40, 5, z0=0)\npillar = cyl(4, 20, segs=16, at=(0, 0, 15))\ncap = box(12, 12, 4, z0=25)\n"
+        assert sanguine(split("eval --scene -o /s.obj,/s.3mf,/s.stl,/s.step -"), script)?.code == 0
+        let obj = text_of("/s.obj")?
+        for name in ["base", "pillar", "cap"] { assert obj.contains("o $name\n") }
+        let packed = sc.io.read_parts(std.sys.Fs.read("/s.3mf")?, .ThreeMf, .{})?
+        assert packed.unit == .Some(.Millimeter) && packed.parts.len() == 3
+        for (i, name) in [(0u64, "base"), (1, "cap"), (2, "pillar")] { assert packed.parts[i].name == name }
+        // The triangles of a box, and of all three parts.
+        let faces: fn([u8]) -> u64 = { b => b[80].to_u64() | (b[81].to_u64() << 8) }
+        let whole = faces(std.sys.Fs.read("/s.stl")?)
+        assert sanguine(split("eval -o /one.stl -"), "base = box(40, 40, 5, z0=0)\n")?.code == 0 && whole > faces(std.sys.Fs.read("/one.stl")?) * 3
+        let step = text_of("/s.step")?
+        assert step.contains("SI_UNIT(.MILLI.,.METRE.)") && step.contains("SHAPE_REPRESENTATION('sanguine_scene'")
+        for name in ["base", "pillar", "cap"] { assert step.contains("MANIFOLD_SOLID_BREP('$name'") && step.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('$name'") }
+    }
+}
+test "--scene writes all parts, and without it a note says what is missing" {
+    provide { Desk } {
+        let page = sanguine(["spec"])?.out
+        for word in ["--scene", "alpha=", "emissive=", "transmission="] { assert page.contains(word) }
+        let topic = sanguine(split("spec --topic scene"))?.out
+        for word in ["--scene", ".obj", ".3mf", ".step"] { assert topic.contains(word) }
+        let help = sanguine(["--help"])?.out
+        assert help.contains("KEY OPTIONS:") && help.contains("--scene")
+
+        let script = "floor = box(4, 4, 0.2, z0=0) | mat(\"wood\", color=(0.24, 0.16, 0.10))\nsteam = sphere(0.5, at=(0, 0, 1.2)) | mat(\"steam\", color=(1, 1, 1), alpha=0.25)\n"
+        let one = sanguine(split("eval --out /single.glb"), script)?
+        assert one.code == 0 && one.err.contains("NOTE:") && one.err.contains("--scene")
+        let all = sanguine(split("eval --scene --out /scene.obj --render /scene.png --view iso"), script)?
+        assert all.code == 0 && all.err == ""
+        let obj = text_of("/scene.obj")?
+        assert obj.contains("o floor") && obj.contains("o steam") && std.sys.Fs.read("/scene.png")?.len() > 500
+    }
+}

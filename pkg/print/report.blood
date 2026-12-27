@@ -1,0 +1,214 @@
+namespace sc.print
+
+/// How bad one face is, mildest first.
+@derive(Copy, Eq, Ord, Show, std.Json) pub enum Severity { Ok, BedContact, Bridge, Warning, Critical }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum CheckStatus { Pass, Warn, Fail, Skipped }
+
+/// `Auto` centers the part on the bed and drops it to the plate. `Fixed` checks it exactly where it is.
+@derive(Copy, Eq, Show, Default, std.Json) @std.Json(rename_all: "snake_case") pub enum Placement { @std.Default(default) Auto, Fixed }
+
+pub fn Placement.parse(s: str) -> sc.print.Placement fails { sc.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    match name {
+        "auto" => .Auto
+        "fixed" => .Fixed
+        _ => fail sc.err("placement must be 'auto' or 'fixed' (got '$name')")
+    }
+}
+pub fn Placement.label(p: sc.print.Placement) -> str { match p { .Auto => "auto", .Fixed => "fixed" } }
+
+/// Where on the bed the part was checked.
+@derive(Eq, Show, std.Json) pub struct Pose {
+    pub mode: sc.print.Placement = .Auto
+    /// The move from the part's own coordinates to the bed's.
+    pub translation_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    pub checked_bbox_min_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    pub checked_bbox_max_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    /// The same move as a 3MF build item writes it. Left out when there is none.
+    @std.Json(omit_empty) pub transform_3mf: Option<str> = .None
+}
+pub fn Pose.shift(p: sc.print.Pose) -> sc.V3 { sc.v3(p.translation_mm[0], p.translation_mm[1], p.translation_mm[2]) }
+
+/// What to check against. Anything left out comes from the printer and the material.
+@derive(Eq, Show, std.Json) pub struct AuditOptions {
+    pub layer_height_mm: Option<f64> = .None
+    pub nozzle_mm: Option<f64> = .None
+    pub overhang_deg: Option<f64> = .None
+    pub min_wall_mm: Option<f64> = .None
+    pub min_clearance_mm: Option<f64> = .None
+    pub max_bridge_mm: Option<f64> = .None
+    pub infill_ratio: f64 = 0.15
+    pub wall_loops: u8 = 2
+    pub skip_wall_thickness: bool = false
+    /// When false, a part that is already in the positive quadrant stays where it is.
+    pub plate_center_xy: bool = true
+    pub placement: sc.print.Placement = .Auto
+}
+
+priv fn middle_of(p: sc.print.Printer) -> sc.V2 {
+    sc.v2(p.usable_origin_offset_mm[0] + 0.5 * p.build_volume_mm[0], p.usable_origin_offset_mm[1] + 0.5 * p.build_volume_mm[1])
+}
+/// The move that puts a part with these bounds on the bed.
+pub fn pose_for(bb: sc.Aabb, printer: sc.print.Printer, options: sc.print.AuditOptions) -> sc.print.Pose {
+    let middle = middle_of(printer)
+    let d = match options.placement {
+        .Fixed => sc.ZERO
+        .Auto => sc.v3(
+            if !options.plate_center_xy && bb.min.x >= 0.0 { 0.0 } else { middle.x - 0.5 * (bb.min.x + bb.max.x) }
+            if !options.plate_center_xy && bb.min.y >= 0.0 { 0.0 } else { middle.y - 0.5 * (bb.min.y + bb.max.y) }
+            -bb.min.z
+        )
+    }
+    let moved = std.f64.abs(d.x) + std.f64.abs(d.y) + std.f64.abs(d.z) > 1e-9
+    sc.print.Pose {
+        mode: options.placement
+        translation_mm: numbers(d), checked_bbox_min_mm: numbers(bb.min.add(d)), checked_bbox_max_mm: numbers(bb.max.add(d))
+        transform_3mf: if moved { .Some(placement_3mf(d)) } else { .None }
+    }
+}
+/// A plain move, as 3MF writes it: a 3 by 4 matrix, column by column.
+priv fn placement_3mf(d: sc.V3) -> str { "1 0 0 0 1 0 0 0 1 ${sc.fixed(d.x, 6)} ${sc.fixed(d.y, 6)} ${sc.fixed(d.z, 6)}" }
+priv fn numbers(p: sc.V3) -> Vec<f64> { [p.x, p.y, p.z] }
+
+/// One thing a check found.
+@derive(Eq, Show, std.Json) pub struct Issue {
+    pub check: str
+    pub severity: sc.print.Severity
+    pub message: str
+    pub count: u64 = 1
+    pub affected_faces: Vec<u64> = []
+    pub location_mm: Option<Vec<f64>> = .None
+    pub measured_value: Option<f64> = .None
+    pub threshold_value: Option<f64> = .None
+}
+
+/// Everything measured on the way. Lengths in mm.
+@derive(Eq, Show, std.Json) pub struct Stats {
+    pub volume_mm3: f64 = 0.0
+    pub volume_cm3: f64 = 0.0
+    pub surface_area_mm2: f64 = 0.0
+    pub bbox_min_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    pub bbox_max_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    pub size_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    /// Center of mass.
+    pub com_mm: Vec<f64> = [0.0, 0.0, 0.0]
+    pub bed_contact_area_mm2: f64 = 0.0
+    pub height_to_width_ratio: f64 = 0.0
+    pub overhang_face_count: u64 = 0
+    pub overhang_area_mm2: f64 = 0.0
+    pub bridge_face_count: u64 = 0
+    pub unsupported_ceiling_count: u64 = 0
+    pub thin_wall_face_count: u64 = 0
+    pub min_wall_measured_mm: Option<f64> = .None
+    pub floating_island_count: u64 = 0
+    pub ams_swap_count: u64 = 0
+    pub unique_materials: u64 = 0
+    pub part_mass_g: f64 = 0.0
+    pub purge_mass_g: f64 = 0.0
+    pub total_mass_g: f64 = 0.0
+    pub print_time_min: f64 = 0.0
+    pub swap_time_min: f64 = 0.0
+    pub total_time_min: f64 = 0.0
+    pub min_part_clearance_mm: Option<f64> = .None
+}
+
+/// The outcome of each check, in name order.
+@derive(Copy, Eq, Show, std.Json) pub struct Checks {
+    pub bed_adhesion: sc.print.CheckStatus = .Skipped
+    pub bridges: sc.print.CheckStatus = .Skipped
+    pub build_volume: sc.print.CheckStatus = .Skipped
+    pub clearance: sc.print.CheckStatus = .Skipped
+    pub floating_islands: sc.print.CheckStatus = .Skipped
+    pub material_and_swaps: sc.print.CheckStatus = .Skipped
+    pub overhangs: sc.print.CheckStatus = .Skipped
+    pub wall_thickness: sc.print.CheckStatus = .Skipped
+    pub watertight: sc.print.CheckStatus = .Skipped
+}
+
+/// The whole audit. `printable` means no check found anything critical.
+@derive(Eq, Show, std.Json) pub struct Report {
+    pub printable: bool
+    pub printer_id: str
+    pub material_id: str
+    pub checked_pose: sc.print.Pose
+    pub checks: sc.print.Checks = sc.print.Checks {}
+    pub issues: Vec<sc.print.Issue> = []
+    pub stats: sc.print.Stats = sc.print.Stats {}
+    /// One entry per face of the mesh.
+    pub face_severities: Vec<sc.print.Severity> = []
+}
+
+/// Call a face at least this bad.
+fn Report.mark(mut r: sc.print.Report, face: u64, severity: sc.print.Severity) {
+    if severity > r.face_severities[face] { r.face_severities[face] = severity }
+}
+fn Report.mark_all(mut r: sc.print.Report, faces: [u64], severity: sc.print.Severity) {
+    for f in faces { r.mark(f, severity) }
+}
+fn Report.settle(mut r: sc.print.Report) { r.printable = !r.issues.any { i => i.severity == .Critical } }
+
+/// The worse of two outcomes.
+fn CheckStatus.or(a: sc.print.CheckStatus, b: sc.print.CheckStatus) -> sc.print.CheckStatus {
+    if a == .Fail || b == .Fail { .Fail } else if a == .Warn || b == .Warn { .Warn } else { a }
+}
+/// The outcome an issue of this severity gives its check.
+fn Severity.status(s: sc.print.Severity) -> sc.print.CheckStatus {
+    match s { .Critical => .Fail, .Warning => .Warn, _ => .Pass }
+}
+
+/// An issue without its list of faces.
+@derive(Eq, Show, std.Json) pub struct CompactIssue {
+    pub check: str
+    pub severity: sc.print.Severity
+    pub message: str
+    pub count: u64
+    pub location_mm: Option<Vec<f64>>
+    pub measured_value: Option<f64>
+    pub threshold_value: Option<f64>
+}
+/// A report whose size does not grow with the mesh.
+@derive(Eq, Show, std.Json) pub struct CompactReport {
+    pub printable: bool
+    pub printer_id: str
+    pub material_id: str
+    pub checked_pose: sc.print.Pose
+    pub checks: sc.print.Checks
+    pub issues: Vec<sc.print.CompactIssue>
+    pub stats: sc.print.Stats
+}
+/// The verdict and a few headline numbers.
+@derive(Eq, Show, std.Json) pub struct SummaryReport {
+    pub printable: bool
+    pub printer_id: str
+    pub material_id: str
+    pub checked_pose: sc.print.Pose
+    pub checks: sc.print.Checks
+    pub issue_count: u64
+    pub fail_count: u64
+    pub warn_count: u64
+    pub size_mm: Vec<f64>
+    pub volume_cm3: f64
+    pub total_mass_g: f64
+    pub total_time_min: f64
+}
+
+pub fn Report.compact(r: sc.print.Report) -> sc.print.CompactReport {
+    sc.print.CompactReport {
+        printable: r.printable, printer_id: r.printer_id.clone(), material_id: r.material_id.clone()
+        checked_pose: r.checked_pose.clone(), checks: r.checks, stats: r.stats.clone()
+        issues: [sc.print.CompactIssue {
+            check: i.check.clone(), severity: i.severity, message: i.message.clone(), count: i.count
+            location_mm: i.location_mm.clone(), measured_value: i.measured_value, threshold_value: i.threshold_value
+        } for i in r.issues]
+    }
+}
+pub fn Report.summary(r: sc.print.Report) -> sc.print.SummaryReport {
+    sc.print.SummaryReport {
+        printable: r.printable, printer_id: r.printer_id.clone(), material_id: r.material_id.clone()
+        checked_pose: r.checked_pose.clone(), checks: r.checks, issue_count: r.issues.len()
+        fail_count: r.issues.count { i => i.severity == .Critical }, warn_count: r.issues.count { i => i.severity == .Warning }
+        size_mm: r.stats.size_mm.clone(), volume_cm3: r.stats.volume_cm3
+        total_mass_g: r.stats.total_mass_g, total_time_min: r.stats.total_time_min
+    }
+}

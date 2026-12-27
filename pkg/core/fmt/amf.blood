@@ -1,0 +1,270 @@
+namespace sc.fmt.amf
+
+/// A run of triangles with one look.
+priv struct Volume { color: Option<[f32; 4]>, material: Option<str> }
+priv struct Triangle { at: [u64; 3], volume: u16, color: Option<[f32; 4]> }
+priv struct Object { name: str, named: bool = false, color: Option<[f32; 4]> = .None, points: Vec<sc.V3> = [], paint: Map<u64, [f32; 4]>, volumes: Vec<Volume> = [], triangles: Vec<Triangle> = [] }
+
+/// The colour in `<r>`, `<g>`, `<b>` and `<a>`, each 0 to 1. What is missing or unreadable is 1.
+priv fn color_of(mut r: sc.fmt.xml.Reader) -> [f32; 4] fails { sc.Error } {
+    let out = [1.0f32; 4]
+    if r.empty { return out }
+    loop {
+        match r.next()? {
+            .End => return out,
+            .Text => continue,
+            .Close => if r.name() == "color" { return out },
+            .Open => {
+                let slot: u64 = match r.name() { "r" => 0, "g" => 1, "b" => 2, "a" => 3, _ => continue }
+                let v = std.num.parse_f64(r.content()?) ?? std.f64.NAN
+                if std.f64.is_finite(v) { out[slot] = std.f64.clamp(v, 0.0, 1.0).to_f32() }
+            },
+        }
+    }
+}
+
+priv fn read_vertex(mut r: sc.fmt.xml.Reader, mut o: Object) fails { sc.Error } {
+    let at = [0.0f64; 3]
+    let closed = r.empty
+    while !closed {
+        match r.next()? {
+            .End => closed = true,
+            .Text => {},
+            .Close => closed = r.name() == "vertex",
+            .Open => match r.name() {
+                "x" => at[0] = sc.fmt.number(r.content()?, "AMF x")?,
+                "y" => at[1] = sc.fmt.number(r.content()?, "AMF y")?,
+                "z" => at[2] = sc.fmt.number(r.content()?, "AMF z")?,
+                "color" => { o.paint.insert(o.points.len(), color_of(mut r)?) },
+                _ => {},
+            },
+        }
+    }
+    let p = sc.v3(at[0], at[1], at[2])
+    if !p.is_finite() { fail sc.err("AMF contains non-finite vertex coordinate") }
+    if o.points.len() >= sc.fmt.MAX_VERTS { fail sc.err("AMF exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+    o.points.push(p)
+}
+priv fn read_triangle(mut r: sc.fmt.xml.Reader, mut o: Object) fails { sc.Error } {
+    if o.volumes.is_empty() { o.volumes.push(Volume { color: .None, material: .None }) }
+    let t = Triangle { at: [0, 0, 0], volume: (o.volumes.len() - 1).to_u16(), color: .None }
+    let closed = r.empty
+    while !closed {
+        match r.next()? {
+            .End => closed = true,
+            .Text => {},
+            .Close => closed = r.name() == "triangle",
+            .Open => match r.name() {
+                "v1" => t.at[0] = sc.fmt.whole(r.content()?, "AMF v1")?,
+                "v2" => t.at[1] = sc.fmt.whole(r.content()?, "AMF v2")?,
+                "v3" => t.at[2] = sc.fmt.whole(r.content()?, "AMF v3")?,
+                "color" => t.color = .Some(color_of(mut r)?),
+                _ => {},
+            },
+        }
+    }
+    if o.triangles.len() >= sc.fmt.MAX_FACES { fail sc.err("AMF exceeds max face budget (${sc.fmt.MAX_FACES})") }
+    o.triangles.push(t)
+}
+
+priv fn read_object(mut r: sc.fmt.xml.Reader) -> Object fails { sc.Error } {
+    let o = Object { name: if r.attr("id") is .Some(id) { "object_$id" } else { "object" }, paint: Map.new() }
+    let in_volume = false
+    if r.empty { return o }
+    loop {
+        match r.next()? {
+            .End => return o,
+            .Text => {},
+            .Close => match r.name() {
+                "object" => return o,
+                "volume" => in_volume = false,
+                _ => {},
+            },
+            .Open => match r.name() {
+                "vertex" => read_vertex(mut r, mut o)?,
+                "triangle" => read_triangle(mut r, mut o)?,
+                "volume" => {
+                    if o.volumes.len() >= 65_535 { fail sc.err("AMF object has more than 65535 volumes") }
+                    o.volumes.push(Volume { color: .None, material: r.attr("materialid") })
+                    in_volume = !r.empty
+                },
+                "color" => {
+                    let c = color_of(mut r)?
+                    if in_volume { o.volumes[o.volumes.len() - 1].color = .Some(c) } else { o.color = .Some(c) }
+                },
+                "metadata" => if std.text.eq_ignore_ascii_case(r.attr("type") ?? "", "name") {
+                    let name = r.content()?.trim()
+                    // A volume's name is only a stand-in for the name of the whole object.
+                    if !name.is_empty() && !(in_volume && o.named) {
+                        o.name = name
+                        o.named = !in_volume
+                    }
+                },
+                _ => {},
+            },
+        }
+    }
+}
+priv fn mesh_of(o: Object, mut budget: sc.fmt.Budget) -> Option<sc.Mesh> fails { sc.Error } {
+    let b = sc.fmt.Builder.new()
+    for t in o.triangles {
+        let ids: Vec<u64> = []
+        for v in t.at {
+            if v >= o.points.len() { fail sc.err("AMF triangle vertex index out of bounds") }
+            ids.push(b.point(o.points[v]))
+        }
+        let colors: Vec<[f32; 4]> = []
+        for v in t.at { if (if t.color.is_some() { t.color } else { o.paint.get_cloned(v) }) is .Some(c) { colors.push(c) } }
+        if colors.len() < 3 { colors.clear() }
+        let _ = b.face(mut budget, ids, colors, t.volume, false)?
+    }
+    b.finish("AMF")?
+}
+
+/// A named colour.
+priv struct Paint { name: Option<str>, color: Option<[f32; 4]> }
+priv fn read_material(mut r: sc.fmt.xml.Reader) -> Paint fails { sc.Error } {
+    let out = Paint { name: .None, color: .None }
+    if r.empty { return out }
+    loop {
+        match r.next()? {
+            .End => return out,
+            .Text => {},
+            .Close => if r.name() == "material" { return out },
+            .Open => if r.name() == "color" { out.color = .Some(color_of(mut r)?) } else if r.name() == "metadata" && std.text.eq_ignore_ascii_case(r.attr("type") ?? "", "name") { out.name = .Some(r.content()?) },
+        }
+    }
+}
+
+priv fn payload(bytes: [u8]) -> str fails { sc.Error } {
+    if !(bytes.len >= 4 && std.bytes.load_u32_le(bytes, 0) == 0x0403_4B50) { return sc.fmt.text_of(bytes, "AMF")? }
+    for e in sc.codec.read_zip(bytes, 2 * sc.fmt.MAX_BYTES)? {
+        let name = e.name.lower()
+        if name.ends_with(".amf") || name.ends_with(".xml") { return sc.fmt.text_of(e.data, "AMF")? }
+    }
+    fail sc.err("compressed AMF archive contains no XML payload")
+}
+
+/// The colour of a triangle or a corner stands in place of its volume's. One that is the colour of a material of the file means
+/// that material. The others stay on the corners, which multiply what they lie on, so that gets white.
+priv fn repaint(mut m: sc.Mesh, mut looks: Vec<Option<sc.Material>>, materials: Map<str, Paint>) {
+    let volumes = looks.len()
+    let known = sc.fmt.Palette.new()
+    let names: Vec<str> = []
+    for (_, p) in materials.entries() { if p.color is .Some(c) { if p.name is .Some(n) { if known.slot(c) == names.len() { names.push(n.clone()) } } } }
+    let slots: Map<u64, ()> = Map.new()
+    let white: Vec<u64> = []
+    for i in 0..m.faces.len() {
+        let paint = m.faces[i].colors.clone()
+        if paint.is_empty() { continue }
+        let color = known.slot(paint[0])
+        if color >= names.len() || paint.any({ c => c != paint[0] }) {
+            white.push(i)
+            continue
+        }
+        let slot = volumes + slots.ensure(color, ())
+        if slot == looks.len() { looks.push(.Some(sc.fmt.painted(names[color].clone(), paint[0]))) }
+        m.faces[i].mat_id = slot.to_u16()
+        m.faces[i].colors.clear()
+    }
+    let others = m.faces.any { f => f.colors.is_empty() && looks[f.mat_id.to_u64()].is_some() }
+    looks.push(if others { .Some(sc.fmt.painted("white", [1.0, 1.0, 1.0, 1.0])) } else { .None })
+    for i in white { m.faces[i].mat_id = (looks.len() - 1).to_u16() }
+}
+
+/// Read an AMF file, plain or zipped, as one part for each object. Points stay in the file's unit.
+pub fn read(bytes: [u8]) -> sc.fmt.Scene fails { sc.Error } {
+    sc.fmt.check_size(bytes, "AMF")?
+    let text = payload(bytes)?
+    let r = sc.fmt.xml.Reader.over(text)
+    let unit = sc.units.Unit.Millimeter
+    let materials: Map<str, Paint> = Map.new()
+    let parts: Vec<sc.fmt.Part> = []
+    let volumes: Vec<Vec<Volume>> = []
+    let names = sc.fmt.Names.new()
+    let budget = sc.fmt.Budget.new("AMF")
+    loop {
+        let event = r.next()?
+        if event is .End { break }
+        if !(event is .Open) { continue }
+        match r.name() {
+            "amf" => if r.attr("unit") is .Some(u) { unit = sc.units.parse(u) ?? .Millimeter },
+            "material" => if r.attr("id") is .Some(id) { materials.insert(id, read_material(mut r)?) },
+            "object" => {
+                let o = read_object(mut r)?
+                if mesh_of(o, mut budget)? is .Some(mesh) {
+                    parts.push(sc.fmt.Part { name: names.unique(o.name), mesh })
+                    volumes.push([Volume { color: if v.color.is_some() { v.color } else { o.color }, material: v.material.clone() } for v in o.volumes])
+                }
+            },
+            _ => {},
+        }
+    }
+    if parts.is_empty() { fail sc.err("AMF contained no valid triangle meshes") }
+    // Materials may come after the objects that use them.
+    for i in 0..parts.len() {
+        let looks: Vec<Option<sc.Material>> = []
+        for v in volumes[i] {
+            let paint = materials.get_cloned(v.material.clone() ?? "") ?? Paint { name: .None, color: .None }
+            let color = if v.color.is_some() { v.color } else { paint.color }
+            let name = paint.name.clone() ?? parts[i].name.clone()
+            looks.push(if color is .Some(c) { .Some(sc.fmt.painted(name, c)) } else { .None })
+        }
+        repaint(mut parts[i].mesh, mut looks, materials)
+        sc.fmt.set_materials(mut parts[i].mesh, looks)
+    }
+    sc.fmt.Scene { unit, y_up: false, parts }
+}
+
+priv fn push_color(mut out: str, c: [f32; 4]) { out.push("<color><r>${sc.fixed(c[0].to_f64(), 5)}</r><g>${sc.fixed(c[1].to_f64(), 5)}</g><b>${sc.fixed(c[2].to_f64(), 5)}</b><a>${sc.fixed(c[3].to_f64(), 5)}</a></color>") }
+
+/// Write parts as AMF text, each with its materials. The numbers are millimetres whatever `unit` is, because PrusaSlicer and
+/// its relatives take them for that whatever the file says.
+pub fn write(parts: Vec<sc.fmt.PartView>, unit: sc.units.Unit) -> Vec<u8> fails { sc.Error } {
+    let keep = sc.fmt.drawable(parts, "AMF")?
+    // The product of two decimals is not one, so a unit larger than a millimetre has its whole number of them.
+    let scale = match unit { .Micrometer => 0.001, .Millimeter => 1.0, .Centimeter => 10.0, .Meter => 1000.0, .Inch => 25.4, .Foot => 304.8 }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<amf unit=\"millimeter\" version=\"1.1\">\n  <metadata type=\"producer\">${sc.fmt.PRODUCER}</metadata>\n"
+    let material: u64 = 0
+    for k in 0..keep.len() {
+        let mesh = parts[keep[k]].mesh
+        for i in 0..mesh.materials.len() {
+            out.push("  <material id=\"${material + i + 1}\"><metadata type=\"name\">${sc.fmt.xml_escape(mesh.materials[i].name)}</metadata>")
+            push_color(mut out, mesh.materials[i].color)
+            out.push("</material>\n")
+        }
+        out.push("  <object id=\"${k + 1}\">\n    <metadata type=\"name\">${sc.fmt.xml_escape(parts[keep[k]].name)}</metadata>\n    <mesh>\n      <vertices>\n")
+        for v in mesh.verts {
+            out.push("        <vertex><coordinates><x>")
+            sc.fmt.push_coord(mut out, v.x * scale)
+            out.push("</x><y>")
+            sc.fmt.push_coord(mut out, v.y * scale)
+            out.push("</y><z>")
+            sc.fmt.push_coord(mut out, v.z * scale)
+            out.push("</z></coordinates></vertex>\n")
+        }
+        out.push("      </vertices>\n")
+        // A triangle that says nothing has the colour of its volume, so once one is painted all have to be.
+        let bare = mesh.materials.is_empty() && sc.fmt.has_corner_colors(mesh)
+        // The standard wants closed volumes, and PrusaSlicer crashes on a flat one.
+        for (g, faces) in sc.fmt.solids_by_material(mesh) {
+            if mesh.materials.is_empty() {
+                out.push("      <volume>\n        ")
+                push_color(mut out, sc.fmt.representative_color(mesh))
+                out.push("\n")
+            } else { out.push("      <volume materialid=\"${material + g + 1}\">\n") }
+            for fi in faces { for t in mesh.triangulate_face_corners(fi) {
+                let f = mesh.faces[fi]
+                out.push("        <triangle>")
+                // Colours on points would need more points where two colours meet, and slicers take those for holes.
+                if bare || !f.colors.is_empty() || (!mesh.materials.is_empty() && std.num.min(f.mat_id.to_u64(), mesh.materials.len() - 1) != g) { push_color(mut out, sc.fmt.face_color(mesh, f, t)) }
+                out.push("<v1>${f.ring.at(t[0])}</v1><v2>${f.ring.at(t[1])}</v2><v3>${f.ring.at(t[2])}</v3></triangle>\n")
+            } }
+            out.push("      </volume>\n")
+        }
+        out.push("    </mesh>\n  </object>\n")
+        material += mesh.materials.len()
+    }
+    out.push("</amf>\n")
+    std.bytes.of_str(out)
+}

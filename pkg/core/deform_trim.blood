@@ -1,0 +1,101 @@
+namespace sc.deform
+
+/// A wall for a part whose flat ends have finely spaced rows of faces next to them.
+///
+/// Moving the end inwards by the wall thickness would push it past such rows and turn them over. So the ends
+/// are left out at first: the other faces move inwards on their own, and are then cut off and closed along the
+/// moved plane of each end. `.None` when that does not give a sound part either.
+priv fn trimmed_shell(m: sc.Mesh, kept: [u64], moves: [sc.V3], folded: [u64], w: Wall) -> Option<sc.Mesh> needs { std.tasks.Tasks } {
+    let ends = flat_ends(m, kept, folded)
+    if ends.is_empty() { return .None }
+    let is_end = Vec.filled(m.faces.len(), false)
+    for e in ends { for fi in e.faces { is_end[fi] = true } }
+    let sides: Vec<u64> = []
+    for fi in kept { if !is_end[fi] { sides.push(fi) } }
+    if sides.is_empty() { return .None }
+
+    // The inner skin of the sides, still facing out.
+    let side_moves = corner_moves(m, sides)
+    let inner = m.without_geometry()
+    inner.surfaces = []
+    let at: Vec<Option<u64>> = Vec.filled(m.verts.len(), Option.None)
+    for fi in sides {
+        let ids: Vec<u64> = []
+        for v in m.faces[fi].ring.view() {
+            let id = if at[v] is .Some(k) { k } else { inner.add_vert(m.verts[v].add(side_moves[v].scale(w.inner))) }
+            at[v] = .Some(id)
+            ids.push(id)
+        }
+        let k = inner.add_face(ids, w.op_id, "")
+        inner.faces[k].mat_id = m.faces[fi].mat_id
+    }
+    for e in ends {
+        let cut = try { sc.remesh.bisect_tracked(inner, e.normal, e.height + w.inner, w.op_id, fill_open: true)? } catch { sc.Error { msg: _ } => return .None }
+        for a in mut at { if a is .Some(k) { a = cut.vertices[k] } }
+        inner = move cut.mesh
+        for f in mut inner.faces { if f.tags.has("bisect_cap") {
+            f.tags.clear()
+            f.mat_id = m.faces[e.faces[0]].mat_id
+        } }
+    }
+    // Walls that meet leave no room inside.
+    if inner.faces.is_empty() { return .None }
+
+    let out = m.without_geometry()
+    out.next_lineage = 1
+    out.surfaces = []
+    let outer = Vec.filled(m.verts.len(), NONE)
+    for fi in kept {
+        let f = m.faces[fi]
+        for v in f.ring.view() { if outer[v] == NONE { outer[v] = out.add_vert(m.verts[v].add(moves[v].scale(w.outer))) } }
+        let k = out.add_face([outer[v] for v in f.ring.view()], w.op_id, "")
+        out.faces[k].tags = f.tags.clone()
+        out.faces[k].tags.add_first("outer")
+        out.faces[k].mat_id = f.mat_id
+    }
+    let base = out.verts.len()
+    for p in inner.verts { out.verts.push(p) }
+    for f in inner.faces {
+        let ids = [base + v for v in f.ring.view()]
+        ids.reverse()
+        let k = out.add_face(ids, w.op_id, "cavity")
+        out.faces[k].mat_id = f.mat_id
+    }
+    let whole = true
+    add_rims(mut out, m, kept, w.op_id) { v =>
+        if at[v] is .Some(k) { (outer[v], base + k) } else {
+            whole = false
+            (outer[v], outer[v])
+        }
+    }
+    let _ = out.ensure_outward_winding()
+    if !whole || !sc.check.compute(out).is_valid_solid() || sc.check.has_self_intersections(out) { return .None }
+    out.certify(true, false)
+    .Some(move out)
+}
+
+/// Faces in one plane with the whole part behind it.
+priv struct End { normal: sc.V3, height: f64, faces: Vec<u64> }
+
+/// The flat ends that meet the turned over faces in a sharp edge.
+priv fn flat_ends(m: sc.Mesh, kept: [u64], folded: [u64]) -> Vec<End> {
+    let near = 1e-6 * m.aabb().size().len()
+    let is_folded = Vec.filled(m.faces.len(), false)
+    for fi in folded { is_folded[fi] = true }
+    let touched: Vec<Vec<sc.V3>> = [[] for _ in 0..m.verts.len()]
+    for fi in folded { for v in m.faces[fi].ring.view() { touched[v].push(m.face_normal(fi)) } }
+    let out: Vec<End> = []
+    for fi in kept {
+        let n = m.face_normal(fi)
+        let ring = m.faces[fi].ring.view()
+        if is_folded[fi] || !(ring.any { v => touched[v].any { d => d.dot(n) < 0.7 } }) { continue }
+        let height = n.dot(m.verts[ring[0]])
+        if (out.any { e => e.normal.dot(n) > 1.0 - 1e-9 && std.f64.abs(e.height - height) <= near }) { continue }
+        if !(m.verts.all { p => p.dot(n) <= height + near }) { continue }
+        let flat: Vec<u64> = []
+        for k in kept { if m.face_normal(k).dot(n) > 1.0 - 1e-6 && (m.faces[k].ring.view().all { v => std.f64.abs(m.verts[v].dot(n) - height) <= near }) { flat.push(k) } }
+        // A face that is bent or has no area is no end.
+        if !flat.is_empty() && !(flat.any { k => is_folded[k] }) { out.push(End { normal: n, height, faces: move flat }) }
+    }
+    out
+}

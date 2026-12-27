@@ -1,0 +1,325 @@
+namespace sc.export
+
+/// The version of Sanguine written into exported files.
+pub const VERSION: str = "0.5.1"
+
+priv const F32: u64 = 5126
+priv const U16: u64 = 5123
+priv const U32: u64 = 5125
+priv const VERTEX_DATA: u64 = 34962
+priv const INDEX_DATA: u64 = 34963
+
+/// The binary part of a GLB, and the JSON of the views and accessors that say what is in it.
+struct Buffer { bytes: std.bytes.Bytes, views: std.json.Writer, view_count: u64 = 0, accessors: std.json.Writer, accessor_count: u64 = 0 }
+fn Buffer.new() -> Buffer {
+    let b = Buffer { bytes: std.bytes.Bytes.new(), views: std.json.Writer.new(), accessors: std.json.Writer.new() }
+    b.views.begin_array()
+    b.accessors.begin_array()
+    b
+}
+/// glTF wants every view to start at a multiple of four.
+fn Buffer.align(mut b: Buffer) { while b.bytes.len() % 4 != 0 { b.bytes.push_byte(0) } }
+/// Describe the bytes from `start` to the end as a view and return its index. A `target` of 0 says nothing.
+fn Buffer.end_view(mut b: Buffer, start: u64, target: u64) -> u64 {
+    let len = b.bytes.len() - start
+    b.align()
+    b.views.begin_object()
+    b.views.field_u64("buffer", 0)
+    b.views.field_u64("byteOffset", start)
+    b.views.field_u64("byteLength", len)
+    if target != 0 { b.views.field_u64("target", target) }
+    b.views.end_object()
+    b.view_count += 1
+    b.view_count - 1
+}
+fn Buffer.add_image(mut b: Buffer, data: [u8]) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.push_bytes(data)
+    b.end_view(start, 0)
+}
+/// The box around some points.
+@derive(Copy) struct Bounds { lo: [f32; 3], hi: [f32; 3] }
+/// Describe the bytes from `start` to the end as `count` values and return the accessor's index.
+fn Buffer.end_accessor(mut b: Buffer, start: u64, target: u64, kind: str, component: u64, count: u64, normalized: bool, bounds: Option<Bounds>) -> u64 {
+    let view_id = b.end_view(start, target)
+    b.accessors.begin_object()
+    b.accessors.field_u64("bufferView", view_id)
+    b.accessors.field_u64("componentType", component)
+    b.accessors.field_u64("count", count)
+    b.accessors.field_str("type", kind)
+    if normalized { b.accessors.field_bool("normalized", true) }
+    if bounds is .Some(r) {
+        put_f32s(mut b.accessors, "min", r.lo)
+        put_f32s(mut b.accessors, "max", r.hi)
+    }
+    b.accessors.end_object()
+    b.accessor_count += 1
+    b.accessor_count - 1
+}
+priv fn Buffer.push_floats(mut b: Buffer, xs: [f32]) { for x in xs { b.bytes.push_u32_le(x.to_bits()) } }
+fn Buffer.add_vec2(mut b: Buffer, rows: [[f32; 2]], target: u64) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.reserve(rows.len * 8)
+    for r in rows { b.push_floats(r) }
+    b.end_accessor(start, target, "VEC2", F32, rows.len, false, .None)
+}
+fn Buffer.add_vec3(mut b: Buffer, rows: [[f32; 3]], target: u64, bounds: Option<Bounds>) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.reserve(rows.len * 12)
+    for r in rows { b.push_floats(r) }
+    b.end_accessor(start, target, "VEC3", F32, rows.len, false, bounds)
+}
+fn Buffer.add_vec4(mut b: Buffer, rows: [[f32; 4]], target: u64) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.reserve(rows.len * 16)
+    for r in rows { b.push_floats(r) }
+    b.end_accessor(start, target, "VEC4", F32, rows.len, false, .None)
+}
+fn Buffer.add_colors(mut b: Buffer, rows: [[u16; 4]]) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.reserve(rows.len * 8)
+    for r in rows { for k in 0..4u64 { b.bytes.push_u16_le(r[k]) } }
+    b.end_accessor(start, VERTEX_DATA, "VEC4", U16, rows.len, true, .None)
+}
+/// Triangle corners, in 16 bits where that is enough. 65535 itself means "restart" in glTF, so it is never used.
+fn Buffer.add_triangles(mut b: Buffer, tris: [[u32; 3]], vertices: u64) -> u64 {
+    let start = b.bytes.len()
+    let small = vertices < 65535
+    b.bytes.reserve(tris.len * (if small { 6 } else { 12 }))
+    for t in tris {
+        for k in 0..3u64 { if small { b.bytes.push_u16_le(t[k].to_u16()) } else { b.bytes.push_u32_le(t[k]) } }
+    }
+    b.end_accessor(start, INDEX_DATA, "SCALAR", if small { U16 } else { U32 }, tris.len * 3, false, .None)
+}
+fn put_f32s(mut j: std.json.Writer, key: str, xs: [f32]) {
+    j.key(key)
+    j.begin_array()
+    for x in xs { j.f32(x) }
+    j.end_array()
+}
+fn put_v3(mut j: std.json.Writer, key: str, v: sc.V3) {
+    j.key(key)
+    j.begin_array()
+    j.f64(v.x)
+    j.f64(v.y)
+    j.f64(v.z)
+    j.end_array()
+}
+
+/// How a GLB is written. The labels can be given directly in calls, as in `glb(m, unit: .Millimeter)`.
+@derive(Copy, Eq, Show) pub struct GlbOptions {
+    /// Turn the Z-up model Y-up, as glTF asks.
+    pub yup: bool = true
+    /// The model unit. glTF lengths are always metres, so they are multiplied; the unit's name is kept in the file.
+    pub unit: sc.units.Unit = .Meter
+    /// Keep the corners of different faces apart even where they look the same.
+    pub by_corner: bool = false
+    /// Store shapes of a scene that are copies of each other once.
+    pub deduplicate: bool = true
+    /// Allow `EXT_mesh_gpu_instancing` for many copies. Off by default, because not every program reads it.
+    pub gpu_instancing: bool = false
+    /// Give every copy a named node of its own even then.
+    pub preserve_node_names: bool = false
+    /// For a part written on its own. The meshes of a scene are written as they are given.
+    pub settings: Settings = Settings {}
+}
+
+/// Builds a GLB file piece by piece: meshes first, then the nodes that show them.
+///
+/// Each mesh is written into the file as it is added, so a scene never has to be in memory twice.
+/// Materials and images that several meshes share are written once.
+pub struct GlbWriter {
+    options: GlbOptions
+    bin: Buffer
+    meshes: std.json.Writer
+    mesh_count: u64 = 0
+    materials: Map<str, ()>
+    images: Images
+    used: Vec<str> = []
+    nodes: Vec<Node> = []
+    roots: Vec<u64> = []
+    /// Node of each group path, and where the groups that have a place of their own sit in the world.
+    groups: Map<str, u64>
+    frames: Map<str, sc.inst.Trs>
+    decals: Vec<str> = []
+    cameras: Vec<str> = []
+    lights: Vec<str> = []
+    approximate: bool = false
+    /// Keep materials no face uses, so a single part keeps its whole palette.
+    whole_palette: bool = false
+}
+pub fn GlbWriter.new(move options: GlbOptions) -> GlbWriter {
+    let w = GlbWriter { options: move options, bin: Buffer.new(), meshes: std.json.Writer.new(), materials: Map.new(), images: Images.new(), groups: Map.new(), frames: Map.new() }
+    w.meshes.begin_array()
+    w
+}
+fn GlbWriter.space(w: GlbWriter) -> Space { Space { yup: w.options.yup, metres: w.options.unit.meters_per_unit() } }
+
+/// Add the geometry of `m` and return its index for `add_node`, or `.None` when it has no triangle to draw.
+pub fn GlbWriter.add_mesh(mut w: GlbWriter, m: sc.Mesh, name: str) -> Option<u64> needs { std.tasks.Tasks } fails { sc.Error } {
+    let prims = pack(m, w.space(), w.options.by_corner)?
+    w.add_packed(m, prims, name)?
+}
+/// Add a mesh that is packed already.
+fn GlbWriter.add_packed(mut w: GlbWriter, m: sc.Mesh, prims: [Prim], name: str) -> Option<u64> fails { sc.Error } {
+    if prims.is_empty() { return .None }
+    let codes: Vec<i64> = Vec.filled(m.surfaces.len(), 0)
+    let surfaces: Vec<str> = []
+    let body = std.json.Writer.new()
+    body.begin_array()
+    let palette: u64 = 0
+    for p in prims {
+        if w.whole_palette { w.add_unused(m, mut palette, p.slot) }
+        palette = p.slot + 1
+        let slot = w.add_material(m, p)
+        body.begin_object()
+        body.key("attributes")
+        body.begin_object()
+        body.field_u64("POSITION", w.bin.add_vec3(p.points, VERTEX_DATA, .Some(Bounds { lo: p.lo, hi: p.hi })))
+        body.field_u64("NORMAL", w.bin.add_vec3(p.normals, VERTEX_DATA, .None))
+        if p.uvs.len() > 0 { body.field_u64("TEXCOORD_0", w.bin.add_vec2(p.uvs, VERTEX_DATA)) }
+        if p.tangents.len() > 0 { body.field_u64("TANGENT", w.bin.add_vec4(p.tangents, VERTEX_DATA)) }
+        if p.colors.len() > 0 { body.field_u64("COLOR_0", w.bin.add_colors(p.colors)) }
+        body.end_object()
+        body.field_u64("indices", w.bin.add_triangles(p.tris, p.points.len()))
+        if slot is .Some(i) { body.field_u64("material", i) }
+        body.field_u64("mode", 4)
+        put_topology(mut body, p, m.surfaces, w.space(), mut codes, mut surfaces)
+        body.end_object()
+    }
+    body.end_array()
+    if w.whole_palette { w.add_unused(m, mut palette, m.materials.len()) }
+    w.meshes.begin_object()
+    w.meshes.field_str("name", name)
+    w.meshes.key("primitives")
+    put_json(mut w.meshes, body.finish())?
+    if surfaces.len() > 0 {
+        w.meshes.key("extras")
+        w.meshes.begin_object()
+        put_list(mut w.meshes, "sanguine_surfaces", surfaces)?
+        w.meshes.end_object()
+    }
+    w.meshes.end_object()
+    w.mesh_count += 1
+    .Some(w.mesh_count - 1)
+}
+/// The glTF material `p` is drawn with. A mesh without materials needs one only for see-through colours.
+priv fn GlbWriter.add_material(mut w: GlbWriter, m: sc.Mesh, p: Prim) -> Option<u64> {
+    if m.materials.is_empty() {
+        if !p.see_through { return .None }
+        return .Some(w.materials.ensure(material_json(blend_material(), true, .None, .None, mut w.used), ()))
+    }
+    let mat = m.materials[p.slot]
+    let base: Option<u64> = .None
+    let glow: Option<u64> = .None
+    // Without texture coordinates there is nothing to look the picture up with.
+    if p.uvs.len() > 0 {
+        if mat.base_color_tex is .Some(t) { base = .Some(w.images.texture(t, mut w.bin)) }
+        if mat.emissive_tex is .Some(t) { glow = .Some(w.images.texture(t, mut w.bin)) }
+    }
+    .Some(w.materials.ensure(material_json(mat, p.see_through, base, glow, mut w.used), ()))
+}
+priv fn GlbWriter.add_unused(mut w: GlbWriter, m: sc.Mesh, mut from: u64, to: u64) {
+    while from < to {
+        let _ = w.materials.ensure(material_json(m.materials[from], false, .None, .None, mut w.used), ())
+        from += 1
+    }
+}
+
+/// Remember which triangles were quads and which lie on exact surfaces, so reading the file back restores them.
+priv fn put_topology(mut j: std.json.Writer, p: Prim, all: [sc.Surface], space: Space, mut codes: Vec<i64>, mut written: Vec<str>) {
+    let on_surface = p.surfaces.any { r => r.1 != 0 }
+    if !on_surface && p.quads.is_empty() { return }
+    j.key("extras")
+    j.begin_object()
+    if on_surface {
+        j.key("sanguine_tri_surfaces")
+        j.begin_array()
+        for r in p.surfaces {
+            let code: i64 = 0
+            if r.1 != 0 {
+                let id = std.i64.abs(r.1).to_u64() - 1
+                if codes[id] == 0 {
+                    written.push(surface_json(all[id], space))
+                    codes[id] = written.len().to_i64()
+                }
+                code = if r.1 > 0 { codes[id] } else { -codes[id] }
+            }
+            j.begin_array()
+            j.u64(r.0)
+            j.i64(code)
+            j.end_array()
+        }
+        j.end_array()
+    }
+    if p.quads.len() > 0 {
+        j.key("quad_tris")
+        j.begin_array()
+        for q in p.quads {
+            j.begin_array()
+            j.u64(q.0)
+            j.u64(q.1)
+            j.end_array()
+        }
+        j.end_array()
+    }
+    j.end_object()
+}
+priv fn put_frame(mut j: std.json.Writer, s: sc.Surface, space: Space, kind: str, origin: str, axis: str) {
+    j.field_str("k", kind)
+    put_v3(mut j, origin, space.point(s.origin))
+    put_v3(mut j, axis, space.dir(s.axis.normalized()))
+    put_v3(mut j, "x", space.dir(s.ref_dir.normalized()))
+}
+priv fn put_guide(mut j: std.json.Writer, g: sc.Guide, space: Space) {
+    let (kind, r, second) = match g.form {
+        .Plane => ("plane", 0.0f64, 0.0f64)
+        .Cylinder(r) => ("cyl", r * space.metres, 0.0f64)
+        .Cone { base_radius, semi_angle } => ("cone", base_radius * space.metres, semi_angle)
+        .Sphere(r) => ("sphere", r * space.metres, 0.0f64)
+        .Torus { major, minor } => ("torus", major * space.metres, minor * space.metres)
+    }
+    j.begin_object()
+    j.field_str("k", kind)
+    put_v3(mut j, "o", space.point(g.at))
+    put_v3(mut j, "a", space.dir(g.axis.normalized()))
+    j.field_f64("r", r)
+    j.field_f64("s", second)
+    j.end_object()
+}
+priv fn surface_json(s: sc.Surface, space: Space) -> str {
+    let k = space.metres
+    let j = std.json.Writer.new()
+    j.begin_object()
+    match s.shape {
+        .Plane => { put_frame(mut j, s, space, "plane", "o", "n") }
+        .Cylinder(radius) => {
+            put_frame(mut j, s, space, "cyl", "o", "a")
+            j.field_f64("r", radius * k)
+        }
+        .Cone { base_radius, semi_angle } => {
+            put_frame(mut j, s, space, "cone", "o", "a")
+            j.field_f64("r", base_radius * k)
+            j.field_f64("sa", semi_angle)
+        }
+        .Sphere(radius) => {
+            put_frame(mut j, s, space, "sphere", "c", "a")
+            j.field_f64("r", radius * k)
+        }
+        .Torus { major, minor } => {
+            put_frame(mut j, s, space, "torus", "c", "a")
+            j.field_f64("r", major * k)
+            j.field_f64("r2", minor * k)
+        }
+        .Rolled { radius, a, b } => {
+            put_frame(mut j, s, space, "fillet", "o", "a")
+            j.field_f64("r", radius * k)
+            j.key("along")
+            j.begin_array()
+            for g in [a, b] { put_guide(mut j, g, space) }
+            j.end_array()
+        }
+    }
+    j.end_object()
+    j.finish()
+}

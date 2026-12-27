@@ -1,0 +1,176 @@
+namespace sc.fmt
+
+/// Whether a face turns the same way at every corner. Programs cut such a face into triangles as they like; most
+/// take a fan round the first corner, which goes wrong where a face bends inwards.
+pub fn is_convex(mesh: sc.Mesh, fi: u64) -> bool {
+    let ids = mesh.faces[fi].ring.view()
+    if ids.len() < 4 { return true }
+    let n = mesh.face_normal(fi)
+    let a = mesh.verts[ids[0]].sub(mesh.verts[ids[ids.len() - 1]])
+    for i in 0..ids.len() {
+        let b = mesh.verts[ids[(i + 1) % ids.len()]].sub(mesh.verts[ids[i]])
+        let turn = a.cross(b).dot(n)
+        // Single precision cannot tell a smaller turn from a straight line. A straight way back is a slit.
+        let least = a.len() * b.len() * 1e-7
+        if turn < -least || (turn <= least && a.dot(b) < 0.0) { return false }
+        a = b
+    }
+    true
+}
+/// How much the face turns at the corner after each one, as the sine of the angle. It is 0 on a straight line and where single
+/// precision puts two corners at one place.
+pub fn turns(mesh: sc.Mesh, fi: u64) -> Vec<f64> {
+    let p: Vec<sc.V3> = [mesh.verts[v] for v in mesh.faces[fi].ring.view()]
+    let q: Vec<sc.V3> = [{ let a = v.to_f32_array(); sc.v3(a[0].to_f64(), a[1].to_f64(), a[2].to_f64()) } for v in p]
+    let n = p.len()
+    // Rounding gives a short side any direction, so the exact places have a say too.
+    [std.f64.min(turn_at(p[i], p[(i + 1) % n], p[(i + 2) % n]), turn_at(q[i], q[(i + 1) % n], q[(i + 2) % n])) for i in 0..n]
+}
+priv fn turn_at(a: sc.V3, b: sc.V3, c: sc.V3) -> f64 {
+    let (u, v) = (b.sub(a), c.sub(b))
+    if u.len() * v.len() > 0.0 { u.cross(v).len() / (u.len() * v.len()) } else { 0.0 }
+}
+/// The corner to begin at so that a fan round it has no triangle without area, which is one with corners on a straight
+/// line, and no sliver if that can be helped. A convex face has such a triangle only at the start or the end of the fan.
+priv fn fan_start(mesh: sc.Mesh, fi: u64) -> Option<u64> {
+    let turn = turns(mesh, fi)
+    let n = turn.len()
+    for least in [1e-3f64, 1e-6] { for s in 0..n { if turn[s] > least && turn[(s + n - 2) % n] > least { return .Some(s) } } }
+    .None
+}
+/// The loops other programs should see for face `fi`, as numbers of its corners: the whole face when it is convex and
+/// has at most `most` corners, else its triangles.
+pub fn loops_of(mesh: sc.Mesh, fi: u64, most: u64) -> Vec<sc.Ring> {
+    let n = mesh.faces[fi].ring.len()
+    if n == 3 { return [sc.Ring.tri(0, 1, 2)] }
+    if n <= most && is_convex(mesh, fi) && fan_start(mesh, fi) is .Some(s) { return [sc.Ring.from([(s + i) % n for i in 0..n])] }
+    triangles_of(mesh, fi)
+}
+pub fn triangles_of(mesh: sc.Mesh, fi: u64) -> Vec<sc.Ring> { [sc.Ring.tri(t[0], t[1], t[2]) for t in mesh.triangulate_face_corners(fi)] }
+/// Whether the corners of a face lie in one plane, as well as numbers with six digits can say it.
+pub fn is_flat(mesh: sc.Mesh, fi: u64) -> bool {
+    let ids = mesh.faces[fi].ring.view()
+    if ids.len() < 4 { return true }
+    let n = mesh.face_normal(fi)
+    let (from, size, low, high): (sc.V3, f64, f64, f64) = (mesh.verts[ids[0]], 0.0, 0.0, 0.0)
+    for v in ids {
+        let d = mesh.verts[v].sub(from)
+        size = std.f64.max(size, d.len())
+        low = std.f64.min(low, d.dot(n))
+        high = std.f64.max(high, d.dot(n))
+    }
+    high - low <= 1e-5 * size
+}
+
+/// Whether single precision puts two of the three corners at one place. A format without shared points leaves such a
+/// triangle out; its other two edges are then the same, so nothing opens.
+pub fn collapses(a: sc.V3, b: sc.V3, c: sc.V3) -> bool {
+    let (p, q, r) = (a.to_f32_array(), b.to_f32_array(), c.to_f32_array())
+    p == q || q == r || r == p
+}
+
+/// What a corner looks like: the colour of its material times its own. Without a material it is its own alone.
+pub fn corner_color(mesh: sc.Mesh, f: sc.Face, corner: u64) -> [f32; 4] {
+    let own = corner < f.colors.len()
+    if mesh.materials.is_empty() { return if own { f.colors[corner] } else { sc.Material.standard().color } }
+    // As in GLB files, a number past the end means the last one.
+    let c = mesh.materials[std.num.min(f.mat_id.to_u64(), mesh.materials.len() - 1)].color
+    if own { for k in 0..4u64 { c[k] *= f.colors[corner][k] } }
+    c
+}
+/// Whether these faces are a closed surface by themselves: each edge is there once each way.
+pub fn closes(mesh: sc.Mesh, faces: [u64]) -> bool {
+    let turns: Map<(u64, u64), i64> = Map.new()
+    for fi in faces {
+        let ids = mesh.faces[fi].ring.view()
+        for i in 0..ids.len {
+            let (a, b) = (ids[i], ids[(i + 1) % ids.len])
+            let edge = (std.num.min(a, b), std.num.max(a, b))
+            turns.insert(edge, (turns.get(edge) ?? 0) + (if a < b { 1 } else { -1 }))
+        }
+    }
+    turns.entries().all { e => e.1 == 0 }
+}
+/// The faces in the solids a slicer wants. A material whose faces close by themselves, as those of an inlay do, has a list of
+/// its own with its number. The first list has all others, with the number of its first face's material: a solid whose
+/// faces differ is one solid, and what differs has to be told face by face.
+pub fn solids_by_material(mesh: sc.Mesh) -> Vec<(u64, Vec<u64>)> {
+    let own: Vec<(u64, Vec<u64>)> = []
+    let mixed: Vec<u64> = []
+    let main: u64 = 0
+    let groups = sc.fmt.faces_by_material(mesh)
+    for g in 0..groups.len() {
+        if groups[g].is_empty() { continue }
+        if closes(mesh, groups[g]) { own.push((g, groups[g].clone())) } else {
+            if mixed.is_empty() { main = g }
+            mixed.append_copy(groups[g])
+        }
+    }
+    let out: Vec<(u64, Vec<u64>)> = if mixed.is_empty() { [] } else { [(main, mixed)] }
+    out.append_move(move own)
+    out
+}
+
+/// The mean of the corners' looks, for formats that hold one colour for each face.
+pub fn face_color(mesh: sc.Mesh, f: sc.Face, corners: [u64]) -> [f32; 4] {
+    let sum = [0.0f32; 4]
+    for c in corners { let x = corner_color(mesh, f, c); for k in 0..4u64 { sum[k] += x[k] } }
+    for k in 0..4u64 { sum[k] /= corners.len.to_f32() }
+    sum
+}
+/// Whether any corner has a colour of its own.
+pub fn has_corner_colors(mesh: sc.Mesh) -> bool { mesh.faces.any { f => !f.colors.is_empty() } }
+
+/// Different colours, numbered in the order they come.
+pub struct Palette { pub colors: Vec<[f32; 4]> = [], slots: Map<(u32, u32, u32, u32), u64> }
+pub fn Palette.new() -> sc.fmt.Palette { sc.fmt.Palette { slots: Map.new() } }
+pub fn Palette.slot(mut p: sc.fmt.Palette, c: [f32; 4]) -> u64 {
+    let at = p.slots.ensure((std.f32.to_bits(c[0]), std.f32.to_bits(c[1]), std.f32.to_bits(c[2]), std.f32.to_bits(c[3])), p.colors.len())
+    if at == p.colors.len() { p.colors.push(c) }
+    at
+}
+
+/// A mesh for formats that keep colours on points. Where two colours meet, the place has a point for each.
+pub struct Painted {
+    /// The mesh's vertex each point sits at.
+    pub points: Vec<u64>
+    /// One for each point, or empty when nothing in the mesh has a colour of its own.
+    pub colors: Vec<[u8; 4]>
+    pub loops: Vec<sc.Ring>
+}
+/// How many corners all loops have, or 3 when they differ.
+pub fn same_corners(mesh: sc.Mesh, most: u64) -> u64 {
+    let n = mesh.faces[0].ring.len()
+    if n > most { return 3 }
+    for fi in 0..mesh.faces.len() { if mesh.faces[fi].ring.len() != n || loops_of(mesh, fi, most).len() > 1 { return 3 } }
+    n
+}
+/// The mesh with colours on its points, in loops of at most `most` corners.
+pub fn painted_points(mesh: sc.Mesh, most: u64) -> sc.fmt.Painted {
+    let plain = sc.Material.standard().color
+    let coloured = has_corner_colors(mesh) || mesh.materials.any { m => m.color != plain }
+    let out = sc.fmt.Painted { points: [], colors: [], loops: [] }
+    if !coloured { for v in 0..mesh.verts.len() { out.points.push(v) } }
+    let ids: Map<(u64, u32), u64> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        for l in loops_of(mesh, fi, most) {
+            let ring = sc.Ring.new()
+            for c in l.view() {
+                let v = f.ring.at(c)
+                if coloured {
+                    let look = corner_color(mesh, f, c)
+                    let bytes = [to_byte(look[0].to_f64()), to_byte(look[1].to_f64()), to_byte(look[2].to_f64()), to_byte(look[3].to_f64())]
+                    let at = ids.ensure((v, std.bytes.load_u32_le(bytes, 0)), out.points.len())
+                    if at == out.points.len() {
+                        out.points.push(v)
+                        out.colors.push(bytes)
+                    }
+                    ring.push(at)
+                } else { ring.push(v) }
+            }
+            out.loops.push(ring)
+        }
+    }
+    out
+}

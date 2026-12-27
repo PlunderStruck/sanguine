@@ -1,0 +1,126 @@
+namespace sc.sdf
+
+// The plain boolean of two solids, and how its skin softens where faces of the one solid meet faces of the other.
+// A union gets material in the hollow edges along that seam. For a cut and for what two solids share, the same is
+// done to the space round the result, which rounds its outer edges off; `out` turns inside and outside round for
+// them, so the rest of this file only knows about adding. Lengths are in grid cells.
+
+struct Melt {
+    whole: sc.spatial.Shape
+    /// The faces of the whole that come from the first solid, and those from the second.
+    a: Skin
+    b: Skin
+    out: bool
+    /// Skins at a right angle melt together where their distances differ by less than this.
+    k: f64
+}
+/// Triangles with the way the skin faces at each corner, smoothed over bends of less than 30 degrees.
+struct Skin { tris: Vec<[sc.V3; 3]>, normals: Vec<[sc.V3; 3]>, face_of: Vec<u32>, tree: sc.bvh.Tree }
+
+/// `of_tool` says for each face of `whole` whether it comes from the second solid.
+fn melt(whole: sc.Mesh, of_tool: [bool], out: bool, k: f64) -> Melt needs { std.tasks.Tasks } {
+    Melt { whole: sc.spatial.shape(whole), a: skin_of(whole, of_tool, false, out), b: skin_of(whole, of_tool, true, out), out, k }
+}
+priv fn skin_of(whole: sc.Mesh, of_tool: [bool], tool: bool, out: bool) -> Skin needs { std.tasks.Tasks } {
+    let part = sc.Mesh { verts: whole.verts.clone(), smooth: sc.Smooth { angle_deg: .Some(30.0) } }
+    let ids: Vec<u32> = []
+    for i in 0..whole.faces.len() { if of_tool[i] == tool {
+        part.faces.push(sc.Face { ring: whole.faces[i].ring.clone() })
+        ids.push(i.to_u32())
+    } }
+    let shading = part.corner_normals_parallel()
+    let s = Skin { tris: [], normals: [], face_of: [], tree: sc.bvh.build([]) }
+    for i in 0..part.faces.len() {
+        let ring = part.faces[i].ring
+        let n = [if out { v.neg() } else { v } for v in shading.of(i)]
+        for c in part.triangulate_face_corners(i) {
+            s.tris.push([part.verts[ring.at(c[0])], part.verts[ring.at(c[1])], part.verts[ring.at(c[2])]])
+            s.normals.push([n[c[0]], n[c[1]], n[c[2]]])
+            s.face_of.push(ids[i])
+        }
+    }
+    s.tree = sc.bvh.build([sc.tri_box(t) for t in s.tris])
+    s
+}
+/// Whether a point is in the plain boolean, or in the space round it for a cut or a common part.
+fn Melt.fills(m: Melt, p: sc.V3) -> bool { m.whole.contains(p) != m.out }
+
+/// How a point lies to the softened skin. `g` is negative inside and is the distance where nothing melts. `n` is the
+/// way it grows and `face` the nearest face. `near` says that skins melt no more than a cube away. `stop` is the way
+/// a face looks that both skins share here, which ends the soft edge, or zero.
+@derive(Copy) struct Depth { g: f64, n: sc.V3, near: bool, melts: bool, face: u32, stop: sc.V3 }
+
+/// The depth of `p`; `filled` is what [`Melt.fills`] says.
+fn Melt.depth(m: Melt, p: sc.V3, filled: bool) -> Depth { m.joined(m.a.nearest(p, std.f64.INFINITY), m.b.nearest(p, std.f64.INFINITY), filled) }
+fn Melt.joined(m: Melt, a: Option<Foot>, b: Option<Foot>, filled: bool) -> Depth {
+    let far = Foot { d: std.f64.INFINITY, way: sc.AXIS_Z, at: sc.ZERO, tri: 0 }
+    let (fa, fb) = (a ?? far, b ?? far)
+    let from_b = fb.d < fa.d
+    let (lo, hi) = if from_b { (fb, fa) } else { (fa, fb) }
+    let face = if from_b { m.b.face(lo) } else { m.a.face(lo) }
+    if filled && lo.d > 1e-9 { return Depth { g: -lo.d, n: lo.way.neg(), near: false, melts: false, face, stop: sc.ZERO } }
+    let near = hi.d - lo.d < m.k + 2.0
+    let plain = Depth { g: lo.d, n: lo.way, near, melts: false, face, stop: sc.ZERO }
+    let between = lo.way.dot(hi.way)
+    if hi.d - lo.d >= m.k * hollow(between) { return plain }
+    let (alike, stop) = agreement(m.a, fa, m.b, fb)
+    let k = m.k * hollow(std.f64.max(alike, between))
+    if hi.d - lo.d >= k { return Depth { stop, ..plain } }
+    let h = 1.0 - (hi.d - lo.d) / k
+    Depth { g: lo.d - 0.25 * h * h * k, n: lo.way.scale(1.0 - 0.5 * h).add(hi.way.scale(0.5 * h)), near, melts: true, face, stop }
+}
+/// How much a ball that rolls along the edge between two faces leaves unfilled, against a right angle. `c` is the
+/// cosine of the angle between the ways they look. Nothing at all where one face goes on level into the other.
+priv fn hollow(c: f64) -> f64 {
+    let most = 1.0 - std.f64.sqrt(0.5)
+    if c <= 0.0 { 1.0 } else { (1.0 - std.f64.sqrt(0.5 * (1.0 + std.f64.min(c, 1.0)))) / most }
+}
+
+/// The point of a skin nearest to some point: its distance, the way from it to that point, and its triangle.
+@derive(Copy) struct Foot { d: f64, way: sc.V3, at: sc.V3, tri: u32 }
+fn Skin.face(s: Skin, f: Foot) -> u32 { if s.tris.is_empty() { 0 } else { s.face_of[f.tri.to_u64()] } }
+fn Skin.nearest(s: Skin, p: sc.V3, limit: f64) -> Option<Foot> {
+    let found = s.tree.nearest(p, limit) { i => sc.closest_on_triangle(p, s.tris[i][0], s.tris[i][1], s.tris[i][2]).sub(p).len_sq() }
+    if found is .Some(h) {
+        let t = s.tris[h.item]
+        let at = sc.closest_on_triangle(p, t[0], t[1], t[2])
+        let way = p.sub(at)
+        let d = way.len()
+        return .Some(Foot { d, way: if d > 1e-9 { way.div(d) } else { shading_at(s, h.item, at).0 }, at, tri: h.item.to_u32() })
+    }
+    .None
+}
+/// The way the skin faces at a point of a triangle, and whether the point is clear of its sides.
+priv fn shading_at(s: Skin, tri: u64, p: sc.V3) -> (sc.V3, bool) {
+    let t = s.tris[tri]
+    let n = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+    let w = [t[2].sub(t[1]).cross(p.sub(t[1])).dot(n), t[0].sub(t[2]).cross(p.sub(t[2])).dot(n), t[1].sub(t[0]).cross(p.sub(t[0])).dot(n)]
+    let m = s.normals[tri]
+    let least = std.f64.min(std.f64.min(w[0], w[1]), w[2])
+    (m[0].scale(w[0]).add(m[1].scale(w[1])).add(m[2].scale(w[2])).normalized(), least > 1e-6 * n.len_sq())
+}
+/// How nearly alike two skins look at two points of them, as a cosine, and that way. At an edge every face that
+/// meets there counts.
+priv fn agreement(a: Skin, fa: Foot, b: Skin, fb: Foot) -> (f64, sc.V3) {
+    let (na, one_a) = shading_at(a, fa.tri.to_u64(), fa.at)
+    let (nb, one_b) = shading_at(b, fb.tri.to_u64(), fb.at)
+    let most = na.dot(nb)
+    let way = if fa.d < fb.d { na } else { nb }
+    if one_a && one_b { return (most, way) }
+    let ways_a: Vec<sc.V3> = if one_a { [na] } else { facing_at(a, fa.at) }
+    let ways_b: Vec<sc.V3> = if one_b { [nb] } else { facing_at(b, fb.at) }
+    for n in ways_a { for v in ways_b { if n.dot(v) > most {
+        most = n.dot(v)
+        way = if fa.d < fb.d { n } else { v }
+    } } }
+    (most, way)
+}
+priv fn facing_at(s: Skin, p: sc.V3) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    let near = 1e-7
+    s.tree.each_near_box(sc.Aabb { min: p, max: p }, near) { i =>
+        let t = s.tris[i]
+        if sc.closest_on_triangle(p, t[0], t[1], t[2]).sub(p).len_sq() <= near * near { out.push(shading_at(s, i, p).0) }
+    }
+    out
+}

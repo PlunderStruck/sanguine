@@ -1,0 +1,126 @@
+namespace sc.deform
+
+@derive(Copy, Eq, Show) pub enum Mode { Bend, Twist, Taper, Shear }
+
+/// Read the name of a simple deform, in any case.
+pub fn Mode.parse(s: str) -> sc.deform.Mode fails { sc.Error } {
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "bend" => .Bend
+        "twist" => .Twist
+        "taper" => .Taper
+        "shear" => .Shear
+        _ => { fail sc.err("deform: unknown mode '$low' (expected bend|twist|taper|shear|curve|lattice)") }
+    }
+}
+
+/// How to bend, twist, taper or shear.
+@derive(Copy, Eq, Show) pub struct Simple {
+    pub axis: sc.deform.Axis = .Z
+    /// For bend and twist: degrees from one end to the other.
+    pub angle_deg: f64 = 45.0
+    /// For taper: how much wider the far end gets, from -0.95 to 4. For shear: sideways shift per length.
+    pub factor: f64 = 0.5
+    /// Slices along the axis, 2 to 256. 0 picks enough for a smooth result.
+    pub subdivs: u64 = 0
+}
+
+/// Bend, twist, taper or shear a part along an axis.
+///
+/// Bend keeps the length of the middle and curls X and Y towards +Z, and Z towards +X. Twist turns about the
+/// middle of the box round the part. Taper keeps the near end. Shear keeps the near end and leans towards +Z,
+/// or towards +X for the Z axis.
+pub fn simple(m: sc.Mesh, mode: sc.deform.Mode, op_id: u32, o: sc.deform.Simple) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let axis = o.axis
+    if mode is .Shear {
+        let toward: Axis = if axis is .Z { .X } else { .Z }
+        return sc.deform.shear(m, axis, toward, o.factor, op_id, o.subdivs)?
+    }
+    if m.faces.is_empty() { fail sc.err("deform: empty mesh") }
+    let steps: u64 = 8
+    match mode {
+        .Taper => { if !o.factor.is_finite() { fail sc.err("deform('taper'): factor must be finite (got ${sc.num(o.factor)})") } }
+        _ => {
+            if !o.angle_deg.is_finite() { fail sc.err("deform('${if mode is .Bend { "bend" } else { "twist" }}'): angle must be finite (got ${sc.num(o.angle_deg)})") }
+            steps = std.f64.clamp(std.f64.ceil(std.f64.abs(o.angle_deg) / 12.0), 8.0, MAX_SLICES.to_f64()).to_u64()
+        }
+    }
+    if o.subdivs > 0 { steps = std.num.max(o.subdivs, 2) }
+    let bb = m.aabb()
+    let c = bb.center()
+    let lo = axis.of(bb.min)
+    let len = axis.of(bb.size())
+    let turn = sc.radians(o.angle_deg)
+    let k = std.f64.clamp(o.factor, -0.95, 4.0)
+    // How far the middle of a bend is from the line it goes round, and how far the part reaches towards it.
+    let radius = if turn == 0.0 { std.f64.INFINITY } else { len / turn }
+    let reach = if mode is .Bend { reach_inwards(m, axis, c, radius) } else { 0.0 }
+    let is_deep = reach > std.f64.abs(radius) * (1.0 + 1e-9)
+    let is_hopeless = mode is .Bend && (is_deep || std.f64.abs(o.angle_deg) > 360.0)
+    let made = made_clear(m, steps, if is_hopeless { steps } else { MAX_SLICES }, { n => slice(m, axis, n, op_id) }) { flat =>
+        let at = flat.verts.clone()
+        for v in mut at {
+            let t = if len > 0.0 { (axis.of(v) - lo) / len } else { 0.0 }
+            v = match mode {
+                .Twist => twisted(v, c, axis, (t - 0.5) * turn)
+                .Taper => widened(v, c, axis, 1.0 + k * t)
+                _ => bent(v, c, axis, radius)
+            }
+        }
+        at
+    }
+    if made is .Some(out) { return out.clone() }
+    let name = match mode {
+        .Twist => "twist"
+        .Taper => "taper"
+        _ => "bend"
+    }
+    if is_deep { fail sc.err("deform('bend'): the bend radius ${sc.fixed(std.f64.abs(radius), 4)} is smaller than the ${sc.fixed(reach, 4)} the part reaches inwards, so it would run through itself; use a smaller angle or a thinner part") }
+    if is_hopeless { fail sc.err("deform('bend'): bent by ${sc.num(o.angle_deg)} degrees the ends run into each other; use at most 360") }
+    fail sc.err("deform('$name'): a wall is too thin for its flat faces to follow this much of a turn, so it would run through itself; use thicker walls or a smaller change")
+}
+
+/// Turn `p` about the line through `c` along `axis`.
+priv fn twisted(p: sc.V3, c: sc.V3, axis: Axis, angle: f64) -> sc.V3 {
+    let r = p.sub(c)
+    let turned = match axis {
+        .X => r.rotate_x(angle)
+        .Y => r.rotate_y(angle)
+        .Z => r.rotate_z(angle)
+    }
+    axis.put(c.add(turned), axis.of(p))
+}
+/// Scale `p` away from the line through `c` along `axis`.
+priv fn widened(p: sc.V3, c: sc.V3, axis: Axis, by: f64) -> sc.V3 { axis.put(c.add(p.sub(c).scale(by)), axis.of(p)) }
+
+/// Roll `p` up round a line at distance `radius` from the middle `c`. What lies beyond the line comes out mirrored.
+priv fn bent(p: sc.V3, c: sc.V3, axis: Axis, radius: f64) -> sc.V3 {
+    if !(std.f64.abs(radius) < std.f64.INFINITY) || radius == 0.0 { return p }
+    let toward: Axis = if axis is .Z { .X } else { .Z }
+    let angle = (axis.of(p) - axis.of(c)) / radius
+    let r = radius - (toward.of(p) - toward.of(c))
+    toward.put(axis.put(p, axis.of(c) + r * std.f64.sin(angle)), toward.of(c) + radius - r * std.f64.cos(angle))
+}
+/// How far a part reaches from its middle towards the line of a bend.
+priv fn reach_inwards(m: sc.Mesh, axis: Axis, c: sc.V3, radius: f64) -> f64 {
+    let toward: Axis = if axis is .Z { .X } else { .Z }
+    let far = 0.0
+    for p in m.verts { far = std.f64.max(far, (toward.of(p) - toward.of(c)) * sign(radius)) }
+    far
+}
+
+/// Lean a part over: every point moves along `toward` by `factor` times its height above the near end of
+/// `axis`. Keeps the volume. With `subdivs` the part is also cut into that many slices.
+pub fn shear(m: sc.Mesh, axis: sc.deform.Axis, toward: sc.deform.Axis, factor: f64, op_id: u32, subdivs: u64 = 0) -> sc.Mesh fails { sc.Error } {
+    if axis == toward { fail sc.err("deform('shear'): shear direction '${toward.letter()}' must differ from axis '${axis.letter()}'") }
+    if !factor.is_finite() { fail sc.err("deform('shear'): factor must be finite (got ${sc.num(factor)})") }
+    if m.faces.is_empty() { fail sc.err("deform: empty mesh") }
+    let out = if subdivs > 0 { slice(m, axis, std.num.max(subdivs, 2), op_id) } else { m.clone() }
+    out.clear_surfaces()
+    out.clear_certs()
+    let before = bodies(out)
+    let lo = axis.of(out.aabb().min)
+    for v in mut out.verts { v = toward.put(v, toward.of(v) + (axis.of(v) - lo) * factor) }
+    keep_sides(mut out, before)
+    out
+}

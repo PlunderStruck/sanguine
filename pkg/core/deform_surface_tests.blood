@@ -1,0 +1,152 @@
+namespace sc.deform
+
+priv fn map_said(detail: sc.Mesh, target: sc.Mesh, o: sc.deform.MapSurface) -> str needs { std.tasks.Tasks } { try { let _ = sc.deform.map_surface(detail, target, 1, o)?; "" } catch { sc.Error { msg } => msg } }
+
+test "ways to lay a detail are read by all their names" {
+    for (word, want) in [("Project", sc.deform.SurfaceMapMode.Project), (" ortho ", .Project), ("CYL", .Wrap), ("wrap", .Wrap), ("sphere", .Radial), ("radial", .Radial)] { assert sc.deform.SurfaceMapMode.parse(word)? == want }
+    for (word, want) in [("base", sc.deform.SurfaceAnchor.Base), ("BOTTOM", .Base), ("mid", .Center), ("top", .Top), ("max", .Top)] { assert sc.deform.SurfaceAnchor.parse(word)? == want }
+    let told: Vec<str> = []
+    try { let _ = sc.deform.SurfaceMapMode.parse("Bogus")? } catch { sc.Error { msg } => told.push(msg) }
+    try { let _ = sc.deform.SurfaceAnchor.parse("bogus")? } catch { sc.Error { msg } => told.push(msg) }
+    assert told == ["map_surface: unknown mode 'bogus' (expected \"project\", \"wrap\", or \"radial\")", "map_surface: unknown anchor 'bogus' (expected \"base\", \"center\", or \"top\")"]
+}
+
+test "on a flat target a detail is only moved" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 951, trials: 80) { mut t =>
+            let slab = sc.prim.box(8.0, 8.0, 2.0, 1)
+            let m = any_part(mut t)
+            let k = [1.0f64, 0.0009765625, 1024.0][t.pick(3)]
+            slab.scale(sc.V3.splat(k))
+            m.scale(sc.V3.splat(k))
+            m.translate(sc.v3(between_reals(mut t, -2.0, 2.0), between_reals(mut t, -2.0, 2.0), between_reals(mut t, -9.0, 9.0)).scale(k))
+            let bb = m.aabb()
+            let (anchor, level) = [(sc.deform.SurfaceAnchor.Base, bb.min.z), (.Center, bb.center().z), (.Top, bb.max.z)][t.pick(3)]
+            let offset = between_reals(mut t, -0.3, 0.3) * k
+            let out = sc.deform.map_surface(m, slab, 4, mode: .Project, anchor: anchor, offset: offset) ?? { return false }
+            let ok = is_sound(out)
+            for i in 0..m.verts.len() { ok = ok && out.verts[i].sub(m.verts[i].add(sc.v3(0.0, 0.0, k + offset - level))).len() <= 1e-10 * k }
+            ok
+        }
+    }
+}
+
+test "wrapping rolls a bar round a post at its true length" {
+    provide { std.tasks.PoolTasks } {
+        let post = sc.prim.cylinder(8.0, 20.0, 96, 1)
+        let bar = sc.prim.box(10.0, 1.2, 1.2, 1)
+        let out = sc.deform.map_surface(bar, post, 1, mode: .Wrap, offset: -0.1, subdivs: 4)?
+        assert is_sound(out)
+        let r = [std.f64.hypot(p.x, p.y) for p in out.verts]
+        let (lo, hi) = (99.0f64, 0.0f64)
+        for x in r {
+            lo = std.f64.min(lo, x)
+            hi = std.f64.max(hi, x)
+        }
+        assert is_near(lo, 7.9, 0.01) && is_near(hi, 9.1, 0.01)
+        // Half the bar's length over the radius is the angle of its ends.
+        let widest = 0.0
+        for p in out.verts { widest = std.f64.max(widest, std.f64.abs(std.f64.atan2(p.y, p.x))) }
+        assert is_near(widest, 5.0 / 8.0, 0.002)
+        // Pappus: the wall sweeps the angle at the radius of its middle.
+        assert is_near(out.signed_volume(), 1.44 * 8.5 * 10.0 / 8.0, 0.05)
+        // A given span sets the angle instead, and the angle turns it.
+        let span = sc.deform.map_surface(bar, post, 1, mode: .Wrap, span_deg: 90.0, angle_deg: 45.0)?
+        assert is_sound(span) && (span.verts.all { p => p.x > -0.01 && p.y > -0.01 })
+    }
+}
+
+test "a detail wrapped right round makes a round ring" {
+    provide { std.tasks.PoolTasks } {
+        let slab = sc.prim.box(1.0, 1.0, 0.2, 1)
+        for target in [sc.prim.sphere(5.0, 32, 16, 1), sc.prim.cylinder(5.0, 20.0, 48, 1)] {
+            let half = sc.deform.map_surface(slab, target, 1, mode: .Wrap, span_deg: 180.0)?
+            let ring = sc.deform.map_surface(slab, target, 1, mode: .Wrap, span_deg: 360.0)?
+            assert is_sound(half) && is_sound(ring)
+            // Pappus again. Straight pieces and the rounding of the target take a little off.
+            assert is_near(half.signed_volume(), 0.2 * std.f64.PI * 5.1, 0.12) && is_near(ring.signed_volume(), 0.4 * std.f64.PI * 5.1, 0.24)
+        }
+        // A long bar gets there at its own length.
+        let bar = sc.prim.box(30.0, 1.0, 0.2, 1)
+        assert is_near(sc.deform.map_surface(bar, sc.prim.cylinder(5.0, 20.0, 48, 1), 1, mode: .Wrap)?.signed_volume(), 6.0 * 5.1 / 5.0, 0.2)
+    }
+}
+
+test "draping over a dome keeps lengths along its great circles" {
+    provide { std.tasks.PoolTasks } {
+        let dome = sc.prim.sphere(10.0, 96, 48, 1)
+        let fin = sc.prim.box(6.0, 1.0, 1.0, 1)
+        for dir in [sc.AXIS_Z, sc.AXIS_X, sc.v3(1.0, 1.0, 2.0)] {
+            let out = sc.deform.map_surface(fin, dome, 1, mode: .Radial, dir: dir, offset: -0.1, subdivs: 4)?
+            assert is_sound(out)
+            for i in 0..8 {
+                let p = fin.verts[i]
+                let q = out.verts[i]
+                assert is_near(q.len(), 9.9 + p.z + 0.5, 0.02)
+                assert is_near(std.f64.acos(q.normalized().dot(dir.normalized())), std.f64.hypot(p.x, p.y) / 10.0, 0.003)
+            }
+        }
+        let bar = sc.deform.map_surface(sc.prim.box(4.0, 1.5, 1.0, 1), dome, 1, mode: .Project, offset: -0.1, subdivs: 4)?
+        assert is_sound(bar) && (bar.verts.all { p => p.len() > 9.88 && p.len() < 10.92 })
+    }
+}
+
+test "details of everyday size fit on round targets of every kind" {
+    provide { std.tasks.PoolTasks } {
+        let fit: u64 = 0
+        let asked: u64 = 0
+        for seed in 0..60u64 {
+            let t = std.rand.seeded(seed + 77)
+            let real: fn(mut std.rand.Rng, f64, f64) -> f64 = { mut t, lo, hi => lo + (hi - lo) * t.below(1_000_001).to_f64() / 1e6 }
+            let r = real(mut t, 6.0, 22.0)
+            let h = real(mut t, 14.0, 36.0)
+            let target = match t.below(5) {
+                0 => sc.prim.sphere(r, 24, 14, 1)
+                1 => sc.prim.cylinder(r, h, 28, 1)
+                2 => sc.prim.cone(r, r * real(mut t, 0.35, 0.85), h, 24, 1)
+                3 => sc.prim.torus(r, r * real(mut t, 0.22, 0.42), 24, 12, 1)
+                _ => sc.prim.revolve([sc.v2(0.0, -h * 0.5), sc.v2(r * 0.7, -h * 0.5), sc.v2(r, 0.0), sc.v2(r * 0.65, h * 0.5), sc.v2(0.0, h * 0.5)], 24, 1)?
+            }
+            let detail = match t.below(4) {
+                0 => sc.prim.box(real(mut t, 2.0, r * 0.65), real(mut t, 1.0, r * 0.45), real(mut t, 0.5, 2.2), 1)
+                1 => {
+                    let all = sc.Mesh.new()
+                    for i in 0..3 { for j in 0..2 {
+                        let one = sc.prim.box(1.1, 1.1, 0.9, 1)
+                        one.translate(sc.v3(i.to_f64() * 1.8 - 1.8, j.to_f64() * 1.8 - 0.9, 0.0))
+                        all.append(one)
+                    } }
+                    move all
+                }
+                2 => sc.prim.cylinder(real(mut t, 0.6, 2.0), real(mut t, 0.5, 1.8), 12, 1)
+                _ => sc.prim.text_3d("AB", real(mut t, 2.0, 4.5), 0.6, 1)?
+            }
+            let made = try { sc.deform.map_surface(detail, target, 1
+                mode: [sc.deform.SurfaceMapMode.Project, .Wrap, .Radial][seed % 3]
+                dir: [sc.AXIS_Z, sc.AXIS_Z.neg(), sc.AXIS_X, sc.AXIS_Y, sc.v3(1.0, 1.0, 2.0)][t.below(5)]
+                axis: [Axis.X, Axis.Y, Axis.Z][t.below(3)], offset: real(mut t, -0.25, 0.35)
+                anchor: [sc.deform.SurfaceAnchor.Base, .Center, .Top][t.below(3)]
+                angle_deg: real(mut t, -180.0, 180.0), span_deg: if t.below(2) == 0 { 0.0 } else { real(mut t, 25.0, 140.0) }, subdivs: [0u64, 2, 4][t.below(3)])? }
+            asked += 1
+            if made is .Ok(out) {
+                assert is_sound(out)
+                fit += 1
+            }
+        }
+        assert fit * 6 >= asked * 5
+    }
+}
+
+test "details that cannot be laid are refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.sphere(5.0, 24, 16, 1)
+        let chip = sc.prim.box(2.0, 2.0, 1.0, 1)
+        assert map_said(chip, ball, .{ span_deg: -10.0 }) == "map_surface: span must be >= 0 (got -10)"
+        assert map_said(chip, ball, .{ dir: sc.ZERO }) == "map_surface: projection dir must be non-zero"
+        assert map_said(chip, ball, .{ mode: .Radial, dir: sc.ZERO }) == "map_surface: radial pole dir must be non-zero"
+        assert map_said(chip, ball, .{ offset: std.f64.NAN }) == "map_surface: offset, angle, and span must be finite numbers"
+        assert map_said(sc.Mesh.new(), ball, .{}) == "map_surface: detail mesh is empty" && map_said(chip, sc.Mesh.new(), .{}) == "map_surface: target mesh is empty"
+        // A belt more than once round runs into its own start.
+        assert map_said(sc.prim.box(40.0, 1.0, 1.0, 1), ball, .{ mode: .Wrap }) != ""
+    }
+}

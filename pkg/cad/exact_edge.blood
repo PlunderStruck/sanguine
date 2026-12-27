@@ -1,0 +1,114 @@
+namespace sc.cad
+
+// The true edge between two exact surfaces, and the integrals along it that give exact areas and volumes.
+// By Green's theorem the area of a face, and its share of the volume, follow from its border alone, so the
+// result does not depend on how finely the faces were cut.
+
+/// Eight-point Gauss places on 0..1 with their weights: right to the last digit on arcs up to a 30th of a turn.
+priv const GAUSS: [(f64, f64); 8] = [
+    (0.019855071751231884, 0.05061426814518813), (0.10166676129318664, 0.11119051722668724), (0.2372337950418355, 0.15685332293894363), (0.4082826787521751, 0.181341891689181),
+    (0.591717321247825, 0.181341891689181), (0.7627662049581645, 0.15685332293894363), (0.8983332387068134, 0.11119051722668724), (0.9801449282487681, 0.05061426814518813),
+]
+
+/// A point of an edge and how fast it moves as the parameter goes from 0 to 1.
+@derive(Copy) struct EdgePoint { at: sc.V3, speed: sc.V3 }
+
+/// One side of a face on its way round: from `a` to `b`, with the surface across it if there is one.
+@derive(Copy) struct Border { a: sc.V3, b: sc.V3, across: Option<sc.Surface> }
+
+/// The place where both surfaces meet the plane through `start` square to `dir`. None where they do not cross cleanly.
+priv fn crossing(s: sc.Surface, t: sc.Surface, start: sc.V3, dir: sc.V3) -> Option<EdgePoint> {
+    let len = dir.len()
+    let unit = dir.scale(1.0 / len)
+    let p = start
+    let last = std.f64.INFINITY
+    let floor = 1e-15 * (len + start.len())
+    for _ in 0..24 {
+        let n = s.unit_normal(p)
+        let m = t.unit_normal(p)
+        let along = n.cross(m)
+        let det = along.dot(unit)
+        // Touching surfaces have no well defined edge.
+        if std.f64.abs(det) < 1e-7 { return .None }
+        let step = m.cross(unit).scale(-s.signed_distance(p)).add_scaled(unit.cross(n), -t.signed_distance(p)).scale(1.0 / det)
+        let size = step.len()
+        // Rounding leaves small steps that no longer shrink.
+        if size <= floor || size >= last && size < 1e6 * floor { return .Some(EdgePoint { at: p, speed: along.scale(len / det) }) }
+        if size > 2.0 * len { return .None }
+        p = p.add(step)
+        last = size
+    }
+    .None
+}
+/// Call `visit` with points along the true edge and their weights. Answers whether the edge is known to be exact.
+/// `depth` counts how often it has been halved.
+priv fn Border.walk(e: Border, own: sc.Surface, depth: u32, visit: (EdgePoint, f64) -> ()) -> bool {
+    let dir = e.b.sub(e.a)
+    let scale = e.a.len() + e.b.len()
+    let mid = e.a.lerp(e.b, 0.5)
+    let is_exact = true
+    let bends_with: Option<sc.Surface> = .None
+    if e.across is .Some(across) {
+        let off = std.f64.max(std.f64.abs(own.signed_distance(mid)), std.f64.abs(across.signed_distance(mid)))
+        if off > 1e-13 * scale {
+            if crossing(own, across, mid, dir) is .Some(top) {
+                if top.at.sub(mid).len() > 0.025 * dir.len() && depth < 8 {
+                    let first = Border { b: top.at, ..e }.walk(own, depth + 1, visit)
+                    return Border { a: top.at, ..e }.walk(own, depth + 1, visit) && first
+                }
+                bends_with = .Some(across)
+            } else {
+                // A round surface that runs smoothly into the next one meets it along a straight line.
+                is_exact = off <= 1e-9 * scale
+            }
+        }
+    }
+    for g in GAUSS {
+        let p = EdgePoint { at: e.a.lerp(e.b, g.0), speed: dir }
+        if bends_with is .Some(across) {
+            if crossing(own, across, p.at, dir) is .Some(q) { p = q } else { is_exact = false }
+        }
+        visit(p, g.1)
+    }
+    is_exact
+}
+
+/// What one border adds to its face. Both sums count along the surface's own normal, so they are negative
+/// for a face that points the other way.
+@derive(Copy) struct Share {
+    area: f64 = 0.0
+    /// The surface integral of `p . normal`, three times the volume between the face and the origin.
+    moment: f64 = 0.0
+    is_exact: bool = true
+}
+fn Share.plus(a: Share, b: Share) -> Share {
+    Share { area: a.area + b.area, moment: a.moment + b.moment, is_exact: a.is_exact && b.is_exact }
+}
+/// Only planes and cylinders have shares; other surfaces add nothing.
+fn Border.share(e: Border, own: sc.Surface) -> Share {
+    let sum = Share {}
+    match own.shape {
+        .Plane => {
+            sum.is_exact = e.walk(own, 0) { p, w => sum.area += 0.5 * w * own.axis.dot(p.at.sub(own.origin).cross(p.speed)) }
+            sum.moment = sum.area * own.origin.dot(own.axis)
+        }
+        .Cylinder(r) => {
+            sum.is_exact = e.walk(own, 0) { p, w =>
+                let d = p.at.sub(own.origin)
+                let height = d.dot(own.axis)
+                let out = d.sub(own.axis.scale(height))
+                let strip = -w * height * r * own.axis.cross(out).dot(p.speed) / out.len_sq()
+                sum.area += strip
+                sum.moment += strip * (own.origin.dot(out) / out.len() + r)
+            }
+        }
+        _ => { sum.is_exact = false }
+    }
+    sum
+}
+/// Two records of one and the same cylinder, whose shared borders are no real edges.
+fn is_same_cylinder(a: sc.Surface, b: sc.Surface, tol: f64) -> bool {
+    let .Cylinder(ra) = a.shape else { return false }
+    let .Cylinder(rb) = b.shape else { return false }
+    std.f64.abs(ra - rb) <= tol && a.axis.cross(b.axis).len() <= 1e-9 && std.f64.abs(a.signed_distance(b.origin) + ra) <= tol
+}

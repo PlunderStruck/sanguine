@@ -1,0 +1,125 @@
+namespace sc.export
+
+/// The formats one part, and a whole scene, can be written in.
+pub const MESH_FORMATS: [str; 19] = [
+    "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "pdf", "step", "stp", "blend",
+]
+pub const SCENE_FORMATS: [str; 21] = [
+    "glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "pdf", "step", "stp",
+    "png", "svg",
+]
+/// Formats people ask for that are not written, and the one to use instead.
+priv const ROUTES: [(str, str); 5] = [("3ds", "glb"), ("blend", "glb"), ("fbx", "glb"), ("usd", "usda"), ("vrml", "wrl")]
+
+/// A file extension without its dot, in lower case.
+pub fn extension_key(ext: str) -> str {
+    let from: u64 = 0
+    while from < ext.len() && ext.byte(from) == '.' { from += 1 }
+    let key = std.text.ascii_lower_str(ext[from..].clone())
+    key
+}
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The error for an extension nothing can write. It names a known way round, or the one supported
+/// format a single slip of the keyboard away. `kind` says what was asked, such as `scene export`.
+pub fn unsupported_extension(kind: str, ext: str, supported: [str]) -> sc.Error {
+    let key = extension_key(ext)
+    let msg = "unsupported $kind extension '.$key' (supported: .${std.text.join(supported.to_vec(), ", .")})"
+    if closest(key, supported) is .Some(better) {
+        msg.push(". Closest supported format is .$better.")
+        if key == "fbx" { msg.push(" For FBX, export .glb and convert it in Blender or another DCC tool.") }
+    }
+    sc.err(move msg)
+}
+priv fn closest(key: str, supported: [str]) -> Option<str> {
+    for r in ROUTES { if r.0 == key { return if listed(supported, r.1) { .Some(r.1.clone()) } else { .None } } }
+    let near = [s.clone() for s in supported if one_edit_apart(key, s)]
+    if near.len() == 1 { .Some(near[0].clone()) } else { .None }
+}
+priv fn one_edit_apart(x: str, y: str) -> bool {
+    let a: [u8] = if x.len() < y.len() { y } else { x }
+    let b: [u8] = if x.len() < y.len() { x } else { y }
+    if a.len - b.len > 1 { return false }
+    let i: u64 = 0
+    while i < b.len && a[i] == b[i] { i += 1 }
+    if a.len == b.len { i < b.len && std.bytes.eq(a[i + 1..], b[i + 1..]) } else { std.bytes.eq(a[i + 1..], b[i..]) }
+}
+/// Check that `path` ends in a format that can be written, before any work is done.
+pub fn check_path(path: str, scene: bool) fails { sc.Error } {
+    let ext = extension_key(std.path.extension(path) ?? "")
+    if scene {
+        if !listed(SCENE_FORMATS, ext) { fail unsupported_extension("scene export", ext, SCENE_FORMATS) }
+    } else if !listed(MESH_FORMATS, ext) { fail unsupported_extension("export", ext, MESH_FORMATS) }
+}
+
+/// How to run Blender, which writes and reads the formats only it knows.
+pub struct Blender {
+    /// Programs to try in order.
+    pub programs: Vec<str> = ["blender"]
+    /// Kept between 5 and 600.
+    pub timeout_secs: u64 = 60
+}
+
+/// `path` as Python sees it. A JSON string is also a Python string, whatever is in it.
+priv fn python_path(path: str) -> str {
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, path)
+    "os.path.abspath(${quoted.into_str_lossy()})"
+}
+priv fn run_blender(b: Blender, script: str, what: str) needs { std.sys.Process } fails { sc.Error } {
+    let secs = std.num.clamp(b.timeout_secs, 5, 600)
+    for program in b.programs {
+        let cmd = std.sys.command(program)
+        for a in ["--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", "import bpy, os; $script"] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, secs * 1_000_000_000)
+        try { let _ = std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound { continue }
+                if kind == .TimedOut { fail sc.err("Blender $what timed out after ${secs}s ($program)") }
+                fail sc.err("failed to invoke Blender bridge ($program)")
+            }
+            std.sys.Nonzero { output } => {
+                let said = if output.stderr.trim().len() > 0 { output.stderr.trim().clone() } else { output.stdout.trim().clone() }
+                fail sc.err("Blender $what failed ($program): $said")
+            }
+        }
+        return
+    }
+    fail sc.err("Blender executable not found for $what (tried: ${std.text.join(b.programs, ", ")}; install Blender or set BLENDER_BIN=/path/to/blender)")
+}
+priv fn file_error(what: str, path: str) -> sc.Error { sc.err("$what $path") }
+
+/// Turn GLB bytes into a `.blend` file at `path`.
+pub fn write_blend(glb: [u8], path: str, b: Blender) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.Error } {
+    through_blender(glb, path, b, "bpy.ops.wm.save_as_mainfile(filepath=${python_path(path)})", ".blend export")?
+}
+/// Turn GLB bytes into an Autodesk `.fbx` file at `path`.
+pub fn write_fbx(glb: [u8], path: str, b: Blender) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.Error } {
+    through_blender(glb, path, b, "bpy.ops.export_scene.fbx(filepath=${python_path(path)})", ".fbx export")?
+}
+priv fn through_blender(glb: [u8], path: str, b: Blender, save: str, what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.Error } {
+    let folder = std.path.parent(path) ?? ""
+    if folder.len() > 0 { std.sys.Fs.make_dir_all(folder) catch { _ => fail file_error("create output dir", folder) } }
+    let work = std.r#test.TempDir.with_prefix("sanguine_blender_") catch { _ => fail sc.err("could not make a temporary folder for Blender") }
+    let from = "${work.path()}/part.glb"
+    let done = try {
+        std.sys.Fs.write(from, glb.to_vec()) catch { _ => fail file_error("write temp glb", from) }
+        run_blender(b, "bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath=${python_path(from)}); $save", what)?
+    }
+    work.close_quiet()
+    done?
+}
+/// Read a `.blend` file as GLB bytes.
+pub fn read_blend(path: str, b: Blender) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sc.Error } {
+    let work = std.r#test.TempDir.with_prefix("sanguine_blender_") catch { _ => fail sc.err("could not make a temporary folder for Blender") }
+    let to = "${work.path()}/part.glb"
+    let done = try {
+        run_blender(b, "bpy.ops.wm.open_mainfile(filepath=${python_path(path)}); bpy.ops.export_scene.gltf(filepath=${python_path(to)}, export_format='GLB')", ".blend import")?
+        std.sys.Fs.read(to) catch { _ => fail file_error("read Blender exported glb", to) }
+    }
+    work.close_quiet()
+    done?
+}

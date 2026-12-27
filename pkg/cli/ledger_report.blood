@@ -1,0 +1,158 @@
+namespace sc.cli
+
+priv fn reads_files(tool: str) -> bool {
+    match std.text.ascii_lower_str(tool) {
+        "read" | "read_file" | "view_file" | "glob" | "grep" | "grep_search" | "find_by_name" | "list_dir" | "ls" => true
+        _ => false
+    }
+}
+/// The words of a tool's answer, whether it is a text, a list of blocks, or an object.
+priv fn words_of(v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) { return text }
+    if v.is_object() {
+        if v.get_view("text") is .Some(t) && t.is_str() { return t.as_str() ?? "" }
+        return v.encode()
+    }
+    let out = ""
+    if v.is_array() {
+        for i in 0..v.len() {
+            let block = v.at_view(i) ?? { break }
+            if block.get_view("text") is .Some(t) && t.is_str() { out.push("${t.as_str() ?? ""}\n") }
+            else if block.get_view("content") is .Some(c) { out.push(words_of(c)) }
+        }
+    }
+    out
+}
+priv fn number_in(v: std.json.Value, first: str, second: str) -> u64 {
+    let found = v.get_view(first) ?? { v.get_view(second) ?? { return 0 } }
+    found.as_u64() ?? 0
+}
+
+/// Add what a transcript tells. Known are those of Claude Code, OpenAI and OpenRouter, one JSON object per line.
+fn HostSummary.read(mut h: HostSummary, transcript: str) fails { sc.Error } {
+    // The calls that read files. Their answers follow later.
+    let reads: std.Set<str> = std.Set.new()
+    let n: u64 = 0
+    for line in std.text.lines_views(transcript) {
+        n += 1
+        let text = line.trim_view()
+        if text.is_empty() { continue }
+        let turn = std.json.Value.parse(text) catch { e => fail sc.err("invalid JSON on transcript line $n: ${sc.stdio.json_text(e, text)}") }
+        let said: view std.json.Value = if turn.get_view("message") is .Some(m) { m } else { turn }
+        if turn.get_view("usage") is .Some(u) { h.charge(u) } else if said.get_view("usage") is .Some(u) { h.charge(u) }
+        if said.get_view("tool_calls") is .Some(calls) {
+            for i in 0..(if calls.is_array() { calls.len() } else { 0 }) { if calls.at_view(i) is .Some(call) { h.call(mut reads, call) } }
+        }
+        if said.get_view("content") is .Some(blocks) && blocks.is_array() {
+            for i in 0..blocks.len() { if blocks.at_view(i) is .Some(b) { h.block(mut reads, b) } }
+        }
+        if text_at(said, "role") == "tool" && reads.contains(text_at(said, "tool_call_id")) && said.get_view("content") is .Some(c) { h.doc_read_tokens = h.doc_read_tokens.saturating_add(text_tokens(words_of(c))) }
+    }
+}
+priv fn HostSummary.charge(mut h: HostSummary, usage: std.json.Value) {
+    let (asked, answered) = (number_in(usage, "prompt_tokens", "input_tokens"), number_in(usage, "completion_tokens", "output_tokens"))
+    if asked == 0 && answered == 0 { return }
+    let details = if usage.get_view("prompt_tokens_details") is .Some(d) { number_at(d, "cached_tokens") ?? 0 } else { 0 }
+    h.turns += 1
+    h.api_prompt_tokens = h.api_prompt_tokens.saturating_add(asked)
+    h.api_completion_tokens = h.api_completion_tokens.saturating_add(answered)
+    h.api_cached_tokens = h.api_cached_tokens.saturating_add(number_at(usage, "cache_read_input_tokens") ?? details)
+}
+/// A call in the way of OpenAI.
+priv fn HostSummary.call(mut h: HostSummary, mut reads: std.Set<str>, call: std.json.Value) {
+    let (name, args) = (text_at(call, "name"), "")
+    if call.get_view("function") is .Some(f) {
+        if f.get_view("name") is .Some(n) && n.is_str() { name = n.as_str() ?? "" }
+        args = sent(f, "arguments")
+    }
+    h.looked(mut reads, name, args, text_at(call, "id"))
+}
+/// A block in the way of Anthropic: a call, or the answer to one.
+priv fn HostSummary.block(mut h: HostSummary, mut reads: std.Set<str>, b: std.json.Value) {
+    match text_at(b, "type") {
+        "tool_use" => h.looked(mut reads, text_at(b, "name"), sent(b, "input"), text_at(b, "id"))
+        "tool_result" => if reads.contains(text_at(b, "tool_use_id")) && b.get_view("content") is .Some(c) { h.doc_read_tokens = h.doc_read_tokens.saturating_add(text_tokens(words_of(c))) }
+        _ => {}
+    }
+}
+priv fn HostSummary.looked(mut h: HostSummary, mut reads: std.Set<str>, tool: str, args: str, id: str) {
+    if !reads_files(tool) { return }
+    h.doc_read_calls += 1
+    h.doc_read_tokens = h.doc_read_tokens.saturating_add(text_tokens(args))
+    if !id.is_empty() { let _ = reads.insert(id.clone()) }
+}
+
+priv fn listed(counts: std.Map<str, u64>) -> str {
+    let names = counts.keys()
+    names.sort()
+    std.text.join(["$name=${counts.get_cloned(name) ?? 0}" for name in names], " ")
+}
+/// `text` with as many spaces as it needs to be `width` wide.
+priv fn spaces(text: str, width: u64) -> str { std.text.repeat(" ", width.saturating_sub(text.len())) }
+priv fn right(text: str, width: u64) -> str { "${spaces(text, width)}$text" }
+/// The report for people.
+fn Ledger.text(l: Ledger) -> str {
+    let lines: Vec<str> = [
+        "TOKEN LEDGER | calls=${l.records} errors=${l.errors} retries=${l.retries} lint_fixes=${l.lint_fix_turns} images=${l.inline_images} strict_verified=${if l.strict_verified { "PASS" } else { "FAIL" }}"
+        "TOTAL: direct=${l.total_direct_tokens} tok | est_cumulative=${l.estimated_cumulative_tokens} tok (cached_90pct=${l.estimated_cached_effective_tokens} tok) | largest=${l.largest_bucket} (${sc.fixed(l.largest_bucket_pct, 1)}%)"
+    ]
+    for (name, n) in l.buckets.named() {
+        let share = if l.total_direct_tokens > 0 { n.to_f64() / l.total_direct_tokens.to_f64() * 100.0 } else { 0.0 }
+        lines.push("  $name${spaces(name, 22)} ${right("$n", 7)} tok (${right(sc.fixed(share, 1), 5)}%)")
+    }
+    if !l.error_taxonomy.is_empty() { lines.push("error_taxonomy: ${listed(l.error_taxonomy)}") }
+    if l.host_transcript is .Some(h) {
+        lines.push("host_transcript: turns=${h.turns} api_prompt=${h.api_prompt_tokens} api_comp=${h.api_completion_tokens} api_cached=${h.api_cached_tokens} doc_reads=${h.doc_read_calls} (${h.doc_read_tokens} tok)")
+    }
+    if !l.skill_files.is_empty() { lines.push("skill_files: ${std.text.join(["${f.path} (${f.tokens} tok)" for f in l.skill_files], ", ")}") }
+    if !l.tool_counts.is_empty() { lines.push("tools: ${listed(l.tool_counts)}") }
+    std.text.join(lines, "\n")
+}
+
+/// What `ledger` is asked to do. The files are named here and read later.
+struct LedgerWords {
+    schema_tokens: u64 = SCHEMA_TOKENS
+    picture_tokens: Option<u64> = .None
+    skills: Vec<str> = []
+    transcripts: Vec<str> = []
+    journal: Option<str> = .None
+    json: bool = false
+}
+priv fn tokens_after(mut w: Words, option: str) -> u64 fails { sc.stdio.Stop } {
+    let text = w.value("$option requires a non-negative integer")?
+    whole(text) ?? { fail misused("invalid $option '$text' (expected integer >= 0)") }
+}
+fn LedgerWords.parse(move w: Words) -> LedgerWords fails { sc.stdio.Stop } {
+    let l = LedgerWords {}
+    loop {
+        let word = w.next() ?? { break }
+        match word {
+            "--json" => l.json = true
+            "--schema-tokens" => l.schema_tokens = tokens_after(mut w, word)?
+            "--vision-tokens-per-image" => l.picture_tokens = .Some(tokens_after(mut w, word)?)
+            "--skill-file" => l.skills.push(w.value("--skill-file requires a file path")?)
+            "--transcript" => l.transcripts.push(w.value("--transcript requires a host agent JSONL transcript path")?)
+            _ => {
+                if word.starts_with("-") && word != "-" { fail misused("unknown flag '$word' for `sanguine ledger`. Run `sanguine help ledger`.") }
+                if word.trim_view().is_empty() { fail misused("empty input path") }
+                if l.journal.is_some() { fail misused("unexpected extra input file '$word' (only one script file is accepted)") }
+                l.journal = .Some(word)
+            }
+        }
+    }
+    l
+}
+/// `sanguine ledger`: what a session with an MCP server spent its tokens on.
+fn ledger(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sc.stdio.Stop } {
+    let l = LedgerWords.parse(move w)?
+    let journal = read_input(l.journal) catch { e => fail failed(e.msg) }
+    let account = try {
+        let skills = [Document { path: p.clone(), text: text_from(p, "cannot read skill file '$p'")? } for p in l.skills]
+        let transcripts = [Document { path: p.clone(), text: text_from(p, "cannot read transcript '$p'")? } for p in l.transcripts]
+        tally(journal, LedgerOptions { schema_tokens: l.schema_tokens, skills, transcripts, picture_tokens: l.picture_tokens })?
+    }
+    match account {
+        .Ok(a) => done(if l.json { say_json(std.json.encode(a))? } else { say(a.text())? })
+        .Err(e) => refused(l.json, e.msg)?
+    }
+}

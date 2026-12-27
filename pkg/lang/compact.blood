@@ -1,0 +1,215 @@
+namespace sc.lang
+
+/// A command of the compact dialect. Every line is one, followed by words with fixed places.
+priv struct Command {
+    name: str
+    /// Fewest and most words, the command itself included; 0 for no most.
+    least: u64
+    most: u64
+    /// What it needs, for the error when words are missing.
+    needs: str
+    /// How to write it, for the error when there are too many.
+    form: str = ""
+}
+
+priv fn commands() -> Vec<sc.lang.Command> {
+    [
+        .{ name: "new", least: 3, most: 0, needs: "ID prim..." }
+        .{ name: "add", least: 3, most: 0, needs: "TARGET (PART | prim...)" }
+        .{ name: "sub", least: 3, most: 0, needs: "TARGET (PART | prim...)" }
+        .{ name: "int", least: 3, most: 0, needs: "TARGET (PART | prim...)" }
+        .{ name: "bev", least: 4, most: 5, needs: "ID edge_sel width [segs]", form: "ID edge_sel w [segs]" }
+        .{ name: "shl", least: 3, most: 4, needs: "ID thickness [open|closed]", form: "ID t [open|closed]" }
+        .{ name: "ext", least: 4, most: 4, needs: "ID face_sel dist", form: "ID face_sel d" }
+        .{ name: "ins", least: 4, most: 5, needs: "ID face_sel amt [depth]", form: "ID face_sel a [d]" }
+        .{ name: "subdiv", least: 3, most: 3, needs: "ID levels", form: "ID n" }
+        .{ name: "mov", least: 5, most: 5, needs: "ID dx dy dz", form: "ID dx dy dz" }
+        .{ name: "rot", least: 5, most: 5, needs: "ID rx ry rz", form: "ID rx ry rz" }
+        .{ name: "scl", least: 5, most: 5, needs: "ID sx sy sz", form: "ID sx sy sz" }
+        .{ name: "z0", least: 3, most: 3, needs: "ID z", form: "ID z" }
+        .{ name: "mir", least: 3, most: 3, needs: "ID x|y|z", form: "ID x|y|z" }
+        .{ name: "del", least: 2, most: 2, needs: "ID", form: "ID" }
+        .{ name: "ckpt", least: 2, most: 2, needs: "TAG", form: "ID" }
+        .{ name: "rb", least: 2, most: 2, needs: "TAG", form: "ID" }
+        .{ name: "undo", least: 1, most: 1, needs: "" }
+        .{ name: "units", least: 2, most: 2, needs: "NAME (m, cm, mm, um, in, ft)", form: "m|cm|mm|um|in|ft" }
+    ]
+}
+
+/// Runs a script of the compact dialect. An error stops it; undoing what it did is up to the caller.
+priv fn run_compact(table: sc.lang.Table, src: str) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let known = commands()
+    let most = sc.lang.Host.settings().max_statements
+    let done: u64 = 0
+    let line: u64 = 0
+    for text in src.split("\n") {
+        line += 1
+        let w = Words { line, all: line_words(text) }
+        if w.all.len() == 0 { continue }
+        done += 1
+        if most > 0 && done > most {
+            fail bad("script exceeds maximum statement limit ($most). Batch placements with '@' or split across multiple eval calls")
+        }
+        let name = w.all[0].clone()
+        if primitive_row(name) is .Some(_) {
+            // The word `new` may be left out: `box p 1 2 3`.
+            if w.all.len() < 2 { fail w.bad("$name requires ID ...") }
+            let id = w.all[1].clone()
+            w.all = [w.all[i].clone() for i in 0..w.all.len() if i != 1]
+            new_part(table, id, w)?
+        } else {
+            let found: Option<sc.lang.Command> = .None
+            for c in known { if c.name == name { found = .Some(.{ ..c.clone() }) } }
+            let .Some(c) = found else {
+                fail w.bad("unknown command '$name' (accepted: ${std.text.join([c.name.clone() for c in known], ", ")})")
+            }
+            if c.most > 0 && w.all.len() > c.most {
+                fail w.bad("$name: unexpected trailing token '${w.all[c.most]}' (usage: ${std.text.trim_end("$name ${c.form}")})")
+            }
+            if w.all.len() < c.least { fail w.bad("$name requires ${c.needs}") }
+            w.at = 1
+            run_command(table, name, w)?
+        }
+        sc.lang.Host.keep([], [])
+    }
+}
+
+/// The words of a line without its comment. A comma with a space beside it stands alone; `1,2` is one word.
+priv fn line_words(text: str) -> Vec<str> {
+    let end = std.text.find_byte_from(text, 0, |b| b == '#') ?? text.len()
+    let out: Vec<str> = []
+    let word = ""
+    for c in char_texts(trimmed(text[..end]).replace(" ,", ",").replace(", ", " , ")) {
+        if !is_blank(c) { word.push(c); continue }
+        if !word.is_empty() { out.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Makes the primitive that the words describe the part `id`.
+priv fn new_part(table: sc.lang.Table, id: str, move w: sc.lang.Words) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let (mesh, at) = make_primitive(table, mut w)?
+    if at.len() > 1 { sc.lang.Host.warn("${w.ctx()}: only the first '@' place is used; add the others with 'add $id ...'") }
+    if at.len() > 0 { mesh = moved(table, w.line, mesh, at[0])? }
+    keep_part(w, id, mesh)?
+}
+
+priv fn keep_part(w: sc.lang.Words, id: str, mesh: u64) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    sc.lang.Host.store(id, mesh, .{ ctx: w.ctx() }) catch { e => fail placed(w.ctx(), e) }
+}
+
+priv fn moved(table: sc.lang.Table, line: u64, mesh: u64, by: sc.V3) -> u64 needs { sc.lang.Host } fails { sc.lang.Error } {
+    if by == sc.ZERO { return mesh }
+    change(table, "move", mesh, [.Num(by.x), .Num(by.y), .Num(by.z)], "line $line", line)?
+}
+
+/// Runs a mesh operation of the table.
+priv fn change(table: sc.lang.Table, op: str, mesh: u64, move args: Vec<sc.lang.Val>, ctx: str, line: u64, operands: str = "",
+) -> u64 needs { sc.lang.Host } fails { sc.lang.Error } {
+    let .Some(row) = table.pipe(op) else { fail bad("internal: no operation '$op'") }
+    let done = run_plain(row, Call { name: op.clone(), ctx: ctx.clone(), line, operands: operands.clone(), input: .Some(.Mesh(mesh)), pos: given(move args) })?
+    if done is .Mesh(id) { id } else { fail bad("internal: $op() gave no mesh") }
+}
+
+/// Runs an operation of the table on its arguments alone.
+priv fn call_plain(table: sc.lang.Table, op: str, move args: Vec<sc.lang.Val>, ctx: str, line: u64, operands: str = "",
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let .Some(row) = table.call(op) else { fail bad("internal: no operation '$op'") }
+    run_plain(row, Call { name: op.clone(), ctx: ctx.clone(), line, operands: operands.clone(), pos: given(move args) })?
+}
+
+priv fn run_plain(row: sc.lang.Row, c: sc.lang.Call) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let (args, does) = bind(row, c)?
+    let .Kernel(op) = does else { fail bad("internal: ${c.name}() is not one of the kernel's") }
+    let done = sc.lang.Host.run(op, args) catch { e => {
+        let said = if op is .Undo { with_undo_advice(e, "use ckpt x before editing and rb x") } else { e }
+        fail placed(c.ctx, said)
+    } }
+    done.value.clone()
+}
+
+priv fn given(move args: Vec<sc.lang.Val>) -> Vec<sc.lang.Given> {
+    let out: Vec<sc.lang.Given> = []
+    for v in args { out.push(.{ value: v.clone() }) }
+    out
+}
+
+priv fn run_command(table: sc.lang.Table, name: str, move w: sc.lang.Words) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let ctx = w.ctx()
+    let id = if name == "undo" { "" } else { w.take() }
+    match name {
+        "undo" => { let _ = call_plain(table, "undo", [], ctx, w.line)?; return }
+        "new" => return new_part(table, id, w)?
+        "add" | "sub" | "int" => return boolean_parts(table, name, id, w)?
+        "del" => { let _ = call_plain(table, "del", [.Str(id)], ctx, w.line)?; return }
+        "ckpt" => { let _ = call_plain(table, "checkpoint", [.Str(id)], ctx, w.line)?; return }
+        "rb" => { let _ = call_plain(table, "rollback", [.Str(id)], ctx, w.line)?; return }
+        "units" => { let _ = call_plain(table, "units", [.Str(id)], ctx, w.line)?; return }
+        _ => {}
+    }
+    let (op, args) = read_edit(name, mut w)?
+    let part = sc.lang.Host.part(id) catch { e => fail placed(ctx, e) }
+    let mesh = change(table, op, part, move args, "$ctx: operation failed", w.line)?
+    keep_part(w, id, mesh)?
+}
+
+/// The operation of the table that a command which changes one part stands for, and its arguments.
+priv fn read_edit(name: str, mut w: sc.lang.Words) -> (str, Vec<sc.lang.Val>) needs { sc.lang.Host } fails { sc.lang.Error } {
+    match name {
+        "bev" => {
+            let segs = if w.left() > 2 { w.whole(w.all[w.at + 2], "bev", "segs")? } else { 1 }
+            let edges = w.selector(.EdgeSelector)?
+            ("bevel", [move edges, .Num(w.num()?), .Num(segs.to_f64())])
+        }
+        "shl" => {
+            if w.left() > 1 && !(w.all[w.at + 1] is "open" | "closed") {
+                fail w.bad("shl: expected open or closed, got '${w.all[w.at + 1]}' (usage: shl ID t [open|closed])")
+            }
+            ("shell", [.Num(w.num()?), .Bool(w.left() == 0 || w.take() != "closed")])
+        }
+        "ext" => {
+            let faces = w.selector(.FaceSelector)?
+            ("extrude", [move faces, .Num(w.num()?)])
+        }
+        "ins" => {
+            let faces = w.selector(.FaceSelector)?
+            ("inset", [move faces, .Num(w.num()?), .Num(if w.left() > 0 { w.num()? } else { 0.0 })])
+        }
+        "subdiv" => ("subsurf", [.Num(w.whole(w.take(), "subdiv", "n")?.to_f64())])
+        "mov" => ("move", w.three()?)
+        "rot" => ("rot", w.three()?)
+        "scl" => ("scale", w.three()?)
+        "z0" => ("align_z0", [.Num(w.num()?)])
+        _ => {
+            let axis = w.take()
+            if !(axis is "x" | "y" | "z") { fail w.bad("mir: invalid axis '$axis' (usage: mir ID x|y|z)") }
+            ("mirror", [.Str(axis)])
+        }
+    }
+}
+
+/// `add`, `sub` and `int`: a part with another part, which is used up, or with a primitive once at each
+/// of its places.
+priv fn boolean_parts(table: sc.lang.Table, name: str, id: str, move w: sc.lang.Words) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let op = match name { "add" => "add", "sub" => "cut", _ => "intersect" }
+    let ctx = w.ctx()
+    let other = w.all[w.at].clone()
+    let what = "$id $op $other"
+    if primitive_row(other) is .None {
+        let a = sc.lang.Host.part(id) catch { e => fail placed(ctx, e) }
+        let b = sc.lang.Host.part(other) catch { e => fail placed(ctx, e) }
+        let mesh = change(table, op, a, [.Mesh(b)], "$ctx: operation failed", w.line, what)?
+        keep_part(w, id, mesh)?
+        if other != id { let _ = call_plain(table, "del", [.Str(other)], ctx, w.line)? }
+        return
+    }
+    let (tool, places) = make_primitive(table, mut w)?
+    let mesh = sc.lang.Host.part(id) catch { e => fail placed(ctx, e) }
+    if places.len() == 0 { places.push(sc.ZERO) }
+    for by in places {
+        let there = moved(table, w.line, tool, by)?
+        mesh = change(table, op, mesh, [.Mesh(there)], ctx, w.line, what)?
+    }
+    keep_part(w, id, mesh)?
+}

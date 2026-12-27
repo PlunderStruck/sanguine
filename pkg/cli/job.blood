@@ -1,0 +1,245 @@
+namespace sc.cli
+
+/// More paths of light than this for each pixel only take time.
+priv const MAX_PATHS: u64 = 65536
+
+@derive(Copy, Eq, Show) enum Verb { Eval, Lint, Render, Draw }
+
+/// What `eval`, `lint`, `render` and `draw` are asked to do.
+@derive(Eq, Show) struct Job {
+    verb: Verb
+    /// The script: a file, or standard input for `-` and `.None`.
+    input: Option<str> = .None
+    dialect: sc.lang.Dialect = .Pipe
+    unit: Option<sc.units.Unit> = .None
+    chord_tol: Option<f64> = .None
+    strict: bool = true
+    /// Pivot and smoothing, unless the script says otherwise.
+    settings: sc.export.Settings = sc.export.Settings {}
+    /// Whether a script may read files, only from this folder if there is one, and how large they may be.
+    may_read: bool = true
+    root: Option<str> = .None
+    rules: sc.stdio.Rules
+    json: bool = false
+    /// All parts instead of the one changed last.
+    scene: bool = false
+    /// Files to write: models and pictures, then pictures, then drawings.
+    outs: Vec<str> = []
+    pictures: Vec<str> = []
+    drawings: Vec<str> = []
+    view_name: str = "quad"
+    look: sc.render.Options = sc.render.Options {}
+    camera: Option<str> = .None
+    turntable: Option<u64> = .None
+    callouts: bool = false
+    fits: Vec<sc.render.FitCallout> = []
+    /// Report on the craft of the parts too.
+    critique: bool = false
+    lint: sc.check.LintOptions = sc.check.LintOptions {}
+    /// What the person should know, though it is no error.
+    warnings: Vec<str> = []
+}
+
+/// Read a command line. Nothing is read or written yet.
+fn Job.parse(verb: Verb, move w: Words, move rules: sc.stdio.Rules) -> Job fails { sc.stdio.Stop } {
+    let j = Job { verb, rules: move rules, critique: verb == .Lint }
+    let l = LintWords {}
+    let named_look = false
+    loop {
+        let word = w.next() ?? { break }
+        if word == "--" {
+            loop { let file = w.next() ?? { break }; j.take_input(file)? }
+            break
+        }
+        if j.model_option(word, mut w)? || j.file_option(word, mut w)? || l.option(word, mut w)? { continue }
+        if j.look_option(word, mut w)? { named_look = named_look || word == "--size" || word == "--view"; continue }
+        if word.starts_with("-") && word != "-" { fail misused("unknown flag '$word'. Run `sanguine --help`.") }
+        j.take_input(word)?
+    }
+    if l.profile.is_some() { j.critique = true }
+    j.lint = l.options()
+    j.check(named_look)?
+    j
+}
+fn Job.take_input(mut j: Job, file: str) fails { sc.stdio.Stop } {
+    if file.is_empty() { fail misused("empty input path (use - to read the script from standard input)") }
+    if j.input.is_some() { fail misused("unexpected extra input file '$file' (only one script file is accepted)") }
+    j.input = .Some(file.clone())
+}
+
+/// How the script is read and the model made. False when `word` is no such option.
+fn Job.model_option(mut j: Job, word: str, mut w: Words) -> bool fails { sc.stdio.Stop } {
+    match word {
+        "--dialect" | "-d" => j.dialect = dialect_of(w.value("--dialect requires value (pipe|compact)")?)?
+        "--unit" | "-u" => j.unit = .Some(unit_after(mut w, "--unit")?)
+        "--chord-tol" => {
+            let text = w.value("--chord-tol requires a positive finite number")?
+            let tol = finite(text) ?? 0.0
+            if !(tol > 0.0) { fail misused("--chord-tol must be positive and finite (got '$text')") }
+            j.chord_tol = .Some(tol)
+        }
+        "--strict" => j.strict = true
+        "--no-strict" => j.strict = false
+        "--no-fs" => j.may_read = false
+        "--allow-import-dir" | "--fs-root" => j.root = .Some(w.value("$word requires a directory path")?)
+        "--max-faces" => j.rules.max_faces = positive_after(mut w, word)?
+        "--max-import-bytes" => j.rules.max_bytes = positive_after(mut w, word)?
+        "--pivot" => j.settings.pivot = pivot_after(mut w)?
+        "--smooth" => j.settings.smooth_deg = .Some(smooth_after(mut w)?)
+        "--json" => j.json = true
+        "--scene" => j.scene = true
+        "--critique" => j.critique = true
+        _ => return false
+    }
+    true
+}
+/// Where answers go. False when `word` is no such option.
+fn Job.file_option(mut j: Job, word: str, mut w: Words) -> bool fails { sc.stdio.Stop } {
+    match word {
+        "--out" | "-o" => {
+            let list = w.value("--out requires path")?
+            match j.verb {
+                .Render => j.pictures.push(list)
+                .Draw => j.drawings.push(list)
+                .Eval | .Lint => j.outs.append_move(paths_in(list)?)
+            }
+        }
+        "--render" => j.pictures.push(w.value("--render requires $PICTURE path")?)
+        "--draw" => j.drawings.push(w.value("--draw requires SVG path")?)
+        "--callouts" => j.callouts = true
+        "--fit" => {
+            j.fits.push(meant(try sc.render.FitCallout.parse(w.value("--fit requires a fit designation (e.g. H7 or 20=H7)")?))?)
+            j.callouts = true
+        }
+        "--camera" => {
+            if j.verb != .Render { return false }
+            j.camera = .Some(w.value("--camera requires a JSON file")?)
+        }
+        "--turntable" => {
+            if j.verb != .Render { return false }
+            let text = w.value("--turntable requires a positive frame count (e.g. --turntable 36)")?
+            let n = whole(text) ?? 0
+            if n < 1 || n > MAX_FRAMES { fail misused("--turntable must be an integer in 1..=$MAX_FRAMES (got '$text')") }
+            j.turntable = .Some(n)
+        }
+        _ => return false
+    }
+    true
+}
+/// How pictures look. False when `word` is no such option.
+fn Job.look_option(mut j: Job, word: str, mut w: Words) -> bool fails { sc.stdio.Stop } {
+    match word {
+        "--size" => {
+            let (wide, high) = sides_after(mut w)?
+            j.look.size = wide
+            j.look.height = high
+            for side in [wide, high] {
+                let used = sc.render.picture_size(side)
+                if side != 0 && used != side { j.warnings.push("--size $side clamped to $used (supported range 128..=${sc.render.MAX_SIZE})") }
+            }
+        }
+        "--view" => {
+            let name = w.value("--view requires value ($VIEWS|camera:NAME)")?
+            if sc.render.camera_name(name).is_none() { meant(try sc.render.check_view(name))? }
+            j.view_name = name
+        }
+        "--paths" => {
+            j.look.paths = positive_after(mut w, word)?
+            if j.look.paths > MAX_PATHS { fail misused("--paths must be at most $MAX_PATHS (got ${j.look.paths})") }
+        }
+        "--mode" => j.look.mode = meant(try sc.render.Mode.parse(w.value("--mode requires value ($MODES)")?))?
+        "--aa" => j.look.aa = true
+        _ => return false
+    }
+    true
+}
+
+/// The words about the lint, whose profile sets what the others change.
+priv struct LintWords { profile: Option<sc.check.LintProfile> = .None, raw_box: bool = false, tolerance: Option<f64> = .None, disjoint: bool = false }
+priv fn LintWords.option(mut l: LintWords, word: str, mut w: Words) -> bool fails { sc.stdio.Stop } {
+    match word {
+        "--profile" => l.profile = .Some(meant(try sc.check.parse_lint_profile(w.value("--profile requires value (general|mechanical|print|visual)")?))?)
+        "--raw-box" => l.raw_box = true
+        "--report-disjoint" => l.disjoint = true
+        "--contact-tolerance" => {
+            let text = w.value("--contact-tolerance requires a length in model units")?
+            let length = finite(text) ?? 0.0
+            if !(length > 0.0) { fail misused("--contact-tolerance must be a positive finite length (got '$text')") }
+            l.tolerance = .Some(length)
+        }
+        _ => return false
+    }
+    true
+}
+priv fn LintWords.options(l: LintWords) -> sc.check.LintOptions {
+    sc.check.LintOptions { include_raw_box: l.raw_box, contact_tolerance: l.tolerance, report_disjoint: l.disjoint, ..sc.check.lint_options(l.profile ?? .General) }
+}
+
+/// Refuse what cannot work before anything is read.
+fn Job.check(mut j: Job, named_look: bool) fails { sc.stdio.Stop } {
+    if j.verb == .Render && j.pictures.is_empty() && j.turntable.is_none() { fail misused("`sanguine render` requires `--out preview.png` or `--turntable N`") }
+    if j.verb == .Draw && j.drawings.is_empty() { fail misused("`sanguine draw` requires `--out blueprint.svg`") }
+    if j.camera.is_some() {
+        if named_look { fail misused("--camera FILE supplies both view and image dimensions (use --view camera:NAME for a camera of the script)") }
+        if j.turntable.is_some() { fail misused("--camera shows one view and --turntable many; give one of them") }
+    }
+    if j.turntable.is_some() {
+        if j.pictures.len() > 1 { fail misused("--turntable writes into one folder (got '${j.pictures[0]}' and '${j.pictures[1]}')") }
+        if j.view_name != "quad" || j.look.mode != .Shaded || j.look.aa { j.warnings.push("--view, --mode and --aa change nothing with --turntable") }
+    } else {
+        for path in j.pictures {
+            if sc.render.Format.of_path(path).is_none() {
+                fail misused("${if j.verb == .Render { "--out" } else { "--render" }} expects a .png path or a .jpg/.jpeg path (got '$path')")
+            }
+        }
+    }
+    for path in j.drawings {
+        if !(kind_of(path) is "svg" | "pdf" | "dxf") {
+            fail misused("${if j.verb == .Draw { "--out" } else { "--draw" }} expects a .svg, .pdf, or .dxf path (got '$path')")
+        }
+    }
+}
+/// The ending of a file name in lower case, or nothing.
+fn kind_of(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
+
+fn unit_after(mut w: Words, name: str) -> sc.units.Unit fails { sc.stdio.Stop } { meant(try sc.units.parse(w.value("$name requires value ($UNITS)")?))? }
+fn pivot_after(mut w: Words) -> sc.Pivot fails { sc.stdio.Stop } { meant(try sc.Pivot.parse(w.value("--pivot requires value (origin|center|base)")?))? }
+fn smooth_after(mut w: Words) -> f64 fails { sc.stdio.Stop } {
+    let wrong = "--smooth requires an angle in degrees (e.g. 35; 0 = flat)"
+    let deg = finite(w.value(wrong)?) ?? -1.0
+    if !(deg >= 0.0) { fail misused(wrong) }
+    std.f64.min(deg, 180.0)
+}
+fn size_after(mut w: Words) -> u64 fails { sc.stdio.Stop } {
+    let text = w.value("--size requires pixel integer")?
+    let n = whole(text) ?? { std.u64.MAX }
+    if n > 4_294_967_295 { fail misused("invalid --size '$text': expected positive integer up to 4294967295") }
+    if n == 0 { fail misused("invalid --size '0': expected positive integer") }
+    n
+}
+/// `512` for a square picture, whose height is then 0, or `1200x800`.
+priv fn sides_after(mut w: Words) -> (u64, u64) fails { sc.stdio.Stop } {
+    let sides: Vec<str> = if w.at < w.list.len() { [x.clone() for x in w.list[w.at].split("x")] } else { [] }
+    if sides.len() == 2 && whole(sides[0]) is .Some(wide) && whole(sides[1]) is .Some(high) && wide > 0 && high > 0 {
+        w.at += 1
+        return (std.num.min(wide, 4_294_967_295), std.num.min(high, 4_294_967_295))
+    }
+    (size_after(mut w)?, 0)
+}
+fn view_after(mut w: Words) -> str fails { sc.stdio.Stop } {
+    let name = w.value("--view requires value ($VIEWS)")?
+    meant(try sc.render.check_view(name))?
+    name
+}
+priv fn positive_after(mut w: Words, name: str) -> u64 fails { sc.stdio.Stop } {
+    let text = w.value("$name requires a positive integer")?
+    let n = whole(text) ?? 0
+    if n == 0 { fail misused("$name must be a positive integer (got '$text')") }
+    n
+}
+/// The files in a list such as `a.glb,b.stl`.
+fn paths_in(list: str) -> Vec<str> fails { sc.stdio.Stop } {
+    let out: Vec<str> = [p.trim() for p in list.split(",")]
+    if out.any({ p => p.is_empty() }) { fail misused("--out list contains an empty path ('$list')") }
+    out
+}

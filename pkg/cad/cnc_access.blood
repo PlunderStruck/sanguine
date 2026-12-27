@@ -1,0 +1,282 @@
+namespace sc.cad
+
+// Which way a straight tool can reach each face of a part, by looking out from points on its skin.
+
+/// The six ways a 3-axis machine can hold a part, best liked first. `dir_mask` uses bit 0 for the first and so on.
+@derive(Copy, Eq, Show, std.Json) pub enum ApproachDir {
+    @std.Json(rename: "+Z") PosZ
+    @std.Json(rename: "-Z") NegZ
+    @std.Json(rename: "+X") PosX
+    @std.Json(rename: "-X") NegX
+    @std.Json(rename: "+Y") PosY
+    @std.Json(rename: "-Y") NegY
+}
+pub const APPROACH_DIRS: [sc.cad.ApproachDir; 6] = [.PosZ, .NegZ, .PosX, .NegX, .PosY, .NegY]
+pub fn ApproachDir.label(d: sc.cad.ApproachDir) -> str {
+    match d { .PosZ => "+Z", .NegZ => "-Z", .PosX => "+X", .NegX => "-X", .PosY => "+Y", .NegY => "-Y" }
+}
+/// The unit direction from the part towards the tool.
+pub fn ApproachDir.v3(d: sc.cad.ApproachDir) -> sc.V3 {
+    match d {
+        .PosZ => sc.AXIS_Z, .NegZ => sc.AXIS_Z.neg(), .PosX => sc.AXIS_X, .NegX => sc.AXIS_X.neg(), .PosY => sc.AXIS_Y, .NegY => sc.AXIS_Y.neg()
+    }
+}
+/// The directions whose bits are set.
+pub fn approach_dirs(mask: u32) -> Vec<sc.cad.ApproachDir> { [APPROACH_DIRS[i] for i in 0..6u64 if mask >> i.to_u32() & 1 == 1] }
+
+@derive(Copy, Eq, Show, std.Json) pub struct FaceAccessibility {
+    pub face_index: u64
+    pub area_mm2: f64
+    pub inaccessible_area_mm2: f64
+    /// The directions that reach all of the face, or when none does, those that reach some of it.
+    pub dir_mask: u32
+    pub is_undercut: bool
+}
+@derive(Eq, Show, std.Json) pub struct AccessibilityReport {
+    pub machined_face_rule: str
+    pub total_faces: u64
+    pub stock_envelope_faces: u64
+    pub machined_faces: u64
+    pub accessible_faces: u64
+    pub undercut_faces: u64
+    pub total_machined_area_mm2: f64
+    pub inaccessible_area_mm2: f64
+    /// The fewest directions that together reach everything that can be reached.
+    pub setup_directions: Vec<sc.cad.ApproachDir>
+    /// One entry per machined face, in face order.
+    pub face_masks: Vec<sc.cad.FaceAccessibility>
+}
+
+/// The exact surface of a face, by its number `id`. The flat faces that stand for it are up to `lift` away from it.
+@derive(Copy) struct Wall { own: sc.Surface, id: u32, same_sense: bool, lift: f64 }
+
+/// How far `p` is in front of the wall, on the side without material.
+priv fn Wall.before(w: Wall, p: sc.V3) -> f64 {
+    let d = w.own.signed_distance(p)
+    if w.same_sense { d } else { -d }
+}
+/// A direction this much away from square to a normal still runs along the face.
+priv const ALONG: f64 = 1e-3
+
+/// A part made ready for asking whether a point of its skin can be seen from far away.
+struct Skin {
+    rays: sc.bvh.Rays
+    corners: Vec<[sc.V3; 3]>
+    face_of: Vec<u32>
+    /// The exact surface of each face, where known.
+    walls: Vec<Option<Wall>>
+    lift: f64
+    reach: f64
+}
+
+fn skin_of(m: sc.Mesh, size: f64) -> Skin {
+    let corners: Vec<[sc.V3; 3]> = []
+    let face_of: Vec<u32> = []
+    let lift = std.f64.clamp(1e-4 * size, 1e-5, 2e-3)
+    let lifts = lifts_of(m, lift)
+    let walls: Vec<Option<Wall>> = []
+    let tris: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let wall: Option<Wall> = .None
+        if m.faces[fi].surface is .Some(r) && r.id.to_u64() < m.surfaces.len() {
+            wall = .Some(Wall { own: m.surfaces[r.id.to_u64()], id: r.id, same_sense: r.same_sense, lift: lifts[r.id.to_u64()] })
+        }
+        walls.push(wall)
+        if !sc.check.is_sound(m, fi) { continue }
+        tris.clear()
+        m.triangulate_face_into(fi, mut tris)
+        let ids = m.faces[fi].ring.view()
+        for t in tris {
+            let c: [sc.V3; 3] = [m.verts[ids[t[0]]], m.verts[ids[t[1]]], m.verts[ids[t[2]]]]
+            if c[1].sub(c[0]).cross(c[2].sub(c[0])).len() <= 1e-14 { continue }
+            corners.push(c)
+            face_of.push(fi.to_u32())
+        }
+    }
+    Skin { rays: sc.bvh.rays(corners), corners, face_of, walls, lift, reach: 2.0 * size }
+}
+/// For each surface, a little more than the distance to its flat faces, and at least `least`.
+priv fn lifts_of(m: sc.Mesh, least: f64) -> Vec<f64> {
+    let out = Vec.filled(m.surfaces.len(), least)
+    for fi in 0..m.faces.len() {
+        let .Some(r) = m.faces[fi].surface else { continue }
+        let id = r.id.to_u64()
+        if id >= m.surfaces.len() || m.surfaces[id].shape is .Plane || !sc.check.is_sound(m, fi) { continue }
+        let ring = m.faces[fi].ring
+        let n = ring.len()
+        for i in 0..n {
+            // The middle of a side, and that of a cut across the face.
+            for j in [i + 1, i + 2] {
+                let mid = m.verts[ring.at(i)].lerp(m.verts[ring.at(j % n)], 0.5)
+                out[id] = std.f64.max(out[id], 1.25 * std.f64.abs(m.surfaces[id].signed_distance(mid)))
+            }
+        }
+    }
+    out
+}
+/// Whether nothing but face `own` lies between a point just off the skin and the outside. The flat faces of a round
+/// hole stand a little proud of its true wall. A ray through the thin layer between them goes on, one that meets the true
+/// wall is stopped.
+fn Skin.is_clear(s: Skin, from: sc.V3, dir: sc.V3, own: u32) -> bool {
+    let at = 0.25 * s.lift
+    if !s.rays.blocked(from, dir, at, s.reach) { return true }
+    // Where the present stretch of the ray began, on which face, and how squarely it left the solid there.
+    let start = 0.0
+    let began = own
+    let out = 0.0
+    while s.rays.first(from, dir, at, s.reach) is .Some(hit) {
+        at = hit.t
+        let face = s.face_of[hit.tri.to_u64()]
+        if face == own && s.walls[own.to_u64()].is_none() { continue }
+        let c = s.corners[hit.tri.to_u64()]
+        let turn = c[1].sub(c[0]).cross(c[2].sub(c[0])).normalized().dot(dir)
+        let is_solid = out < -1e-9 || (out <= 1e-9 && turn > 1e-9)
+        if is_solid && !s.is_layer(from, dir, start, hit.t, [own, began, face]) { return false }
+        start = hit.t
+        began = face
+        out = turn
+    }
+    out >= -1e-9
+}
+/// Whether a stretch of a ray through the solid stays between a round wall of one of the `faces` and its flat faces.
+priv fn Skin.is_layer(s: Skin, from: sc.V3, dir: sc.V3, start: f64, end: f64, faces: [u32]) -> bool {
+    for k in 0..6u64 {
+        let t = start + (end - start) * (k.to_f64() + 0.5) / 6.0
+        let p = from.add_scaled(dir, t)
+        let covered = faces.any { f => if s.walls[f.to_u64()] is .Some(w) { s.is_covered(w, p, dir, t) } else { false } }
+        if !covered { return false }
+    }
+    true
+}
+/// Whether `p` lies in the thin layer between a wall and its flat faces. A ray that has come `far` may lean into a wall that it
+/// runs along.
+priv fn Skin.is_covered(s: Skin, w: Wall, p: sc.V3, dir: sc.V3, far: f64) -> bool {
+    let n = w.own.oriented_normal(p, w.same_sense)
+    let slack = s.lift + if std.f64.abs(n.dot(dir)) <= 2.0 * ALONG { 2.0 * ALONG * far } else { 0.0 }
+    let d = w.before(p)
+    if d < -slack || d > w.lift + s.lift { return false }
+    // The surface goes on past the end of a blind hole, its flat faces do not.
+    let .Some(hit) = s.rays.first(p, n, 0.0, w.lift + slack) else { return false }
+    s.walls[s.face_of[hit.tri.to_u64()].to_u64()] is .Some(o) && o.id == w.id
+}
+/// The directions from which a tool reaches the skin at `p`, a point of face `own` with normal `flat`. A wall along
+/// the tool counts.
+priv fn Skin.seen_from(s: Skin, p: sc.V3, flat: sc.V3, own: u32) -> u32 {
+    if s.walls[own.to_u64()] is .Some(w) && std.f64.abs(w.before(p)) <= w.lift {
+        let mask = s.seen_above(w.own.project_point(p), w.own.oriented_normal(p, w.same_sense), own)
+        if mask != 0 { return mask }
+        // Where two round walls touch, a point of one can lie inside the other. Look from the flat face itself.
+    }
+    s.seen_above(p, flat, own)
+}
+priv fn Skin.seen_above(s: Skin, p: sc.V3, n: sc.V3, own: u32) -> u32 {
+    let from = p.add_scaled(n, s.lift)
+    let mask: u32 = 0
+    for i in 0..6u64 {
+        let dir = APPROACH_DIRS[i].v3()
+        if n.dot(dir) >= -ALONG && s.is_clear(from, dir, own) { mask |= 1u32 << i.to_u32() }
+    }
+    mask
+}
+
+/// Whether a face lies flat on a side of the box around the part, where the raw block already ends.
+priv fn is_stock(m: sc.Mesh, fi: u64, bb: sc.Aabb, tol: f64) -> bool {
+    let n = m.face_normal(fi).normalized()
+    for d in APPROACH_DIRS {
+        let dir = d.v3()
+        if n.dot(dir) < 0.999 { continue }
+        let side = std.f64.max(bb.min.dot(dir), bb.max.dot(dir))
+        return m.faces[fi].ring.view().all { v => std.f64.abs(m.verts[v].dot(dir) - side) <= tol }
+    }
+    false
+}
+
+/// The smallest set of directions that has one for every mask seen; among equals the one with the best liked directions.
+priv fn fewest_setups(seen: [bool]) -> Vec<sc.cad.ApproachDir> {
+    let needs: Vec<u32> = [mask.to_u32() for mask in 1..64u64 if seen[mask]]
+    let best: u32 = 0
+    for combo in 1u32..64 {
+        let covers = needs.all { mask => mask & combo != 0 }
+        if covers && (best == 0 || std.u32.popcount(combo) < std.u32.popcount(best)) { best = combo }
+    }
+    sc.cad.approach_dirs(best)
+}
+
+/// What the samples of one face add up to.
+@derive(Copy) priv struct Seen { hidden: f64 = 0.0, all: u32 = 63, some: u32 = 0 }
+
+/// Find what a 3-axis machine can reach on a part in millimetres. Faces on the outside of the raw block need no work.
+pub fn analyze_3axis_accessibility(m: sc.Mesh) -> sc.cad.AccessibilityReport {
+    let size = std.f64.max(m.aabb().size().len(), 1e-6)
+    accessibility(m, skin_of(m, size), size)
+}
+fn accessibility(m: sc.Mesh, skin: Skin, size: f64) -> sc.cad.AccessibilityReport {
+    let bb = m.aabb()
+    let tol = std.f64.clamp(1e-3 * size, 1e-4, 0.05)
+    let r = sc.cad.AccessibilityReport {
+        machined_face_rule: "non-stock faces (excludes outer bounding-box envelope faces whose vertices lie on the part AABB with matching outward normal)"
+        total_faces: m.faces.len(), stock_envelope_faces: 0, machined_faces: 0, accessible_faces: 0, undercut_faces: 0
+        total_machined_area_mm2: 0.0, inaccessible_area_mm2: 0.0, setup_directions: [], face_masks: []
+    }
+    // Triangles of one face follow each other.
+    let runs: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < skin.corners.len() {
+        let end = i + 1
+        while end < skin.corners.len() && skin.face_of[end] == skin.face_of[i] { end += 1 }
+        if is_stock(m, skin.face_of[i].to_u64(), bb, tol) {
+            r.stock_envelope_faces += 1
+        } else {
+            runs.push((i, end))
+            for t in i..end { r.total_machined_area_mm2 += area_of(skin.corners[t]) }
+        }
+        i = end
+    }
+    r.machined_faces = runs.len()
+    // Large triangles of a coarse part are looked at in many places, so that partly hidden ones are measured well.
+    let cell = if skin.corners.len() <= 2000 { 0.002 * r.total_machined_area_mm2 } else { std.f64.INFINITY }
+    let seen: [bool; 64] = [false; 64]
+    for (from, to) in runs {
+        let own = skin.face_of[from]
+        let area = 0.0
+        let s = Seen {}
+        for t in from..to {
+            let c = skin.corners[t]
+            let whole = area_of(c)
+            area += whole
+            let n = c[1].sub(c[0]).cross(c[2].sub(c[0])).normalized()
+            let k = if whole > cell { std.f64.clamp(std.f64.ceil(std.f64.sqrt(whole / cell)), 1.0, 8.0) } else { 1.0 }
+            each_middle(c, k.to_u64()) { p =>
+                let mask = skin.seen_from(p, n, own)
+                if mask == 0 {
+                    s.hidden += whole / (k * k)
+                } else {
+                    s.all &= mask
+                    s.some |= mask
+                    seen[mask.to_u64()] = true
+                }
+            }
+        }
+        let is_undercut = s.hidden > 1e-4 * std.f64.max(area, 1e-6)
+        if is_undercut { r.undercut_faces += 1 } else { r.accessible_faces += 1 }
+        r.inaccessible_area_mm2 += s.hidden
+        r.face_masks.push(sc.cad.FaceAccessibility {
+            face_index: own.to_u64(), area_mm2: area, inaccessible_area_mm2: s.hidden, dir_mask: if s.some != 0 && s.all != 0 { s.all } else { s.some }, is_undercut
+        })
+    }
+    r.setup_directions = fewest_setups(seen)
+    r
+}
+priv fn area_of(c: [sc.V3; 3]) -> f64 { 0.5 * c[1].sub(c[0]).cross(c[2].sub(c[0])).len() }
+/// Cut a triangle into `k * k` equal ones and visit the middle of each.
+priv fn each_middle(c: [sc.V3; 3], k: u64, visit: (sc.V3) -> ()) {
+    let e1 = c[1].sub(c[0]).scale(1.0 / k.to_f64())
+    let e2 = c[2].sub(c[0]).scale(1.0 / k.to_f64())
+    for i in 0..k {
+        for j in 0..k - i {
+            let at = c[0].add_scaled(e1, i.to_f64()).add_scaled(e2, j.to_f64())
+            visit(at.add_scaled(e1, 1.0 / 3.0).add_scaled(e2, 1.0 / 3.0))
+            if i + j + 1 < k { visit(at.add_scaled(e1, 2.0 / 3.0).add_scaled(e2, 2.0 / 3.0)) }
+        }
+    }
+}

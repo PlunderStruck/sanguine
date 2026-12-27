@@ -1,0 +1,88 @@
+namespace sc.print
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum BoreKind { Through, Blind }
+pub fn BoreKind.label(k: sc.print.BoreKind) -> str { match k { .Through => "through", .Blind => "blind" } }
+
+/// A hole the finished part must have, in the coordinates of the exported mesh.
+@derive(Eq, std.Json) pub struct BoreSpec {
+    pub id: str
+    /// `"x"`, `"y"`, `"z"` or a direction `[x, y, z]`.
+    pub axis: std.json.Value = std.json.Value.Str("z")
+    /// `[x, y, z]`, or for a hole along z just `[x, y]`, along y `[x, z]`, along x `[y, z]`.
+    pub center_mm: Vec<f64>
+    pub pos_tol_mm: f64 = 0.05
+    /// Needed unless the shaft is given.
+    pub diameter_mm: Option<f64> = .None
+    /// With this the diameter comes from the shaft, the clearance and the shop's own measurements.
+    pub nominal_shaft_diameter_mm: Option<f64> = .None
+    pub radial_clearance_mm: Option<f64> = .None
+    pub diameter_tol_mm: f64 = 0.05
+    pub kind: sc.print.BoreKind = .Through
+    /// Only looked at for a blind hole.
+    pub depth_mm: Option<f64> = .None
+    pub depth_tol_mm: Option<f64> = .None
+    pub required: bool = true
+}
+/// How large the whole part must be.
+@derive(Eq, Show, std.Json) pub struct SizeSpec { pub size_mm: Vec<f64>, pub tol_mm: f64 = 0.05, pub required: bool = true }
+/// What someone wants of a part, written as JSON.
+@derive(Eq, std.Json) pub struct Spec { pub units: str = "mm", pub bores: Vec<sc.print.BoreSpec> = [], pub bbox_mm: Option<sc.print.SizeSpec> = .None }
+
+/// Read and check a spec written as JSON.
+pub fn Spec.parse(json: str) -> sc.print.Spec fails { sc.Error } {
+    let s = match try std.json.decode<sc.print.Spec>(json) {
+        .Ok(s) => s
+        .Err(e) => fail sc.err("invalid spec JSON: ${sc.stdio.json_text(e, json)}")
+    }
+    s.validate()?
+    s
+}
+pub fn Spec.load(path: str) -> sc.print.Spec needs { std.sys.Fs } fails { sc.Error } { sc.print.Spec.parse(read_text(path, "spec")?)? }
+
+pub fn Spec.validate(s: sc.print.Spec) fails { sc.Error } {
+    if std.text.ascii_lower_str(s.units.trim()) != "mm" { fail sc.err("spec units must be 'mm' (got '${s.units}')") }
+    if s.bores.is_empty() && s.bbox_mm.is_none() { fail sc.err("spec must contain at least one bore or bbox_mm requirement") }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..s.bores.len() {
+        let b = s.bores[i]
+        if b.id.trim().is_empty() { fail sc.err("spec bore[$i] has empty id") }
+        if seen.contains(b.id) { fail sc.err("spec contains duplicate bore id '${b.id}'") }
+        seen.insert(b.id.clone(), true)
+        let _ = axis_of(b.axis)?
+        if b.center_mm.len() != 2 && b.center_mm.len() != 3 { fail sc.err("spec bore '${b.id}' center_mm must have 2 or 3 coordinates") }
+        if b.center_mm.any({ c => !std.f64.is_finite(c) }) { fail sc.err("spec bore '${b.id}' center_mm must be finite") }
+        check_tolerance(b.id, "pos_tol_mm", b.pos_tol_mm)?
+        check_tolerance(b.id, "diameter_tol_mm", b.diameter_tol_mm)?
+        check_tolerance(b.id, "depth_tol_mm", b.depth_tol_mm ?? 0.0)?
+        if b.diameter_mm.is_none() && b.nominal_shaft_diameter_mm.is_none() { fail sc.err("spec bore '${b.id}' must set either diameter_mm or nominal_shaft_diameter_mm") }
+        check_length(b.id, "diameter_mm", b.diameter_mm)?
+        check_length(b.id, "nominal_shaft_diameter_mm", b.nominal_shaft_diameter_mm)?
+        check_length(b.id, "depth_mm", b.depth_mm)?
+    }
+    if s.bbox_mm is .Some(b) {
+        if b.size_mm.len() != 3 || b.size_mm.any({ v => !std.f64.is_finite(v) || v <= 0.0 }) { fail sc.err("spec bbox_mm.size_mm components must be finite and > 0") }
+        if !std.f64.is_finite(b.tol_mm) || b.tol_mm < 0.0 { fail sc.err("spec bbox_mm.tol_mm must be finite and >= 0") }
+    }
+}
+priv fn check_tolerance(id: str, name: str, v: f64) fails { sc.Error } { if !std.f64.is_finite(v) || v < 0.0 { fail sc.err("spec bore '$id' $name must be >= 0") } }
+priv fn check_length(id: str, name: str, v: Option<f64>) fails { sc.Error } {
+    if v is .Some(d) { if !std.f64.is_finite(d) || d <= 0.0 { fail sc.err("spec bore '$id' $name must be > 0") } }
+}
+/// The unit direction a spec names.
+priv fn axis_of(v: std.json.Value) -> sc.V3 fails { sc.Error } {
+    if v is .Str(name) {
+        match std.text.ascii_lower_str(name.trim()) {
+            "x" | "+x" | "-x" => return sc.AXIS_X
+            "y" | "+y" | "-y" => return sc.AXIS_Y
+            "z" | "+z" | "-z" => return sc.AXIS_Z
+            other => fail sc.err("invalid bore axis '$other' (expected x, y, z, or [ax, ay, az])")
+        }
+    }
+    let way = try { std.json.decode<Vec<f64>>(std.json.encode(v))? } catch { std.json.Bad => [] }
+    if way.len() != 3 { fail sc.err("invalid bore axis '${std.json.encode(v)}' (expected x, y, z, or [ax, ay, az])") }
+    let d = sc.v3(way[0], way[1], way[2])
+    // Divided by its largest part first, a vector of any length keeps its direction.
+    let size = std.f64.max(std.f64.max(std.f64.abs(d.x), std.f64.abs(d.y)), std.f64.abs(d.z))
+    if !d.is_finite() || size <= 1e-9 { fail sc.err("bore axis vector must be finite and non-zero") }
+    d.div(size).normalized()
+}

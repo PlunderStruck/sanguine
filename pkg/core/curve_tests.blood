@@ -1,0 +1,240 @@
+namespace sc.curve
+
+priv fn dots(xs: [(f64, f64)]) -> Vec<sc.V2> { [sc.v2(p.0, p.1) for p in xs] }
+priv fn round(n: u64, at: sc.V2, r: f64, turn: f64) -> Vec<sc.V2> {
+    [sc.v2(at.x + r * std.f64.cos(a), at.y + r * std.f64.sin(a)) for a in [turn + std.f64.TAU * i.to_f64() / n.to_f64() for i in 0..n]]
+}
+priv fn area(l: [sc.V2]) -> f64 { std.f64.abs(sc.sketch.signed_area(l)) }
+/// Extrude a plate from 0 to 2 and check its volume, its tunnels and its exact surfaces.
+priv fn is_plate(outer: [sc.V2], holes: [Vec<sc.V2>]) -> bool fails { sc.Error } {
+    let m = sc.curve.extrude_2d_with_holes(outer, holes, 0.0, 2.0, 1)?
+    let want = area(outer)
+    for h in holes { want -= area(h) }
+    let count = outer.len()
+    for h in holes { count += h.len() }
+    // Every cap is cut into the fewest triangles there are.
+    let caps = 2 * (count + 2 * holes.len() - 2)
+    sc.probe.is_solid(m) && sc.probe.facts(m).tunnels() == holes.len().to_i64() && std.f64.abs(m.signed_volume() / (2.0 * want) - 1.0) < 1e-9
+        && m.faces.len() == count + caps && sc.probe.off_surface(m, 1e-4).is_none()
+}
+
+test "a flange with six holes and weighted curves" {
+    let holes = [round(16, sc.v2(3.5 * std.f64.cos(sc.radians(60.0 * h.to_f64())), 3.5 * std.f64.sin(sc.radians(60.0 * h.to_f64()))), 0.6, 0.0) for h in 0..6]
+    assert is_plate(round(32, sc.v2(0.0, 0.0), 6.0, 0.0), holes)?
+    let m = sc.curve.extrude_2d_with_holes(round(32, sc.v2(0.0, 0.0), 6.0, 0.0), holes, 0.0, 2.0, 1)?
+    assert sc.probe.kinds(m)[1] == 32 + 96
+
+    let ctrl = [sc.v3(i.to_f64(), std.f64.sin(0.4 * i.to_f64()), std.f64.cos(0.2 * i.to_f64())) for i in 0..12]
+    let weights: Vec<f64> = [1.0, 1.5, 0.8, 1.2, 1.0, 2.0, 1.0, 0.7, 1.3, 1.0, 1.1, 1.0]
+    for degree in 1..6 {
+        let pts = sc.curve.eval_nurbs_3d(ctrl, weights, degree, 32)?
+        assert pts.len() == 33 && pts[0].sub(ctrl[0]).len() < 1e-9 && pts[32] == ctrl[11] && (pts.all { p => p.is_finite() })
+    }
+}
+test "weighted curves draw exact circles and straight lines" {
+    // A quarter circle is the textbook case for weights.
+    let q = sc.curve.eval_nurbs_3d([sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0), sc.v3(0.0, 1.0, 0.0)], [1.0, std.f64.sqrt(0.5), 1.0], 2, 40)?
+    assert q.all { p => sc.probe.near(p.len(), 1.0, 1e-14) }
+    let ctrl: Vec<sc.V3> = [sc.ZERO, sc.v3(1.0, 2.0, 0.0), sc.v3(3.0, 2.0, 1.0), sc.v3(4.0, 0.0, 0.0)]
+    // Without inner knots and weights it is the Bezier curve through the same points.
+    let a = sc.curve.eval_nurbs_3d(ctrl, [], 3, 16)?
+    let b = sc.curve.eval_bezier_3d(ctrl, 16)?
+    assert [i for i in 0..17].all { i => a[i].sub(b[i]).len() < 1e-14 }
+    assert b[8].sub(sc.v3(2.0, 1.5, 0.375)).len() < 1e-14
+    let line = sc.curve.eval_nurbs_3d(ctrl, [], 1, 6)?
+    assert line[2].sub(ctrl[1]).len() < 1e-14 && line[4].sub(ctrl[2]).len() < 1e-14
+    assert (try sc.curve.eval_bezier_3d([sc.ZERO], 8)).is_err() && (try sc.curve.eval_nurbs_3d([sc.ZERO], [], 2, 8)).is_err()
+}
+test "smooth curves pass through every point" {
+    verify.property(seed: 111, trials: 300) { mut t =>
+        let closed = t.pick(2) == 0
+        let pts = [sc.v3(sc.probe.real(mut t, -5.0, 5.0), sc.probe.real(mut t, -5.0, 5.0), sc.probe.real(mut t, -5.0, 5.0)) for _ in 0..3 + t.pick(8)]
+        if t.pick(4) == 0 { pts[1] = pts[0] }
+        let steps = 2 + t.pick(10)
+        let out = sc.curve.eval_catmull_rom_3d(pts, steps, closed)?
+        assert out.len() == (if closed { pts.len() * steps } else { (pts.len() - 1) * steps + 1 })
+        assert out.all { p => p.is_finite() && p.len() < 25.0 }
+        [i for i in 0..pts.len()].all { i => out[i * steps].sub(pts[i]).len() < 1e-9 }
+    }
+}
+test "spread scales never overshoot the ones given" {
+    verify.property(seed: 112, trials: 400) { mut t =>
+        let xs = [sc.probe.real(mut t, 0.1, 5.0) for _ in 0..1 + t.pick(7)]
+        let count = 2 + t.pick(40)
+        let out = sc.curve.eval_pchip_scales(xs, count, t.pick(2) == 0, "sweep")?
+        let last = xs.len() - 1
+        assert out.len() == count && sc.probe.near(out[0], xs[0]) && sc.probe.near(out[count - 1], xs[last])
+        for i in 0..count {
+            let u = i.to_f64() / (count - 1).to_f64() * last.to_f64()
+            let k = std.num.min(u.to_u64(), last)
+            let l = std.num.min(k + 1, last)
+            assert out[i] > std.f64.min(xs[k], xs[l]) - 1e-9 && out[i] < std.f64.max(xs[k], xs[l]) + 1e-9
+        }
+        true
+    }
+    assert sc.probe.complaint(try sc.curve.eval_pchip_scales([], 3, false, "sweep")).contains("must not be empty")
+    for bad in [([1.0f64, -1.0f64, 1.0f64], "non-negative"), ([0.0, 0.0, 0.0], "at least one"), ([1.0, 0.0, 1.0], "interior")] {
+        assert sc.probe.complaint(try sc.curve.eval_pchip_scales(bad.0, 3, false, "sweep")).contains(bad.1)
+    }
+    assert sc.probe.complaint(try sc.curve.eval_pchip_scales([1.0, 0.0], 2, true, "sweep")).contains("closed loop")
+}
+
+test "superellipses and lenses keep to their formula" {
+    verify.property(seed: 113, trials: 300) { mut t =>
+        let a = sc.probe.any_size(mut t)
+        let b = sc.probe.any_size(mut t)
+        let n = sc.probe.real(mut t, 0.5, 40.0)
+        let s = sc.curve.superellipse_2d(a, b, n, 4 * (2 + t.pick(60)))?
+        assert s.all { p => sc.probe.near(std.f64.pow(std.f64.abs(p.x) / a, n) + std.f64.pow(std.f64.abs(p.y) / b, n), 1.0) }
+        // The quarter points lie on the axes themselves.
+        let q = s.len() / 4
+        assert s[0] == sc.v2(a, 0.0) && s[q] == sc.v2(0.0, b) && s[2 * q] == sc.v2(-a, 0.0) && s[3 * q] == sc.v2(0.0, -b)
+        let l = sc.curve.lens_2d(a, b, 8 + 4 * t.pick(60))?
+        let r = 0.25 * (a * a + b * b) / b
+        assert l.all { p => {
+            let c = if p.y < 0.0 || (p.y == 0.0 && p.x < 0.0) { r - 0.5 * b } else { 0.5 * b - r }
+            std.f64.abs(sc.v2(p.x, p.y - c).len() - r) < 1e-9 * (r + a) || std.f64.abs(p.y) < 1e-9 * (r + a)
+        } }
+        let low = l[l.len() / 4]
+        sc.sketch.signed_area(l) > 0.0 && std.f64.abs(low.x) < 1e-9 * a && std.f64.abs(low.y + 0.5 * b) < 1e-9 * (a + b)
+    }
+    assert (try sc.curve.superellipse_2d(1.0, 1.0, 0.1, 32)).is_err() && (try sc.curve.lens_2d(1.0, 0.0, 32)).is_err()
+}
+
+test "holes connect to their outline without crossing anything" {
+    assert is_plate(dots([(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0), (-1.0, 5.0)]), [dots([(0.5, 5.0), (1.5, 4.0), (2.5, 5.0), (1.5, 6.0)])])?
+    let outer = dots([(4.618, 5.779), (-0.224, 7.113), (-4.054, 6.747), (-6.022, -2.691), (-4.696, -4.525), (-0.833, -6.961), (1.295, -6.661), (5.167, -7.62)])
+    assert is_plate(outer, [dots([(0.459, 1.226), (0.847, 1.844), (0.229, 2.232), (-0.159, 1.614)]), dots([(0.899, -0.779), (0.12, -0.509), (0.275, -1.319)])])?
+}
+test "plates with many holes are solid at any size" {
+    verify.property(seed: 114, trials: 400) { mut t =>
+        let n = 6 + t.pick(7)
+        let size = sc.probe.any_size(mut t)
+        let outer = [sc.v2(r.0 * std.f64.cos(r.1), r.0 * std.f64.sin(r.1)) for r in [(size * sc.probe.real(mut t, 0.8, 1.0), std.f64.TAU * i.to_f64() / n.to_f64()) for i in 0..n]]
+        let taken: Vec<(sc.V2, f64)> = []
+        let holes: Vec<Vec<sc.V2>> = []
+        for _ in 0..30 {
+            let at = sc.v2(size * sc.probe.real(mut t, -0.5, 0.5), size * sc.probe.real(mut t, -0.5, 0.5))
+            // Holes may come within a millionth of each other, but not touch.
+            let r = size * sc.probe.real(mut t, 0.001, 0.15)
+            for c in taken { r = std.f64.min(r, c.0.sub(at).len() - c.1 - 1e-6 * size) }
+            r = std.f64.min(r, 0.65 * size - at.len())
+            if r < 1e-4 * size { continue }
+            taken.push((at, r))
+            holes.push(round(3 + t.pick(20), at, r, sc.probe.real(mut t, 0.0, 6.0)))
+        }
+        is_plate(outer, holes)?
+    }
+}
+test "holes that leave the outline or meet are errors" {
+    let sq = [dots([(x.0, x.1), (x.2, x.1), (x.2, x.3), (x.0, x.3)]) for x in [
+        (0.0f64, 0.0f64, 4.0f64, 4.0f64), (5.0, 5.0, 6.0, 6.0), (0.0, 1.0, 1.0, 2.0), (3.0, 1.0, 5.0, 2.0), (1.0, 1.0, 2.5, 2.0),
+        (2.0, 1.0, 3.0, 2.0), (1.0, 1.0, 2.0, 2.0), (1.0, 1.0, 3.0, 3.0), (1.5, 1.5, 2.5, 2.5), (0.5, 0.5, 1.5, 1.5), (2.0, 2.0, 3.0, 3.0)]]
+    for k in 1..4 { assert sc.probe.complaint(try sc.curve.extrude_2d_with_holes(sq[0], [sq[k].clone()], 0.0, 1.0, 1)).contains("hole 0 must lie strictly inside") }
+    for p in [(4u64, 5u64), (6, 5), (7, 8), (8, 7)] {
+        assert sc.probe.complaint(try sc.curve.extrude_2d_with_holes(sq[0], [sq[p.0].clone(), sq[p.1].clone()], 0.0, 1.0, 1)).contains("holes 0 and 1 overlap")
+    }
+    assert is_plate(sq[0], [sq[9].clone(), sq[10].clone()])?
+    assert (try sc.curve.extrude_2d_with_holes(sq[0], [], 0.0, std.f64.NAN, 1)).is_err()
+    assert (try sc.curve.extrude_2d_with_holes([sc.v2(0.0, 0.0), sc.v2(1.0, 0.0), sc.v2(0.0, std.f64.INFINITY)], [], 0.0, 1.0, 1)).is_err()
+}
+
+test "drawn outlines get flat sides and round ones cylinders" {
+    // Few sides on a circle are a polygon someone drew.
+    for n in [3u64, 8u64, 12u64, 15u64] { assert sc.probe.kinds(sc.prim.extrude_2d(round(n, sc.v2(3.0, 1.0), 2.0, 0.1), 0.0, 1.0, 1)?)[1] == 0 }
+    for n in [16u64, 40u64] { assert sc.probe.kinds(sc.prim.extrude_2d(round(n, sc.v2(3.0, 1.0), 2.0, 0.1), 0.0, 1.0, 1)?)[1] == n }
+    let m = sc.curve.extrude_2d_with_holes(sc.sketch.rect(10.0, 6.0, sc.v2(0.0, 0.0), 1.0, 8)?, [round(24, sc.v2(0.0, 0.0), 2.0, 0.0)], 0.0, 1.0, 1)?
+    assert sc.probe.kinds(m)[1] == 4 * 8 + 24 && sc.probe.off_surface(m, 1e-9).is_none()
+    // Upside down it is the same plate, with the same ends.
+    let down = sc.prim.extrude_2d(round(12, sc.v2(0.0, 0.0), 2.0, 0.0), 3.0, 1.0, 1)?
+    assert down == sc.prim.extrude_2d(round(12, sc.v2(0.0, 0.0), 2.0, 0.0), 1.0, 3.0, 1)?
+    assert [i for i in 0..down.faces.len()].all { i => !down.faces[i].tags.has("top") || down.face_centroid(i).z == 3.0 }
+}
+test "drawings on the other planes keep their exact surfaces" {
+    for plane in [sc.curve.SketchPlane.Xy, sc.curve.SketchPlane.Xz, sc.curve.SketchPlane.Yz] {
+        let m = sc.curve.extrude_2d_with_holes(round(24, sc.v2(5.0, 2.0), 1.0, 0.0), [round(20, sc.v2(5.1, 2.0), 0.5, 0.0)], 0.0, 3.0, 1)?
+        let volume = m.signed_volume()
+        sc.curve.orient_extrude_2d_plane(mut m, plane)
+        assert sc.probe.is_solid(m) && sc.probe.near(m.signed_volume(), volume) && sc.probe.off_surface(m, 1e-9).is_none()
+        assert sc.probe.kinds(m)[1] == 44 && sc.probe.kinds(m)[5] == 0
+        let long = match plane { .Xy => m.aabb().size().z, .Xz => m.aabb().size().y, .Yz => m.aabb().size().x }
+        assert sc.probe.near(long, 3.0)
+    }
+    assert sc.curve.SketchPlane.parse(" XZ ")? == .Xz && (try sc.curve.SketchPlane.parse("zz")).is_err()
+}
+
+test "a skin that meets itself is noticed" {
+    let one = sc.prim.box(2.0, 2.0, 2.0, 1)
+    for c in [(0.5f64, true), (2.5f64, false), (0.0f64, true), (1.999f64, true), (2.0f64, true)] {
+        let m = one.clone()
+        let other = one.clone()
+        other.translate(sc.v3(c.0, 0.0, 0.0))
+        m.append(other)
+        assert sc.curve.crosses_itself(m) == c.1
+    }
+    // A cube through the middle of the face of another meets no edge of it.
+    let small = sc.prim.box(0.5, 0.5, 0.5, 1)
+    small.translate(sc.v3(0.0, 0.0, 1.0))
+    let m = one.clone()
+    m.append(small)
+    assert sc.curve.crosses_itself(m)
+    for whole in [one, sc.prim.sphere(1.0, 40, 20, 1), sc.prim.torus(2.0, 0.5, 40, 20, 1)] { assert !sc.curve.crosses_itself(whole) }
+}
+
+test "an outline that ends on its first point is the same outline" {
+    verify.property(seed: 139, trials: 60) { mut t =>
+        let n = 3 + t.pick(9)
+        let open = round(n, sc.v2(0.0, 0.0), sc.probe.real(mut t, 0.5, 3.0), 0.1)
+        if t.pick(2) == 0 { open.reverse() }
+        let hole = [p.scale(0.3) for p in open]
+        shapes_of(open, hole)? == shapes_of(closed_again(open), closed_again(hole))?
+    }
+}
+/// Worked out from an angle, the last point is off by a rounding.
+priv fn closed_again(l: [sc.V2]) -> Vec<sc.V2> {
+    let out = l.to_vec()
+    out.push(sc.v2(l[0].x + 1e-16, l[0].y - 2e-16))
+    out
+}
+priv fn shapes_of(l: [sc.V2], h: [sc.V2]) -> Vec<sc.Mesh> fails { sc.Error } {
+    let path = [sc.ZERO, sc.v3(0.0, 0.0, 6.0), sc.v3(1.0, 0.0, 12.0)]
+    let sections = [sc.prim.Section { z: 0.0, outline: l.to_vec() }, sc.prim.Section { z: 1.0, outline: h.to_vec() }]
+    [
+        sc.prim.extrude_2d(l, 0.0, 1.0, 1)?, sc.curve.extrude_2d_with_holes(l, [h.to_vec()], 0.0, 1.0, 1)?,
+        sc.prim.sweep(h, path, false, .None, 1)?, sc.curve.sweep_advanced(h, path, 1, sc.curve.SweepOptions { twist_deg: 20.0 })?,
+        sc.prim.loft(sections, 1, sc.prim.LoftOptions {})?, sc.prim.loft(sections, 1, sc.prim.LoftOptions { segs: 0, thickness: 0.02 })?,
+    ]
+}
+
+/// A closed outline of random corners, some of them on one line or drawn over each other.
+priv fn any_outline(mut t: std.Tape) -> Vec<sc.V2> {
+    let n = 3 + t.pick(22)
+    let grid = t.pick(3) == 0
+    let wild = t.pick(3) == 0
+    let out: Vec<sc.V2> = []
+    for i in 0..n {
+        if grid { out.push(sc.v2(t.pick(6).to_f64(), t.pick(6).to_f64())); continue }
+        let r = 1.0 + t.pick(1000).to_f64() / 400.0
+        let a = if wild { t.pick(1000).to_f64() / 1000.0 } else { i.to_f64() / n.to_f64() }
+        out.push(sc.v2(r * std.f64.cos(std.f64.TAU * a), r * std.f64.sin(std.f64.TAU * a)))
+    }
+    out
+}
+test "an extrusion that vouches for itself does not pass through itself" {
+    let vouched: u64 = 0
+    let crossed: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 141, trials: 1500) { mut t =>
+            let poly = any_outline(mut t)
+            let hole = [p.scale(0.2) for p in any_outline(mut t)]
+            let .Ok(m) = (if t.pick(2) == 0 { try sc.prim.extrude_2d(poly, 0.0, 1.0, 1) } else { try sc.curve.extrude_2d_with_holes(poly, [move hole], 0.0, 1.0, 1) }) else { return true }
+            let says = m.certified().0
+            m.clear_certs()
+            let is_clear = sc.check.check_self_intersections(m, sc.check.SELF_INTERSECTION_BUDGET) == .Clear
+            if says { vouched += 1 }
+            if !is_clear { crossed += 1 }
+            is_clear || !says
+        }
+    }
+    assert vouched > 300 && crossed > 300
+}

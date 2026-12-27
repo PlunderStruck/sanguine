@@ -1,0 +1,316 @@
+namespace sc.fmt.wrl
+
+/// How deep groups may hold groups.
+priv const MAX_DEPTH: u64 = 64
+@derive(Copy, Eq) priv enum Token { Open, Shut, List, Unlist, Word, Text, End }
+
+/// Shapes as the file has them. Fields of a group may follow its children, so the places are worked out at the end.
+/// `owner` is the named group a shape without a name belongs to.
+priv struct Shape { name: str, owner: Option<u64>, color: Option<[f32; 4]>, points: Vec<sc.V3>, index: Vec<i64>, inside_out: bool, group: u64, colors: Vec<[f32; 4]> = [], shades: Vec<i64> = [], by_corner: bool = true }
+priv struct Reading { src: view str, at: u64 = 0, from: u64 = 0, parents: Vec<u64> = [0], titles: Vec<Option<str>> = [.None], places: Vec<sc.fmt.Place>, shapes: Vec<Shape> = [] }
+
+priv fn byte_of(s: Reading, at: u64) -> u8 { if at < s.src.len() { s.src.byte(at) } else { 0 } }
+priv fn Reading.next(mut s: Reading) -> Token {
+    let n = s.src.len()
+    while s.at < n {
+        let c = byte_of(s, s.at)
+        if c == '#' { s.at = std.bytes.find_byte2(s.src, s.at, n, '\n', '\r') } else if c == ',' || std.text.is_ascii_space(c) { s.at += 1 } else { break }
+    }
+    if s.at >= n { return .End }
+    s.from = s.at
+    let c = byte_of(s, s.at)
+    s.at += 1
+    match c {
+        '{' => return .Open,
+        '}' => return .Shut,
+        '[' => return .List,
+        ']' => return .Unlist,
+        '"' => {
+            while s.at < n && byte_of(s, s.at) != '"' { s.at += if byte_of(s, s.at) == '\\' { 2 } else { 1 } }
+            s.at = std.num.min(s.at + 1, n)
+            return .Text
+        },
+        _ => {},
+    }
+    while s.at < n {
+        let d = byte_of(s, s.at)
+        if std.text.is_ascii_space(d) || d == '{' || d == '}' || d == '[' || d == ']' || d == ',' || d == '#' || d == '"' { break }
+        s.at += 1
+    }
+    .Word
+}
+priv fn Reading.peek(mut s: Reading) -> Token {
+    let at = s.at
+    let t = s.next()
+    s.at = at
+    t
+}
+/// The word just read.
+priv fn Reading.word(s: Reading) -> view str { s.src[s.from..s.at] }
+/// Go past the end of the `{` or `[` just read.
+priv fn Reading.skip(mut s: Reading) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match s.next() {
+            .Open | .List => depth += 1,
+            .Shut | .Unlist => depth -= 1,
+            .End => return,
+            _ => {},
+        }
+    }
+}
+/// The next `n` numbers, or `plain` when they are not all there.
+priv fn Reading.numbers(mut s: Reading, n: u64, plain: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _ in 0..n {
+        let at = s.at
+        let v = if s.next() is .Word { std.num.parse_f64(s.word()) ?? std.f64.NAN } else { std.f64.NAN }
+        if !std.f64.is_finite(v) {
+            s.at = at
+            return plain.clone()
+        }
+        out.push(v)
+    }
+    out
+}
+/// The text of a list of numbers.
+priv fn Reading.list(mut s: Reading) -> str fails { sc.Error } {
+    if !(s.peek() is .List) { return "" }
+    let _ = s.next()
+    let out = ""
+    loop {
+        match s.next() {
+            .Word => {
+                out.push(s.word())
+                out.push(" ")
+            },
+            .Unlist | .End => return out,
+            _ => fail sc.err("VRML list has something that is not a number"),
+        }
+    }
+}
+
+/// Nodes up to the end of the list or file around them, or a single one.
+priv fn Reading.nodes(mut s: Reading, group: u64, depth: u64, single: bool) fails { sc.Error } {
+    if depth > MAX_DEPTH { fail sc.err("VRML scene exceeds max nesting depth") }
+    let name: Option<str> = .None
+    loop {
+        match s.next() {
+            .End | .Shut | .Unlist => return,
+            .Open | .List => s.skip(),
+            .Text => {},
+            .Word => {
+                let kind = s.word().to_owned()
+                if kind == "DEF" {
+                    if s.next() is .Word { name = .Some(s.word().to_owned()) }
+                    continue
+                }
+                if s.peek() is .Open {
+                    let _ = s.next()
+                    match kind {
+                        "Transform" | "Group" | "Anchor" | "Billboard" | "Collision" => s.group(if kind == "Group" { name.take() } else { .None }, group, depth + 1)?,
+                        "Shape" => s.shape(name.take(), group)?,
+                        "IndexedFaceSet" => s.faces(name.take() ?? "mesh", .None, group)?,
+                        _ => s.skip(),
+                    }
+                }
+                name = .None
+            },
+        }
+        if single { return }
+    }
+}
+priv fn Reading.group(mut s: Reading, move title: Option<str>, parent: u64, depth: u64) fails { sc.Error } {
+    let me = s.parents.len()
+    s.parents.push(parent)
+    s.titles.push(title)
+    s.places.push(sc.fmt.Place.identity())
+    let shift: Vec<f64> = [0.0, 0.0, 0.0]
+    let center: Vec<f64> = [0.0, 0.0, 0.0]
+    let stretch: Vec<f64> = [1.0, 1.0, 1.0]
+    let turn: Vec<f64> = [0.0, 0.0, 1.0, 0.0]
+    let slant: Vec<f64> = [0.0, 0.0, 1.0, 0.0]
+    loop {
+        match s.next() {
+            .End | .Shut => break,
+            .Open | .List => s.skip(),
+            .Text | .Unlist => {},
+            .Word => match s.word().to_owned() {
+                "translation" => shift = s.numbers(3, shift),
+                "center" => center = s.numbers(3, center),
+                "scale" => stretch = s.numbers(3, stretch),
+                "rotation" => turn = s.numbers(4, turn),
+                "scaleOrientation" => slant = s.numbers(4, slant),
+                "children" => {
+                    let many = s.peek() is .List
+                    if many { let _ = s.next() }
+                    s.nodes(me, depth + 1, !many)?
+                },
+                _ => {},
+            },
+        }
+    }
+    s.places[me] = sc.fmt.Place.around(sc.v3(shift[0], shift[1], shift[2]), sc.v3(center[0], center[1], center[2]), sc.v3(turn[0], turn[1], turn[2]), turn[3], sc.v3(stretch[0], stretch[1], stretch[2]), sc.v3(slant[0], slant[1], slant[2]), slant[3])
+}
+/// A `Shape`: its last face set, in the colour of its `Material`.
+priv fn Reading.shape(mut s: Reading, move given: Option<str>, group: u64) fails { sc.Error } {
+    let owner: Option<u64> = if given.is_none() && s.titles[group].is_some() { .Some(group) } else { .None }
+    let name = given ?? s.titles[group].clone() ?? "shape"
+    let first = s.shapes.len()
+    let color: Option<[f32; 4]> = .None
+    let depth: u64 = 1
+    while depth > 0 {
+        match s.next() {
+            .End => break,
+            .Open => depth += 1,
+            .Shut => depth -= 1,
+            .List => s.skip(),
+            .Unlist | .Text => {},
+            .Word => {
+                let kind = s.word().to_owned()
+                if (kind == "Material" || kind == "IndexedFaceSet") && s.peek() is .Open {
+                    let _ = s.next()
+                    if kind == "IndexedFaceSet" {
+                        s.shapes.truncate(first)
+                        s.faces(name.clone(), owner, group)?
+                    } else if s.material() is .Some(c) { color = .Some(c) }
+                }
+            },
+        }
+    }
+    if s.shapes.len() > first { s.shapes[first].color = color }
+}
+priv fn Reading.material(mut s: Reading) -> Option<[f32; 4]> {
+    let rgb: Vec<f64> = []
+    let clear: Vec<f64> = [0.0]
+    loop {
+        match s.next() {
+            .End | .Shut => break,
+            .Open | .List => s.skip(),
+            .Word => match s.word().to_owned() {
+                "diffuseColor" => rgb = s.numbers(3, rgb),
+                "transparency" => clear = s.numbers(1, clear),
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    if rgb.is_empty() { return .None }
+    .Some([std.f64.clamp(rgb[0], 0.0, 1.0).to_f32(), std.f64.clamp(rgb[1], 0.0, 1.0).to_f32(), std.f64.clamp(rgb[2], 0.0, 1.0).to_f32(), std.f64.clamp(1.0 - clear[0], 0.0, 1.0).to_f32()])
+}
+priv fn Reading.faces(mut s: Reading, move name: str, owner: Option<u64>, group: u64) fails { sc.Error } {
+    let out = Shape { name: move name, owner, color: .None, points: [], index: [], inside_out: false, group }
+    let depth: u64 = 1
+    while depth > 0 {
+        match s.next() {
+            .End => break,
+            .Open => depth += 1,
+            .Shut => depth -= 1,
+            .List => s.skip(),
+            .Unlist | .Text => {},
+            .Word => match s.word().to_owned() {
+                "point" => {
+                    let v = sc.fmt.floats(s.list()?) ?? { fail sc.err("VRML list has something that is not a number") }
+                    if v.len() / 3 > sc.fmt.MAX_VERTS { fail sc.err("VRML exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+                    out.points = [sc.v3(v[3 * i], v[3 * i + 1], v[3 * i + 2]) for i in 0..v.len() / 3]
+                },
+                "coordIndex" => out.index = sc.fmt.indices(s.list()?) ?? { fail sc.err("VRML coordIndex has something that is not a whole number") },
+                "color" => if s.peek() is .List { out.colors = sc.fmt.colors_of(sc.fmt.floats(s.list()?) ?? { fail sc.err("VRML list has something that is not a number") }, 3) },
+                "colorIndex" => out.shades = sc.fmt.indices(s.list()?) ?? { fail sc.err("VRML colorIndex has something that is not a whole number") },
+                "colorPerVertex" => if s.next() is .Word { out.by_corner = s.word() != "FALSE" },
+                "ccw" => if s.next() is .Word { out.inside_out = s.word() == "FALSE" },
+                _ => {},
+            },
+        }
+    }
+    if !out.points.is_empty() && !out.index.is_empty() { s.shapes.push(out) }
+}
+
+/// Shapes of one part as one mesh, each with its own look.
+priv fn together(meshes: Vec<sc.Mesh>) -> sc.Mesh fails { sc.Error } {
+    if meshes.len() > 65_535 { fail sc.err("VRML group has more than 65535 shapes") }
+    let b = sc.fmt.Builder.new()
+    let budget = sc.fmt.Budget.new("VRML")
+    for k in 0..meshes.len() {
+        let m = meshes[k]
+        for f in m.faces { let _ = b.face(mut budget, [b.point(m.verts[v]) for v in f.ring.view()], f.colors, k.to_u16(), false)? }
+    }
+    let out = b.finish("VRML")? ?? sc.Mesh.new()
+    sc.fmt.set_materials(mut out, [if m.materials.is_empty() { Option.None } else { Option.Some(m.materials[0].clone()) } for m in meshes])
+    out
+}
+
+/// Read a VRML 2.0 file as one part for each shape, or for each named group of shapes without names. The format has Y up, so points are turned unless `y_up` is false.
+pub fn read(bytes: [u8], y_up: bool = true) -> Vec<sc.fmt.Part> fails { sc.Error } {
+    sc.fmt.check_size(bytes, "VRML")?
+    let text = sc.fmt.text_of(bytes, "VRML")?
+    let s = Reading { src: text, places: [sc.fmt.Place.identity()] }
+    s.nodes(0, 0, false)?
+    // A group always comes after the one that holds it.
+    for i in 1..s.places.len() { s.places[i] = s.places[s.parents[i]].mul(s.places[i]) }
+    let names = sc.fmt.Names.new()
+    let budget = sc.fmt.Budget.new("VRML")
+    let parts: Vec<sc.fmt.Part> = []
+    // The shapes that belong to the same part.
+    let pieces: Vec<sc.Mesh> = []
+    for i in 0..s.shapes.len() {
+        let shape = s.shapes[i]
+        let list = sc.fmt.IndexedFaces { index: shape.index, loops: true, inside_out: shape.inside_out, points: shape.points, colors: shape.colors, shades: shape.shades, by_corner: shape.by_corner }
+        if list.mesh(s.places[shape.group], y_up, "VRML coordIndex out of bounds", mut budget)? is .Some(mesh) {
+            if shape.color is .Some(c) {
+                // The colours of the corners take the place of the material's, but not of its transparency.
+                let own = if sc.fmt.has_corner_colors(mesh) { [1.0f32, 1.0, 1.0, c[3]] } else { c }
+                mesh.materials.push(sc.fmt.painted(shape.name.clone(), own))
+            }
+            pieces.push(mesh)
+        }
+        if pieces.is_empty() || shape.owner.is_some() && i + 1 < s.shapes.len() && s.shapes[i + 1].owner == shape.owner { continue }
+        parts.push(sc.fmt.Part { name: names.unique(shape.name), mesh: if pieces.len() == 1 { pieces[0].clone() } else { together(pieces)? } })
+        pieces.clear()
+    }
+    if parts.is_empty() { fail sc.err("VRML contained no valid IndexedFaceSet geometry") }
+    parts
+}
+
+/// Write parts as VRML 2.0 text. The format has Y up; `y_up: false` leaves the points as they are. A shape has one
+/// transparency, so a part with more of them becomes a group with a shape for each.
+pub fn write(parts: Vec<sc.fmt.PartView>, y_up: bool = true) -> Vec<u8> fails { sc.Error } {
+    let keep = sc.fmt.drawable(parts, "VRML")?
+    let out = "#VRML V2.0 utf8\n# Exported by ${sc.fmt.PRODUCER}\n"
+    let names = sc.fmt.Names.new()
+    for k in keep {
+        let mesh = parts[k].mesh
+        let levels: Vec<u8> = []
+        let sheets: Vec<Vec<u64>> = []
+        for fi in 0..mesh.faces.len() {
+            let f = mesh.faces[fi]
+            let level = sc.fmt.to_byte(sc.fmt.face_color(mesh, f, [c for c in 0..f.ring.len()])[3].to_f64())
+            let at: u64 = 0
+            while at < levels.len() && levels[at] != level { at += 1 }
+            if at == levels.len() {
+                levels.push(level)
+                sheets.push([])
+            }
+            sheets[at].push(fi)
+        }
+        out.push("DEF ${names.unique(sc.fmt.ident(parts[k].name))} ")
+        if sheets.len() > 1 { out.push("Group {\nchildren [\n") }
+        for i in 0..sheets.len() { push_shape(mut out, mesh, sheets[i], 1.0 - levels[i].to_f64() / 255.0, y_up) }
+        if sheets.len() > 1 { out.push("]\n}\n") }
+    }
+    std.bytes.of_str(out)
+}
+priv fn push_shape(mut out: str, mesh: sc.Mesh, faces: [u64], clear: f64, y_up: bool) {
+    let lists = sc.fmt.face_lists(mesh, faces, y_up, ", ")
+    let looks = lists.looks
+    // The colours of the points take the place of the material's. White does no harm where a program multiplies them.
+    let base = if looks.len() > 1 { [1.0f32, 1.0, 1.0, 1.0] } else { looks[0] }
+    out.push("Shape {\n  appearance Appearance {\n    material Material { diffuseColor ${rgb(base)} transparency ${sc.fixed(clear, 5)} }\n  }\n  geometry IndexedFaceSet {\n    solid ${if sc.fmt.has_back(mesh) { "FALSE" } else { "TRUE" }}\n    coord Coordinate {\n      point [ ${lists.points} ]\n    }\n    coordIndex [ ${lists.index} ]\n")
+    if looks.len() > 1 {
+        out.push("    color Color {\n      color [ ")
+        for i in 0..looks.len() { out.push("${if i > 0 { ", " } else { "" }}${rgb(looks[i])}") }
+        out.push(" ]\n    }\n    colorPerVertex TRUE\n")
+    }
+    out.push("  }\n}\n")
+}
+priv fn rgb(c: [f32; 4]) -> str { "${sc.fixed(c[0].to_f64(), 5)} ${sc.fixed(c[1].to_f64(), 5)} ${sc.fixed(c[2].to_f64(), 5)}" }

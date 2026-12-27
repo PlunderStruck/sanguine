@@ -1,0 +1,480 @@
+namespace sc.bevel
+
+// Corners where three or more bevelled edges meet, and corners no simpler rule fits, get a small net of faces
+// stretched between the ends of the strips.
+
+/// A net over one corner, in directions from the vertex. Nodes below `rim` are the ends of the strips and stay put.
+priv struct Net { nodes: Vec<sc.V3>, rim: u64, links: Vec<Vec<u64>>, faces: Vec<(sc.Ring, u64)> }
+priv fn Net.node(mut n: Net) -> u64 {
+    n.nodes.push(sc.ZERO)
+    n.links.push(Vec.with_capacity(6))
+    n.nodes.len() - 1
+}
+/// Add a face and tie its corners together.
+priv fn put_face(mut n: Net, ring: [u64], donor: u64) {
+    for i in 0..ring.len {
+        let a = ring[i]
+        let b = ring[if i + 1 == ring.len { 0 } else { i + 1 }]
+        if !n.links[a].contains(b) {
+            n.links[a].push(b)
+            n.links[b].push(a)
+        }
+    }
+    n.faces.push((sc.Ring.from(ring), donor))
+}
+/// Move every free node to the middle of its neighbours until nothing changes.
+priv fn Net.relax(n: Net, mut xs: Vec<sc.V3>) {
+    let size: f64 = 0.0
+    for i in 0..n.rim { size = std.f64.max(size, xs[i].largest()) }
+    // Overshooting by the right amount gets there in a few steps instead of hundreds.
+    let across = std.f64.sqrt(2.0 * (xs.len() - n.rim).to_f64()) + 1.0
+    let push = 2.0 / (1.0 + std.f64.sin(std.f64.PI / std.f64.max(across, 2.0)))
+    for _ in 0..2000u64 {
+        let moved: f64 = 0.0
+        for i in n.rim..xs.len() {
+            let sum = sc.ZERO
+            for j in n.links[i] { sum = sum.add(xs[j]) }
+            let step = sum.div(n.links[i].len().to_f64()).sub(xs[i])
+            moved = std.f64.max(moved, step.largest())
+            xs[i] = xs[i].add_scaled(step, push)
+        }
+        if moved <= 1e-15 * size { break }
+    }
+}
+
+/// The surface a corner would have if its strips were all alike: a ball, or a box corner bent like the strips.
+@derive(Copy) priv enum Ideal {
+    Ball { middle: sc.V3, radius: f64 }
+    Bent { middle: sc.V3, axes: sc.M3, back: sc.M3, power: f64 }
+}
+priv fn Ideal.project(s: Ideal, p: sc.V3) -> Option<sc.V3> {
+    match s {
+        .Ball { middle, radius } => {
+            let d = p.sub(middle)
+            if d.len() < 1e-6 * radius { .None } else { .Some(middle.add(d.normalized().scale(radius))) }
+        }
+        .Bent { middle, axes, back, power } => {
+            let c = p.sub(middle).mul_mat3(back)
+            if c.x < -1e-9 || c.y < -1e-9 || c.z < -1e-9 { return .None }
+            let k = std.f64.pow(positive_pow(c.x, power) + positive_pow(c.y, power) + positive_pow(c.z, power), 1.0 / power)
+            if k < 1e-9 { return .None }
+            .Some(middle.add(c.div(k).mul_mat3(axes)))
+        }
+    }
+}
+priv fn positive_pow(x: f64, p: f64) -> f64 { if x <= 0.0 { 0.0 } else { std.f64.pow(x, p) } }
+
+/// Settle the free nodes: evenly spread, then moved onto the ideal surface, less whatever the rim is off it.
+priv fn settle(mut n: Net, ideal: Option<Ideal>) {
+    n.relax(mut n.nodes)
+    let .Some(s) = ideal else { return }
+    let onto: Vec<sc.V3> = []
+    let off: Vec<sc.V3> = []
+    for i in 0..n.nodes.len() {
+        let .Some(p) = s.project(n.nodes[i]) else { return }
+        onto.push(p)
+        off.push(if i < n.rim { n.nodes[i].sub(p) } else { sc.ZERO })
+    }
+    n.relax(mut off)
+    let spread = n.nodes.clone()
+    for i in n.rim..n.nodes.len() { n.nodes[i] = onto[i].add(off[i]) }
+    // Corners of very uneven edges are too far from the ideal shape; the evenly spread net never folds there.
+    if n.folds() { n.nodes = move spread }
+}
+/// Whether two neighbouring faces of the net are turned more than a right angle against each other.
+priv fn Net.folds(n: Net) -> bool {
+    let up = [sc.loop_normal(n.nodes, f.0.view()) for f in n.faces]
+    let sides: Map<(u64, u64), u64> = Map.new()
+    for i in 0..n.faces.len() {
+        let ring = n.faces[i].0.view()
+        for c in 0..ring.len() {
+            let key = sc.edge_key(ring[c], ring[if c + 1 == ring.len() { 0 } else { c + 1 }])
+            let j = sides.get(key) ?? i
+            if up[i].dot(up[j]) < 0.0 { return true }
+            sides.insert(key, i)
+        }
+    }
+    false
+}
+
+/// Squares between `sides`, which run clockwise from corner to corner; each corner keeps the squares nearest to it.
+/// With an odd number of lanes, more squares bridge the corners and one polygon fills the middle.
+priv fn square_net(mut net: Net, sides: [Vec<u64>], donors: [u64], bridge: [u64], middle: u64) {
+    let m = sides.len()
+    let n = sides[0].len() - 1
+    let h = n / 2
+    let odd = n % 2 == 1
+    // cell[k][i][j]: from corner k, `i` steps towards the next corner and `j` towards the one before.
+    let cell: Vec<Vec<Vec<u64>>> = [[Vec.filled(h + 1, 0) for _ in 0..h + 1] for _ in 0..m]
+    for k in 0..m {
+        for i in 0..h + 1 {
+            cell[k][i][0] = sides[k][i]
+            cell[k][0][i] = sides[(k + m - 1) % m][n - i]
+        }
+    }
+    if odd {
+        for k in 0..m { for i in 1..h + 1 { for j in 1..h + 1 { cell[k][i][j] = net.node() } } }
+    } else {
+        let hub = net.node()
+        for k in 0..m { cell[k][h][h] = hub }
+        for k in 0..m {
+            for t in 1..h {
+                let id = net.node()
+                cell[k][h][t] = id
+                cell[(k + 1) % m][t][h] = id
+            }
+        }
+        for k in 0..m { for i in 1..h { for j in 1..h { cell[k][i][j] = net.node() } } }
+    }
+    for k in 0..m {
+        for i in 0..h { for j in 0..h { put_face(mut net, [cell[k][i][j], cell[k][i][j + 1], cell[k][i + 1][j + 1], cell[k][i + 1][j]], donors[k]) } }
+        if odd {
+            let next = (k + 1) % m
+            for j in 0..h { put_face(mut net, [cell[k][h][j], cell[k][h][j + 1], cell[next][j + 1][h], cell[next][j][h]], bridge[k]) }
+        }
+    }
+    if odd { put_face(mut net, [cell[m - 1 - k][h][h] for k in 0..m], middle) }
+}
+
+/// Triangles between three `sides` running clockwise.
+priv fn triangle_net(mut net: Net, sides: [Vec<u64>], donor: u64) {
+    let n = sides[0].len() - 1
+    // Row `i` lies `i` steps from the first corner and runs from the first side to the third.
+    let rows: Vec<Vec<u64>> = []
+    for i in 0..n + 1 {
+        rows.push([
+            if j == 0 { sides[0][i] } else if j == i { sides[2][n - i] } else if i == n { sides[1][j] } else { net.node() }
+            for j in 0..i + 1
+        ])
+    }
+    for i in 0..n {
+        for j in 0..i + 1 {
+            put_face(mut net, [rows[i][j], rows[i + 1][j + 1], rows[i + 1][j]], donor)
+            if j < i { put_face(mut net, [rows[i][j], rows[i][j + 1], rows[i + 1][j + 1]], donor) }
+        }
+    }
+}
+
+/// Rings between any loop of points and one point in the middle, for corners with no regular shape.
+priv fn ring_net(mut net: Net, depth: u64, donor: u64) {
+    let n = net.rim
+    let outer = every(n)
+    for _ in 1..depth {
+        let inner = [net.node() for _ in 0..n]
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            put_face(mut net, [outer[i], outer[j], inner[j], inner[i]], donor)
+        }
+        outer = inner
+    }
+    let hub = net.node()
+    for i in 0..n { put_face(mut net, [outer[i], outer[if i + 1 == n { 0 } else { i + 1 }], hub], donor) }
+}
+/// Where the free nodes of a ring net with `n` points round settle when the first point of the rim is at 1 and all
+/// others are at 0. The net is the same from every point, so this holds for each of them, turned round.
+priv fn ring_pull(n: u64, depth: u64) -> Vec<f64> {
+    let net = Net { nodes: Vec.filled(n, sc.ZERO), rim: n, links: [[] for _ in 0..n], faces: [] }
+    net.nodes[0] = sc.AXIS_X
+    ring_net(mut net, depth, NONE)
+    net.relax(mut net.nodes)
+    [p.x for p in net.nodes[n..]]
+}
+/// Settle the free nodes of a ring net. Fine skins have thousands of these, and few sizes of them.
+priv fn settle_rings(mut net: Net, pull: Vec<f64>) {
+    let n = net.rim
+    for at in 0..pull.len() {
+        let sum = sc.ZERO
+        // The last node is the one in the middle, on which all points pull alike.
+        if at + 1 == pull.len() { for j in 0..n { sum = sum.add_scaled(net.nodes[j], pull[at]) } }
+        else {
+            let ring = at - at % n
+            for j in 0..n { sum = sum.add_scaled(net.nodes[j], pull[ring + (at + n - j) % n]) }
+        }
+        net.nodes[n + at] = sum
+    }
+}
+
+/// The ball that touches all faces of a corner, if its strips are round and bend the same way.
+priv fn ideal_of(w: Work, fan: Fan, spokes: [Spoke], tips: [sc.V3]) -> Option<Ideal> {
+    let n = spokes.len()
+    if w.form.segments < 2 || spokes.any({ s => s.convex != spokes[0].convex }) { return .None }
+    if w.form.shape == ROUND {
+        let radius: f64 = 0.0
+        for s in spokes {
+            let turn = turn_of(s)
+            if turn < 0.05 { return .None }
+            radius += (s.reach_cw + s.reach_ccw) / 2.0 / std.f64.tan(turn / 2.0) / n.to_f64()
+        }
+        let middle = sc.ZERO
+        for i in 0..n {
+            let normal = fan.normal[spokes[i].ccw]
+            middle = middle.add(tips[i].add_scaled(normal, if spokes[0].convex { -radius } else { radius }).div(n.to_f64()))
+        }
+        return .Some(.Ball { middle, radius })
+    }
+    let hollow = w.form.shape <= 0.0 || w.form.shape >= 1.0
+    if n != 3 || hollow || std.f64.abs(w.form.shape - LINE) < 1e-6 { return .None }
+    let middle = sc.ZERO
+    for i in 0..3u64 {
+        let before = tips[(i + 2) % 3]
+        let s = spokes[i]
+        let along = (before.dot(s.dir) + tips[i].dot(s.dir)) / 2.0
+        middle = middle.add(before.add(tips[i]).add_scaled(s.dir, -along).div(3.0))
+    }
+    let axes = sc.M3.from_columns(tips[0].sub(middle), tips[1].sub(middle), tips[2].sub(middle))
+    let .Some(back) = axes.inverse() else { return .None }
+    .Some(.Bent { middle, axes, back, power: -2.0 * std.f64.ln(2.0) / std.f64.ln(w.form.shape) })
+}
+
+/// The points of a sector that is not one flat face, and what each group of faces gets, all counter-clockwise.
+priv struct Border { ids: Vec<u64>, groups: Vec<Vec<u64>> }
+priv fn border_of(w: Work, fan: Fan, a: Spoke, b: Spoke, s: Sector, mid: u64, blunt: bool, mut k: Skin) -> Border {
+    let v = w.m.verts[fan.v]
+    let m = s.groups.len() - 1
+    if m == 0 {
+        let ids: Vec<u64> = [add_spot(mut k, w.m, fan.v, a.into_ccw.scale(a.reach_ccw))]
+        if a.into_ccw.dot(b.into_cw) <= 0.0 { ids.push(mid) }
+        ids.push(add_spot(mut k, w.m, fan.v, b.into_cw.scale(b.reach_cw)))
+        return Border { ids: ids.clone(), groups: [ids] }
+    }
+    let p = slide(w.m, fan, s.groups[1][0], a, a.into_ccw, a.reach_ccw)
+    let q = slide(w.m, fan, s.groups[m][0], b, b.into_cw, b.reach_cw)
+    if blunt {
+        if p is .Some(x) { if std.f64.abs(x.1) > 2.0 * a.reach_ccw { p = .None } }
+        if q is .Some(x) { if std.f64.abs(x.1) > 2.0 * b.reach_cw { q = .None } }
+    }
+    let near = if p is .Some(x) { x.1 } else { 0.0 }
+    let far = if q is .Some(x) { x.1 } else { 0.0 }
+    let first = if p is .Some(x) { add_spot(mut k, w.m, fan.v, x.0.scale(x.1)) } else { mid }
+    if m == 1 && p.is_some() && q.is_some() && std.f64.abs(near - far) <= 100.0 * w.tol { return Border { ids: [first], groups: [[first], [first]] } }
+    let last = if q is .Some(x) { add_spot(mut k, w.m, fan.v, x.0.scale(x.1)) } else { mid }
+    // Where each edge between two groups is cut off.
+    let cuts: Vec<u64> = [first]
+    for g in 1..m {
+        let part = g.to_f64() / m.to_f64()
+        let u = w.m.verts[far_end(fan, w.m, s.groups[g + 1][0])].sub(v).normalized()
+        cuts.push(if g + 1 == m { last } else if p.is_some() && q.is_some() { add_spot(mut k, w.m, fan.v, u.scale(near + (far - near) * part)) } else { mid })
+    }
+    let groups: Vec<Vec<u64>> = []
+    groups.push(if p.is_some() { [first] } else { [add_spot(mut k, w.m, fan.v, a.into_ccw.scale(a.reach_ccw)), mid] })
+    for g in 1..m { groups.push(if cuts[g - 1] == cuts[g] { [cuts[g]] } else { [cuts[g - 1], cuts[g]] }) }
+    groups.push(if q.is_some() { [last] } else { [mid, add_spot(mut k, w.m, fan.v, b.into_cw.scale(b.reach_cw))] })
+    if m == 1 && first != last {
+        // Both ends lie on the same edge, so the face on whose side the edge is longer runs along the rest.
+        if near < far { groups[0].push(last) } else if groups[1][0] != first {
+            let rest = groups[1].clone()
+            groups[1] = [first]
+            groups[1].append_copy(rest)
+        }
+    }
+    let ids: Vec<u64> = []
+    for g in groups { for i in g { if ids.is_empty() || ids[ids.len() - 1] != i { ids.push(i) } } }
+    Border { ids: move ids, groups: move groups }
+}
+
+/// A corner of three or more bevelled edges, or one where nothing simpler fits.
+///
+/// A strip may end askew, along the next edges round the vertex. With `blunt` it does not follow an edge that runs on
+/// in much the same direction, but stops at the vertex.
+priv fn fill_corner(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], flat: [Option<sc.V3>], blunt: bool, mut k: Skin) {
+    let n = spokes.len()
+    let mid = add_spot(mut k, w.m, fan.v, sc.ZERO)
+    let borders: Vec<Border> = []
+    for i in 0..n {
+        let b = if flat[i] is .Some(p) {
+            let id = add_spot(mut k, w.m, fan.v, p)
+            Border { ids: [id], groups: [[id] for _ in sectors[i].groups] }
+        } else { border_of(w, fan, spokes[i], spokes[if i + 1 == n { 0 } else { i + 1 }], sectors[i], mid, blunt, mut k) }
+        for g in 0..sectors[i].groups.len() { put_group(mut k, fan, sectors[i].groups[g], b.groups[g]) }
+        borders.push(move b)
+    }
+    // The strip of spoke `i` ends between the borders before and after it.
+    let ends: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let before = borders[if i == 0 { n - 1 } else { i - 1 }].ids
+        let first = before[before.len() - 1]
+        let last = borders[i].ids[0]
+        let s = spokes[i]
+        let p = k.spots[first].shift
+        let q = k.spots[last].shift
+        let normal = if n == 1 && borders[0].ids.contains(mid) { p.cross(q).normalized() } else { q.sub(p).cross(s.into_cw.add(s.into_ccw)).normalized() }
+        if std.f64.abs(normal.dot(s.dir)) < 0.05 { normal = s.dir }
+        let pts = cut_across(s, p, q, normal)
+        let lanes = pts.len() - 1
+        let ids = [if j == 0 { first } else if j == lanes { last } else { add_spot(mut k, w.m, fan.v, pts[j]) } for j in 0..lanes + 1]
+        put_end(mut k, w, fan, s, ids.clone(), every(ids.len()))
+        ends.push(ids)
+    }
+    let faces = [fan.at[spokes[if i + 1 == n { 0 } else { i + 1 }].cw].face.to_u64() for i in 0..n]
+    let lowest = faces.fold(NONE) { x, f => std.num.min(x, f) }
+    let loop_ids: Vec<u64> = []
+    for i in 0..n {
+        for j in 0..ends[i].len() - 1 { loop_ids.push(ends[i][j]) }
+        for j in 0..borders[i].ids.len() - 1 { loop_ids.push(borders[i].ids[j]) }
+    }
+    let net = Net { nodes: [k.spots[i].shift for i in loop_ids], rim: loop_ids.len(), links: [[] for _ in loop_ids], faces: [] }
+    let regular = n >= 3 && borders.all { b => b.ids.len() == 1 }
+    let ideal: Option<Ideal> = .None
+    let is_settled = false
+    if (w.form.segments == 1 || n == 1) && lies_flat(net.nodes, w.tol) {
+        put_face(mut net, every(net.rim), NONE)
+    } else if regular && w.form.segments > 1 {
+        // Corners in clockwise order, from the one before the edge that was asked for first.
+        let lead: u64 = 0
+        for i in 0..n { if spokes[i].edge < spokes[lead].edge { lead = i } }
+        let turn = [(lead + 2 * n - 1 - c) % n for c in 0..n]
+        let sides = [[place_in(loop_ids, id) for id in turned(ends[c])] for c in turn]
+        let own = [faces[c] for c in turn]
+        if n == 3 && !w.grid {
+            triangle_net(mut net, sides, NONE)
+        } else {
+            square_net(mut net, sides, own, [std.num.min(own[c], own[(c + n - 1) % n]) for c in 0..n], NONE)
+        }
+        ideal = ideal_of(w, fan, spokes, [k.spots[b.ids[0]].shift for b in borders])
+    } else {
+        let depth = w.form.segments / 2 + 1
+        ring_net(mut net, depth, NONE)
+        if !k.pulls.contains(net.rim) { k.pulls.insert(net.rim, ring_pull(net.rim, depth)) }
+        if k.pulls.get_view(net.rim) is .Some(pull) { settle_rings(mut net, pull) }
+        is_settled = true
+    }
+    if !is_settled { settle(mut net, ideal) }
+    let ids = [if i < net.rim { loop_ids[i] } else { add_spot(mut k, w.m, fan.v, net.nodes[i]) } for i in 0..net.nodes.len()]
+    let from = k.patches.len()
+    let among = k.touched.len()
+    k.touched.push(move faces)
+    for f in net.faces {
+        let whole = f.1 == NONE
+        let ring = f.0.clone()
+        for i in 0..ring.len() { ring.set(i, ids[ring.at(i)]) }
+        k.patches.push(Patch { v: fan.v, ring: move ring, face: if whole { lowest } else { f.1 }, among: if whole { among } else { NONE } })
+    }
+    if ideal is .Some(.Ball { middle, radius }) { k.balls.push(Ball { v: fan.v, from, to: k.patches.len(), middle, radius, axis: sc.ZERO, major: 0.0 }) }
+}
+priv fn place_in(list: [u64], id: u64) -> u64 {
+    for i in 0..list.len() { if list[i] == id { return i } }
+    NONE
+}
+priv fn lies_flat(pts: [sc.V3], tol: f64) -> bool {
+    if pts.len() == 3 { return true }
+    let n = sc.loop_normal(pts, every(pts.len())).normalized()
+    pts.all { p => std.f64.abs(p.sub(pts[0]).dot(n)) <= 100.0 * tol }
+}
+
+/// Three edges of which one bends the other way, as at the inner corner of an L. The odd edge is bevelled first; the
+/// other two then run round the end of its strip, like a rim.
+priv fn inner_corner(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], tips: [sc.V3], mut k: Skin) -> bool {
+    let odd: Option<u64> = .None
+    for i in 0..3u64 { if spokes[i].convex != spokes[(i + 1) % 3].convex && spokes[i].convex != spokes[(i + 2) % 3].convex { odd = .Some(i) } }
+    let .Some(ci) = odd else { return false }
+    let c = spokes[ci]
+    let a = spokes[(ci + 1) % 3]
+    let b = spokes[(ci + 2) % 3]
+    let top = fan.normal[a.ccw]
+    let lean = top.dot(c.dir)
+    if a.into_ccw.dot(b.dir) > -1e-6 || std.f64.abs(lean) < 0.1 { return false }
+    let n = w.form.segments
+    // The rim: where the generators of the odd strip reach the top face.
+    let rim = [p.add_scaled(c.dir, -p.dot(top) / lean) for p in c.pts]
+    let lanes = [lane(c, i, true).normal for i in 0..n]
+    if lanes[n - 1].dot(fan.normal[a.cw]) < 0.0 { lanes = [x.neg() for x in lanes] }
+    let ra = a.reach_cw / std.f64.tan(turn_of(a) / 2.0)
+    let rb = b.reach_cw / std.f64.tan(turn_of(b) / 2.0)
+    let rows: Vec<Vec<sc.V3>> = []
+    for j in 0..n + 1 {
+        let side = if j == 0 { fan.normal[b.ccw] } else if j == n { fan.normal[a.cw] } else { lanes[j - 1].add(lanes[j]).normalized() }
+        let t = top.cross(side).normalized()
+        let out = top.cross(t)
+        if out.dot(a.into_ccw.add(b.into_cw)) < 0.0 { out = out.neg() }
+        let down = side.cross(t)
+        if down.dot(c.dir) < 0.0 { down = down.neg() }
+        if down.dot(c.dir) < 0.1 { return false }
+        let part = j.to_f64() / n.to_f64()
+        let reach = b.reach_cw + (a.reach_ccw - b.reach_cw) * part
+        let deep = b.reach_ccw + (a.reach_cw - b.reach_ccw) * part
+        if std.f64.abs(ra - rb) <= 1e-6 * ra && j > 0 && j < n && w.form.shape == ROUND {
+            reach = ra * std.f64.tan(std.f64.atan2(top.cross(side).len(), top.dot(side)) / 2.0)
+            deep = reach
+        }
+        let p = out.scale(reach)
+        if n == 1 {
+            // Flat strips meet at an angle on the top face too.
+            let run = rim[1].sub(rim[0]).normalized()
+            let own = top.cross(run)
+            if own.dot(out) < 0.0 { own = own.neg() }
+            p = out.add(own).scale(reach / (1.0 + out.dot(own)))
+        }
+        let q = c.dir.scale(deep / down.dot(c.dir))
+        let normal = p.cross(q).normalized()
+        if j == 0 || j == n {
+            let s = if j == 0 { b } else { a }
+            if std.f64.abs(normal.dot(s.dir)) < 0.1 { return false }
+            let x = rim[j].add(p)
+            let y = rim[j].add(q)
+            let row = if j == 0 { cut_across(s, x, y, normal) } else { cut_across(s, y, x, normal) }
+            if j == n { row.reverse() }
+            rows.push(move row)
+        } else { rows.push([rim[j].add(d) for d in bend(p, q, w.form)]) }
+    }
+    if tips[ci].sub(rows[n][n]).len() > 1e-3 * tips[ci].len() || tips[(ci + 2) % 3].sub(rows[0][n]).len() > 1e-3 * tips[ci].len() { return false }
+    let ids = [[add_spot(mut k, w.m, fan.v, p) for p in row] for row in rows]
+    put_end(mut k, w, fan, c, [row[n] for row in ids], every(n + 1))
+    put_end(mut k, w, fan, a, turned(ids[n]), every(n + 1))
+    put_end(mut k, w, fan, b, ids[0].clone(), every(n + 1))
+    for g in sectors[ci].groups { put_group(mut k, fan, g, [ids[n][n]]) }
+    let seams = split_rim(w, fan, sectors[(ci + 1) % 3], top, turned([row[0] for row in ids]), mut k)
+    for g in sectors[(ci + 2) % 3].groups { put_group(mut k, fan, g, [ids[0][n]]) }
+    let donor = fan.at[c.cw].face.to_u64()
+    let from = k.patches.len()
+    for j in 0..n { for i in 0..n {
+        let ring: Vec<u64> = [ids[j][i + 1], ids[j + 1][i + 1], ids[j + 1][i]]
+        if i == 0 { ring.append_copy(seams[n - 1 - j]) }
+        ring.push(ids[j][i])
+        k.patches.push(Patch { v: fan.v, ring: sc.Ring.from(ring), face: donor, among: NONE })
+    } }
+    if c.round is .Some(x) && a.round is .Some(y) {
+        let far = rim[n].add(y.middle).sub(x.middle)
+        let up = far.dot(c.dir)
+        let major = far.add_scaled(c.dir, -up).len()
+        k.balls.push(Ball { v: fan.v, from, to: k.patches.len(), middle: x.middle.add_scaled(c.dir, up), radius: y.radius, axis: c.dir, major })
+    }
+    true
+}
+/// Give the faces of a flat sector the border `rim`, points running counter-clockwise. Where two of the faces meet in a line,
+/// each gets the part on its side of that line. Gives the points put into every piece of the rim for this.
+priv fn split_rim(w: Work, fan: Fan, s: Sector, up: sc.V3, rim: [u64], mut k: Skin) -> Vec<Vec<u64>> {
+    let added: Vec<Vec<u64>> = [[] for _ in 1..rim.len()]
+    let part: Vec<u64> = [rim[0]]
+    // The next point of the rim that has no face yet.
+    let next: u64 = 1
+    for g in 1..s.groups.len() {
+        // Square to the line, towards the faces that come after it.
+        let past = up.cross(w.m.verts[far_end(fan, w.m, s.groups[g][0])].sub(w.m.verts[fan.v]).normalized())
+        while next < rim.len() && k.spots[rim[next]].shift.dot(past) <= 0.0 {
+            part.push(rim[next])
+            next += 1
+        }
+        let from = k.spots[part[part.len() - 1]].shift
+        // A line that runs out beside the rim ends at the nearest point of it.
+        if next < rim.len() && from.dot(past) < 0.0 {
+            let to = k.spots[rim[next]].shift
+            let p = from.lerp(to, from.dot(past) / from.sub(to).dot(past))
+            if p.sub(from).len() > 100.0 * w.tol && p.sub(to).len() > 100.0 * w.tol {
+                let id = add_spot(mut k, w.m, fan.v, p)
+                part.push(id)
+                added[next - 1].push(id)
+            } else if p.sub(to).len() <= 100.0 * w.tol {
+                part.push(rim[next])
+                next += 1
+            }
+        }
+        put_group(mut k, fan, s.groups[g - 1], part)
+        part = [part[part.len() - 1]]
+    }
+    while next < rim.len() {
+        part.push(rim[next])
+        next += 1
+    }
+    put_group(mut k, fan, s.groups[s.groups.len() - 1], part)
+    added
+}

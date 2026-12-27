@@ -1,0 +1,130 @@
+namespace sc.remesh
+
+/// Skins that bend less than this within a cube (30 degrees) are smooth there; others have a crease or a corner.
+priv const SMOOTH_COS: f64 = 0.866
+/// Crossings whose skins face within 8 degrees of each other are of one surface.
+priv const SAME_COS: f64 = 0.99
+/// A direction that all surfaces of a loop leave this open (as a share of the firmest one) is not pinned down.
+priv const LOOSE: f64 = 0.05
+
+/// A flat piece of skin: a point on it and the way it faces.
+@derive(Copy) struct Facet { at: sc.V3, n: sc.V3 }
+
+/// Whether the skin through these crossings has a crease or a corner.
+fn is_creased(facets: [Facet]) -> bool {
+    for i in 1..facets.len() { for j in 0..i { if facets[i].n.dot(facets[j].n) < SMOOTH_COS { return true } } }
+    false
+}
+/// Whether the crossings all lie on one flat face.
+fn on_one_face(facets: [Facet]) -> bool {
+    let f = facets[0]
+    facets.all { g => g.n.dot(f.n) > 1.0 - 1e-12 && std.f64.abs(g.at.sub(f.at).dot(f.n)) < 1e-9 }
+}
+fn middle_of(facets: [Facet]) -> sc.V3 {
+    let sum = sc.ZERO
+    for f in facets { sum = sum.add(f.at) }
+    sum.div(facets.len().to_f64())
+}
+/// With all points on the skin a round part would lose volume, as the faces between them cut its bends short. So
+/// the point of a smooth piece goes past the skin by as much as they fall behind it on average, which is a third
+/// more than the crossings do.
+const BULGE: f64 = 4.0 / 3.0
+/// Go from a point on the skin to `to`, but not past the plane of any crossing, so that flat faces next to a bend
+/// stay flat.
+fn toward(on: sc.V3, to: sc.V3, facets: [Facet]) -> sc.V3 {
+    let way = to.sub(on)
+    let most = 1.0
+    for f in facets {
+        let (from, by) = (on.sub(f.at).dot(f.n), way.dot(f.n))
+        if std.f64.abs(by) < 1e-9 { continue }
+        // A point always lies on some small face of a round part. It is a flat side if two lines cross it here.
+        let is_side = std.f64.abs(from) < 1e-9 && [g for g in facets if g.n.dot(f.n) > 1.0 - 1e-12 && std.f64.abs(g.at.sub(f.at).dot(f.n)) < 1e-9].len() > 1
+        if is_side || (std.f64.abs(from) >= 1e-9 && from * by < 0.0) { most = std.f64.min(most, std.f64.abs(from / by)) }
+    }
+    on.add(way.scale(most))
+}
+/// The point where creased skins meet, as near as possible to the middle of the crossings: on the crease for two
+/// surfaces, in the corner for three or more. `more` are surfaces that the crossings missed. It can
+/// lie outside of the cube.
+fn crease_point(facets: [Facet], more: [Facet]) -> sc.V3 {
+    let c = middle_of(facets)
+    // Each surface counts once, however often the grid crosses it.
+    let groups: Vec<(Facet, f64)> = []
+    for f in facets { gather(mut groups, f) }
+    for f in more { gather(mut groups, f) }
+    let a: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let rhs = sc.ZERO
+    for g in groups {
+        let n = g.0.n.normalized()
+        let p = g.0.at.div(g.1)
+        let row = n.to_array()
+        for i in 0..3u64 { for j in 0..3u64 { a[i][j] += row[i] * row[j] } }
+        rhs = rhs.add(n.scale(p.sub(c).dot(n)))
+    }
+    let (size, way) = own_directions(a)
+    let most = std.f64.max(std.f64.max(size[0], size[1]), size[2])
+    let step = sc.ZERO
+    for k in 0..3u64 { if size[k] > LOOSE * most { step = step.add(way[k].scale(rhs.dot(way[k]) / size[k])) } }
+    c.add(step)
+}
+priv fn gather(mut groups: Vec<(Facet, f64)>, f: Facet) {
+    for g in mut groups { if g.0.n.normalized().dot(f.n) > SAME_COS {
+        g = (Facet { at: g.0.at.add(f.at), n: g.0.n.add(f.n) }, g.1 + 1.0)
+        return
+    } }
+    groups.push((f, 1.0))
+}
+/// `p`, or a point before it on the way from `c` that is well in a box. Faces at a point on the wall of a cube
+/// could lie on those of the next cube.
+fn kept_in(c: sc.V3, p: sc.V3, room: sc.Aabb) -> sc.V3 {
+    let t = 1.0
+    for axis in 0..3u64 {
+        let from = part_of(c, axis)
+        let to = part_of(p, axis)
+        if to < part_of(room.min, axis) { t = std.f64.min(t, (from - part_of(room.min, axis)) / (from - to)) }
+        if to > part_of(room.max, axis) { t = std.f64.min(t, (part_of(room.max, axis) - from) / (to - from)) }
+    }
+    if t == 1.0 { p } else { c.lerp(p, 0.98 * std.f64.max(t, 0.0)) }
+}
+/// The main directions of a symmetric matrix and its size along each, by turning pairs of axes until nothing is
+/// left beside the diagonal (Jacobi).
+priv fn own_directions(m: [[f64; 3]; 3]) -> ([f64; 3], [sc.V3; 3]) {
+    let a = m
+    let v: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    for _ in 0..12 {
+        if a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2] < 1e-30 { break }
+        for (p, q) in [(0u64, 1u64), (0, 2), (1, 2)] {
+            if a[p][q] == 0.0 { continue }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+            let t = (if theta >= 0.0 { 1.0 } else { -1.0 }) / (std.f64.abs(theta) + std.f64.sqrt(theta * theta + 1.0))
+            let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+            let s = t * c
+            for k in 0..3u64 {
+                let (x, y) = (a[k][p], a[k][q])
+                a[k][p] = c * x - s * y
+                a[k][q] = s * x + c * y
+            }
+            for k in 0..3u64 {
+                let (x, y) = (a[p][k], a[q][k])
+                a[p][k] = c * x - s * y
+                a[q][k] = s * x + c * y
+                let (z, w) = (v[k][p], v[k][q])
+                v[k][p] = c * z - s * w
+                v[k][q] = s * z + c * w
+            }
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], [sc.v3(v[0][0], v[1][0], v[2][0]), sc.v3(v[0][1], v[1][1], v[2][1]), sc.v3(v[0][2], v[1][2], v[2][2])])
+}
+/// Where to split a thread over a grid face across `axis`: on the crease if the skins at its ends meet in the face.
+fn thread_point(a: Hit, b: Hit, axis: u64, cube: sc.Aabb) -> sc.V3 {
+    let middle = a.at.add(b.at).scale(0.5)
+    let (u, v) = (level(a.n, axis), level(b.n, axis))
+    let c = u.dot(v)
+    let det = 1.0 - c * c
+    if u == sc.ZERO || v == sc.ZERO || c > SMOOTH_COS || det < 1e-3 { return middle }
+    let x = a.at.sub(middle).dot(u)
+    let y = b.at.sub(middle).dot(v)
+    let p = kept_in(middle, middle.add(u.scale((x - c * y) / det)).add(v.scale((y - c * x) / det)), cube)
+    p.add(from_axis(axis, 0.0, 0.0, part_of(middle, axis) - part_of(p, axis)))
+}

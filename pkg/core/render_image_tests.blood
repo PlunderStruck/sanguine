@@ -1,0 +1,143 @@
+namespace sc.render
+
+/// Checksums the slow way, a bit or a byte at a time.
+priv fn slow_crc(bytes: [u8]) -> u32 {
+    let c: u32 = 0xFFFF_FFFF
+    for b in bytes {
+        c ^= b.to_u32()
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 } }
+    }
+    c ^ 0xFFFF_FFFF
+}
+priv fn slow_adler(bytes: [u8]) -> u32 {
+    let (a, b) = (1u32, 0u32)
+    for x in bytes {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    b << 16 | a
+}
+/// A picture with runs, repeated rows, slopes and noise in every mixture.
+priv fn any_picture(mut t: std.Tape, w: u64, h: u64) -> sc.render.Picture {
+    let p = sc.render.Picture { w, h, rgba: Vec.with_capacity(w * h * 4), transparent: t.pick(2) == 0 }
+    let kind = t.pick(5)
+    let base = t.pick(256)
+    for y in 0..h {
+        // Repeat a stretch of the row above now and then.
+        let same = y > 0 && t.pick(3) == 0
+        for x in 0..w {
+            for c in 0..4 {
+                let v = if c == 3 && !p.transparent { 255 } else if same { p.rgba[((y - 1) * w + x) * 4 + c].to_u64() } else {
+                    match kind {
+                        0 => base
+                        1 => base + x * (c + 1) + y
+                        2 => t.pick(256)
+                        3 => if (x / 9 + y / 5) % 2 == 0 { base } else { 255 }
+                        _ => if t.pick(20) == 0 { t.pick(256) } else { base + y / 3 }
+                    }
+                }
+                p.rgba.push((v % 256).to_u8())
+            }
+        }
+    }
+    p
+}
+
+test "a written PNG file reads back as the same pixels with the right checksums" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 51, trials: 250) { mut t =>
+            // The rows are packed 64 at a time.
+            same_after_png(any_picture(mut t, 1 + t.pick(70), [1 + t.pick(20), 63 + t.pick(4), 120 + t.pick(20)][t.pick(3)]))
+        }
+        for w in [1u64, 2, 86, 87, 88, 173, 2048] {
+            for v in [0u8, 1, 200] { assert same_after_png(sc.render.Picture { w, h: 4, rgba: Vec.filled(w * 16, v), transparent: true }) }
+        }
+    }
+}
+priv fn same_after_png(p: sc.render.Picture) -> bool needs { std.tasks.Tasks } {
+    let file = p.png()
+    if file.slice(0, 8) != [137, 80, 78, 71, 13, 10, 26, 10] { return false }
+    let at: u64 = 8
+    let packed: Vec<u8> = []
+    let names = ""
+    while at < file.len() {
+        let n = std.bytes.load_u32_be(file, at).to_u64()
+        let body = file.slice(at + 4, at + 8 + n)
+        if slow_crc(body) != std.bytes.load_u32_be(file, at + 8 + n) { return false }
+        let name = std.text.from_utf8_slice(body.slice(0, 4)) ?? "?"
+        if name == "IDAT" { packed.push_bytes(body.slice(4, body.len())) } else { names.push(name) }
+        at += 12 + n
+    }
+    let depth: u64 = if p.transparent { 4 } else { 3 }
+    let rows = std.compress.deflate.inflate_raw(packed.slice(2, packed.len()), p.h * (1 + p.w * depth)) ?? []
+    if names != "IHDRIEND" || slow_adler(rows) != std.bytes.load_u32_be(packed, packed.len() - 4) { return false }
+    let back = image.decode(file, image.Caps {}) ?? { return false }
+    back.w.to_u64() == p.w && back.h.to_u64() == p.h && back.pixels == p.rgba
+}
+
+test "Huffman codes never pass 15 bits and always fill the tree" {
+    verify.property(seed: 52, trials: 400) { mut t =>
+        let use: [u32; 286] = [0; 286]
+        // Counts that grow like this make the deepest trees.
+        let steep = t.pick(2) == 0
+        let (a, b) = (1u32, 1u32)
+        for i in 0..2 + t.pick(40) {
+            let s = (i * 7) % 286
+            use[s] = if steep { a } else { 1 + t.pick(1000).to_u32() }
+            if a < 1_000_000_000 { let c = a + b; a = b; b = c }
+        }
+        let lengths = code_lengths(use)
+        let filled: u64 = 0
+        for s in 0..286 {
+            if (lengths[s] > 0) != (use[s] > 0) || lengths[s] > 15 { return false }
+            if lengths[s] > 0 { filled += 1 << (15 - lengths[s].to_u64()) }
+        }
+        let codes = codes_of(lengths)
+        for s in 0..286 {
+            for r in 0..286 {
+                if s == r || lengths[s] == 0 || lengths[r] < lengths[s] { continue }
+                if codes[r] & ((1 << lengths[s].to_u64()) - 1) == codes[s] { return false }
+            }
+        }
+        filled == 1 << 15
+    }
+}
+
+test "length and distance symbols match the tables of RFC 1951" {
+    let length_base = [3u64, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let length_extra = [0u64, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    for len in 3..259 {
+        let (s, extra, value) = length_symbol(len)
+        assert length_base[s - 257] + value == len && length_extra[s - 257] == extra && value < 1 << extra
+    }
+    let base = [1u64, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    for back in 1..32769 {
+        let (s, extra, value) = distance_symbol(back)
+        assert base[s] + value == back && value < 1 << extra && extra == (if s < 4 { 0 } else { s / 2 - 1 })
+    }
+}
+
+test "pictures are saved in the format their file name asks for" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        assert sc.render.Format.of_path("a.png") == .Some(.Png)
+        for name in ["dir.x/B.JPG", "a.b.jpeg"] { assert sc.render.Format.of_path(name) == .Some(.Jpeg) }
+        for name in ["a.gif", "png", ".png", "d/.png", "a.png/b", ""] { assert sc.render.Format.of_path(name).is_none() }
+        let m = cube(1.0, 0.0, 0.0, 0.0)
+        let p = sc.render.picture([m], "iso", size: 200)?
+        let jpeg = p.encode(.Jpeg)?
+        assert jpeg[0] == 0xFF && jpeg[1] == 0xD8
+        let back = image.decode(jpeg, image.Caps {})?
+        assert back.w == 200 && back.h == 200
+        let off: u64 = 0
+        for i in 0..p.rgba.len() { off += std.i64.abs(back.pixels[i].to_i64() - p.rgba[i].to_i64()).to_u64() }
+        assert off / p.rgba.len() < 3
+        let glass = sc.render.picture([m], "iso", size: 200, transparent: true)?
+        assert refusal(try glass.encode(.Jpeg)) == "JPEG cannot preserve transparency"
+        assert glass.rgba[3] == 0
+        assert sc.render.png([m], "iso", sc.render.Options { size: 200 })? == p.png()
+        sc.render.save("/out.png", p.png())?
+        assert std.sys.Fs.read("/out.png")? == p.encode(.Png)?
+        assert refusal(try sc.render.save("/no/such/dir/out.png", [1])).starts_with("create /no/such/dir/out.png: ")
+        assert sc.render.Format.Png.mime() == "image/png" && sc.render.Format.Jpeg.mime() == "image/jpeg"
+    }
+}

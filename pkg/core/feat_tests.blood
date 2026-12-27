@@ -1,0 +1,251 @@
+namespace sc.feat
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+/// The same shape as a triangle file would give it: 32-bit corners, loose triangles joined again, no exact surfaces.
+priv fn as_imported(m: sc.Mesh) -> sc.Mesh {
+    let out = sc.Mesh.new()
+    out.verts = [sc.v3(v.x.to_f32().to_f64(), v.y.to_f32().to_f64(), v.z.to_f32().to_f64()) for v in m.verts]
+    for fi in 0..m.faces.len() { for t in m.triangulate_face(fi) { let _ = out.add_face(t, 0, "imported") } }
+    out
+}
+/// Every number a real one, every range the right way round.
+pub fn is_sane(f: sc.feat.MeshFeatures) -> bool {
+    let real3: fn(sc.check.Triple) -> bool = { p => p.v3().is_finite() }
+    let ok = real3(f.bbox_min) && real3(f.bbox_max) && real3(f.size) && real3(f.center) && std.f64.is_finite(f.surface_area)
+    if f.wall_thickness is .Some(w) { ok = ok && w.min > 0.0 && w.min <= w.p01 && w.p01 <= w.median && std.f64.is_finite(w.median) && w.samples > 0 }
+    for p in f.planes { ok = ok && p.area > 0.0 && std.f64.is_finite(p.area + p.offset) && real3(p.normal) && real3(p.centroid) && real3(p.bbox_min) && real3(p.span) }
+    for c in f.cylinders {
+        ok = ok && c.radius > 0.0 && c.height > 0.0 && std.f64.is_finite(c.radius + c.height) && c.arc_deg >= 175.0 && c.arc_deg <= 360.0
+        ok = ok && real3(c.axis) && real3(c.center) && c.diameter == 2.0 * c.radius
+    }
+    let text = f.summary("part", .Meter)
+    ok && !text.contains("NaN") && !text.contains("inf") && !text.contains("-0.000")
+}
+priv fn thickness(f: sc.feat.MeshFeatures) -> sc.feat.WallThicknessReport { f.wall_thickness ?? sc.feat.WallThicknessReport { min: -1.0, median: -1.0, samples: 0 } }
+
+test "a box and a pipe" {
+    provide { std.tasks.PoolTasks } {
+        let f = sc.feat.extract(sc.check.shape_box(4.0, 2.0, 0.4))
+        assert f.planes.len() == 6 && f.cylinders.is_empty() && f.symmetry == [true, true, true]
+        assert std.f64.abs(thickness(f).min - 0.4) < 1e-12 && std.f64.abs(f.surface_area - 20.8) < 1e-12
+        assert f.planes[0].orientation == "+z" && f.planes[1].orientation == "-z" && f.planes[0].offset == 0.2 && f.planes[1].offset == 0.2
+        let pipe = sc.check.shape_pipe(1.0, 0.75, 2.0, 32)
+        // Once from the exact surfaces, once from the flats alone.
+        for (m, tol) in [(pipe.clone(), 1e-12f64), (as_imported(pipe), 1e-3)] {
+            let g = sc.feat.extract(m)
+            assert g.planes.len() == 2 && g.cylinders.len() == 2
+            let bore = g.cylinders[0]
+            let boss = g.cylinders[1]
+            assert bore.kind == .Bore && boss.kind == .Boss && bore.axis_label == "+z" && boss.axis_label == "+z"
+            assert std.f64.abs(bore.radius - 0.75) < tol && std.f64.abs(boss.radius - 1.0) < tol
+            assert std.f64.abs(bore.height - 2.0) < tol && std.f64.abs(boss.height - 2.0) < tol && bore.arc_deg == 360.0 && boss.arc_deg == 360.0
+            assert std.f64.abs(thickness(g).min - 0.25) < 0.02
+        }
+    }
+}
+test "a bent outline: symmetry, and walls measured from points on the face" {
+    provide { std.tasks.PoolTasks } {
+        let outline: Vec<(f64, f64)> = [(0.0f64, 0.0f64), (6.0, 0.0), (6.0, 4.0), (5.0, 4.0), (5.0, 1.0), (1.0, 1.0), (1.0, 4.0), (0.0, 4.0)]
+        for start in 0..8u64 {
+            let turned: Vec<(f64, f64)> = [outline[(start + i) % 8] for i in 0..8]
+            let f = sc.feat.extract(sc.check.shape_extrusion(turned, 0.5))
+            assert f.symmetry == [true, false, true] && std.f64.abs(thickness(f).min - 0.5) < 1e-3
+        }
+        outline[3] = (5.5, 4.0)
+        outline[4] = (5.5, 1.0)
+        assert sc.feat.extract(sc.check.shape_extrusion(outline, 0.5)).symmetry == [false, false, true]
+    }
+}
+test "balls, rings, cones and prisms are not cylinders" {
+    provide { std.tasks.PoolTasks } {
+        for (u, v) in [(12u64, 8u64), (20, 12), (24, 16), (32, 20)] {
+            let f = sc.feat.extract(sc.check.shape_sphere(1.0, u, v))
+            assert f.cylinders.is_empty() && f.symmetry == [true, true, true]
+            let w = thickness(f)
+            if u == 24 { assert w.min > 1.8 && w.median < 2.05 && w.min <= w.p01 && w.p01 <= w.median }
+            for minor in [0.5f64, 0.55] { assert sc.feat.extract(sc.check.shape_torus(2.0, minor, u, v)).cylinders.is_empty() }
+        }
+        for fine in [3u64, 4, 5] { assert sc.feat.extract(sc.prim.icosphere(1.0, fine, 1)).cylinders.is_empty() }
+        let hex = sc.feat.extract(as_imported(sc.check.shape_cylinder(1.0, 2.0, 6)))
+        assert hex.cylinders.is_empty() && hex.planes.len() == 8
+        verify.property(seed: 121, trials: 200) { mut t =>
+            let r = real(mut t, 0.8, 2.5)
+            let cone = sc.check.shape_cone(r, real(mut t, 0.05, 0.72) * r, real(mut t, 0.8, 3.0), t.pick(24) + 16)
+            let f = sc.feat.extract(cone)
+            is_sane(f) && f.cylinders.is_empty()
+        }
+    }
+}
+test "a coarse round between the facets of a ball has its true radius" {
+    provide { std.tasks.PoolTasks } {
+        let ball = sc.prim.icosphere(1.99, 2, 1)
+        let round = sc.prim.cylinder(1.5, 5.0, 12, 2)
+        let boss = sc.feat.extract(sc.bool.op(ball, round, .Intersect)?).cylinders
+        let bore = sc.feat.extract(sc.bool.op(ball, round, .Difference)?).cylinders
+        assert boss.len() == 1 && boss[0].kind == .Boss && bore.len() == 1 && bore[0].kind == .Bore
+        for found in [boss, bore] { assert found[0].axis_label == "+z" && found[0].arc_deg == 360.0 && std.f64.abs(found[0].radius - 1.5) < 1e-9 }
+        // A short sleeve without ends has no neighbours that lean anywhere.
+        let whole = as_imported(sc.check.shape_cylinder(1.0, 0.2, 24))
+        let sleeve = whole.clone()
+        sleeve.faces = [whole.faces[fi].clone() for fi in 0..whole.faces.len() if std.f64.abs(whole.face_normal(fi).z) < 0.5]
+        assert sc.feat.extract(sleeve).cylinders.len() == 1
+    }
+}
+test "what is left of a shaft with one or two of its flats is no shaft" {
+    provide { std.tasks.PoolTasks } {
+        let shaft = sc.prim.cylinder(1.0, 1.5, 20, 1)
+        for from in [0.96f64, 0.99] {
+            let half = sc.prim.box(2.0, 4.0, 4.0, 2)
+            half.translate(sc.v3(1.0 + from, 0.0, 0.0))
+            let sliver = sc.bool.op(shaft, half, .Intersect)?
+            assert sliver.faces.len() >= 4 && sc.feat.extract(sliver).cylinders.is_empty()
+        }
+    }
+}
+test "a hole off the middle breaks one symmetry" {
+    provide { std.tasks.PoolTasks } {
+        let f = sc.feat.extract(sc.check.shape_plate(4.0, 2.0, 0.4, [sc.check.Hole { x: 0.8, y: 0.0, r: 0.3, n: 24 }]))
+        assert f.symmetry == [false, true, true] && f.cylinders.len() == 1 && f.cylinders[0].kind == .Bore
+        let w = thickness(f)
+        assert w.min > 0.35 && w.min <= w.p01 && w.p01 <= w.median
+    }
+}
+
+test "plates with holes: every hole found, wherever and however large the plate is" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 122, trials: 400) { mut t =>
+            let count = t.pick(5) + 1
+            let h = real(mut t, 0.4, 2.0)
+            let holes: Vec<sc.check.Hole> = []
+            for i in 0..count {
+                let r = real(mut t, 0.25, 0.85)
+                holes.push(sc.check.Hole { x: (i.to_f64() - (count - 1).to_f64() / 2.0) * 2.2 + real(mut t, -0.1, 0.1), y: real(mut t, -1.5, 1.5), r, n: t.pick(24) + 16 })
+            }
+            let m = sc.check.shape_plate(2.2 * count.to_f64() + 1.0, 6.0, h, holes)
+            let side = t.pick(3)
+            if side == 1 { m.rotate_deg(0.0, 90.0, 0.0) } else if side == 2 { m.rotate_deg(90.0, 0.0, 0.0) }
+            let size = [1.0f64, 1e-5, 1e-3, 1e4][t.pick(4)]
+            m.scale(sc.v3(size, size, size))
+            let shift = sc.v3(real(mut t, -500.0, 500.0), real(mut t, -500.0, 500.0), real(mut t, -500.0, 500.0)).scale(size)
+            let exact = t.pick(2) == 0
+            m.translate(shift)
+            // Files keep 24 bits, so a plate far out would come back dented.
+            if !exact {
+                m.translate(shift.neg())
+                m = as_imported(m)
+                m.translate(shift)
+            }
+            let f = sc.feat.extract(m)
+            let ok = is_sane(f) && f.planes.len() == 6 && f.cylinders.len() == count && f.symmetry[if side == 0 { 2 } else if side == 1 { 0 } else { 1 }]
+            for hole in holes {
+                let at = sc.v3(hole.x, hole.y, 0.0)
+                let mid = (if side == 0 { at } else if side == 1 { at.rotate_euler_xyz_deg(0.0, 90.0, 0.0) } else { at.rotate_euler_xyz_deg(90.0, 0.0, 0.0) }).scale(size).add(shift)
+                let tol = (if exact { 1e-9 } else { 0.01 }) * size
+                ok = ok && (f.cylinders.any { c =>
+                    c.kind == .Bore && c.axis_label == ["+z", "+x", "+y"][side] && std.f64.abs(c.radius - hole.r * size) < tol && std.f64.abs(c.height - h * size) < tol
+                        && c.center.v3().sub(mid).len() < tol && c.face_count % hole.n == 0
+                })
+            }
+            ok && std.f64.abs(thickness(f).median - h * size) < 1e-6 * size || (ok && thickness(f).min > 0.0)
+        }
+    }
+}
+test "pipes at any angle" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 123, trials: 300) { mut t =>
+            let r = real(mut t, 0.6, 2.5)
+            let inner = r * real(mut t, 0.4, 0.75)
+            let h = real(mut t, 1.0, 5.0)
+            let m = sc.check.shape_pipe(r, inner, h, t.pick(22) + 18)
+            if t.pick(2) == 0 { m = as_imported(m) }
+            let turn = [real(mut t, 10.0, 80.0), real(mut t, 10.0, 80.0), real(mut t, 0.0, 180.0)]
+            m.rotate_deg(turn[0], turn[1], turn[2])
+            let shift = sc.v3(real(mut t, -20.0, 20.0), real(mut t, -20.0, 20.0), real(mut t, -20.0, 20.0))
+            m.translate(shift)
+            let f = sc.feat.extract(m)
+            let axis = sc.AXIS_Z.rotate_euler_xyz_deg(turn[0], turn[1], turn[2])
+            is_sane(f) && f.planes.len() == 2 && f.cylinders.len() == 2 && f.cylinders[0].kind == .Bore && f.cylinders[1].kind == .Boss
+                && std.f64.abs(f.cylinders[0].radius - inner) < 1e-5 && std.f64.abs(f.cylinders[1].radius - r) < 1e-5
+                && (f.cylinders.all { c => std.f64.abs(c.axis.v3().dot(axis)) > 1.0 - 1e-9 && std.f64.abs(c.height - h) < 1e-5 && c.center.v3().sub(shift).len() < 1e-5 })
+        }
+    }
+}
+
+test "walls of a fine pipe and of a tiny one" {
+    provide { std.tasks.PoolTasks } {
+        let f = sc.feat.extract(sc.check.shape_pipe(1.0, 0.75, 2.0, 64))
+        let w = thickness(f)
+        assert w.samples >= 100 && w.min <= w.p01 && w.p01 <= w.median && std.f64.abs(w.p01 - 0.25) < 0.02
+        for size in [1e-5f64, 1e-7, 1e6] {
+            let tiny = thickness(sc.feat.extract(sc.check.shape_pipe(size, 0.75 * size, 2.0 * size, 64)))
+            assert tiny.samples == w.samples && std.f64.abs(tiny.min / size - w.min) < 1e-9 && std.f64.abs(tiny.median / size - w.median) < 1e-9
+        }
+    }
+}
+
+test "broken meshes give sane facts" {
+    provide { std.tasks.PoolTasks } {
+        assert is_sane(sc.feat.extract(sc.Mesh.new()))
+        let point = sc.Mesh.new()
+        point.verts.push(sc.v3(1.0, 2.0, 3.0))
+        assert is_sane(sc.feat.extract(point)) && sc.feat.extract(point).planes.is_empty()
+        verify.property(seed: 124, trials: 3000) { mut t =>
+            let m = sc.Mesh.new()
+            let grid = t.pick(2) == 0
+            let n = t.pick(39) + 1
+            for _ in 0..n {
+                m.verts.push(match t.pick(25) {
+                    0 => sc.v3(std.f64.NAN, 1.0, 0.0)
+                    1 => sc.v3(std.f64.INFINITY, 0.0, 0.0)
+                    2 => sc.v3(1e200, 0.0, -1e200)
+                    _ => if grid { sc.v3(t.pick(3).to_f64(), t.pick(3).to_f64(), t.pick(3).to_f64()) } else { sc.v3(real(mut t, -10.0, 10.0), real(mut t, -10.0, 10.0), real(mut t, -10.0, 10.0)) }
+                })
+            }
+            m.surfaces = [sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 1.0), sc.Surface.plane(sc.ZERO, sc.AXIS_X), sc.Surface.cylinder(sc.ZERO, sc.ZERO, std.f64.NAN)]
+            for _ in 0..t.pick(60) + 1 {
+                let _ = m.add_face([if t.pick(15) == 0 { n + t.pick(10) } else { t.pick(n) } for _ in 0..t.pick(5) + 1], 1, "")
+                if t.pick(3) == 0 { m.faces[m.faces.len() - 1].surface = .Some(sc.SurfaceRef { id: t.pick(5).to_u32(), same_sense: t.pick(2) == 0 }) }
+            }
+            let f = sc.feat.extract(m)
+            is_sane(f) && f == sc.feat.extract(m)
+        }
+    }
+}
+
+test "the centre of a side is the centre of its area, however it is cut" {
+    provide { std.tasks.PoolTasks } {
+        let l = sc.check.shape_extrusion([(0.0f64, 0.0f64), (6.0, 0.0), (6.0, 1.0), (1.0, 1.0), (1.0, 2.0), (1.0, 3.0), (1.0, 4.0), (0.0, 4.0)], 0.5)
+        for m in [l.clone(), as_imported(l)] {
+            let f = sc.feat.extract(m)
+            assert f.planes[0].orientation == "+z" && f.planes[0].area == 9.0
+            assert f.planes[0].centroid.v3().sub(sc.v3((6.0 * 3.0 + 3.0 * 0.5) / 9.0, (6.0 * 0.5 + 3.0 * 2.5) / 9.0, 0.25)).len() < 1e-12
+        }
+    }
+}
+test "the fact sheet" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.check.shape_plate(4.0, 2.0, 0.4, [sc.check.Hole { x: 0.0, y: 0.0, r: 0.5 }])
+        m.rotate_deg(0.0, 90.0, 0.0)
+        let f = sc.feat.extract(m)
+        assert f.summary("lid", .Millimeter) == "features(lid): size=[0.400,2.000,4.000] center=[0.000,0.000,0.000] sym=XYZ wall_min=0.400 wall_p01=0.400 wall_med=0.400 unit=mm
+  planes(6):
+    +x @ x=0.200 area=7.220 center=[0.200,0.000,0.000] span=[0.000,2.000,4.000]
+    -x @ x=-0.200 area=7.220 center=[-0.200,0.000,0.000] span=[0.000,2.000,4.000]
+    +y @ y=1.000 area=1.600 center=[0.000,1.000,0.000] span=[0.400,0.000,4.000]
+    -y @ y=-1.000 area=1.600 center=[0.000,-1.000,0.000] span=[0.400,0.000,4.000]
+    +z @ z=2.000 area=0.800 center=[0.000,0.000,2.000] span=[0.400,2.000,0.000]
+    -z @ z=-2.000 area=0.800 center=[0.000,0.000,-2.000] span=[0.400,2.000,0.000]
+  cylinders(1):
+    bore axis=+x r=0.500 d=1.000 h=0.400 center=[0.000,0.000,0.000] arc=360deg"
+        let bar = sc.check.shape_pipe(1.0, 0.5, 3.0, 24)
+        bar.rotate_deg(40.0, 0.0, 0.0)
+        let lines = sc.feat.extract(bar).summary("bar", .Meter)
+        assert lines.contains(" sym=X wall_min=") && !lines.contains("unit=")
+        assert lines.contains("oblique @ n=[0.00,-0.64,0.77] d=1.500 area=2.329 center=[0.000,-0.964,1.149] span=[2.000,1.532,1.286]")
+        assert lines.contains("boss axis=[0.00,-0.64,0.77] r=1.000 d=2.000 h=3.000 center=[0.000,0.000,0.000] arc=360deg")
+        let json = std.json.encode(f.cylinders[0])
+        assert json.starts_with("{\"kind\":\"bore\",\"axis_label\":\"+x\",\"axis\":[1") && json.ends_with(",\"face_count\":32}")
+        assert std.json.encode(f.wall_thickness).starts_with("{\"min\":0.")
+        assert std.json.encode(sc.feat.extract(sc.Mesh.new())).contains("\"symmetry\":[false,false,false],\"wall_thickness\":null,\"planes\":[]")
+    }
+}

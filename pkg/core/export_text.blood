@@ -1,0 +1,379 @@
+namespace sc.export
+
+/// Fails when a corner of `m` is missing or too large for the format to say.
+/// `before` is how many points the file has from other meshes.
+priv fn check_corners(m: sc.Mesh, format: str, before: u64 = 0) fails { sc.Error } {
+    let most = std.f32.MAX.to_f64()
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        if !(std.f64.abs(v.x) <= most && std.f64.abs(v.y) <= most && std.f64.abs(v.z) <= most) {
+            fail sc.err("cannot export to $format: vertex ${before + i} is not a finite 32-bit position")
+        }
+    }
+}
+priv fn has_faces(m: sc.Mesh) -> bool { m.verts.len() > 0 && m.faces.len() > 0 }
+
+/// How many of each OBJ record are in the file so far. OBJ numbers them through all objects, from 1.
+@derive(Copy) priv struct ObjCount { v: u64 = 0, vt: u64 = 0, vn: u64 = 0 }
+
+/// One mesh as a Wavefront OBJ file with corner normals, and texture coordinates where it has them.
+/// Lengths are model units, Z up unless `yup`.
+pub fn obj(m: sc.Mesh, yup: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Exported by ${sc.fmt.PRODUCER}\n# up: ${if yup { "Y" } else { "Z" }}\n")
+    let count = ObjCount {}
+    put_obj(mut out, m, yup, mut count)?
+    out.into_vec()
+}
+/// Many parts as one OBJ file, each an object under its own name.
+pub fn scene_obj(parts: [sc.fmt.PartView], yup: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if parts.len == 0 { fail sc.err("cannot export empty scene to OBJ") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Exported by ${sc.fmt.PRODUCER} (multi-object scene)\n# up: ${if yup { "Y" } else { "Z" }}\n")
+    let count = ObjCount {}
+    for p in parts {
+        if !has_faces(p.mesh) { continue }
+        let name = if p.name.len() == 0 { "part" } else { "" }
+        for c in p.name.chars() { if std.text.is_whitespace(c) { name.push("_") } else { name.push_char(c) } }
+        out.push_str("o $name\n")
+        put_obj(mut out, p.mesh, yup, mut count)?
+    }
+    if count.v == 0 { fail sc.err("scene had no non-empty meshes to export") }
+    out.into_vec()
+}
+priv fn put_point(mut out: str, key: str, p: sc.V3, yup: bool) {
+    let q = Space { yup, metres: 1.0 }.dir(p)
+    out.push(key)
+    for x in [q.x, q.y, q.z] {
+        out.push(" ")
+        // A direction is one long, so 6 decimals say all of it.
+        if key == "v" { sc.fmt.push_coord(mut out, x) } else { std.text.push_f64_ties_even(mut out, x, 6) }
+    }
+    out.push("\n")
+}
+priv const SHARE: u64 = 16384
+priv fn put_all(mut out: std.bytes.Bytes, parts: [str]) {
+    let size: u64 = 0
+    for p in parts { size += p.len() }
+    out.reserve(size)
+    for p in parts { out.push_str(p) }
+}
+priv fn put_points(mut out: std.bytes.Bytes, key: str, points: [sc.V3], yup: bool) needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(sc.shares(points.len, SHARE), 1) { r =>
+        let text = ""
+        for i in r.0..r.1 { put_point(mut text, key, points[i], yup) }
+        text
+    }
+    put_all(mut out, parts)
+}
+priv fn put_obj(mut out: std.bytes.Bytes, m: sc.Mesh, yup: bool, mut count: ObjCount) needs { std.tasks.Tasks } fails { sc.Error } {
+    check_corners(m, "OBJ")?
+    put_points(mut out, "v", m.verts, yup)
+
+    let text = ""
+    let textured = m.faces.any { f => f.has_uvs() }
+    let uv_ids: Map<(i64, i64), ()> = Map.new()
+    let uv_of: Vec<u64> = []
+    if textured {
+        for f in m.faces {
+            let own = f.has_uvs()
+            for i in 0..f.ring.len() {
+                let u = 0.0
+                let v = 0.0
+                if own {
+                    if std.f32.is_finite(f.uvs[i][0]) { u = f.uvs[i][0].to_f64() }
+                    if std.f32.is_finite(f.uvs[i][1]) { v = f.uvs[i][1].to_f64() }
+                }
+                let id = uv_ids.len()
+                let at = uv_ids.ensure((std.f64.round(u * 1e6).to_i64(), std.f64.round(v * 1e6).to_i64()), ())
+                if at == id {
+                    text.push("vt ")
+                    std.text.push_f64_ties_even(mut text, u, 6)
+                    text.push(" ")
+                    std.text.push_f64_ties_even(mut text, v, 6)
+                    text.push("\n")
+                }
+                uv_of.push(at)
+            }
+        }
+    }
+
+    let shading = m.corner_normals_parallel()
+    let normal_ids: Map<(i64, i64, i64), ()> = Map.new()
+    let normal_of: Vec<u64> = Vec.with_capacity(shading.normals.len())
+    let fresh: Vec<sc.V3> = []
+    // The corners of a smooth point have one normal, so remember the last one there and its number.
+    let last: Vec<(sc.V3, u64)> = Vec.filled(m.verts.len(), (sc.V3.splat(std.f64.NAN), 0))
+    for fi in 0..m.faces.len() {
+        let ids = m.faces[fi].ring.view()
+        let normals = shading.of(fi)
+        for i in 0..ids.len() {
+            let u = normals[i]
+            if last[ids[i]].0 != u {
+                let id = normal_ids.len()
+                let at = normal_ids.ensure((std.f64.round(u.x * 1e5).to_i64(), std.f64.round(u.y * 1e5).to_i64(), std.f64.round(u.z * 1e5).to_i64()), ())
+                if at == id { fresh.push(u) }
+                last[ids[i]] = (u, at)
+            }
+            normal_of.push(last[ids[i]].1)
+        }
+    }
+
+    out.push_str(text)
+    put_points(mut out, "vn", fresh, yup)
+    let before = count
+    let faces = std.tasks.par_map_dynamic(sc.shares(m.faces.len(), SHARE), 1) { r =>
+        let text = ""
+        for fi in r.0..r.1 {
+            let ids = m.faces[fi].ring.view()
+            if ids.len() < 3 { continue }
+            // Slicers refuse a file with a face of more than four corners.
+            for l in sc.fmt.loops_of(m, fi, 4) {
+                text.push("f")
+                for i in l.view() {
+                    let c = shading.starts[fi] + i
+                    text.push(" ")
+                    std.text.push_u64(mut text, before.v + ids[i] + 1)
+                    text.push("/")
+                    if textured { std.text.push_u64(mut text, before.vt + uv_of[c] + 1) }
+                    text.push("/")
+                    std.text.push_u64(mut text, before.vn + normal_of[c] + 1)
+                }
+                text.push("\n")
+            }
+        }
+        text
+    }
+    put_all(mut out, faces)
+    count.v += m.verts.len()
+    count.vt += uv_ids.len()
+    count.vn += normal_ids.len()
+}
+
+/// One mesh as a binary STL file, in model units. STL holds triangles and their flat normals, nothing else.
+pub fn stl(m: sc.Mesh) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } { sc.export.stl_of([m])? }
+/// Many meshes in one binary STL file.
+pub fn stl_of(meshes: [view sc.Mesh]) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if meshes.len == 0 { fail sc.err("scene has no parts to export") }
+    // `(mesh, first face, face after the last)`: parts for the threads.
+    let parts: Vec<(u64, u64, u64)> = []
+    let before: u64 = 0
+    for k in 0..meshes.len {
+        check_corners(meshes[k], "STL", before)?
+        before += meshes[k].verts.len()
+        for r in sc.shares(meshes[k].faces.len(), SHARE) { parts.push((k, r.0, r.1)) }
+    }
+    let made = std.tasks.par_map_dynamic(parts, 1) { p => stl_part(meshes[p.0], p.1, p.2) }
+    let size: u64 = 84
+    for b in made { size += b.len() }
+    let count = (size - 84) / 50
+    if count > 0xFFFFFFFF { fail sc.err("cannot export to STL: $count triangles are more than its 32-bit count can hold") }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("${sc.fmt.PRODUCER} binary STL")
+    out.resize(80, 0)
+    out.push_u32_le(count.to_u32())
+    for b in made { out.push_bytes(b) }
+    out.into_vec()
+}
+priv fn stl_part(m: sc.Mesh, from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((to - from) * 100)
+    let cuts: Vec<[u64; 3]> = []
+    let put: fn(mut std.bytes.Bytes, sc.V3) -> () = { mut b, p => for x in p.to_f32_array() { b.push_u32_le(x.to_bits()) } }
+    for fi in from..to {
+        let ids = m.faces[fi].ring.view()
+        let n = m.face_normal(fi)
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        for t in cuts {
+            let (a, b, c) = (m.verts[ids[t[0]]], m.verts[ids[t[1]]], m.verts[ids[t[2]]])
+            if sc.fmt.collapses(a, b, c) { continue }
+            put(mut out, n)
+            for p in [a, b, c] { put(mut out, p) }
+            out.push_u16_le(0)
+        }
+    }
+    out.into_vec()
+}
+
+priv const CONTENT_TYPES: str = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#
+priv const RELATIONS: str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#
+
+/// One mesh as a 3MF file. The numbers stay as they are, and the file says that they are in `unit`.
+pub fn threemf(m: sc.Mesh, unit: sc.units.Unit) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if !has_faces(m) { fail sc.err("cannot export empty mesh to 3MF") }
+    package_3mf([sc.fmt.PartView { name: "", mesh: m, group: "" }], unit)?
+}
+/// Many parts as one 3MF file, each a named object.
+pub fn scene_3mf(parts: [sc.fmt.PartView], unit: sc.units.Unit) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if !parts.any({ p => has_faces(p.mesh) }) { fail sc.err("cannot export empty scene to 3MF") }
+    package_3mf(parts, unit)?
+}
+priv fn package_3mf(parts: [sc.fmt.PartView], unit: sc.units.Unit) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let x = open_model(unit)
+    let next: u64 = 1
+    let items = ""
+    for p in parts {
+        if !has_faces(p.mesh) { continue }
+        let look = put_3mf_look(mut x, p.mesh, next)
+        let own = ""
+        if look is .Some(l) {
+            next += 1
+            own = " pid=\"${l.id}\" pindex=\"${l.first}\""
+        }
+        let name = if p.name.is_empty() { "" } else { " name=\"${xml_escaped(p.name)}\"" }
+        x.push_str("<object id=\"$next\"$name type=\"model\"$own>")
+        put_3mf_mesh(mut x, p.mesh, look)?
+        x.push_str("</object>")
+        items.push("<item objectid=\"$next\"/>")
+        next += 1
+    }
+    x.push_str("</resources><build>$items</build></model>")
+    pack_3mf(x.into_vec())?
+}
+/// The colours of an object: a list in the file with the number `id`, and the colour that triangles have which name none.
+/// `slots` has an entry of the list for each corner, face after face, when corners have colours of their own.
+priv struct Look3mf { id: u64, first: u64, slots: Vec<u32>, starts: Vec<u64> }
+/// Write the list of colours `m` uses, unless it has none.
+priv fn put_3mf_look(mut x: std.bytes.Bytes, m: sc.Mesh, id: u64) -> Option<Look3mf> {
+    let look = Look3mf { id, first: 0, slots: [], starts: [] }
+    if sc.fmt.has_corner_colors(m) {
+        let slot_of: Map<str, u32> = Map.new()
+        x.push_str("<m:colorgroup id=\"$id\">")
+        for f in m.faces {
+            look.starts.push(look.slots.len())
+            for c in 0..f.ring.len() {
+                let color = hex_color(sc.fmt.corner_color(m, f, c))
+                let count = slot_of.len()
+                let at = slot_of.ensure(color.clone(), count.to_u32())
+                if at == count { x.push_str("<m:color color=\"$color\"/>") }
+                look.slots.push(at.to_u32())
+            }
+        }
+        x.push_str("</m:colorgroup>")
+        return .Some(look)
+    }
+    if m.materials.is_empty() { return .None }
+    x.push_str("<basematerials id=\"$id\">")
+    for k in m.materials { x.push_str("<base name=\"${if k.name.is_empty() { "material" } else { xml_escaped(k.name) }}\" displaycolor=\"${hex_color(k.color)}\"/>") }
+    x.push_str("</basematerials>")
+    look.first = std.num.min(m.faces[0].mat_id.to_u64(), m.materials.len() - 1)
+    .Some(look)
+}
+/// `#RRGGBB`, and `AA` after it when it is not opaque.
+priv fn hex_color(c: [f32; 4]) -> str {
+    let out = "#"
+    for k in 0..4u64 {
+        let byte = sc.fmt.to_byte(c[k].to_f64())
+        if k < 3 || byte < 255 { std.text.push_hex_u64_upper(mut out, byte.to_u64(), 2) }
+    }
+    out
+}
+priv fn open_model(unit: sc.units.Unit) -> std.bytes.Bytes {
+    let x = std.bytes.Bytes.new()
+    x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"${unit.threemf_name()}\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\"><resources>")
+    x
+}
+/// `s` as an XML attribute value. XML cannot hold control characters, so they become spaces.
+pub fn xml_escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '&' { out.push("&amp;") } else if c == '<' { out.push("&lt;") } else if c == '>' { out.push("&gt;") } else if c == '"' { out.push("&quot;") } else if c == '\'' { out.push("&apos;") } else if c < 32 || (c >= 127 && c < 160) { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+priv fn put_3mf_mesh(mut x: std.bytes.Bytes, m: sc.Mesh, look: Option<Look3mf>) needs { std.tasks.Tasks } fails { sc.Error } {
+    check_corners(m, "3MF")?
+    x.push_str("<mesh><vertices>")
+    let points = std.tasks.par_map_dynamic(sc.shares(m.verts.len(), SHARE), 1) { r =>
+        let x = ""
+        for i in r.0..r.1 {
+            let v = m.verts[i]
+            x.push(r#"<vertex x=""#)
+            sc.fmt.push_coord(mut x, v.x)
+            x.push(r#"" y=""#)
+            sc.fmt.push_coord(mut x, v.y)
+            x.push(r#"" z=""#)
+            sc.fmt.push_coord(mut x, v.z)
+            x.push(r#""/>"#)
+        }
+        x
+    }
+    put_all(mut x, points)
+    x.push_str("</vertices><triangles>")
+    let tris = std.tasks.par_map_dynamic(sc.shares(m.faces.len(), SHARE), 1) { r =>
+        let x = ""
+        let cuts: Vec<[u64; 3]> = []
+        for fi in r.0..r.1 {
+            let ids = m.faces[fi].ring.view()
+            cuts.clear()
+            m.triangulate_face_into(fi, mut cuts)
+            for t in cuts {
+                let a = ids[t[0]]
+                let b = ids[t[1]]
+                let c = ids[t[2]]
+                // 3MF readers refuse a triangle that uses one vertex twice.
+                if a == b || b == c || c == a { continue }
+                x.push(r#"<triangle v1=""#)
+                std.text.push_u64(mut x, a)
+                x.push(r#"" v2=""#)
+                std.text.push_u64(mut x, b)
+                x.push(r#"" v3=""#)
+                std.text.push_u64(mut x, c)
+                if look is .Some(l) {
+                    if l.slots.is_empty() {
+                        let mat = std.num.min(m.faces[fi].mat_id.to_u64(), m.materials.len() - 1)
+                        if mat != l.first { x.push("\" pid=\"${l.id}\" p1=\"$mat") }
+                    } else {
+                        let of = [l.slots[l.starts[fi] + t[0]], l.slots[l.starts[fi] + t[1]], l.slots[l.starts[fi] + t[2]]]
+                        x.push("\" pid=\"${l.id}\" p1=\"${of[0]}")
+                        if of[1] != of[0] || of[2] != of[0] { x.push("\" p2=\"${of[1]}\" p3=\"${of[2]}") }
+                    }
+                }
+                x.push(r#""/>"#)
+            }
+        }
+        x
+    }
+    put_all(mut x, tris)
+    x.push_str("</triangles></mesh>")
+}
+priv fn pack_3mf(move model: Vec<u8>) -> Vec<u8> fails { sc.Error } {
+    let z = zip.Archive.new()
+    z.put("[Content_Types].xml", CONTENT_TYPES, .Stored) catch { e => fail sc.err("3MF: $e") }
+    z.put("_rels/.rels", RELATIONS, .Stored) catch { e => fail sc.err("3MF: $e") }
+    let (crc32, uncompressed_size) = (std.hash.crc32(model), model.len())
+    z.put_entry(zip.Entry { path: "3D/3dmodel.model", method: .Stored, crc32, uncompressed_size, raw_compressed: move model }) catch { e => fail sc.err("3MF: $e") }
+    z.to_bytes()
+}
+
+/// Triangles for a viewer: one position per mesh vertex, in the mesh's own order.
+pub struct IndexedTriangles { pub positions: Vec<[f32; 3]>, pub triangles: Vec<[u32; 3]> }
+/// `m` as triangles in its own vertex order. `place` moves each vertex first, in full precision, for
+/// example to bring a model that lies far away back to the origin.
+pub fn indexed_triangles(m: sc.Mesh, place: |sc.V3| -> sc.V3) -> IndexedTriangles {
+    let out = IndexedTriangles { positions: [place(v).to_f32_array() for v in m.verts], triangles: Vec.with_capacity(m.faces.len()) }
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ids = m.faces[fi].ring.view()
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        for t in cuts {
+            let tri = [ids[t[0]].to_u32(), ids[t[1]].to_u32(), ids[t[2]].to_u32()]
+            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] { out.triangles.push(tri) }
+        }
+    }
+    out
+}
+/// The same as one block of bytes to hand to a viewer, little-endian: vertex count and index count
+/// as u32, then the positions as f32, then the indices as u32.
+pub fn IndexedTriangles.to_bytes(t: IndexedTriangles) -> Vec<u8> fails { sc.Error } {
+    let indices = t.triangles.len() * 3
+    if t.positions.len() > 0xFFFFFFFF { fail sc.err("mesh has ${t.positions.len()} vertices, exceeding u32 index limit") }
+    if indices > 0xFFFFFFFF { fail sc.err("mesh triangle index count exceeds u32") }
+    let out = std.bytes.Bytes.with_capacity(8 + t.positions.len() * 12 + indices * 4)
+    out.push_u32_le(t.positions.len().to_u32())
+    out.push_u32_le(indices.to_u32())
+    for p in t.positions { for x in p { out.push_u32_le(x.to_bits()) } }
+    for tri in t.triangles { for i in tri { out.push_u32_le(i) } }
+    out.into_vec()
+}

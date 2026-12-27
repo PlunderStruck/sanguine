@@ -1,0 +1,130 @@
+namespace sc.uv
+
+/// How [`box_project`] lays texture on.
+pub struct BoxProjection {
+    /// Texture pages per model unit.
+    pub scale: f64 = 1.0
+    /// The axis (`x`, `y` or `z`) along which boards, planks or bricks run. Faces beside it get their
+    /// texture upwards along this axis.
+    pub axis: Option<str> = .None
+    /// Fit every face into this part of the page: low corner, then high corner. Along `axis` the
+    /// texture keeps its true scale instead, so grain never stretches.
+    pub rect: Option<[f64; 4]> = .None
+}
+
+/// Project texture straight onto each face from the side of the world box it looks at most.
+pub fn box_project(mut m: sc.Mesh, how: sc.uv.BoxProjection) fails { sc.Error } {
+    let scale = how.scale
+    if !std.f64.is_finite(scale) || scale <= 0.0 { fail sc.err("box_uv: scale must be finite and > 0 (got ${sc.num(scale)})") }
+    let grain: u64 = 3
+    if how.axis is .Some(name) {
+        grain = match name {
+            "x" | "X" => 0
+            "y" | "Y" => 1
+            "z" | "Z" => 2
+            _ => fail sc.err("box_uv: axis must be x, y, or z (got '$name')")
+        }
+    }
+    if how.rect is .Some(r) {
+        let finite = std.f64.is_finite(r[0]) && std.f64.is_finite(r[1]) && std.f64.is_finite(r[2]) && std.f64.is_finite(r[3])
+        if !finite || r[2] <= r[0] || r[3] <= r[1] { fail sc.err("box_uv: rect=(u0, v0, u1, v1) must be finite with u1 > u0 and v1 > v0") }
+    }
+    if m.faces.is_empty() { fail sc.err("box_uv: empty mesh") }
+    for fi in 0..m.faces.len() {
+        let ids = m.faces[fi].ring.view()
+        if ids.len() < 3 { continue }
+        let n = sc.loop_normal(m.verts, ids)
+        let ax = std.f64.abs(n.x)
+        let ay = std.f64.abs(n.y)
+        let az = std.f64.abs(n.z)
+        // A face at 45 degrees to two axes must not pick its side by rounding.
+        let near = 1.0 + 1e-9
+        let front: u64 = if az * near >= ax && az * near >= ay { 2 } else if ax * near >= ay { 0 } else { 1 }
+        let beside = grain < 3 && front != grain
+        let at = [sc.v2(0.0, 0.0) for _ in 0..ids.len()]
+        for i in 0..ids.len() {
+            let p = m.verts[ids[i]].scale(scale)
+            at[i] = if beside {
+                match (grain, front) {
+                    (0, 2) => sc.v2(p.y, p.x)
+                    (0, _) => sc.v2(p.z, p.x)
+                    (1, 2) => sc.v2(p.x, p.y)
+                    (1, _) => sc.v2(p.z, p.y)
+                    (_, 0) => sc.v2(p.y, p.z)
+                    (_, _) => sc.v2(p.x, p.z)
+                }
+            } else {
+                match front {
+                    2 => sc.v2(if n.z >= 0.0 { p.x } else { -p.x }, p.y)
+                    0 => sc.v2(if n.x >= 0.0 { p.y } else { -p.y }, p.z)
+                    _ => sc.v2(if n.y >= 0.0 { -p.x } else { p.x }, p.z)
+                }
+            }
+        }
+        if how.rect is .Some(r) {
+            let low = at[0]
+            let high = at[0]
+            for q in at {
+                low = sc.v2(std.f64.min(low.x, q.x), std.f64.min(low.y, q.y))
+                high = sc.v2(std.f64.max(high.x, q.x), std.f64.max(high.y, q.y))
+            }
+            for q in mut at {
+                let v = if beside { r[1] + q.y } else { r[1] + share(q.y, low.y, high.y) * (r[3] - r[1]) }
+                q = sc.v2(r[0] + share(q.x, low.x, high.x) * (r[2] - r[0]), v)
+            }
+        }
+        m.faces[fi].uvs = [[q.x.to_f32(), q.y.to_f32()] for q in at]
+    }
+}
+/// How far `x` is on the way from `low` to `high`.
+priv fn share(x: f64, low: f64, high: f64) -> f64 { if high > low { (x - low) / (high - low) } else { 0.0 } }
+
+/// Find the pieces of a texture layout that hang together. `uv` and `cut` hold one entry per corner,
+/// face after face. A true `cut` marks the edge that starts at that corner as a seam. Two faces hang
+/// together when neither side marks their shared edge and both give its ends the same coordinates.
+pub fn indexed_islands(m: sc.Mesh, uv: [[f32; 2]], cut: [bool]) -> Vec<Vec<u64>> fails { sc.Error } {
+    let first: Vec<u64> = [0]
+    for f in m.faces { first.push(first[first.len() - 1] + f.ring.len()) }
+    let corners = first[m.faces.len()]
+    if uv.len() != corners { fail sc.err("indexed_islands: expected $corners UV corners, got ${uv.len()}") }
+    if cut.len() != corners { fail sc.err("indexed_islands: expected $corners cut flags, got ${cut.len()}") }
+    for i in 0..corners { if !std.f32.is_finite(uv[i][0]) || !std.f32.is_finite(uv[i][1]) { fail sc.err("indexed_islands: non-finite UV at corner $i") } }
+    let sides: Map<(u64, u64), (u64, u64)> = Map.new()
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring
+        if ring.len() < 3 { fail sc.err("indexed_islands: face $fi has fewer than 3 vertices") }
+        for i in 0..ring.len() {
+            let a = ring.at(i)
+            let b = ring.after(i)
+            if a >= m.verts.len() || b >= m.verts.len() { fail sc.err("indexed_islands: vertex index out of range on face $fi") }
+            if a == b { fail sc.err("indexed_islands: degenerate edge on face $fi") }
+            for j in i + 1..ring.len() { if ring.at(j) == a { fail sc.err("indexed_islands: repeated vertex $a in face $fi") } }
+            if sides.contains((a, b)) { fail sc.err("indexed_islands: duplicate directed edge ($a, $b)") }
+            sides.insert((a, b), (fi, i))
+        }
+    }
+    let groups = sc.Groups.new(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring
+        for i in 0..ring.len() {
+            let .Some(there) = sides.lookup((ring.after(i), ring.at(i))) else { continue }
+            let (g, j) = there
+            let next = first[fi] + (i + 1) % ring.len()
+            let other = first[g] + (j + 1) % m.faces[g].ring.len()
+            if cut[first[fi] + i] || cut[first[g] + j] || uv[first[fi] + i] != uv[other] || uv[next] != uv[first[g] + j] { continue }
+            groups.join(fi, g)
+        }
+    }
+    let place: Map<u64, u64> = Map.new()
+    let out: Vec<Vec<u64>> = []
+    for fi in 0..m.faces.len() {
+        let g = groups.find(fi)
+        if place.lookup(g) is .Some(at) {
+            out[at].push(fi)
+        } else {
+            place.insert(g, out.len())
+            out.push([fi])
+        }
+    }
+    out
+}

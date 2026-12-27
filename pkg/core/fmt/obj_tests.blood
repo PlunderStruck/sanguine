@@ -1,0 +1,99 @@
+namespace sc.fmt.obj
+
+priv fn refusal(text: str) -> str { try { "${read(text)?.len()} parts" } catch { sc.Error { msg } => msg } }
+priv const CORNER: str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+
+test "lines may end in any of the three ways" {
+    for eol in ["\r", "\n", "\r\n"] {
+        let parts = read("v 0 0 0${eol}v 1 0 0${eol}v 0 1 0${eol}f 1 2 3")?
+        assert parts.len() == 1 && parts[0].name == "mesh" && parts[0].mesh.faces.len() == 1
+    }
+    assert sc.import.obj_up_axis("# up: Y\rv 0 0 0\r") == .Some(true)
+}
+
+test "objects become parts, and groups only when there are no objects" {
+    let both = "g first\n${CORNER}o left  side\nf -4 -2 -3\ng ignored\nf 1/1/1 2//2 4/3\no left_side\nf 2 3 4\no\nf 1 2 3\no unused\n"
+    let parts = read(both)?
+    assert sc.fmt.part_names(parts) == ["first", "left_side", "left_side_2", "mesh"]
+    assert parts[0].mesh.is_closed() && parts[0].mesh.signed_volume() > 0.0
+    assert parts[1].mesh.verts.len() == 4 && parts[1].mesh.faces.len() == 2
+    assert sc.fmt.part_names(read("${CORNER}g a b\nf 1 2 3\ng\nf 1 2 4\ng c\n")?) == ["mesh", "a_b", "mesh_2"]
+}
+
+test "up direction from the caller, the header or neither" {
+    let tall = "\n#  UP: y-up \nv 0 0 0\nv 1 0 0\nv 0 3 0\nf 1 2 3\n"
+    assert read(tall)?[0].mesh.aabb().max == sc.v3(1.0, 0.0, 3.0)
+    assert read(tall, .Some(false))?[0].mesh.aabb().max == sc.v3(1.0, 3.0, 0.0)
+    assert sc.import.obj_up_axis("v 0 0 0\n# up: Y\n").is_none()
+    assert sc.import.obj_up_axis("# up: sideways\n# up: Z") == .Some(false)
+    let blank = ""
+    for _ in 0..31 { blank.push("\n") }
+    assert sc.import.obj_up_axis("$blank# up: Y") == .Some(true)
+    assert sc.import.obj_up_axis("$blank\n# up: Y").is_none()
+}
+
+test "comments and long lines" {
+    let parts = read("v 0 0 0 # x\nv 1 0 \\\n0\nv 0 1 0\nf 1 \\ # why\n 2 \\\n 3\n#f 1 2 9\n")?
+    assert parts[0].mesh.faces.len() == 1
+    assert refusal("f 1 2 3 \\") == "OBJ unfinished line continuation"
+}
+
+test "wrong OBJ files are refused with a reason" {
+    assert refusal("") == "OBJ contained no valid faces"
+    assert refusal("v 1 2") == "OBJ v missing z"
+    assert refusal("v 1 2 x") == "OBJ v z: invalid float literal"
+    assert refusal("v 1 2 nan") == "OBJ contains non-finite vertex coordinate"
+    let three = "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+    assert refusal("${three}f 0 1 2") == "OBJ 0 vertex index is invalid"
+    assert refusal("${three}f 1 2 4") == "OBJ vertex index 4 out of bounds (3)"
+    assert refusal("${three}f 1 2 -4") == "OBJ negative vertex index out of range"
+    assert refusal("${three}f 1 2 -9223372036854775808") == "OBJ negative vertex index out of range"
+    assert refusal("${three}f 1 2 9223372036854775808") == "OBJ face index '9223372036854775808': number too large to fit in target type"
+    assert refusal("${three}f 1 2 a/1") == "OBJ face index 'a/1': invalid digit found in string"
+    assert refusal("${three}f 1 2 2\nf 1 2") == "OBJ contained no valid faces"
+}
+
+/// A plain OBJ text of the parts, to read back.
+priv fn text_of(parts: Vec<sc.fmt.Part>) -> str {
+    let out = ""
+    let base: u64 = 1
+    for p in parts {
+        out.push("o ${p.name}\n")
+        for v in p.mesh.verts { out.push("v ${sc.num(v.x)} ${sc.num(v.y)} ${sc.num(v.z)}\n") }
+        for f in p.mesh.faces {
+            out.push("f")
+            for v in f.ring.view() { out.push(" ${v + base}") }
+            out.push("\n")
+        }
+        base += p.mesh.verts.len()
+    }
+    out
+}
+test "parts written as OBJ text come back the same" {
+    verify.property(seed: 41, trials: 200) { mut t =>
+        let parts = [sc.fmt.Part { name: "p$i", mesh: sc.fmt.any_mesh(mut t) } for i in 0..1 + t.pick(3)]
+        let back = read(text_of(parts))?
+        for p in back { sc.fmt.assert_sound(p.mesh) }
+        sc.fmt.part_names(back) == sc.fmt.part_names(parts) && [sc.fmt.outlines(p.mesh) for p in back] == [sc.fmt.outlines(p.mesh) for p in parts]
+    }
+}
+
+test "any bytes given to the OBJ reader give parts or an error" (seed: u64, mut t: std.Tape) {
+    let good = sc.fmt.bytes_of("# up: Y\ng a\n${CORNER}o b c\nf -1/2 -2/3/4 -3//1 \\\n 1\n")
+    let parts = try { read(sc.fmt.damaged(good, mut t))? } catch { sc.Error { .. } => [] }
+    for p in parts { sc.fmt.assert_sound(p.mesh) }
+}
+
+test "OBJ files written by the exporter give the same parts back, whichever way is up" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 71, trials: 200) { mut t =>
+            let parts = sc.fmt.any_parts(mut t)
+            for p in mut parts { p = sc.fmt.unpainted(p) }
+            let y_up = t.pick(2) == 1
+            let now = read(sc.export.scene_obj(sc.fmt.views(parts), y_up)?)?
+            // A name ends at a blank in OBJ, so the exporter joins its words.
+            for p in mut parts { p.name = p.name.replace(" ", "_") }
+            sc.fmt.same_parts(parts, now, 4)?
+        }
+    }
+}

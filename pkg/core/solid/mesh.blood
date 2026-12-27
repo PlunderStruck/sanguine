@@ -1,0 +1,658 @@
+namespace sc.solid
+
+/// How finely to draw a skin. Zero means: choose from the size of the shape.
+@derive(Copy) pub struct Detail {
+    /// The farthest a triangle may be from the true skin.
+    pub tol: f64 = 0.0
+    /// Features smaller than this may be missed or softened.
+    pub smallest: f64 = 0.0
+    /// The longest triangle side, roughly.
+    pub largest: f64 = 0.0
+    /// The most a curved skin may turn from one triangle to the next.
+    pub turn_deg: f64 = 12.0
+    /// Put a triangle side wherever one exact surface ends and the next begins, also where the skin runs on smoothly.
+    /// CAD files need this. It takes longer and gives more triangles.
+    pub borders: bool = false
+    /// Stop with an error rather than use more small cubes than this.
+    pub max_cells: u64 = 80_000_000
+    /// Stop with an error as soon as it is clear that more triangles than this are needed. 0 for no limit.
+    pub max_faces: u64 = 0
+    /// Only find out about how many triangles it takes. The skin may still pass through itself.
+    pub count_only: bool = false
+}
+/// The tolerance for a shape of this size.
+fn Detail.tol_for(how: sc.solid.Detail, room: sc.Aabb) -> f64 { if how.tol > 0.0 { how.tol } else { room.size().largest() * 1e-4 } }
+
+/// Separate pieces up to this long may be mere scraps.
+fn Detail.speck(how: sc.solid.Detail, tol: f64) -> f64 { sc.greater(10.0 * tol, how.smallest) }
+fn Detail.thrift(how: sc.solid.Detail, room: sc.Aabb) -> Thrift {
+    Thrift { tol: how.tol_for(room), turn: std.f64.cos(sc.radians(how.turn_deg)), longest: if how.largest > 0.0 { how.largest } else { std.f64.INFINITY }, hair: 1e-9 * room.size().len(), speck: how.speck(how.tol_for(room)) }
+}
+
+/// A finished triangle: corner numbers, the skin's exact direction at each corner, and the material.
+@derive(Copy) pub struct Tri { pub v: [u32; 3], pub n: [sc.V3; 3], pub mat: u16 }
+/// A drawn skin: closed, with every corner on the true shape.
+pub struct Skin { pub verts: Vec<sc.V3>, pub tris: Vec<sc.solid.Tri> }
+
+/// The grid: cubes of side `step` << level, counted from `from`.
+@derive(Copy) struct Grid { from: sc.V3, step: f64, tol: f64, turn: f64, widest: u32, borders: bool }
+@derive(Copy) struct Spot { x: u32, y: u32, z: u32, level: u32 }
+fn Grid.cell(g: Grid, p: Spot) -> Cell {
+    let side = g.step * (1u64 << p.level).to_f64()
+    Cell { at: g.from.add(sc.v3(p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5).scale(side)), h: side * 0.5 }
+}
+fn Grid.corner(g: Grid, p: Spot, i: u64) -> sc.V3 {
+    // From whole numbers, so that neighbours of any size agree on it to the last digit.
+    let k = 1u64 << p.level
+    let at = sc.v3((p.x.to_u64() + (i & 1)).wrapping_mul(k).to_f64(), (p.y.to_u64() + ((i >> 1) & 1)).wrapping_mul(k).to_f64(), (p.z.to_u64() + (i >> 2)).wrapping_mul(k).to_f64())
+    g.from.add(at.scale(g.step))
+}
+@inline(always) fn Spot.child(p: Spot, i: u64) -> Spot {
+    let b = i.to_u32()
+    Spot { x: p.x * 2 + (b & 1), y: p.y * 2 + ((b >> 1) & 1), z: p.z * 2 + (b >> 2), level: p.level - 1 }
+}
+
+const NONE: u32 = 0xFFFFFFFF
+/// A cube of the tree. `kids` is the first of its 8 smaller cubes, 0 when it has none. `knot` is its first triangle corner.
+@derive(Copy) struct Cube { kids: u32, knot: u32, signs: u8, level: u8 }
+/// A part of the tree. What did not fit in is left to grow from `buds`. `work` is about how much it took.
+struct Twig { cubes: Vec<Cube>, knots: Vec<Knot>, touched: Vec<Spot>, buds: Vec<Bud> = [], work: u64 = 0 }
+/// A cube that is still to be judged, its place in the tree, and what the shape is made of around it.
+struct Bud { at: Spot, slot: u32, steps: Vec<Step> }
+/// A part of the tree gets no larger than about this many cubes, so that no thread is left alone with the hard places.
+/// Every fillet whose ball is followed in a cube makes it count for this many more.
+priv const FULL: u64 = 512
+priv const FOLLOWED: u64 = 8
+priv fn work_of(steps: [Step]) -> u64 {
+    let n = 1u64
+    for x in steps { if x.op is .Join { with } | .Meet { with } && with.rolls() { n += FOLLOWED } }
+    n
+}
+/// How many cubes the tree may have.
+struct Budget { most: u64 }
+
+@derive(Copy, Eq) enum Verdict { Split, Done }
+
+/// The radius of the smallest ball that has to be followed, 0 without any or where there are bumps.
+priv fn smallest_ball(steps: [Step]) -> f64 {
+    let out = std.f64.INFINITY
+    for x in steps { match x.op {
+        .Join { with } | .Meet { with } => { if with.rolls() && with.kind is .Round { r } { out = sc.lesser(out, r) } }
+        .Rough { .. } => { return 0.0 }
+        _ => {}
+    } }
+    if out == std.f64.INFINITY { 0.0 } else { out }
+}
+
+/// Decide about one cube: either it is finished (and `cube` and `knots` say how), or it must be split.
+priv fn Solid.judge(s: sc.solid.Solid, g: Grid, t: Pieces, local: Local, at: Spot, mut cube: Cube, mut knots: Vec<Knot>, mut d: Desk) -> Verdict {
+    let f = local.form
+    cube = Cube { kids: 0, knot: NONE, signs: 0, level: at.level.to_u8() }
+    let last = at.level == 0
+    let thin = t.thin.touches(at)
+    if thin && !last { return .Split }
+    // Where a fillet that has to be followed ends, the distance can jump, and what is known of a cube can be a little
+    // wrong. The smallest ones then all look at their corners, so that neighbours agree.
+    if !thin && (!last || (!f.uneven && s.steps[s.steps.len() - 1].even)) {
+        if f.min > 0.0 { return .Done }
+        if f.max < 0.0 {
+            cube.signs = 255
+            return .Done
+        }
+    }
+    if !last && at.level > g.widest { return .Split }
+    if last { d.touched.push(at) }
+    let c = g.cell(at)
+    d.st.settle_in(c, local.steps)
+    // Where the ball of a fillet may jump, little is known of a cube, however small it is, and nothing can be left out.
+    let tiny = !last && c.h < 0.125 * smallest_ball(local.steps)
+    if !last && !tiny && (local.leaves > 5 || local.faces > 6) { return .Split }
+    let dist: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let signs: u64 = 0
+    let bend = 0.0
+    let least = std.f64.abs(f.d)
+    for i in 0..8u64 {
+        let p = g.corner(at, i)
+        let v = s.at_corner(g, local.steps, at, i, mut d)
+        dist[i] = v
+        let b = i.to_u32()
+        if (v < 0.0) != (thin && t.thin.has_corner(at.x + (b & 1), at.y + ((b >> 1) & 1), at.z + (b >> 2))) { signs |= 1u64 << i }
+        bend = sc.greater(bend, std.f64.abs(v - f.d - f.g.dot(p.sub(c.at))))
+        least = sc.lesser(least, std.f64.abs(v))
+    }
+    let count = t.count[signs].to_u64()
+    cube.signs = signs.to_u8()
+    if count == 0 {
+        // If a cube much smaller than the ball looks smooth from its corners and middle, it has at most a speck inside.
+        // Should the skin of a neighbour end at this cube, it is looked at again.
+        if tiny {
+            let mid = s.run(local.steps, c.at, mut d.st)
+            let (off, close) = (0.0f64, sc.lesser(least, std.f64.abs(mid.d)))
+            for i in 0..8u64 { off = sc.greater(off, std.f64.abs(dist[i] - mid.d - mid.g.dot(g.corner(at, i).sub(c.at)))) }
+            if close > 2.0 * off && (mid.d < 0.0) == (signs == 255) { return .Done }
+        }
+        // Smooth here and clearly bent less than it is far away: nothing hides between the corners.
+        return if last || (!f.kink && least > 2.0 * bend && (f.d < 0.0) == (signs == 255)) { .Done } else { .Split }
+    }
+    if count > 1 && !last { return .Split }
+    let from = knots.len()
+    for piece in 0..count {
+        if thin {
+            knots.push(s.settle_thin(g, at, c, signs, [e for e in 0..12u64 if t.of_edge[signs * 12 + e].to_u64() == piece], mut d))
+            continue
+        }
+        d.hits.clear()
+        for e in 0..12u64 {
+            if t.of_edge[signs * 12 + e].to_u64() != piece { continue }
+            let (a, b) = edge_ends(e)
+            let (i, o) = if dist[a] < 0.0 { (a, b) } else { (b, a) }
+            let h = s.at_edge(g, local.steps, at, i, o, dist[i], dist[o], mut d)
+            d.hits.push(h)
+        }
+        let k = if !g.borders { s.settle(local.steps, c, f.kink, last || tiny, mut d) } else if s.settle_on_border(local.steps, c, f.kink, last, tiny, g.tol, mut d) is .Some(x) { x } else {
+            if !last { return .Split }
+            s.settle(local.steps, c, f.kink, last, mut d)
+        }
+        if !last && !s.fits(g, local, k, c, mut d) { return .Split }
+        for h in d.hits { k.gap = sc.greater(k.gap, h.off) }
+        knots.push(k)
+    }
+    cube.knot = from.to_u32()
+    .Done
+}
+
+/// The triangle corner of a cube that is larger than the smallest, with `more` places on the skin that it has to go with.
+priv fn Solid.look_again(s: sc.solid.Solid, g: Grid, t: Pieces, local: Local, at: Spot, signs: u64, more: [Hit], mut d: Desk) -> Option<Knot> {
+    d.hits.clear()
+    for e in 0..12u64 {
+        if t.of_edge[signs * 12 + e] == 15 { continue }
+        let (a, b) = edge_ends(e)
+        let (i, o) = if (signs >> a) & 1 == 1 { (a, b) } else { (b, a) }
+        let (p, q) = (g.corner(at, i), g.corner(at, o))
+        d.hits.push(s.crossing(local.steps, p, q, s.run(local.steps, p, mut d.st).d, s.run(local.steps, q, mut d.st).d, mut d.st))
+    }
+    for h in more { d.hits.push(h) }
+    let c = g.cell(at)
+    let .Some(k) = s.settle_on_border(local.steps, c, local.form.kink, false, false, g.tol, mut d) else { return .None }
+    if s.fits(g, local, k, c, mut d) { .Some(k) } else { .None }
+}
+
+/// Whether one triangle corner is enough for this cube: everything of the skin that is found in it must be close to
+/// the surfaces meeting at that corner.
+priv fn Solid.fits(s: sc.solid.Solid, g: Grid, local: Local, k: Knot, c: Cell, mut d: Desk) -> bool {
+    for h in d.hits { if !k.follows(h, g.tol, g.turn) { return false } }
+    if !local.form.kink {
+        // Smooth, but it may still ripple between the crossings. A small bend rules that out; otherwise look.
+        if local.form.lo + local.form.hi <= 2.0 * g.tol { return true }
+    }
+    for i in 0..9u64 {
+        let w = c.h * 0.77
+        let p = if i == 8 { c.at } else { c.at.add(sc.v3(if i & 1 == 0 { -w } else { w }, if i & 2 == 0 { -w } else { w }, if i & 4 == 0 { -w } else { w })) }
+        let h = s.drop_onto(local.steps, p, mut d, 3)
+        if holds(c, h.p, 1.0) && !k.follows(h, g.tol, g.turn) { return false }
+    }
+    !local.form.kink || s.has_all_creases(g, local.steps, k, c, mut d)
+}
+
+/// Build the whole tree below one cube.
+priv fn Solid.grow_twig(s: sc.solid.Solid, g: Grid, t: Pieces, steps: [Step], at: Spot, pool: Desks) -> Twig {
+    let out = Twig { cubes: [Cube { kids: 0, knot: NONE, signs: 0, level: at.level.to_u8() }], knots: [], touched: [] }
+    let d = pool.take()
+    s.grow_cube(g, t, steps, at, 0, mut out, mut d)
+    out.touched = std.mem.take(mut d.touched)
+    pool.back(d)
+    out
+}
+priv fn Solid.grow_cube(s: sc.solid.Solid, g: Grid, t: Pieces, steps: [Step], at: Spot, slot: u64, mut out: Twig, mut d: Desk) {
+    if out.work >= FULL {
+        out.buds.push(Bud { at, slot: slot.to_u32(), steps: steps.to_vec() })
+        return
+    }
+    let local = s.narrow(steps, g.cell(at), mut d.pad)
+    out.work += work_of(local.steps)
+    let cube = out.cubes[slot]
+    let v = s.judge(g, t, local, at, mut cube, mut out.knots, mut d)
+    d.st.leave()
+    if v is .Done {
+        out.cubes[slot] = cube
+    } else { s.grow_kids(g, t, local.steps, at, slot, mut out, mut d) }
+    d.pad.back(local.steps)
+}
+priv fn Solid.grow_kids(s: sc.solid.Solid, g: Grid, t: Pieces, steps: [Step], at: Spot, slot: u64, mut out: Twig, mut d: Desk) {
+    let kids = out.cubes.len()
+    for _ in 0..8u64 { out.cubes.push(Cube { kids: 0, knot: NONE, signs: 0, level: 0 }) }
+    out.cubes[slot] = Cube { kids: kids.to_u32(), knot: NONE, signs: 0, level: at.level.to_u8() }
+    for i in 0..8u64 { s.grow_cube(g, t, steps, at.child(i), kids + i, mut out, mut d) }
+}
+
+/// Draw the skin with triangles. Flat areas get few large ones and tight curves many small ones; creases and corners
+/// are kept exactly, and the result is always closed.
+pub fn Solid.mesh(s: sc.solid.Solid, how: sc.solid.Detail) -> sc.solid.Skin needs { std.tasks.Tasks } fails { sc.Error } {
+    let own = s.clone()
+    own.mesh_and_learn(how)?
+}
+/// The same. `s` keeps what was found out about its fillets on the way, and has easier bevels when only those work out.
+fn Solid.mesh_and_learn(mut s: sc.solid.Solid, how: sc.solid.Detail) -> sc.solid.Skin needs { std.tasks.Tasks } fails { sc.Error } {
+    let made = try s.mesh_in_pool(how)
+    let .Err(e) = made else { return made? }
+    if !e.msg.starts_with(TOO_MANY) && move s.eased() is .Some(k) {
+        let again = try k.mesh_in_pool(how)
+        if again.is_ok() {
+            s = move k
+            return again?
+        }
+    }
+    fail e.clone()
+}
+priv fn Solid.mesh_in_pool(mut s: sc.solid.Solid, how: sc.solid.Detail) -> sc.solid.Skin needs { std.tasks.Tasks } fails { sc.Error } {
+    let pool = desks()
+    let made = try s.mesh_with(how, pool)
+    pool.close()
+    match made {
+        .Ok(skin) => skin
+        .Err(e) => fail e
+    }
+}
+priv fn Solid.mesh_with(mut s: sc.solid.Solid, how: sc.solid.Detail, pool: Desks) -> sc.solid.Skin needs { std.tasks.Tasks } fails { sc.Error } {
+    let bb = s.bounds()
+    if !bb.is_valid() { return Skin { verts: [], tris: [] } }
+    let size = bb.size()
+    let long = sc.greater(size.x, sc.greater(size.y, size.z))
+    if !std.f64.is_finite(long) || !bb.min.is_finite() { fail sc.err("this shape never ends: cut it to a finite size first") }
+    let tol = how.tol_for(bb)
+    let smallest = sc.greater(if how.smallest > 0.0 { how.smallest } else { tol }, long / 262144.0)
+    let t = pieces()
+    let wider = 0.0
+    // Shapes made of round numbers would put flat faces exactly on the cubes' own faces. An odd shift avoids that, and
+    // another one is tried in the rare case that rounding errors still made two cubes disagree.
+    for shift in [sc.v3(0.4142135, 0.7320508, 0.2360679), sc.v3(0.1415926, 0.6180339, 0.7182818), sc.v3(0.8740105, 0.2599210, 0.4422495), sc.v3(0.3166247, 0.6055512, 0.1231056)] {
+        let room = long + 2.0 * wider
+        let levels: u32 = 1
+        while smallest * (1u64 << levels).to_f64() < room * 1.02 + 2.0 * smallest { levels += 1 }
+        let side = smallest * (1u64 << levels).to_f64()
+        let largest = if how.largest > 0.0 { how.largest } else { side }
+        let widest = levels
+        while widest > 0 && smallest * (1u64 << widest).to_f64() > largest * 1.01 { widest -= 1 }
+        let slack = side - room
+        let from = bb.center().sub(sc.V3.splat(side * 0.5)).add(shift.sub(sc.V3.splat(0.5)).scale(sc.lesser(slack * 0.5, smallest * 1.7)))
+        let g = Grid { from, step: smallest, tol, turn: std.f64.cos(sc.radians(how.turn_deg)), widest, borders: how.borders }
+        let budget = Budget { most: how.max_cells }
+        t.thin = no_thin()
+        pool.moved()
+        let grown = Grown { from: Map.new(), twigs: [] }
+        let tree = s.plant(g, t, budget, levels, pool, mut grown)?
+        t.thin = s.too_thin(g, tree.touched)
+        if !t.thin.corners.is_empty() { tree = s.plant(g, t, budget, levels, pool, mut grown)? }
+        grown = Grown { from: Map.new(), twigs: [] }
+        let known = Known {}
+        let seams = s.stitch(g, t, tree, known)
+        // Every round makes the cubes in question half as large, so this ends.
+        let stuck: u64 = 0
+        let asked: Map<u32, Vec<Ask>> = Map.new()
+        let tamed: u64 = 0
+        // How many rounds in a row have found triangles too far off.
+        let row: u64 = 0
+        loop {
+            // Smaller cubes elsewhere do not settle a quarrel between the smallest.
+            if !seams.torn.is_empty() { break }
+            let coarse = seams.coarse.clone()
+            let again = asked_again(seams.asks, mut asked, mut coarse)
+            row += 1
+            if coarse.is_empty() && again.is_empty() {
+                row = 0
+                let c = crossed(t, tree, seams)
+                coarse = c.0
+                stuck += c.1
+                known.crossed = tree.knots.len().to_u32()
+            }
+            let wild: Vec<u32> = if coarse.is_empty() && again.is_empty() && g.borders && tamed < 3 { s.wild(g, t, tree, seams.tris) } else { [] }
+            if !wild.is_empty() { tamed += 1 }
+            if coarse.is_empty() && again.is_empty() && wild.is_empty() {
+                let ends = loose_ends(seams.tris)
+                if ends.is_empty() { break }
+                if g.cuts_off(tree, ends) {
+                    // A fillet too large for its place sticks out of the box.
+                    wider = 4.0 * wider + s.widest_blend()
+                    seams.torn = ends
+                    break
+                }
+                coarse = g.around(t, tree, ends)
+                if coarse.is_empty() {
+                    seams.torn = ends
+                    break
+                }
+            }
+            known.measured = tree.knots.len().to_u32()
+            // Where a row of triangles is only just good enough, making the first one smaller spoils the next, and so on
+            // to the end. Go there in ever longer strides.
+            if row > 4 { go_ahead(t, tree, seams.tris, g, 1u64 << std.num.min(row - 4, 10), mut coarse) }
+            s.refine(g, t, budget, mut tree, coarse, again, asked, wild, pool)?
+            seams = s.stitch(g, t, tree, known)
+        }
+        if seams.torn.is_empty() {
+            if highest_step(tree.knots, seams.tris, tol) is .Some(k) {
+                fail sc.err("the rounded or bevelled joint near (${sc.num(k.p.x)}, ${sc.num(k.p.y)}, ${sc.num(k.p.z)}) does not fit there and ends in a step ${sc.num(k.gap)} high; make it smaller, at most half as large as the wall or the gap that it is on")
+            }
+            if !t.thin.corners.is_empty() { join_twins(tree.knots, mut seams.tris) }
+            if how.count_only || how.max_faces > 0 && seams.tris.len() > 2 * how.max_faces {
+                // Cleaning up takes long with so many. It leaves out triangles where the shape is flat, but never more than this.
+                let left = [t for t in seams.tris]
+                if !how.borders { thin_out([k.p for k in tree.knots], mut left, [], [], how.thrift(bb)) }
+                left.retain { t => t.v[0] != t.v[1] }
+                let n = left.len() / (if how.borders { 2 } else { 1 })
+                if how.max_faces > 0 && n > 2 * how.max_faces { fail sc.err("$TOO_MANY $n triangles, more than the limit of ${how.max_faces}") }
+                if how.count_only { return tidy(tree.knots, left) }
+            }
+            if stuck > 0 {
+                s.part_sides(tree.knots, mut seams.tris)
+                part_corners(mut tree.knots, mut seams.tris, smallest)
+                s.untangle(mut tree.knots, mut seams.tris, smallest)?
+            }
+            let tips = s.tips(tol)
+            s.sharpen(tips, smallest, mut tree.knots, mut seams.tris)
+            if !how.borders { return thinned(tidy(tree.knots, seams.tris), tips, how.thrift(bb)) }
+            return tidy(tree.knots, seams.tris)
+        }
+    }
+    fail sc.err("the skin could not be closed at this detail; try a slightly different tolerance")
+}
+
+const TOO_MANY: str = "this much detail needs about"
+/// Where the skin has its highest step, if one is high enough to be seen. A rounded or bevelled joint too large for the
+/// wall or gap it is on ends halfway, and leaves a step there that nobody asked for and that no triangle can follow.
+priv fn highest_step(knots: [Knot], tris: [sc.solid.Tri], tol: f64) -> Option<Knot> {
+    let worst = NONE
+    for t in tris { for v in t.v { if knots[v].gap > 2.0 * tol && (worst == NONE || knots[v].gap > knots[worst].gap) { worst = v } } }
+    if worst == NONE { .None } else { .Some(knots[worst]) }
+}
+/// Add to what is `asked` of each cube. Returns the cubes that have to look again; those that were asked the same before
+/// have to be split.
+priv fn asked_again(asks: [Ask], mut asked: Map<u32, Vec<Ask>>, mut coarse: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in asks {
+        let none: Vec<Ask> = []
+        let known = asked.lookup(a.cube).unwrap_or(none)
+        if known.any({ b => same_sheet(.Some(a.on), .Some(b.on), b.hit.p) }) {
+            if !out.contains(a.cube) { coarse.push(a.cube) }
+            continue
+        }
+        known.push(a)
+        asked.insert(a.cube, known)
+        if !out.contains(a.cube) { out.push(a.cube) }
+    }
+    out
+}
+/// The smallest cubes with a corner of a triangle that cuts far through the shape. Their corners went along a border to
+/// where no triangle of theirs can follow.
+priv fn Solid.wild(s: sc.solid.Solid, g: Grid, t: Pieces, tree: Twig, tris: [sc.solid.Tri]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let home = homes(t, tree)
+    let near = [i for i in 0..tris.len() if tris[i].v.any({ v => tree.cubes[home[v].to_u64()].level == 0 })]
+    let far = s.distances([tree.knots[tris[i].v[0]].p.add(tree.knots[tris[i].v[1]].p).add(tree.knots[tris[i].v[2]].p).scale(1.0 / 3.0) for i in near])
+    let out: Vec<u32> = []
+    for j in 0..near.len() {
+        if std.f64.abs(far[j]) <= sc.greater(2.0 * g.tol, 0.5 * g.step) { continue }
+        for v in tris[near[j]].v { if tree.cubes[home[v].to_u64()].level == 0 && !out.contains(home[v]) { out.push(home[v]) } }
+    }
+    out
+}
+/// What to do with a cube that is not good as it is: keep its corner to itself, split it, or look for a corner again with
+/// what is asked of it and split it if there is none.
+priv enum Again { Tame, Split, Look(Vec<Hit>) }
+priv fn Solid.grow_again(s: sc.solid.Solid, g: Grid, t: Pieces, at: Spot, cube: Cube, how: Again, mut d: Desk) -> Twig {
+    let out = Twig { cubes: [cube], knots: [], touched: [] }
+    let local = s.narrow(s.steps, g.cell(at), mut d.pad)
+    if how is .Tame {
+        let cube = cube
+        let _ = s.judge(Grid { borders: false, ..g }, t, local, at, mut cube, mut out.knots, mut d)
+        d.st.leave()
+        out.cubes[0] = cube
+        return out
+    }
+    if how is .Look(more) && s.look_again(g, t, local, at, cube.signs.to_u64(), more, mut d) is .Some(k) {
+        out.cubes[0].knot = 0
+        out.knots.push(k)
+        return out
+    }
+    s.grow_kids(g, t, local.steps, at, 0, mut out, mut d)
+    out.touched = std.mem.take(mut d.touched)
+    out
+}
+/// Split the `coarse` cubes and grow what is below them. The cubes in `again` find a new corner with what is `asked` of
+/// them, and are split if there is none. Those in `wild` keep their corners to themselves.
+priv fn Solid.refine(mut s: sc.solid.Solid, g: Grid, t: Pieces, b: Budget, mut tree: Twig, coarse: [u32], again: [u32], asked: Map<u32, Vec<Ask>>, wild: [u32], pool: Desks) -> () needs { std.tasks.Tasks } fails { sc.Error } {
+    let wanted: Vec<bool> = Vec.filled(tree.cubes.len(), false)
+    for c in again { wanted[c.to_u64()] = true }
+    let split: Vec<bool> = Vec.filled(tree.cubes.len(), false)
+    let tame: Vec<bool> = Vec.filled(tree.cubes.len(), false)
+    for c in wild {
+        wanted[c.to_u64()] = true
+        tame[c.to_u64()] = true
+    }
+    for c in coarse {
+        wanted[c.to_u64()] = true
+        split[c.to_u64()] = true
+    }
+    let jobs: Vec<(Spot, u32)> = []
+    let todo: Vec<(Spot, u32)> = [(Spot { x: 0, y: 0, z: 0, level: tree.cubes[0].level.to_u32() }, 0)]
+    while todo.try_pop() is .Some(j) {
+        let c = tree.cubes[j.1.to_u64()]
+        if c.kids != 0 {
+            for i in 0..8u64 { todo.push((j.0.child(i), c.kids + i.to_u32())) }
+        } else if wanted[j.1.to_u64()] { jobs.push(j) }
+    }
+    let twigs = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let none: Vec<Ask> = []
+        let how: Again = if tame[j.1.to_u64()] { .Tame } else if split[j.1.to_u64()] { .Split } else { .Look([a.hit for a in asked.lookup(j.1).unwrap_or(none)]) }
+        let d = pool.take()
+        let out = s.grow_again(g, t, j.0, tree.cubes[j.1.to_u64()], how, mut d)
+        pool.back(d)
+        out
+    }
+    pool.share(mut s)
+    let buds = tree.graft([j.1 for j in jobs], twigs, b)?
+    s.grow_all(g, t, b, move buds, pool, mut tree, mut Grown { from: Map.new(), twigs: [] })?
+}
+/// Take away separate pieces that hold next to nothing, such as two triangles back to back, and those no longer than
+/// `speck` that are nowhere near as thick as the tolerance. Where walls are too thin for the cubes, bits of them are left.
+/// Of longer ones only those go that are thousands of times thinner than it: what is left where two faces are flush.
+/// Hollows that thin are filled however long they are: they lie where two faces touch, and would be cracks no one asked for.
+fn sweep(verts: [sc.V3], mut tris: Vec<sc.solid.Tri>, tol: f64, speck: f64) {
+    // The triangles at corner `v` are `at[first[v]..first[v + 1]]`.
+    let first: Vec<u32> = Vec.filled(verts.len() + 1, 0u32)
+    for t in tris { for v in t.v { first[v + 1] += 1 } }
+    for v in 0..verts.len() { first[v + 1] += first[v] }
+    let at: Vec<u32> = Vec.filled(3 * tris.len(), 0u32)
+    let next = first.clone()
+    for i in 0..tris.len() { for v in tris[i].v {
+        at[next[v]] = i.to_u32()
+        next[v] += 1
+    } }
+    // Two triangles back to back, wherever they hang. The skin stays closed without them.
+    for i in 0..tris.len() {
+        let v = tris[i].v
+        if v[0] == v[1] { continue }
+        for j in at[first[v[0]].to_u64()..first[v[0] + 1].to_u64()] {
+            if j.to_u64() <= i || tris[j].third(v[0], v[2]) != v[1] { continue }
+            tris[i].v = [0, 0, 0]
+            tris[j].v = [0, 0, 0]
+            break
+        }
+    }
+    let seen = Vec.filled(tris.len(), false)
+    let most = 0.0
+    let specks: Vec<(f64, Vec<u32>)> = []
+    for start in 0..tris.len() {
+        if seen[start] || tris[start].v[0] == tris[start].v[1] { continue }
+        seen[start] = true
+        let piece: Vec<u32> = [start.to_u32()]
+        let done: u64 = 0
+        let (volume, area) = (0.0f64, 0.0f64)
+        let o = verts[tris[start].v[0]]
+        let box = sc.Aabb.empty()
+        while done < piece.len() {
+            let v = tris[piece[done]].v
+            done += 1
+            let (a, b, c) = (verts[v[0]].sub(o), verts[v[1]].sub(o), verts[v[2]].sub(o))
+            volume += a.dot(b.cross(c)) / 6.0
+            area += b.sub(a).cross(c.sub(a)).len() * 0.5
+            for w in v { box.include(verts[w]) }
+            for x in 0..3u64 {
+                let (p, q) = (v[x], v[(x + 1) % 3])
+                for j in at[first[p].to_u64()..first[p + 1].to_u64()] { if !seen[j] && tris[j].v[0] != tris[j].v[1] && tris[j].v.any({ w => w == q }) {
+                    seen[j] = true
+                    piece.push(j)
+                } }
+            }
+        }
+        let holds = std.f64.abs(volume)
+        most = sc.greater(most, holds)
+        let size = box.size().len()
+        // Half of how thick it is on the whole, against the tolerance.
+        let thin = if volume < 0.0 || size <= speck { 0.05 } else { 1e-4 }
+        if holds <= 1e-9 * size * area { for i in piece { tris[i].v = [0, 0, 0] } } else if holds <= thin * tol * area { specks.push((holds, move piece)) }
+    }
+    // A shape that is nothing but a speck stays.
+    for (holds, piece) in specks { if holds < most { for i in piece { tris[i].v = [0, 0, 0] } } }
+}
+/// The same skin with as few triangles as the tolerance allows.
+fn thinned(move s: sc.solid.Skin, tips: [Tip], how: Thrift) -> sc.solid.Skin needs { std.tasks.Tasks } {
+    thin_safely(s.verts, mut s.tris, [], tips, how)
+    sweep(s.verts, mut s.tris, how.tol, how.speck)
+    tidy([Knot { p, n: [sc.AXIS_Z, sc.AXIS_Z, sc.AXIS_Z], leaf: [0, 0, 0], k: 1 } for p in s.verts], [t for t in s.tris if t.v[0] != t.v[1]])
+}
+/// Thin out these triangles, each on its surface `on`. Where that makes the skin pass through itself, the corners stay,
+/// and so do those at the `tips`.
+fn thin_safely(verts: [sc.V3], mut tris: Vec<sc.solid.Tri>, on: [u32], tips: [Tip], how: Thrift) needs { std.tasks.Tasks } {
+    let held: Vec<bool> = []
+    if !tips.is_empty() {
+        let sharp = sc.bvh.build([sc.Aabb.of([t.p]).grown(hair(t.p)) for t in tips])
+        held = [sharp.any_near_box(sc.Aabb.of([v]), 0.0) { _ => true } for v in verts]
+    }
+    let reach = 0.0
+    for _ in 0..5u64 {
+        let few = tris.clone()
+        thin_out(verts, mut few, on, held, how)
+        let left = [t.v for t in few if t.v[0] != t.v[1]]
+        let pairs = sc.check.weave(verts, left).crossings()
+        if pairs.is_empty() {
+            tris = few
+            return
+        }
+        if held.is_empty() { held = Vec.filled(verts.len(), false) }
+        let boxes: Vec<sc.Aabb> = []
+        for (a, b) in pairs { for i in [a, b] {
+            let v = left[i.to_u64()]
+            let box = sc.Aabb.of([verts[v[0]], verts[v[1]], verts[v[2]]])
+            boxes.push(sc.Aabb.of([box.min.sub(box.size().scale(reach)), box.max.add(box.size().scale(reach))]))
+        } }
+        let near = sc.bvh.build(boxes)
+        for v in 0..verts.len() { if !held[v] { held[v] = near.any_near_box(sc.Aabb.of([verts[v]]), 0.0) { _ => true } } }
+        reach = 2.0 * reach + 0.5
+    }
+}
+/// Drop the corners that no triangle uses any more.
+fn tidy(knots: [Knot], move tris: Vec<sc.solid.Tri>) -> sc.solid.Skin {
+    let to: Vec<u32> = Vec.filled(knots.len(), NONE)
+    let verts: Vec<sc.V3> = []
+    for t in mut tris {
+        for i in 0..3u64 {
+            let v = t.v[i].to_u64()
+            if to[v] == NONE {
+                to[v] = verts.len().to_u32()
+                verts.push(knots[v].p)
+            }
+            t.v[i] = to[v]
+        }
+    }
+    Skin { verts, tris }
+}
+
+/// Parts of the tree and the cubes that they grew from, to be used again when the tree is grown once more.
+struct Grown { from: Map<u64, u64>, twigs: Vec<Twig> }
+/// So many branches keep all threads busy to the end, however little of the shape is hard to draw.
+priv const BRANCHES: u64 = 2048
+/// Grow the tree: level by level at first, then every remaining branch by itself. Branches of `before` that touch nothing
+/// thin are as they were.
+fn Solid.plant(mut s: sc.solid.Solid, g: Grid, t: Pieces, b: Budget, levels: u32, pool: Desks, mut before: Grown) -> Twig needs { std.tasks.Tasks } fails { sc.Error } {
+    let out = Twig { cubes: [Cube { kids: 0, knot: NONE, signs: 0, level: levels.to_u8() }], knots: [], touched: [] }
+    let jobs: Vec<Bud> = [Bud { at: Spot { x: 0, y: 0, z: 0, level: levels }, slot: 0, steps: s.steps.clone() }]
+    // Every job is at the same level.
+    while jobs.len() < BRANCHES && jobs[0].at.level > 0 {
+        let looks = std.tasks.par_map_dynamic(jobs, 1) { j =>
+            let d = desk()
+            let local = s.narrow(j.steps, g.cell(j.at), mut d.pad)
+            let w = Twig { cubes: [out.cubes[j.slot.to_u64()]], knots: [], touched: [] }
+            let v = s.judge(g, t, local, j.at, mut w.cubes[0], mut w.knots, mut d)
+            w.touched = d.touched
+            (v, w, local.steps)
+        }
+        let next: Vec<Bud> = []
+        for n in 0..jobs.len() {
+            let (at, slot) = (jobs[n].at, jobs[n].slot.to_u64())
+            out.touched.append_copy(looks[n].1.touched)
+            let cube = looks[n].1.cubes[0]
+            if looks[n].0 is .Done {
+                if cube.knot != NONE { cube.knot += out.knots.len().to_u32() }
+                out.knots.append_copy(looks[n].1.knots)
+                out.cubes[slot] = cube
+                continue
+            }
+            let kids = out.cubes.len().to_u32()
+            for _ in 0..8u64 { out.cubes.push(cube) }
+            out.cubes[slot] = Cube { kids, knot: NONE, signs: 0, level: at.level.to_u8() }
+            for i in 0..8u64 { next.push(Bud { at: at.child(i), slot: kids + i.to_u32(), steps: looks[n].2.clone() }) }
+        }
+        jobs = next
+        if jobs.is_empty() { return out }
+    }
+    s.grow_all(g, t, b, move jobs, pool, mut out, mut before)?
+    out
+}
+/// The branches that grow from these places, or nothing where there is one in `before` that touches nothing thin.
+priv fn Solid.grow_twigs(mut s: sc.solid.Solid, g: Grid, t: Pieces, jobs: [Bud], pool: Desks, before: Grown) -> Vec<Twig> needs { std.tasks.Tasks } {
+    let out = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        if before.from.contains(j.at.key()) && !t.thin.touches(j.at) { return Twig { cubes: [], knots: [], touched: [] } }
+        s.grow_twig(g, t, j.steps, j.at, pool)
+    }
+    pool.share(mut s)
+    out
+}
+/// Grow everything that is still to come from these places. Parts of `before` that touch nothing thin are as they were.
+priv fn Solid.grow_all(mut s: sc.solid.Solid, g: Grid, t: Pieces, b: Budget, move buds: Vec<Bud>, pool: Desks, mut out: Twig, mut before: Grown) -> () needs { std.tasks.Tasks } fails { sc.Error } {
+    let now = Grown { from: Map.new(), twigs: [] }
+    let jobs = buds
+    while !jobs.is_empty() {
+        let fresh = s.grow_twigs(g, t, jobs, pool, before)
+        for i in 0..jobs.len() {
+            let key = jobs[i].at.key()
+            if fresh[i].cubes.is_empty() && before.from.lookup(key) is .Some(k) { std.mem.swap(mut fresh[i], mut before.twigs[k]) }
+            now.from.insert(key, now.twigs.len() + i)
+        }
+        jobs = out.graft([j.slot for j in jobs], fresh, b)?
+        now.twigs.append_move(move fresh)
+    }
+    before = now
+}
+/// Put new parts in the places kept for them, and say what is still to grow from them. Cube 0 of a part takes that place; the
+/// rest follow at the end.
+priv fn Twig.graft(mut out: Twig, slots: [u32], twigs: [Twig], b: Budget) -> Vec<Bud> fails { sc.Error } {
+    let total = out.cubes.len()
+    for w in twigs { total += w.cubes.len() }
+    if total > b.most || total >= 0xFFFFFFF0 { fail sc.err("this much detail needs more than the limit of ${b.most} small cubes; raise the tolerance or the limit") }
+    out.cubes.reserve(total - out.cubes.len())
+    let next: Vec<Bud> = []
+    for i in 0..slots.len() {
+        let shift = out.cubes.len().to_u32() - 1
+        let knots = out.knots.len().to_u32()
+        for n in 0..twigs[i].cubes.len() {
+            let q = twigs[i].cubes[n]
+            if q.kids != 0 { q.kids += shift }
+            if q.knot != NONE { q.knot += knots }
+            if n == 0 { out.cubes[slots[i].to_u64()] = q } else { out.cubes.push(q) }
+        }
+        for k in twigs[i].knots { out.knots.push(k) }
+        for p in twigs[i].touched { out.touched.push(p) }
+        for u in twigs[i].buds { next.push(Bud { at: u.at, slot: if u.slot == 0 { slots[i] } else { u.slot + shift }, steps: u.steps.clone() }) }
+    }
+    next
+}

@@ -1,0 +1,228 @@
+namespace sc.cad
+
+/// What is known exactly about the faces of a solid that lie on one surface and look the same way.
+@derive(Eq, Show, std.Json) @std.Json(tag: "kind", rename_all: "snake_case")
+pub enum AnalyticFace {
+    Plane { surface_id: u32, origin: sc.cad.Xyz, normal: sc.cad.Xyz, mesh_face_count: u64, exact_area: f64 }
+    /// `height` is how far the face reaches along the axis. `concave_bore` is true for the wall of a hole.
+    Cylinder {
+        surface_id: u32, origin: sc.cad.Xyz, axis: sc.cad.Xyz, radius: f64, diameter: f64, height: f64
+        concave_bore: bool, mesh_face_count: u64, exact_area: f64
+    }
+    OtherAnalytic { surface_id: u32, surface_type: str, mesh_face_count: u64 }
+}
+
+@derive(Eq, Show, std.Json) pub struct AnalyticAudit {
+    pub watertight: bool
+    pub non_manifold_edges: u64
+    pub analytic_face_groups: u64
+    pub faceted_face_count: u64
+    pub adjacency_pairs: u64
+    pub exact_volume: Option<f64>
+    pub mesh_volume: f64
+    pub volume_delta_pct: Option<f64>
+    pub exact_area: f64
+    /// The solid can be written to STEP with every face as an exact surface.
+    pub step_ready: bool
+}
+
+/// A solid read by its exact surfaces instead of its flat faces, so sizes do not depend on how finely it is cut.
+pub struct AnalyticSolid {
+    pub mesh: sc.Mesh
+    pub faces: Vec<sc.cad.AnalyticFace>
+    /// Surfaces that share an edge, as ordered pairs of surface numbers.
+    pub adjacency: Vec<(u32, u32)>
+    /// Faces that lie on no known surface.
+    pub faceted_face_count: u64
+    /// Known for closed solids made of planes and cylinders alone.
+    pub exact_volume: Option<f64>
+    /// The area of all planes and cylinders together.
+    pub exact_area: f64
+}
+
+/// The faces on one surface that look the same way.
+priv struct Region { id: u32, same_sense: bool, own: sc.Surface, faces: Vec<u64>, sum: Share }
+
+/// Read the exact surfaces of `mesh`. Areas are exact wherever a face ends at a known surface.
+pub fn analytic_solid(move mesh: sc.Mesh) -> sc.cad.AnalyticSolid fails { sc.Error } {
+    if mesh.faces.is_empty() { fail bad_geometry("empty mesh") }
+    let bb = mesh.aabb()
+    // Measuring from the middle of the body keeps rounding small for parts far from the origin.
+    let middle = bb.center()
+    let size = bb.size().len()
+    let keys: Vec<(u32, bool)> = []
+    for f in mesh.faces { if f.surface is .Some(s) && s.id.to_u64() < mesh.surfaces.len() { keys.push((s.id, s.same_sense)) } }
+    keys.sort()
+    keys.dedup()
+    let regions: Vec<Region> = []
+    let index: Map<(u32, bool), u64> = Map.new()
+    for k in keys {
+        let _ = index.insert(k, regions.len())
+        let s = mesh.surfaces[k.0.to_u64()].translated(middle.neg())
+        // The nearest point of the axis serves best as its origin.
+        let own = if s.shape is .Cylinder(_) { sc.Surface { origin: s.origin.sub(s.axis.scale(s.origin.dot(s.axis))), ..s } } else { s }
+        regions.push(Region { id: k.0, same_sense: k.1, own, faces: [], sum: Share {} })
+    }
+    let region_of: Vec<Option<u64>> = []
+    let faceted: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let at: Option<u64> = if mesh.faces[fi].surface is .Some(s) { index.get_cloned((s.id, s.same_sense)) } else { .None }
+        if at is .Some(p) { regions[p].faces.push(fi) } else { faceted += 1 }
+        region_of.push(at)
+    }
+    let sides = sc.check.sorted_sides(mesh)
+    let adjacency: Vec<(u32, u32)> = []
+    let is_whole = true
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = sc.check.run_end(sides, i)
+        let around: Vec<u32> = [regions[p].id for s in sides[i..end] if region_of[s.face.to_u64()] is .Some(p)]
+        around.sort()
+        around.dedup()
+        for a in 0..around.len() { for b in a + 1..around.len() { adjacency.push((around[a], around[b])) } }
+        let is_pair = end - i == 2 && sides[i].up != sides[i + 1].up
+        is_whole = is_whole && is_pair
+        for k in i..end {
+            let .Some(p) = region_of[sides[k].face.to_u64()] else { continue }
+            let other: Option<u64> = if is_pair { region_of[sides[i + i + 1 - k].face.to_u64()] } else { .None }
+            if other == .Some(p) { continue }
+            let own = regions[p].own
+            let across: Option<sc.Surface> = .None
+            if other is .Some(o) && !is_same_cylinder(own, regions[o].own, 1e-9 * size) { across = .Some(regions[o].own) }
+            let lo = mesh.verts[sides[k].lo.to_u64()].sub(middle)
+            let hi = mesh.verts[sides[k].hi.to_u64()].sub(middle)
+            let border = if sides[k].up { Border { a: lo, b: hi, across } } else { Border { a: hi, b: lo, across } }
+            regions[p].sum = regions[p].sum.plus(border.share(own))
+        }
+        i = end
+    }
+    adjacency.sort()
+    adjacency.dedup()
+
+    let faces: Vec<sc.cad.AnalyticFace> = []
+    let total = Share {}
+    let is_round = false
+    let others = false
+    for p in regions {
+        let area = std.f64.abs(p.sum.area)
+        let s = mesh.surfaces[p.id.to_u64()]
+        let count = p.faces.len()
+        match s.shape {
+            .Plane => faces.push(.Plane {
+                surface_id: p.id, origin: sc.cad.xyz_of(s.origin), normal: sc.cad.xyz_of(if p.same_sense { s.axis } else { s.axis.neg() })
+                mesh_face_count: count, exact_area: area
+            })
+            .Cylinder(radius) => {
+                is_round = true
+                faces.push(.Cylinder {
+                    surface_id: p.id, origin: sc.cad.xyz_of(s.origin), axis: sc.cad.xyz_of(s.axis), radius, diameter: 2.0 * radius
+                    height: reach(mesh, p.faces, s.axis), concave_bore: !p.same_sense, mesh_face_count: count, exact_area: area
+                })
+            }
+            _ => {
+                others = true
+                faces.push(.OtherAnalytic { surface_id: p.id, surface_type: shape_name(s.shape), mesh_face_count: count })
+                continue
+            }
+        }
+        total = total.plus(Share { area, moment: p.sum.moment, is_exact: p.sum.is_exact && fits(mesh, p, middle, 1e-6 * size) })
+    }
+    let exact_volume: Option<f64> = .None
+    if is_whole && faceted == 0 && !others {
+        if !is_round { exact_volume = .Some(std.f64.abs(mesh.signed_volume())) }
+        else if total.is_exact && total.moment > 0.0 { exact_volume = .Some(total.moment / 3.0) }
+    }
+    sc.cad.AnalyticSolid { mesh, faces, adjacency, faceted_face_count: faceted, exact_volume, exact_area: total.area }
+}
+/// How far the faces reach along `axis`.
+priv fn reach(m: sc.Mesh, faces: [u64], axis: sc.V3) -> f64 {
+    let (lo, hi) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for fi in faces {
+        for v in m.faces[fi].ring.view() {
+            let t = m.verts[v].dot(axis)
+            lo = std.f64.min(lo, t)
+            hi = std.f64.max(hi, t)
+        }
+    }
+    std.f64.max(hi - lo, 0.0)
+}
+/// Whether the corners of the faces really lie on the surface they claim.
+priv fn fits(m: sc.Mesh, p: Region, middle: sc.V3, tol: f64) -> bool {
+    p.faces.all { fi => m.faces[fi].ring.view().all { v => std.f64.abs(p.own.signed_distance(m.verts[v].sub(middle))) <= tol } }
+}
+priv fn shape_name(s: sc.Shape) -> str {
+    match s { .Plane => "plane", .Cylinder(_) => "cylinder", .Cone { .. } => "cone", .Sphere(_) => "sphere", .Torus { .. } => "torus", .Rolled { .. } => "fillet" }
+}
+
+/// A cylinder around the origin along Z. It gets enough sides to count as round.
+pub fn analytic_cylinder(radius: f64, height: f64, segs: u64) -> sc.cad.AnalyticSolid fails { sc.Error } {
+    if !is_length(radius) || !is_length(height) { fail bad_option("cylinder radius and height must be finite and > 0") }
+    analytic_solid(sc.prim.cylinder(radius, height, std.num.max(segs, sc.MIN_CURVED_SEGS), 1))?
+}
+/// A box around the origin.
+pub fn analytic_box(sx: f64, sy: f64, sz: f64) -> sc.cad.AnalyticSolid fails { sc.Error } {
+    if !is_length(sx) || !is_length(sy) || !is_length(sz) { fail bad_option("box dimensions must be > 0") }
+    analytic_solid(sc.prim.box(sx, sy, sz, 1))?
+}
+priv fn is_length(x: f64) -> bool { std.f64.is_finite(x) && x > 1e-9 }
+/// Drill a round hole along `axis`, reaching `depth` / 2 to both sides of `at`.
+pub fn AnalyticSolid.cut_cylinder(s: sc.cad.AnalyticSolid, at: sc.V3, axis: sc.V3, radius: f64, depth: f64, segs: u64) -> sc.cad.AnalyticSolid needs { std.tasks.Tasks } fails { sc.Error } {
+    if !is_length(radius) || !is_length(depth) { fail bad_option("cut_cylinder radius and depth must be finite and > 0") }
+    let up = axis.normalized()
+    if up.len_sq() < 1e-18 || !up.is_finite() || !at.is_finite() { fail bad_option("cut_cylinder axis cannot be zero") }
+    let tool = sc.prim.cylinder(radius, depth, std.num.max(segs, sc.MIN_CURVED_SEGS), 2)
+    let x = sc.ortho_ref_dir(up, .Some(sc.AXIS_X))
+    let y = up.cross(x).normalized()
+    tool.rotate(sc.M3 { m: [[x.x, y.x, up.x], [x.y, y.y, up.y], [x.z, y.z, up.z]] })
+    tool.translate(at)
+    analytic_solid(sc.bool.op(s.mesh, tool, .Difference, "", 3)?)?
+}
+
+/// Check that the skin is closed, that every face kept its exact surface, and how far the flat faces are off.
+pub fn AnalyticSolid.audit_consistency(s: sc.cad.AnalyticSolid) -> sc.cad.AnalyticAudit {
+    let inv = sc.check.compute(s.mesh)
+    let volume_delta_pct: Option<f64> = .None
+    if s.exact_volume is .Some(v) { volume_delta_pct = .Some(if v > 1e-12 { std.f64.abs(inv.volume - v) / v * 100.0 } else { 0.0 }) }
+    sc.cad.AnalyticAudit {
+        watertight: inv.watertight, non_manifold_edges: inv.non_manifold_edges, analytic_face_groups: s.faces.len()
+        faceted_face_count: s.faceted_face_count, adjacency_pairs: s.adjacency.len(), exact_volume: s.exact_volume
+        mesh_volume: inv.volume, volume_delta_pct, exact_area: s.exact_area
+        step_ready: inv.watertight && inv.non_manifold_edges == 0 && s.faceted_face_count == 0
+    }
+}
+/// Write the solid to STEP with every face on its exact surface, or say why that cannot be. The model's lengths are in `unit`.
+pub fn AnalyticSolid.export_step_strict(s: sc.cad.AnalyticSolid, unit: sc.units.Unit) -> str needs { std.tasks.Tasks } fails { sc.Error } {
+    let a = s.audit_consistency()
+    if !a.watertight || a.non_manifold_edges > 0 {
+        fail not_strict("solid is not watertight (watertight=${a.watertight}, nm=${a.non_manifold_edges})")
+    }
+    if a.faceted_face_count > 0 { fail not_strict("${a.faceted_face_count} faceted face(s) lack analytic surface definitions") }
+    let flattened = match try s.count_flattened() {
+        .Ok(n) => n
+        .Err(e) => fail sc.err("export error: ${e.msg}")
+    }
+    if flattened > 0 { fail not_strict("$flattened flat face(s) would stand in for curved surfaces that do not fit the mesh") }
+    match try sc.step.write(s.mesh, meters_per_unit: unit.meters_per_unit()) {
+        .Ok(text) => text.clone()
+        .Err(e) => fail sc.err("export error: ${e.msg}")
+    }
+}
+priv fn not_strict(why: str) -> sc.Error { sc.err("export error: strict STEP export refused: $why") }
+/// How many flat faces the STEP writer makes where the solid has none. It gives up a curved surface when no exact
+/// edges can be found for it.
+priv fn AnalyticSolid.count_flattened(s: sc.cad.AnalyticSolid) -> u64 needs { std.tasks.Tasks } fails { sc.Error } {
+    let size = s.mesh.aabb().size().len()
+    let planes: Vec<sc.Surface> = []
+    for f in s.faces { if f is .Plane { surface_id, .. } { planes.push(s.mesh.surfaces[surface_id.to_u64()]) } }
+    let count: u64 = 0
+    for body in sc.step.solids(s.mesh, "solid")? {
+        let shells: Vec<sc.step.Shell> = [body.outer.clone()]
+        for h in body.hollows { shells.push(h.clone()) }
+        for shell in shells { for f in shell.faces {
+            if !(f.surface.shape is .Plane) { continue }
+            let own = f.surface
+            if !(planes.any { p => p.axis.cross(own.axis).len() < 1e-6 && std.f64.abs(p.signed_distance(own.origin)) < 1e-6 * size }) { count += 1 }
+        } }
+    }
+    count
+}

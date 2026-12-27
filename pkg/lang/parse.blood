@@ -1,0 +1,666 @@
+namespace sc.lang
+
+/// The construct around the expression being read. It decides how an unexpected token is reported.
+@derive(Copy, Eq) priv enum Around { Statement, Paren, Bracket, Cond, Then, CompBody, CompIter, CompFilter, Default, Macro, Lambda }
+
+/// `end` is the token the expression must stop at, when that is known up front. `word` names the
+/// macro or parameter it belongs to.
+@derive(Copy) priv enum Grammar { Whole, Plain }
+
+@derive(Copy) priv struct Frame { around: sc.lang.Around, end: u64, word: u64 }
+
+@derive(Copy) priv struct PendingLambda { node: u64, params: sc.lang.Span, start: u64, end: u64, level: u64 }
+
+/// Reads statements from tokens into a `Code`. A syntax error does not stop it: it becomes a `Bad` node
+/// at that place, so that everything written before it still runs, and fails, first.
+pub struct Parser {
+    toks: Vec<sc.lang.Token>
+    pos: u64 = 0
+    depth: u64 = 0
+    /// Set after a syntax error, until a construct whose end is known picks up behind it.
+    broken: bool = false
+    /// `not` is a plain name here, because a variable, part, macro or parameter is called that.
+    not_is_name: bool = false
+    frames: Vec<sc.lang.Frame> = []
+    lambdas: Vec<sc.lang.PendingLambda> = []
+    lambda_level: u64 = 0
+    pub code: sc.lang.Code
+}
+
+/// Which keywords the running script has given to a variable or part.
+@derive(Copy, Default) pub struct Taken { pub not_: bool = false, pub if_: bool = false }
+
+pub fn Parser.new(move toks: Vec<sc.lang.Token>) -> sc.lang.Parser { sc.lang.Parser { toks: move toks, code: .{} } }
+
+pub fn Parser.peek(p: sc.lang.Parser) -> view sc.lang.Tok { p.toks[p.pos].tok }
+pub fn Parser.line(p: sc.lang.Parser) -> u64 { p.toks[p.pos].line }
+pub fn Parser.is_name(p: sc.lang.Parser, at: u64, word: str) -> bool { at < p.toks.len() && p.toks[at].tok.is_name(word) }
+pub fn Parser.followed_by_assign(p: sc.lang.Parser) -> bool { p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].tok is .Assign }
+
+/// Steps to the next token, but never past `End`.
+pub fn Parser.advance(mut p: sc.lang.Parser) { if p.pos + 1 < p.toks.len() { p.pos += 1 } }
+
+/// The identifier at the current token, taken; other tokens give nothing but are taken too.
+pub fn Parser.take_name(mut p: sc.lang.Parser) -> Option<str> {
+    let name: Option<str> = if p.toks[p.pos].tok is .Name(s) { .Some(s.clone()) } else { .None }
+    p.advance()
+    name
+}
+
+priv fn Parser.add(mut p: sc.lang.Parser, kind: sc.lang.Kind, line: u64) -> u64 {
+    p.code.nodes.push(sc.lang.Node { kind, line, depth: p.depth })
+    p.code.nodes.len() - 1
+}
+
+priv fn Parser.bad(mut p: sc.lang.Parser, move msg: str) -> u64 {
+    p.broken = true
+    let line = p.line()
+    let word = p.code.add_word(move msg)
+    p.add(.Bad(word), line)
+}
+
+/// How the construct around the current expression reports a token that does not belong.
+pub fn Parser.unexpected(p: sc.lang.Parser) -> str {
+    let line = p.line()
+    let got = p.peek().describe()
+    let f = p.frames[p.frames.len() - 1]
+    match f.around {
+        .Statement => "line $line: unexpected $got after end of statement (one statement per line, or separate with ';')"
+        .Paren => "line $line: expected ')', got $got"
+        .Bracket => "line $line: expected ']', got $got"
+        .Cond => "line $line: expected 'else' after conditional expression"
+        .Then => "line $line: unexpected token before 'if'"
+        .CompBody => "line $line: unexpected $got before 'for' in list comprehension"
+        .CompIter => "line $line: unexpected $got in list comprehension iterable"
+        .CompFilter => "line $line: unexpected $got in list comprehension filter"
+        .Default => "line $line: unexpected $got in default value for parameter '${p.code.words[f.word]}'"
+        .Macro => "line $line: unexpected $got in body of macro '${p.code.words[f.word]}'"
+        .Lambda => "line $line: unexpected $got in lambda body"
+    }
+}
+
+/// `node`, then the error for the token after it.
+priv fn Parser.stray(mut p: sc.lang.Parser, node: u64) -> u64 {
+    let msg = p.unexpected()
+    let line = p.line()
+    let late = p.frames[p.frames.len() - 1].around is .Statement
+    let word = p.code.add_word(move msg)
+    p.add(.Stray { node, msg: word, late }, line)
+}
+
+pub fn Parser.push_frame(mut p: sc.lang.Parser, around: sc.lang.Around) { p.frames.push(sc.lang.Frame { around, end: NONE, word: NONE }) }
+pub fn Parser.pop_frame(mut p: sc.lang.Parser) { let _ = p.frames.try_pop() }
+
+/// Goes one level deeper. At the limit it gives the node to use instead of parsing on; the runner
+/// words that error, because the levels of a calling macro count too.
+priv fn Parser.enter(mut p: sc.lang.Parser) -> Option<u64> {
+    p.depth += 1
+    if p.depth <= MAX_DEPTH { return .None }
+    let node = p.bad("")
+    p.depth -= 1
+    .Some(node)
+}
+
+/// Goes on at `end`, where a run that skips the last operand continues, and marks what the operand left
+/// unread. A name such as `else` can also have been read past `end`; then reading goes on behind it.
+priv fn Parser.resume_at(mut p: sc.lang.Parser, last: u64, end: u64) -> u64 {
+    if p.broken {
+        p.broken = false
+        p.pos = end
+        return last
+    }
+    if p.pos == end || (p.pos > end && p.frames[p.frames.len() - 1].end != end) { return last }
+    let node = p.stray(last)
+    p.pos = end
+    node
+}
+
+/// Reads one expression that must stop at the frame's end, then recovers there. Only a `Whole` one may
+/// be conditional.
+priv fn Parser.part(mut p: sc.lang.Parser, from: u64, frame: sc.lang.Frame, grammar: sc.lang.Grammar) -> u64 {
+    p.pos = from
+    p.frames.push(frame)
+    let node = if grammar is .Whole { p.expr() } else { p.logic(.Or) }
+    if !p.broken && p.pos != frame.end { node = p.stray(node) }
+    p.pop_frame()
+    p.broken = false
+    p.pos = frame.end
+    node
+}
+
+/// A whole expression, conditional or not.
+pub fn Parser.expr(mut p: sc.lang.Parser) -> u64 {
+    let .Some(found) = find_conditional(p.toks, p.pos) else { return p.logic(.Or) }
+    let if_pos = found.0
+    let else_pos = found.1
+    let if_line = p.toks[if_pos].line
+    if else_pos == NONE {
+        return p.bad("line $if_line: conditional expression 'a if cond else b' is missing 'else'")
+    }
+    if p.enter() is .Some(node) { return node }
+    let start = p.pos
+    let line = p.line()
+    let cond = p.part(if_pos + 1, sc.lang.Frame { around: .Cond, end: else_pos, word: NONE }, .Plain)
+    let then = p.part(start, sc.lang.Frame { around: .Then, end: if_pos, word: NONE }, .Plain)
+    let from = else_pos + 1
+    let end = skip_expression(p.toks, from, ["for"])
+    p.pos = from
+    let other = if end == from {
+        let word = p.code.add_word("line ${p.toks[else_pos].line}: missing expression after 'else'")
+        then = p.add(.Stray { node: then, msg: word, late: false }, line)
+        p.broken = true
+        p.add(.Bad(word), line)
+    } else {
+        let node = p.expr()
+        p.resume_at(node, end)
+    }
+    let node = p.add(.If { cond, then, other }, line)
+    p.depth -= 1
+    node
+}
+
+/// `a or b or c` for `.Or`, `a and b and c` for `.And`.
+priv fn Parser.logic(mut p: sc.lang.Parser, op: sc.lang.BinOp) -> u64 {
+    let any = op is .Or
+    let word = op.symbol()
+    let line = p.line()
+    let first = p.logic_operand(any)
+    if p.broken || !p.is_name(p.pos, word) { return first }
+    let links: Vec<sc.lang.Link> = []
+    let from = p.pos
+    while !p.broken && p.is_name(p.pos, word) {
+        let op_line = p.line()
+        p.advance()
+        from = p.pos
+        let node = p.logic_operand(any)
+        links.push(sc.lang.Link { op, line: op_line, node })
+    }
+    let end = if any { skip_expression(p.toks, from, ["if", "else", "for"]) } else { skip_expression(p.toks, from, ["if", "else", "for", "or"]) }
+    let last = links.len() - 1
+    let node = p.resume_at(links[last].node, end)
+    links[last].node = node
+    let rest = add_links(mut p.code, links)
+    p.add(.Logic { any, first, rest }, line)
+}
+
+priv fn Parser.logic_operand(mut p: sc.lang.Parser, any: bool) -> u64 { if any { p.logic(.And) } else { p.negation() } }
+
+priv fn Parser.negation(mut p: sc.lang.Parser) -> u64 {
+    let line = p.line()
+    let times: u64 = 0
+    while p.is_name(p.pos, "not") && !p.not_is_name && !p.followed_by_assign() {
+        p.advance()
+        times += 1
+    }
+    let node = p.comparison()
+    if times == 0 { node } else { p.add(.Not { node, times }, line) }
+}
+
+/// `pipe < pipe <= pipe`.
+priv fn Parser.comparison(mut p: sc.lang.Parser) -> u64 {
+    if p.enter() is .Some(node) { return node }
+    let line = p.line()
+    let node = p.stages()
+    if !p.broken && p.peek().is_compare() {
+        let links: Vec<sc.lang.Link> = []
+        while !p.broken && p.peek().is_compare() {
+            let op = p.compare_op()
+            let op_line = p.line()
+            p.advance()
+            let rhs = p.pipe()
+            links.push(sc.lang.Link { op, line: op_line, node: rhs })
+        }
+        let rest = add_links(mut p.code, links)
+        node = p.add(.Compare { first: node, rest }, line)
+    }
+    p.depth -= 1
+    node
+}
+
+/// A pipe on one side of a comparison.
+pub fn Parser.pipe(mut p: sc.lang.Parser) -> u64 {
+    if p.enter() is .Some(node) { return node }
+    let node = p.stages()
+    p.depth -= 1
+    node
+}
+
+/// `head | op(..) | op(..)`.
+priv fn Parser.stages(mut p: sc.lang.Parser) -> u64 {
+    let line = p.line()
+    let start = p.pos
+    let head = p.arith(.Add)
+    let ident = p.lone_name(start)
+    let stages: Vec<sc.lang.Stage> = []
+    while !p.broken && p.peek() is .Pipe {
+        p.advance()
+        let op_line = p.line()
+        let got = p.peek().describe()
+        if p.take_name() is .Some(name) {
+            let word = p.code.add_word(name.clone())
+            let from = p.pos
+            let args = p.call_args()
+            let label = p.code.add_word(first_operand(p.toks, from, p.pos))
+            stages.push(sc.lang.Stage { word, line: op_line, args, label })
+        } else {
+            let node = p.bad("line $op_line: expected op name after '|', got $got")
+            let args = add_args(mut p.code, [sc.lang.Arg { name: NONE, node, ident: NONE }])
+            stages.push(sc.lang.Stage { word: NONE, line: op_line, args, label: NONE })
+        }
+    }
+    if stages.len() == 0 { return head }
+    let first = p.code.stages.len()
+    for s in stages { p.code.stages.push(s) }
+    p.add(.Pipe { head, ident, stages: .{ start: first, len: stages.len() } }, line)
+}
+
+pub fn Parser.compare_op(p: sc.lang.Parser) -> sc.lang.BinOp {
+    match p.peek() { .Eq => .Eq, .Ne => .Ne, .Lt => .Lt, .Le => .Le, .Gt => .Gt, _ => .Ge }
+}
+
+/// The operator here, when it belongs to a chain of `+ -` (`.Add`) or of `* / // %` (`.Mul`).
+priv fn Parser.arith_op(p: sc.lang.Parser, level: sc.lang.BinOp) -> Option<sc.lang.BinOp> {
+    let sum = level is .Add
+    match p.peek() {
+        .Plus if sum => .Some(.Add)
+        .Minus if sum => .Some(.Sub)
+        .Star if !sum => .Some(.Mul)
+        .Slash if !sum => .Some(.Div)
+        .SlashSlash if !sum => .Some(.FloorDiv)
+        .Percent if !sum => .Some(.Rem)
+        _ => .None
+    }
+}
+
+priv fn Parser.arith(mut p: sc.lang.Parser, level: sc.lang.BinOp) -> u64 {
+    let line = p.line()
+    let first = p.arith_operand(level)
+    let links: Vec<sc.lang.Link> = []
+    while !p.broken {
+        let .Some(op) = p.arith_op(level) else { break }
+        let op_line = p.line()
+        p.advance()
+        let node = p.arith_operand(level)
+        links.push(sc.lang.Link { op, line: op_line, node })
+    }
+    if links.len() == 0 { return first }
+    let rest = add_links(mut p.code, links)
+    p.add(.Arith { first, rest }, line)
+}
+
+priv fn Parser.arith_operand(mut p: sc.lang.Parser, level: sc.lang.BinOp) -> u64 { if level is .Add { p.arith(.Mul) } else { p.unary() } }
+
+priv fn Parser.unary(mut p: sc.lang.Parser) -> u64 {
+    if p.enter() is .Some(node) { return node }
+    let line = p.line()
+    let node = if p.peek() is .Minus {
+        p.advance()
+        let inner = p.unary()
+        p.add(.Neg(inner), line)
+    } else if p.peek() is .Plus {
+        p.advance()
+        p.unary()
+    } else { p.power() }
+    p.depth -= 1
+    node
+}
+
+priv fn Parser.power(mut p: sc.lang.Parser) -> u64 {
+    let base = p.postfix()
+    if p.broken || !(p.peek() is .StarStar) { return base }
+    let line = p.line()
+    p.advance()
+    let exp = p.unary()
+    p.add(.Power { base, exp }, line)
+}
+
+priv fn Parser.postfix(mut p: sc.lang.Parser) -> u64 {
+    let base = p.atom()
+    while !p.broken && p.peek() is .LBracket {
+        let line = p.line()
+        p.advance()
+        p.push_frame(.Bracket)
+        let at = p.index_part()
+        let sliced = !p.broken && p.peek() is .Colon
+        let stop = NONE
+        let step = NONE
+        if sliced {
+            p.advance()
+            stop = p.index_part()
+            if !p.broken && p.peek() is .Colon {
+                p.advance()
+                step = p.index_part()
+            }
+        }
+        let bad = NONE
+        if !p.broken {
+            if p.peek() is .RBracket { p.advance() } else {
+                let msg = p.unexpected()
+                bad = p.code.add_word(move msg)
+                p.broken = true
+            }
+        }
+        p.pop_frame()
+        base = if sliced { p.add(.Slice { base, start: at, stop, step, bad }, line) } else { p.add(.Index { base, at, bad }, line) }
+    }
+    base
+}
+
+priv fn Parser.index_part(mut p: sc.lang.Parser) -> u64 {
+    if p.broken || p.peek() is .Colon | .RBracket { return NONE }
+    p.expr()
+}
+
+/// An argument or tuple item. One token on its own does not take the levels an expression does.
+priv fn Parser.arg(mut p: sc.lang.Parser) -> u64 {
+    let alone = p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].tok is .Comma | .RParen
+    if !alone { return p.expr() }
+    let line = p.line()
+    let kind: Option<sc.lang.Kind> = match p.toks[p.pos].tok {
+        .Num(v) => .Some(.Num(v))
+        .Text(s) => .Some(.Text(p.code.add_word(s.clone())))
+        .Name(s) if !is_constant(s) && (s != "not" || p.not_is_name) => .Some(.Name { word: p.code.add_word(s.clone()), arg: true })
+        _ => .None
+    }
+    let .Some(k) = kind else { return p.expr() }
+    p.depth += 1
+    let node = p.add(k, line)
+    p.depth -= 1
+    if p.depth >= MAX_DEPTH { p.broken = true } else { p.advance() }
+    node
+}
+
+/// `(a, key=b)` after a name. A syntax error is left as the last argument.
+priv fn Parser.call_args(mut p: sc.lang.Parser) -> sc.lang.Span {
+    let args: Vec<sc.lang.Arg> = []
+    let keys: Vec<u64> = []
+    if !(p.peek() is .LParen) {
+        let node = p.bad("line ${p.line()}: expected '(', got ${p.peek().describe()}")
+        return add_args(mut p.code, [sc.lang.Arg { name: NONE, node, ident: NONE }])
+    }
+    p.advance()
+    p.push_frame(.Paren)
+    while !(p.peek() is .RParen | .End) {
+        let name = NONE
+        if p.peek() is .Name(_) && p.followed_by_assign() {
+            let key = p.take_name() ?? ""
+            if keys.view_of().any({ k => p.code.words[k] == key }) {
+                let node = p.bad("line ${p.line()}: duplicate keyword argument '$key'")
+                args.push(sc.lang.Arg { name: NONE, node, ident: NONE })
+                break
+            }
+            name = p.code.add_word(move key)
+            keys.push(name)
+            p.advance()
+        }
+        let start = p.pos
+        let node = p.arg()
+        let ident = p.lone_name(start)
+        args.push(sc.lang.Arg { name, node, ident })
+        if p.broken || !(p.peek() is .Comma) { break }
+        p.advance()
+    }
+    p.close(mut args, .RParen)
+    add_args(mut p.code, args)
+}
+
+/// The word of an expression that was one identifier, read from `start` to here.
+pub fn Parser.lone_name(mut p: sc.lang.Parser, start: u64) -> u64 {
+    if p.broken || p.pos != start + 1 { return NONE }
+    let .Name(s) = p.toks[start].tok else { return NONE }
+    let word = s.clone()
+    p.code.add_word(move word)
+}
+
+/// Takes the closing bracket, or adds the error for its absence as a last item. Ends the frame.
+priv fn Parser.close(mut p: sc.lang.Parser, mut items: Vec<sc.lang.Arg>, bracket: sc.lang.Tok) {
+    if !p.broken {
+        if p.peek() == bracket { p.advance() } else {
+            let node = p.bad(p.unexpected())
+            items.push(sc.lang.Arg { name: NONE, node, ident: NONE })
+        }
+    }
+    p.pop_frame()
+}
+
+priv fn is_constant(s: str) -> bool { s == "true" || s == "True" || s == "false" || s == "False" || s == "pi" || s == "PI" }
+
+priv fn Parser.atom(mut p: sc.lang.Parser) -> u64 {
+    let line = p.line()
+    let start = p.pos
+    p.advance()
+    match p.toks[start].tok {
+        .Num(v) => p.add(.Num(v), line)
+        .Text(s) => {
+            let word = p.code.add_word(s.clone())
+            p.add(.Text(word), line)
+        }
+        .LParen => p.paren(line)
+        .LBracket => p.bracket(line)
+        .Name(s) => {
+            let name = s.clone()
+            p.named(move name, line)
+        }
+        _ => {
+            let got = p.toks[start].tok.describe()
+            p.bad("line $line: unexpected $got")
+        }
+    }
+}
+
+priv fn Parser.named(mut p: sc.lang.Parser, move name: str, line: u64) -> u64 {
+    if p.peek() is .Arrow {
+        p.advance()
+        return p.lambda([name.clone()], line)
+    }
+    if p.peek() is .LParen {
+        let word = p.code.add_word(move name)
+        let args = p.call_args()
+        return p.add(.Call { word, args }, line)
+    }
+    if name == "true" || name == "True" { return p.add(.Bool(true), line) }
+    if name == "false" || name == "False" { return p.add(.Bool(false), line) }
+    if is_constant(name) { return p.add(.Pi, line) }
+    let word = p.code.add_word(move name)
+    p.add(.Name { word, arg: false }, line)
+}
+
+/// After `(`: a lambda, a tuple, or an expression in brackets.
+priv fn Parser.paren(mut p: sc.lang.Parser, line: u64) -> u64 {
+    if lambda_params(p.toks, p.pos) is .Some(params) {
+        while !(p.peek() is .Arrow) { p.advance() }
+        p.advance()
+        return p.lambda(params, line)
+    }
+    let items: Vec<sc.lang.Arg> = []
+    let tuple = p.peek() is .RParen
+    p.push_frame(.Paren)
+    while !(p.peek() is .RParen) || items.len() == 0 {
+        if tuple { break }
+        let node = p.arg()
+        items.push(sc.lang.Arg { name: NONE, node, ident: NONE })
+        if p.broken || !(p.peek() is .Comma) { break }
+        p.advance()
+        if p.peek() is .RParen { tuple = true }
+    }
+    let grouped = !tuple && items.len() == 1
+    if grouped && !p.broken && !(p.peek() is .RParen) {
+        let node = p.stray(items[0].node)
+        p.pop_frame()
+        p.broken = true
+        return node
+    }
+    p.close(mut items, .RParen)
+    if grouped { return items[0].node }
+    let span = add_args(mut p.code, items)
+    p.add(.List { items: span }, line)
+}
+
+/// After `[`: a list or a comprehension.
+priv fn Parser.bracket(mut p: sc.lang.Parser, line: u64) -> u64 {
+    if find_comprehension(p.toks, p.pos) is .Some(for_pos) { return p.comprehension(for_pos, line) }
+    let items: Vec<sc.lang.Arg> = []
+    p.push_frame(.Bracket)
+    while !(p.peek() is .RBracket | .End) {
+        let node = p.expr()
+        items.push(sc.lang.Arg { name: NONE, node, ident: NONE })
+        if p.broken || !(p.peek() is .Comma) { break }
+        p.advance()
+    }
+    p.close(mut items, .RBracket)
+    let span = add_args(mut p.code, items)
+    p.add(.List { items: span }, line)
+}
+
+/// After the arrow. The body is only checked when it runs, so it is set aside and read from a queue:
+/// lambdas inside lambdas need no recursion.
+priv fn Parser.lambda(mut p: sc.lang.Parser, params: Vec<str>, line: u64) -> u64 {
+    let end = lambda_end(p.toks, p.pos)
+    let words = add_words(mut p.code, params)
+    let node = p.add(.Lambda { params: words, body: NONE }, line)
+    p.lambdas.push(sc.lang.PendingLambda { node, params: words, start: p.pos, end, level: p.lambda_level })
+    p.pos = end
+    node
+}
+
+/// Reads the bodies of the lambdas met so far, and of those inside them. Bodies nested deeper than calls
+/// can go never run, so they stay unread.
+pub fn Parser.finish_lambdas(mut p: sc.lang.Parser) {
+    let resume = p.pos
+    while p.lambdas.try_pop() is .Some(todo) {
+        let body = if todo.level > MAX_MACRO_DEPTH { p.bad("lambda nesting exceeds limit ($MAX_MACRO_DEPTH)") } else {
+            p.lambda_level = todo.level + 1
+            p.body(todo.params, todo.start, sc.lang.Frame { around: .Lambda, end: todo.end, word: NONE })
+        }
+        p.code.nodes[todo.node].kind = .Lambda { params: todo.params, body }
+    }
+    p.lambda_level = 0
+    p.broken = false
+    p.pos = resume
+}
+
+/// Code that runs later, with `params` as its names, so its levels count from zero.
+pub fn Parser.body(mut p: sc.lang.Parser, params: sc.lang.Span, from: u64, frame: sc.lang.Frame) -> u64 {
+    let depth = std.mem.replace(mut p.depth, 0)
+    let was = p.not_is_name
+    for i in params.start..params.start + params.len { if p.code.words[i] == "not" { p.not_is_name = true } }
+    p.broken = false
+    let node = p.part(from, frame, .Whole)
+    p.not_is_name = was
+    p.depth = depth
+    node
+}
+
+/// One clause of a comprehension, as token positions.
+priv struct Heading { names: Vec<str>, unpack: bool, iter: u64, end: u64, filters: Vec<(u64, u64)>, line: u64 }
+
+/// `[body for x in xs if cond]`, from after `[`; `for_pos` is its first `for`.
+priv fn Parser.comprehension(mut p: sc.lang.Parser, for_pos: u64, line: u64) -> u64 {
+    let start = p.pos
+    p.pos = for_pos
+    let headings = p.headings(start, line) catch { e => return p.bad(e.text()) }
+    let after = p.pos
+    let body = p.part(start, sc.lang.Frame { around: .CompBody, end: for_pos, word: NONE }, .Whole)
+    let clauses: Vec<sc.lang.Clause> = []
+    for h in headings {
+        let ranged = p.is_name(h.iter, "range") && p.toks[h.iter + 1].tok is .LParen
+        let source = if ranged { p.range_args(h.iter, h.end) } else {
+            let node = p.part(h.iter, sc.lang.Frame { around: .CompIter, end: h.end, word: NONE }, .Plain)
+            add_args(mut p.code, [sc.lang.Arg { name: NONE, node, ident: NONE }])
+        }
+        let filters: Vec<sc.lang.Arg> = []
+        for (from, end) in h.filters {
+            let node = p.part(from, sc.lang.Frame { around: .CompFilter, end, word: NONE }, .Plain)
+            filters.push(sc.lang.Arg { name: NONE, node, ident: NONE })
+        }
+        let names = add_words(mut p.code, h.names)
+        let filter_span = add_args(mut p.code, filters)
+        clauses.push(sc.lang.Clause { names, source, filters: filter_span, line: h.line, unpack: h.unpack, ranged })
+    }
+    p.pos = after
+    let first = p.code.clauses.len()
+    for c in clauses { p.code.clauses.push(c) }
+    p.add(.Comp { body, clauses: .{ start: first, len: clauses.len() } }, line)
+}
+
+/// The arguments of `range(..)` in a clause, which must end at `end`.
+priv fn Parser.range_args(mut p: sc.lang.Parser, from: u64, end: u64) -> sc.lang.Span {
+    p.pos = from + 1
+    p.frames.push(sc.lang.Frame { around: .CompIter, end, word: NONE })
+    let span = p.call_args()
+    if !p.broken && p.pos != end {
+        let node = p.bad(p.unexpected())
+        p.code.args.push(sc.lang.Arg { name: NONE, node, ident: NONE })
+        span.len += 1
+    }
+    p.pop_frame()
+    p.broken = false
+    span
+}
+
+/// Reads the `for .. in .. if ..` clauses up to and with the closing bracket.
+priv fn Parser.headings(mut p: sc.lang.Parser, body: u64, line: u64) -> Vec<sc.lang.Heading> fails { sc.lang.Error } {
+    let ctx = "line $line: list comprehension"
+    if p.pos == body { fail bad("$ctx: missing expression before 'for'") }
+    let out: Vec<sc.lang.Heading> = []
+    while p.is_name(p.pos, "for") {
+        let for_line = p.line()
+        if p.depth + out.len() + 1 > MAX_DEPTH { fail bad(too_deep(for_line)) }
+        p.advance()
+        let targets = p.targets(ctx)?
+        let got = p.peek().describe()
+        let is_in = p.is_name(p.pos, "in")
+        p.advance()
+        if !is_in { fail bad("$ctx: expected 'in' after '${std.text.join(targets.0, ", ")}', got $got") }
+        let iter = p.pos
+        let .Some(end) = iterable_end(p.toks, iter) else { fail bad("$ctx: missing closing ']' in list comprehension") }
+        if end == iter { fail bad("$ctx: missing iterable expression after 'in'") }
+        p.pos = end
+        let filters: Vec<(u64, u64)> = []
+        while p.is_name(p.pos, "if") {
+            let from = p.pos + 1
+            let stop = filter_end(p.toks, from, p.line())?
+            filters.push((from, stop))
+            p.pos = stop
+        }
+        out.push(sc.lang.Heading { names: targets.0, unpack: targets.1, iter, end, filters, line: for_line })
+    }
+    p.advance()
+    out
+}
+
+/// The names after `for`: `x`, `x, z`, `(x, z)` or `(x,)`. True when a comma makes them unpack items.
+priv fn Parser.targets(mut p: sc.lang.Parser, ctx: str) -> (Vec<str>, bool) fails { sc.lang.Error } {
+    let grouped = p.peek() is .LParen
+    if grouped { p.advance() }
+    let names: Vec<str> = []
+    let unpack = false
+    while true {
+        let after = if names.len() > 0 { "','" } else if grouped { "'('" } else { "'for'" }
+        let got = p.peek().describe()
+        let name = p.take_name() ?? ""
+        if name.is_empty() || is_keyword(name) {
+            fail bad("$ctx: expected loop variable name after $after, got $got")
+        }
+        if names.contains(name) { fail bad("$ctx: loop variable '$name' is named twice") }
+        names.push(move name)
+        if !(p.peek() is .Comma) { break }
+        p.advance()
+        unpack = true
+        if grouped && p.peek() is .RParen { break }
+    }
+    if grouped {
+        if !(p.peek() is .RParen) { fail bad("line ${p.line()}: expected ')', got ${p.peek().describe()}") }
+        p.advance()
+    }
+    (names, unpack)
+}
+
+priv fn is_keyword(s: str) -> bool {
+    s == "for" || s == "in" || s == "def" || s == "if" || s == "else" || s == "and" || s == "or" || s == "not"
+}
+
+/// The error for more levels than `MAX_DEPTH`.
+priv fn too_deep(line: u64) -> str {
+    "line $line: expression nesting exceeds limit ($MAX_DEPTH parser levels). Brackets and calls use two levels each, so they can nest about ${MAX_DEPTH / 2 - 1} deep; break nested expressions into named _tmp variables"
+}

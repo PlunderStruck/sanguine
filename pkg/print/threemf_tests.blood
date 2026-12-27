@@ -1,0 +1,331 @@
+namespace sc.print
+
+/// One file in an archive, as its directory lists it.
+priv struct Packed { path: str, method: u16, date: u16, crc: u32, size: u64, data: Vec<u8> }
+/// Take a ZIP archive apart without the package that made it.
+priv fn unpack(bytes: [u8]) -> Vec<Packed> fails { sc.Error } {
+    let end = bytes.len() - 22
+    assert std.bytes.load_u32_le(bytes, end) == 0x0605_4b50
+    let out: Vec<Packed> = []
+    let at = std.bytes.load_u32_le(bytes, end + 16).to_u64()
+    for _ in 0..std.bytes.load_u16_le(bytes, end + 10) {
+        assert std.bytes.load_u32_le(bytes, at) == 0x0201_4b50
+        let size = std.bytes.load_u32_le(bytes, at + 20).to_u64()
+        let name = std.bytes.load_u16_le(bytes, at + 28).to_u64()
+        let local = std.bytes.load_u32_le(bytes, at + 42).to_u64()
+        assert std.bytes.load_u32_le(bytes, local) == 0x0403_4b50 && bytes[local + 8] == bytes[at + 10]
+        let from = local + 30 + std.bytes.load_u16_le(bytes, local + 26).to_u64() + std.bytes.load_u16_le(bytes, local + 28).to_u64()
+        let data = try { std.compress.deflate.inflate_raw(bytes[from..from + size], 1 << 28)? } catch { _ => fail sc.err("damaged data") }
+        assert data.len() == std.bytes.load_u32_le(bytes, at + 24).to_u64()
+        out.push(Packed {
+            path: try { std.bytes.to_str(bytes[at + 46..at + 46 + name])? } catch { _ => fail sc.err("damaged name") }
+            method: std.bytes.load_u16_le(bytes, at + 10), date: std.bytes.load_u16_le(bytes, at + 14), crc: std.bytes.load_u32_le(bytes, at + 16), size, data: move data
+        })
+        at += 46 + name + std.bytes.load_u16_le(bytes, at + 30).to_u64() + std.bytes.load_u16_le(bytes, at + 32).to_u64()
+    }
+    out
+}
+priv fn text_in(files: [Packed], path: str) -> str fails { sc.Error } {
+    for f in files { if f.path == path { return try { std.bytes.to_str(f.data)? } catch { _ => fail sc.err("$path is no text") } } }
+    fail sc.err("no $path")
+}
+
+struct Tag { name: str, has: Map<str, str> }
+fn Tag.get(t: Tag, key: str) -> str { t.has.get_cloned(key) ?? "" }
+fn Tag.id(t: Tag, key: str) -> u64 { std.text.parse_u64(t.get(key)) ?? 999_999 }
+fn Tag.real(t: Tag, key: str) -> f64 { std.num.parse_f64(t.get(key)) ?? std.f64.NAN }
+/// Every tag of an XML text in order. Closing tags have a name that starts with a slash.
+priv fn tags_of(xml: str) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for piece in xml.split("<") {
+        let inside = piece.split(">")[0].split("\"")
+        if inside[0].is_empty() { continue }
+        let tag = Tag { name: inside[0].split(" ")[0].replace("/", "").clone(), has: Map.new() }
+        if inside[0].starts_with("/") { tag.name = "/${tag.name}" }
+        let i: u64 = 0
+        while i + 1 < inside.len() {
+            let words = inside[i].split(" ")
+            tag.has.insert(words[words.len() - 1].replace("=", ""), unescaped(inside[i + 1]))
+            i += 2
+        }
+        out.push(tag)
+    }
+    out
+}
+priv fn unescaped(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#9;", "\t").replace("&#10;", "\n").replace("&#13;", "\r").replace("&amp;", "&")
+}
+
+/// A part as a slicer sees it: its name, and every triangle as text with its color and where it lies on the bed.
+@derive(Eq, Show) priv struct Seen { name: str, tris: Vec<str> }
+priv fn seen_tri(color: str, a: sc.V3, b: sc.V3, c: sc.V3) -> str {
+    let out = color.clone()
+    for p in [a, b, c] { for x in [p.x, p.y, p.z] { out.push(" ${std.f64.round(x * 1e3).to_i64()}") } }
+    out
+}
+priv fn seen_in(xml: str) -> Vec<Seen> {
+    let swatches: Vec<str> = []
+    let colors: Vec<str> = []
+    let verts: Vec<sc.V3> = []
+    // Each object: its number, its name, its triangles, and the objects it is put together from.
+    let objects: Vec<(u64, str, Vec<(str, sc.V3, sc.V3, sc.V3)>, Vec<u64>)> = []
+    let slot: u64 = 0
+    let out: Vec<Seen> = []
+    for t in tags_of(xml) {
+        match t.name {
+            "base" => swatches.push(t.get("name"))
+            "m:color" => colors.push(t.get("color"))
+            "object" => {
+                slot = t.id("pindex")
+                verts.clear()
+                objects.push((t.id("id"), t.get("name"), [], []))
+            }
+            "vertex" => verts.push(sc.v3(t.real("x"), t.real("y"), t.real("z")))
+            "triangle" => {
+                let last = objects.len() - 1
+                let own = if t.has.contains("p1") { t.id("p1") } else { slot }
+                objects[last].2.push(("${swatches[own]} ${colors[own]}", verts[t.id("v1")], verts[t.id("v2")], verts[t.id("v3")]))
+            }
+            "component" => { let last = objects.len() - 1; objects[last].3.push(t.id("objectid")) }
+            "item" => {
+                let d = sc.ZERO
+                if t.has.contains("transform") {
+                    let n = [std.num.parse_f64(w) ?? std.f64.NAN for w in t.get("transform").split(" ")]
+                    d = sc.v3(n[9], n[10], n[11])
+                }
+                for (id, name, _, held) in objects {
+                    if id != t.id("objectid") { continue }
+                    let tris: Vec<str> = []
+                    for (piece, _, drawn, _) in objects { if piece == id || held.contains(piece) { for (color, a, b, c) in drawn { tris.push(seen_tri(color, a.add(d), b.add(d), c.add(d))) } } }
+                    tris.sort()
+                    out.push(Seen { name: name.clone(), tris: move tris })
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn plastic(name: str, r: f32, g: f32, b: f32, a: f32) -> sc.Material { sc.Material { name: name.clone(), color: [r, g, b, a] } }
+priv fn part(name: str, mesh: sc.Mesh) -> sc.print.Part { sc.print.Part { name: name.clone(), mesh: mesh.clone() } }
+priv fn saved_for(printer: str, parts: Vec<sc.print.Part>, options: sc.print.Save3mf) -> Vec<Packed> fails { sc.Error } {
+    unpack(sc.print.to_3mf(parts, sc.print.printer(printer)?, sc.print.material("PLA")?, options)?)?
+}
+priv fn on_p1s(parts: Vec<sc.print.Part>, options: sc.print.Save3mf) -> Vec<Packed> fails { sc.Error } { saved_for("bambu_p1s", parts, options)? }
+/// The volumes in PrusaSlicer's settings: mesh, triangles, extruder and kind.
+priv fn volumes_in(settings: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let mesh = ""
+    for t in tags_of(settings) {
+        match t.name {
+            "object" => mesh = t.get("id")
+            "volume" => out.push("$mesh ${t.get("firstid")}-${t.get("lastid")}")
+            "metadata" => if t.get("key") == "extruder" || t.get("key") == "volume_type" { let last = out.len() - 1; out[last].push(" ${t.get("value")}") }
+            _ => ()
+        }
+    }
+    out
+}
+
+test "every file in the archive is packed and has a date and a checksum" {
+    let files = on_p1s([part("sanguine_part", block(20.0, 20.0, 20.0))], sc.print.Save3mf { thumbnail: .Some([1, 2, 3]) })?
+    std.test.assert_eq("files", [f.path.clone() for f in files], [
+        "[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/model_settings.config"
+        "Metadata/project_settings.config", "Metadata/plate_1.json", "Metadata/Slic3r_PE_model.config", "Metadata/plate_1.png"
+    ])
+    for f in files { assert f.method == 8 && f.date != 0 && f.size > 0 && f.data.len() > 0 && f.crc == std.hash.crc32(f.data) }
+}
+
+test "files are packed tightly and come back as they were" {
+    let noise: Vec<u8> = []
+    let state: u64 = 0x1234_5678_9ABC_DEF0
+    for _ in 0..40_000u64 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        noise.push((state & 0xFF).to_u8())
+    }
+    for picture in [Vec.new<u8>(), [90u8], move noise] {
+        let files = on_p1s([part("disk", cone(10.0, 10.0, 5.0, 1000))], sc.print.Save3mf { thumbnail: .Some(picture.clone()) })?
+        assert files[7].data == picture && files[7].size <= picture.len() + 32
+        assert files[2].data.len() > 100_000 && files[2].data.len() >= 5 * files[2].size
+    }
+}
+
+test "the file is in mm whatever the parts are in" {
+    let files = on_p1s([part("sanguine_part", block(0.04, 0.03, 0.02))], sc.print.Save3mf { scale_to_mm: 1000.0, thumbnail: .Some([1]) })?
+    let model = text_in(files, "3D/3dmodel.model")?
+    for has in ["unit=\"millimeter\"", "http://schemas.microsoft.com/3dmanufacturing/material/2015/02", "<basematerials id=\"1\">", "<m:colorgroup id=\"2\">", "x=\"20.000000\"", "y=\"15.000000\"", "z=\"20.000000\""] {
+        std.test.assert_eq(has, model.contains(has), true)
+    }
+    let types = text_in(files, "[Content_Types].xml")?
+    for kind in ["png", "config", "json"] { assert types.contains("Extension=\"$kind\"") }
+    let rels = text_in(files, "_rels/.rels")?
+    assert rels.contains("/3D/3dmodel.model") && rels.contains("/Metadata/plate_1.png")
+}
+
+test "without a picture the file does not speak of one" {
+    let files = on_p1s([part("sanguine_part", block(20.0, 20.0, 10.0))], sc.print.Save3mf {})?
+    assert files.len() == 7 && !text_in(files, "_rels/.rels")?.contains("plate_1.png")
+}
+
+test "a solid of two colors stays one solid, with painted triangles" {
+    let m = block(20.0, 20.0, 20.0)
+    m.materials = [plastic("base & mat", 0.8, 0.2, 0.2, 1.0), plastic("top <accent>", 0.2, 0.8, 0.3, 1.0)]
+    for f in 0..m.faces.len() { m.faces[f].mat_id = if m.face_normal(f).z > 0.5 { 1 } else { 0 } }
+    for (printer, word, objects, extruder) in [("bambu_p1s", "paint_color", 2u64, 2u64), ("prusa_xl", "slic3rpe:mmu_segmentation", 1, 2)] {
+        let files = saved_for(printer, [part("a & b <1> \"test\"", m)], sc.print.Save3mf {})?
+        let model = text_in(files, "3D/3dmodel.model")?
+        for has in ["a &amp; b &lt;1&gt; &quot;test&quot;", "base &amp; mat", "top &lt;accent&gt;", "pindex=\"0\""] { std.test.assert_eq(has, model.contains(has), true) }
+        std.test.assert_eq(printer, tags_of(model).filter({ t => t.name == "object" }).len(), objects)
+        // The two triangles of the top, once for every program and once for the slicer.
+        let painted = ["${t.get("p1")} ${t.get(word)}" for t in tags_of(model) if t.name == "triangle" && t.has.contains(word)]
+        std.test.assert_eq(printer, painted, ["1 ${paint_code(extruder)}", "1 ${paint_code(extruder)}"])
+        std.test.assert_eq(printer, volumes_in(text_in(files, "Metadata/Slic3r_PE_model.config")?), ["3 0-11 1 ModelPart"])
+    }
+    let files = on_p1s([part("a", m)], sc.print.Save3mf {})?
+    let bambu = text_in(files, "Metadata/model_settings.config")?
+    assert bambu.contains("key=\"extruder\" value=\"1\"") && bambu.contains("<part id=\"3\" subtype=\"normal_part\">")
+    let project = text_in(files, "Metadata/project_settings.config")?
+    assert project.contains("\"printer_id\": \"bambu_p1s\"") && project.contains("\"#CC3333\",\n    \"#33CC4D\"")
+    let plate = text_in(files, "Metadata/plate_1.json")?
+    assert plate.contains("\"plate_id\": 1") && plate.contains("\"printer_id\": \"bambu_p1s\"")
+}
+test "a color that is a solid by itself is a volume with its own filament" {
+    let m = block(20.0, 20.0, 20.0)
+    m.materials = [plastic("body", 0.8, 0.2, 0.2, 1.0), plastic("inlay", 0.2, 0.8, 0.3, 1.0)]
+    let inlay = moved(block(4.0, 4.0, 4.0), 0.0, 0.0, 18.0)
+    inlay.materials = m.materials.clone()
+    for f in mut inlay.faces { f.mat_id = 1 }
+    m.append(inlay)
+    let bambu = on_p1s([part("a", m)], sc.print.Save3mf {})?
+    assert !text_in(bambu, "3D/3dmodel.model")?.contains("paint_color=") && text_in(bambu, "Metadata/model_settings.config")?.contains("<part id=\"4\" subtype=\"normal_part\"><metadata key=\"name\" value=\"a_slot2\"/><metadata key=\"extruder\" value=\"2\"/>")
+    std.test.assert_eq("bambu", volumes_in(text_in(bambu, "Metadata/Slic3r_PE_model.config")?), ["3 0-11 1 ModelPart", "4 0-11 2 ModelPart"])
+    // PrusaSlicer would take two meshes for two objects, and let each drop to the bed.
+    let prusa = saved_for("prusa_xl", [part("a", m)], sc.print.Save3mf {})?
+    std.test.assert_eq("prusa", volumes_in(text_in(prusa, "Metadata/Slic3r_PE_model.config")?), ["3 0-11 1 ModelPart", "3 12-23 2 ModelPart"])
+}
+// The codes that the slicers themselves write for triangles painted with extruders 1 to 16.
+test "paint is written as slicers do" {
+    assert [paint_code(n) for n in 1..17u64] == ["4", "8", "0C", "1C", "2C", "3C", "4C", "5C", "6C", "7C", "8C", "9C", "AC", "BC", "CC", "DC"]
+}
+
+test "a part can change the settings of another, from inside the object it overlaps" {
+    let parts: Vec<sc.print.Part> = [part("far", moved(block(5.0, 5.0, 5.0), 60.0, 0.0, 0.0)), part("body", block(20.0, 20.0, 20.0)), part("enforcer", moved(block(15.0, 15.0, 10.0), 5.0, 0.0, 0.0))]
+    for (printer, want) in [("prusa_mk4s", ["3 0-11 1 ModelPart", "4 0-11 1 ModelPart", "4 12-23 1 ParameterModifier"]), ("bambu_p1s", ["3 0-11 1 ModelPart", "5 0-11 1 ModelPart", "6 0-11 1 ParameterModifier"])] {
+        let files = saved_for(printer, parts, sc.print.Save3mf { modifier_parts: ["enforcer"], thumbnail: .Some([1, 2]) })?
+        std.test.assert_eq(printer, [s.name.clone() for s in seen_in(text_in(files, "3D/3dmodel.model")?)], ["far", "body"])
+        std.test.assert_eq(printer, volumes_in(text_in(files, "Metadata/Slic3r_PE_model.config")?), want.to_vec())
+        assert files[7].data == [1, 2]
+    }
+    let bambu = text_in(on_p1s(parts, sc.print.Save3mf { modifier_parts: ["enforcer"] })?, "Metadata/model_settings.config")?
+    assert bambu.contains("<part id=\"6\" subtype=\"modifier_part\">") && bambu.contains("<object id=\"7\"><metadata key=\"name\" value=\"body\"/>")
+    assert refusal(try on_p1s(parts, sc.print.Save3mf { modifier_parts: ["far", "body", "enforcer"] })) == "invalid or empty mesh: every part is a modifier, so there is nothing to print"
+}
+
+test "copies of a part are parts of their own, each in its place" {
+    let pin = box(2.0, 2.0, 2.0)
+    let files = on_p1s([part("body", box(10.0, 10.0, 10.0)), part("pin_0", moved(pin, 20.0, 0.0, 0.0)), part("pin_1", moved(pin, 40.0, 0.0, 0.0))], sc.print.Save3mf {})?
+    let model = text_in(files, "3D/3dmodel.model")?
+    std.test.assert_eq("names", [s.name.clone() for s in seen_in(model)], ["body", "pin_0", "pin_1"])
+    assert model.contains("<vertex x=\"41.000000\"")
+}
+
+priv fn sheet(a: f64, b: f64, c: f64) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    m.verts = [sc.ZERO, sc.v3(a, 0.0, 0.0), sc.v3(b, c, 0.0)]
+    let _ = m.add_face([0, 1, 2], 0, "")
+    m
+}
+priv fn said(m: sc.Mesh, options: sc.print.Save3mf) -> str { refusal(try on_p1s([part("p", m)], options)) }
+test "parts that cannot be printed are refused, empty ones left out" {
+    let flat = "invalid or empty mesh: mesh 'p' has no valid finite non-degenerate faces for 3MF export"
+    assert said(sheet(1e308, 0.0, 1e308), sc.print.Save3mf {}) == flat && said(sheet(10.0, 20.0, 0.0), sc.print.Save3mf {}) == flat
+    assert said(sc.Mesh.new(), sc.print.Save3mf {}) == "invalid or empty mesh: cannot export empty mesh 'p'"
+    assert said(sheet(1e306, 0.0, 1.0), sc.print.Save3mf { scale_to_mm: 1000.0 }) == "invalid or empty mesh: mesh 'p' contains non-finite vertex coordinates"
+    assert said(sheet(1.0, 0.0, 1.0), sc.print.Save3mf { scale_to_mm: 0.0 }) == "invalid unit or scale: scale_to_mm must be finite and > 0, got 0"
+    assert said(sheet(1.0, 0.0, 1.0), sc.print.Save3mf { shift_mm: sc.v3(0.0, std.f64.NAN, 0.0) }) == "invalid unit or scale: the shift on the bed must be finite"
+    let torn = sheet(1.0, 0.0, 1.0)
+    let _ = torn.add_face([0, 1, 9], 0, "")
+    assert said(torn, sc.print.Save3mf {}) == "invalid or empty mesh: mesh 'p' contains out-of-bounds vertex index"
+    assert refusal(try on_p1s([], sc.print.Save3mf {})) == "invalid or empty mesh: cannot export empty scene to 3MF"
+
+    let files = on_p1s([part("empty", sc.Mesh.new()), part("valid", block(20.0, 20.0, 20.0))], sc.print.Save3mf {})?
+    std.test.assert_eq("parts", [s.name.clone() for s in seen_in(text_in(files, "3D/3dmodel.model")?)], ["valid"])
+}
+
+test "the plate summary says where each part lies on the bed" {
+    let files = on_p1s([part("a", block(20.0, 10.0, 5.0))], sc.print.Save3mf { shift_mm: sc.v3(100.0, 50.0, 1.0) })?
+    let plate = std.text.join([w.trim() for w in text_in(files, "Metadata/plate_1.json")?.split("\n")], "")
+    std.test.assert_eq("box", plate.contains("\"bbox\": [90.0,45.0,110.0,55.0]"), true)
+    std.test.assert_eq("whole", plate.contains("\"bbox_min_mm\": [90.0,45.0,1.0]"), true)
+}
+
+test "a material that no face has takes no filament" {
+    let m = block(20.0, 20.0, 20.0)
+    m.materials = [plastic("unused", 1.0, 1.0, 1.0, 1.0), plastic("red", 1.0, 0.0, 0.0, 0.5)]
+    for f in mut m.faces { f.mat_id = 1 }
+    let files = on_p1s([part("a", m)], sc.print.Save3mf {})?
+    let model = text_in(files, "3D/3dmodel.model")?
+    assert !model.contains("unused") && model.contains("<base name=\"red\" displaycolor=\"#FF000080\"/>")
+    assert text_in(files, "Metadata/model_settings.config")?.contains("<metadata key=\"extruder\" value=\"1\"/>")
+}
+
+priv fn whole_um(p: sc.V3) -> sc.V3 { sc.v3(std.f64.round(p.x * 1e3) / 1e3, std.f64.round(p.y * 1e3) / 1e3, std.f64.round(p.z * 1e3) / 1e3) }
+test "a plate written and read back is the same" {
+    verify.property(seed: 851, trials: 150) { mut t =>
+        let parts: Vec<sc.print.Part> = []
+        let shift = if t.bool() { sc.ZERO } else { whole_um(sc.v3(real(mut t, -50.0, 300.0), real(mut t, -50.0, 300.0), real(mut t, -5.0, 5.0))) }
+        let want: Vec<Seen> = []
+        for _ in 0..t.uint_span(1, 4) {
+            let m = [box(real(mut t, 0.1, 50.0), real(mut t, 0.1, 50.0), 3.0), cone(real(mut t, 0.5, 9.0), 4.0, 7.0, t.uint_span(3, 20)), bored(12.0, 3.0, 16, 0.0, 2.0)][t.pick(3)].clone()
+            m = moved(m, real(mut t, -100.0, 100.0), real(mut t, -100.0, 100.0), real(mut t, 0.0, 9.0))
+            // The file has six digits, so whole thousandths come back exactly.
+            for p in mut m.verts { p = whole_um(p) }
+            for _ in 0..t.pick(5) { m.materials.push(plastic(["red", "<&>", "a\"b'c", "red"][t.pick(4)], [0.0f32, 0.5, 1.0][t.pick(3)], 0.25, 1.0, [1.0f32, 0.3][t.pick(2)])) }
+            for f in mut m.faces { f.mat_id = t.pick(6).to_u16() }
+            let name = if t.pick(4) == 0 { " " } else { t.utf8(12) }
+            let tris: Vec<str> = []
+            for f in 0..m.faces.len() {
+                let look = if m.materials.is_empty() { sc.Material { name: "PLA" } } else { m.materials[std.num.min(m.faces[f].mat_id.to_u64(), m.materials.len() - 1)].clone() }
+                for c in m.triangulate_face(f) { tris.push(seen_tri("${look.name} ${hex_of(look.color)}", m.verts[c[0]].add(shift), m.verts[c[1]].add(shift), m.verts[c[2]].add(shift))) }
+            }
+            tris.sort()
+            want.push(Seen { name: if name.trim().is_empty() { "sanguine_part" } else { unescaped(escaped(name)) }, tris: move tris })
+            parts.push(part(name, m))
+        }
+        let made = try saved_for(if t.bool() { "bambu_p1s" } else { "prusa_mk4s" }, parts, sc.print.Save3mf { shift_mm: shift })
+        let .Ok(files) = made else { return false }
+        let .Ok(model) = try text_in(files, "3D/3dmodel.model") else { return false }
+        let .Ok(prusa) = try text_in(files, "Metadata/Slic3r_PE_model.config") else { return false }
+        // Every mesh is closed, as these parts are, and the volumes cover all triangles of each once.
+        let sides: Map<(u64, u64), i64> = Map.new()
+        let sizes: Vec<(u64, u64)> = []
+        for tag in tags_of(model) {
+            if tag.name == "/mesh" {
+                if !sides.entries().all({ e => e.1 == 0 }) { return false }
+                sides.clear()
+            }
+            if tag.name == "object" { sizes.push((tag.id("id"), 0)) }
+            if tag.name != "triangle" { continue }
+            let last = sizes.len() - 1
+            sizes[last].1 += 1
+            let v = [tag.id("v1"), tag.id("v2"), tag.id("v3")]
+            for k in 0..3u64 {
+                let (a, b) = (v[k], v[(k + 1) % 3])
+                let key = (std.num.min(a, b), std.num.max(a, b))
+                sides.insert(key, (sides.get(key) ?? 0) + (if a < b { 1 } else { -1 }))
+            }
+        }
+        let covered: Vec<(u64, u64)> = []
+        for tag in tags_of(prusa) {
+            if tag.name == "object" { covered.push((tag.id("id"), 0)) }
+            if tag.name != "volume" { continue }
+            let last = covered.len() - 1
+            if tag.id("firstid") != covered[last].1 || tag.id("lastid") < tag.id("firstid") { return false }
+            covered[last].1 = tag.id("lastid") + 1
+        }
+        covered == sizes.filter({ s => s.1 > 0 }) && seen_in(model) == want
+    }
+}

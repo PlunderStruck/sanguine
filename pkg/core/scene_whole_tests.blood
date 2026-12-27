@@ -1,0 +1,87 @@
+namespace sc.scene
+
+priv fn any_point(mut t: std.Tape) -> sc.V3 { sc.v3(sc.fmt.grid(mut t, 640), sc.fmt.grid(mut t, 640), sc.fmt.grid(mut t, 640)) }
+priv fn any_turn(mut t: std.Tape) -> sc.inst.Quat { sc.inst.Quat { x: sc.fmt.grid(mut t, 64), y: sc.fmt.grid(mut t, 64), z: sc.fmt.grid(mut t, 64), w: 1.0 + sc.fmt.grid(mut t, 32) }.unit() }
+/// Parts, two of them maybe the same mesh, copies, groups with places of their own, a camera and a lamp.
+priv fn any_scene(mut t: std.Tape) -> Scene needs { std.tasks.Tasks } fails { Error } {
+    let s = Scene.new()
+    s.max_faces_per_part = 0
+    for name in ["a", "b", "c"] {
+        if t.bool() { let _ = s.set_part(name, sc.fmt.any_mesh(mut t))? }
+        if t.bool() && s.has_part(name) { s.set_part_group(name, ["x", "x/y"][t.pick(2)])? }
+    }
+    if t.bool() || s.part_names().is_empty() {
+        let places: Vec<sc.inst.Trs> = []
+        for _ in 0..1 + t.pick(3) { places.push(sc.inst.Trs { translation: any_point(mut t), rotation: any_turn(mut t), scale: sc.v3(1.0 + t.pick(3).to_f64(), 0.5, 2.0) }) }
+        let _ = s.add_instances("peg", sc.fmt.any_mesh(mut t), move places, ["", "x"][t.pick(2)])?
+    }
+    if t.bool() { s.set_group_pivot("x", .Point(any_point(mut t)))? }
+    s.now.cameras.push(sc.export.Camera { name: "eye", eye: any_point(mut t), target: any_point(mut t), up: sc.AXIS_Y, fov_deg: 40.0, znear: 0.5, zfar: .Some(8.0) })
+    s.now.lights.push(sc.export.Light { name: "lamp", kind: .Point, intensity: 2.0, pos: any_point(mut t), target: any_point(mut t) })
+    s
+}
+priv fn same_points(a: sc.Mesh, b: sc.Mesh) -> bool {
+    if a.verts.len() != b.verts.len() || a.faces.len() != b.faces.len() { return false }
+    for i in 0..a.verts.len() { if a.verts[i].sub(b.verts[i]).len() > 1e-8 * (1.0 + a.verts[i].len()) { return false } }
+    true
+}
+
+test "moving everything moves the whole picture" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 47, trials: 150) { mut t =>
+            let fine: Result<bool, Error> = try {
+                let s = any_scene(mut t)?
+                let at = sc.inst.Trs { translation: any_point(mut t), rotation: any_turn(mut t), scale: sc.V3.splat([1.0f64, 0.001, 25.4, 0.3048][t.pick(4)]) }
+                let old = s.mesh(.All)?
+                let was = s.glb()?
+                let now = s.now.clone()
+                s.move_all(at)
+                for v in mut old.verts { v = at.apply_point(v) }
+                let c = s.now.cameras[0].clone()
+                let k = at.scale.x
+                let same = same_points(old, s.mesh(.All)?) && s.node_names() == now.placed_names()
+                    && c.eye == at.apply_point(now.cameras[0].eye) && std.f64.abs((c.zfar ?? 0.0) - 8.0 * k) < 1e-12 && s.now.lights[0].target == at.apply_point(now.lights[0].target)
+                // The file shows the parts where they are, whatever stands in groups.
+                let glb = s.glb(yup: false)?
+                let shown = done(try sc.io.read_mesh(glb, "glb", .{ quads: false }))?
+                let near = sc.check.compute(shown).bbox_max.v3().sub(sc.check.compute(s.mesh(.All)?).bbox_max.v3()).len() < 1e-4 * k * 1000.0
+                s.undo()?
+                same && near && s.now == now && s.glb()? == was
+            }
+            match fine { .Ok(ok) => ok, .Err(e) => { t.show("refused", e.text()); false } }
+        }
+    }
+}
+fn State.placed_names(n: State) -> Vec<str> { [p.name.clone() for p in n.placed()] }
+
+test "all parts become one, or are mended, as one edit" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        assert why(try s.join_all()) == "scene has no parts to export"
+        s.strict_manifold = true
+        let _ = s.set_part("cup", sc.prim.box(2.0, 2.0, 2.0, 1))?
+        s.set_part_group("cup", "table")?
+        s.join_all()?
+        assert s.part_group("cup") == .Some("table") && why(try s.undo()) == "nothing to undo"
+        let _ = s.add_instances("nut", sc.prim.box(1.0, 1.0, 1.0, 2), [sc.inst.Trs.from_translation(at_x(5.0 * i.to_f64())) for i in 1..3], "table")?
+        s.join_all()?
+        assert s.node_names() == ["cup"] && s.part_group("cup").is_none() && s.get_invariants("cup")?.components == 3 && s.get_invariants("cup")?.volume == 10.0
+        s.undo()?
+        assert s.node_names() == ["cup", "nut_0", "nut_1"]
+        // A strict scene does not take parts that stand in each other as one, and stays as it was.
+        let _ = s.set_part("lid", sc.prim.box(1.0, 1.0, 5.0, 3))?
+        let before = s.glb()?
+        let revision = s.revision()
+        assert why(try s.join_all()).contains("overlap") && s.glb()? == before && s.revision() == revision
+
+        let torn = Scene.new()
+        let open = sc.prim.box(2.0, 2.0, 2.0, 1)
+        open.faces.truncate(5)
+        let _ = torn.set_part("open", open.clone())?
+        let _ = torn.add_instances("shell", move open, [sc.inst.Trs.from_translation(at_x(9.0))])?
+        let _ = torn.set_part("whole", sc.prim.box(1.0, 1.0, 1.0, 1))?
+        assert torn.repair_all().is_empty() && torn.get_invariants("open")?.watertight && torn.measured(.One { name: "shell" })?.volume == 8.0
+        torn.undo()?
+        assert !torn.get_invariants("open")?.watertight
+    }
+}

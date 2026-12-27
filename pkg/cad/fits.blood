@@ -1,0 +1,209 @@
+namespace sc.cad
+
+/// The sizes one feature (a hole or a shaft) may have.
+@derive(Eq, Show, std.Json) pub struct ToleranceBand {
+    pub symbol: str
+    pub is_hole: bool
+    pub it_grade: u8
+    /// Deviations from the nominal size in micrometres.
+    pub lower_um: f64
+    pub upper_um: f64
+    pub min_mm: f64
+    pub max_mm: f64
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum FitClass { Clearance, Transition, Interference }
+
+/// How a hole and a shaft of the same nominal size go together (ISO 286).
+@derive(Eq, Show, std.Json) pub struct IsoFit {
+    pub nominal_mm: f64
+    pub fit_designation: str
+    pub hole: sc.cad.ToleranceBand
+    pub shaft: sc.cad.ToleranceBand
+    /// Negative where the shaft is larger than the hole.
+    pub min_clearance_um: f64
+    pub max_clearance_um: f64
+    pub fit_class: sc.cad.FitClass
+}
+
+// ISO 286-1:2010. Sizes in millimetres, deviations in micrometres. A size step includes its upper end.
+const STEPS_MM: [f64; 13] = [3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0, 315.0, 400.0, 500.0]
+// Table 1, IT4 to IT11. IT4 is needed for the K5 correction only.
+const IT_UM: [[i32; 8]; 13] = [
+    [3, 4, 6, 10, 14, 25, 40, 60],
+    [4, 5, 8, 12, 18, 30, 48, 75],
+    [4, 6, 9, 15, 22, 36, 58, 90],
+    [5, 8, 11, 18, 27, 43, 70, 110],
+    [6, 9, 13, 21, 33, 52, 84, 130],
+    [7, 11, 16, 25, 39, 62, 100, 160],
+    [8, 13, 19, 30, 46, 74, 120, 190],
+    [10, 15, 22, 35, 54, 87, 140, 220],
+    [12, 18, 25, 40, 63, 100, 160, 250],
+    [14, 20, 29, 46, 72, 115, 185, 290],
+    [16, 23, 32, 52, 81, 130, 210, 320],
+    [18, 25, 36, 57, 89, 140, 230, 360],
+    [20, 27, 40, 63, 97, 155, 250, 400],
+]
+// Table 4, upper deviation of shafts d to g; holes F and G mirror them.
+const D_ES: [i32; 13] = [-20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230]
+const E_ES: [i32; 13] = [-14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135]
+const F_ES: [i32; 13] = [-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68]
+const G_ES: [i32; 13] = [-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20]
+// Table 5, lower deviation of shafts k to p. k applies up to IT7.
+const K_EI: [i32; 13] = [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5]
+const M_EI: [i32; 13] = [2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23]
+const N_EI: [i32; 13] = [4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40]
+const P_EI: [i32; 13] = [6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68]
+// Table 5, shaft s, which has finer size steps above 50 mm.
+const S_STEPS_MM: [f64; 22] = [
+    3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 65.0, 80.0, 100.0, 120.0, 140.0,
+    160.0, 180.0, 200.0, 225.0, 250.0, 280.0, 315.0, 355.0, 400.0, 450.0, 500.0,
+]
+const S_EI: [i32; 22] = [14, 19, 23, 28, 35, 43, 53, 59, 71, 79, 92, 100, 108, 122, 130, 140, 158, 170, 190, 208, 232, 252]
+
+priv fn step_of(steps: [f64], d: f64) -> u64 {
+    for i in 0..steps.len() { if d <= steps[i] { return i } }
+    steps.len() - 1
+}
+priv fn bad_fit(msg: str) -> sc.Error { sc.err("${FIT}$msg") }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Lower and upper deviation in micrometres. `letters` was already checked to be all one case.
+priv fn deviations(letters: str, grade: u64, nominal_mm: f64, is_hole: bool) -> (f64, f64) fails { sc.Error } {
+    let step = step_of(STEPS_MM, nominal_mm)
+    let it = IT_UM[step][grade - 4]
+    let from_lower: fn(i32, i32) -> (f64, f64) = { lo, width => (lo.to_f64(), (lo + width).to_f64()) }
+    let from_upper: fn(i32, i32) -> (f64, f64) = { hi, width => ((hi - width).to_f64(), hi.to_f64()) }
+    let half = 0.5 * it.to_f64()
+    if is_hole {
+        return match letters {
+            "H" => from_lower(0, it)
+            "JS" => (-half, half)
+            "G" => from_lower(-G_ES[step], it)
+            "F" => from_lower(-F_ES[step], it)
+            // Up to IT8 the hole is shifted so that K7/h6 and H7/k6 give the same fit (clause 4.3.2.5).
+            "K" => from_upper(if grade <= 8 && step > 0 { it - IT_UM[step][grade - 5] - K_EI[step] } else { 0 }, it)
+            _ => fail bad_fit("unsupported hole deviation '$letters' (supported: H, JS, G, F, K)")
+        }
+    }
+    match letters {
+        "h" => from_upper(0, it)
+        "js" => (-half, half)
+        "g" => from_upper(G_ES[step], it)
+        "f" => from_upper(F_ES[step], it)
+        "e" => from_upper(E_ES[step], it)
+        "d" => from_upper(D_ES[step], it)
+        "k" => from_lower(if grade <= 7 { K_EI[step] } else { 0 }, it)
+        "m" => from_lower(M_EI[step], it)
+        "n" => from_lower(N_EI[step], it)
+        "p" => from_lower(P_EI[step], it)
+        "s" => from_lower(S_EI[step_of(S_STEPS_MM, nominal_mm)], it)
+        _ => fail bad_fit("unsupported shaft deviation '$letters' (supported: d, e, f, g, h, js, k, m, n, p, s)")
+    }
+}
+
+priv fn band(nominal_mm: f64, spec: str, is_hole: bool) -> sc.cad.ToleranceBand fails { sc.Error } {
+    let s = spec.trim()
+    let cut: u64 = 0
+    while cut < s.len() && !is_digit(s.byte(cut)) { cut += 1 }
+    if cut == s.len() { fail bad_fit("missing IT grade in '$spec'") }
+    let letters = s[..cut]
+    let grade = std.num.parse_u64(s[cut..]) catch { _ => fail bad_fit("invalid IT grade in '$spec'") }
+    if grade > 255 { fail bad_fit("invalid IT grade in '$spec'") }
+    if grade < 5 || grade > 11 { fail bad_fit("unsupported IT grade IT$grade (supported: IT5..=IT11)") }
+    let first: u8 = if is_hole { 'A' } else { 'a' }
+    for i in 0..letters.len() {
+        let b = letters.byte(i)
+        if b >= first && b <= first + 25 { continue }
+        if is_hole { fail bad_fit("hole class '$spec' must use uppercase fundamental deviation (e.g. H7)") }
+        fail bad_fit("shaft class '$spec' must use lowercase fundamental deviation (e.g. g6)")
+    }
+    let (lower_um, upper_um) = deviations(letters, grade, nominal_mm, is_hole)?
+    sc.cad.ToleranceBand {
+        symbol: "$letters$grade"
+        is_hole
+        it_grade: grade.to_u8()
+        lower_um
+        upper_um
+        // Dividing gives the double nearest to the deviation; multiplying by 1e-3 does not.
+        min_mm: nominal_mm + lower_um / 1000.0
+        max_mm: nominal_mm + upper_um / 1000.0
+    }
+}
+
+/// Work out an ISO 286 fit such as `H7` with `g6`, for sizes from 1 to 500 mm.
+pub fn compute_iso_fit(nominal_mm: f64, hole_class: str, shaft_class: str) -> sc.cad.IsoFit fails { sc.Error } {
+    if !(nominal_mm >= 1.0 && nominal_mm <= 500.0) {
+        fail bad_fit("nominal_mm must be in 1.0..=500.0 mm (got ${sc.num(nominal_mm)})")
+    }
+    let hole = band(nominal_mm, hole_class, true)?
+    let shaft = band(nominal_mm, shaft_class, false)?
+    // Every deviation is a whole or half micrometre, so these differences are exact.
+    let least = hole.lower_um - shaft.upper_um
+    let most = hole.upper_um - shaft.lower_um
+    sc.cad.IsoFit {
+        nominal_mm
+        fit_designation: "${hole.symbol}/${shaft.symbol}"
+        hole: move hole
+        shaft: move shaft
+        min_clearance_um: least
+        max_clearance_um: most
+        fit_class: if least >= 0.0 { .Clearance } else if most <= 0.0 { .Interference } else { .Transition }
+    }
+}
+
+/// Holes, counterbores and nut pockets for one metric screw size, in millimetres. Clearance holes follow
+/// ISO 273, socket heads ISO 4762 (DIN 912), and nut heights DIN 934, the thinner of the two common nuts.
+@derive(Eq, Show, std.Json) pub struct MetricFastener {
+    pub size: str
+    pub nominal_mm: f64
+    pub pitch_mm: f64
+    pub tap_drill_mm: f64
+    pub clearance_close_mm: f64
+    pub clearance_normal_mm: f64
+    pub clearance_loose_mm: f64
+    pub shcs_head_dia_mm: f64
+    pub shcs_counterbore_dia_mm: f64
+    pub shcs_counterbore_depth_mm: f64
+    pub hex_nut_across_flats_mm: f64
+    pub hex_nut_thickness_mm: f64
+}
+
+priv fn screw(size: str, v: [f64; 11]) -> sc.cad.MetricFastener {
+    sc.cad.MetricFastener {
+        size: size.clone()
+        nominal_mm: v[0]
+        pitch_mm: v[1]
+        tap_drill_mm: v[2]
+        clearance_close_mm: v[3]
+        clearance_normal_mm: v[4]
+        clearance_loose_mm: v[5]
+        shcs_head_dia_mm: v[6]
+        shcs_counterbore_dia_mm: v[7]
+        shcs_counterbore_depth_mm: v[8]
+        hex_nut_across_flats_mm: v[9]
+        hex_nut_thickness_mm: v[10]
+    }
+}
+/// Every metric screw size this knows, M2 to M12.
+pub fn metric_fasteners() -> Vec<sc.cad.MetricFastener> {
+    [
+        screw("M2", [2.0, 0.4, 1.6, 2.2, 2.4, 2.6, 3.8, 4.3, 2.2, 4.0, 1.6]),
+        screw("M2.5", [2.5, 0.45, 2.05, 2.7, 2.9, 3.1, 4.5, 5.0, 2.7, 5.0, 2.0]),
+        screw("M3", [3.0, 0.5, 2.5, 3.2, 3.4, 3.6, 5.5, 6.0, 3.2, 5.5, 2.4]),
+        screw("M4", [4.0, 0.7, 3.3, 4.3, 4.5, 4.8, 7.0, 7.6, 4.3, 7.0, 3.2]),
+        screw("M5", [5.0, 0.8, 4.2, 5.3, 5.5, 5.8, 8.5, 9.2, 5.3, 8.0, 4.0]),
+        screw("M6", [6.0, 1.0, 5.0, 6.4, 6.6, 7.0, 10.0, 11.0, 6.4, 10.0, 5.0]),
+        screw("M8", [8.0, 1.25, 6.8, 8.4, 9.0, 10.0, 13.0, 14.5, 8.4, 13.0, 6.5]),
+        screw("M10", [10.0, 1.5, 8.5, 10.5, 11.0, 12.0, 16.0, 17.5, 10.5, 16.0, 8.0]),
+        screw("M12", [12.0, 1.75, 10.2, 13.0, 13.5, 14.5, 18.0, 20.0, 12.5, 18.0, 10.0]),
+    ]
+}
+
+/// Look up a screw by size, such as `M3` or `m2.5`.
+pub fn lookup_metric_fastener(size: str) -> sc.cad.MetricFastener fails { sc.Error } {
+    let want = std.text.ascii_upper_str(size.trim())
+    for f in metric_fasteners() { if f.size == want { return f.clone() } }
+    fail bad_fit("unknown metric fastener '$size' (supported: M2, M2.5, M3, M4, M5, M6, M8, M10, M12)")
+}

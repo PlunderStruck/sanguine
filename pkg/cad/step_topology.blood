@@ -1,0 +1,162 @@
+namespace sc.cad.step
+
+/// Counts the work spent on a file, so that one built to waste time is given up on.
+struct Work { left: u64 }
+fn Work.spend(mut w: sc.cad.step.Work, n: u64) fails { sc.Error } {
+    if n > w.left { fail bad("STEP input needs too much work to read") }
+    w.left -= n
+}
+
+/// The solids of a file: bodies bounded by closed shells.
+fn File.solids(f: sc.cad.step.File) -> Vec<u64> {
+    f.ids_of_kind(["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "FACETED_BREP"])
+}
+fn File.ids_of_kind(f: sc.cad.step.File, kinds: [str]) -> Vec<u64> {
+    let wanted = [kinds.any { x => x == k } for k in f.kinds]
+    [e.id for e in f.entities if wanted[e.kind]]
+}
+
+/// A shell and whether its faces look the way they say.
+@derive(Copy, Eq, Show, Hash) struct Shell { id: u64, sense: bool }
+
+/// Follow `ORIENTED_CLOSED_SHELL(name, *, #shell, sense)` to the shell itself.
+priv fn File.plain_shell(f: sc.cad.step.File, id: u64) -> Option<sc.cad.step.Shell> {
+    let at = id
+    let sense = true
+    for _ in 0..8u64 {
+        let kind = f.kind(at)
+        if kind == "" { return .None }
+        if kind != "ORIENTED_CLOSED_SHELL" && kind != "ORIENTED_OPEN_SHELL" { return .Some(sc.cad.step.Shell { id: at, sense }) }
+        let flag = f.flag(f.arg(at, 3)) ?? (f.flag(f.arg(at, 2)) ?? true)
+        sense = sense == flag
+        at = f.link_at(at, 2) ?? (f.link_at(at, 1) ?? NEW)
+    }
+    .None
+}
+
+/// The outer shell of a solid and then the shells of its hollows, each once.
+fn File.shells(f: sc.cad.step.File, solid: u64) -> Vec<sc.cad.step.Shell> {
+    let ids: Vec<u64> = []
+    if f.link_at(solid, 1) is .Some(outer) { ids.push(outer) }
+    if f.kind(solid) == "BREP_WITH_VOIDS" { ids.append_copy(f.links(f.arg(solid, 2))) }
+    let out: Vec<sc.cad.step.Shell> = []
+    let seen: Map<sc.cad.step.Shell, bool> = Map.new()
+    for id in ids {
+        if f.plain_shell(id) is .Some(s) {
+            if !seen.contains(s) { out.push(s) }
+            seen.insert(s, true)
+        }
+    }
+    out
+}
+fn File.shell_faces(f: sc.cad.step.File, shell: u64) -> Vec<u64> { f.links(f.arg(shell, 1)) }
+
+/// A face: the loops around it, the surface it lies on, and whether it looks the way that surface does.
+struct FaceParts {
+    bounds: Vec<u64>
+    surface: u64
+    same_sense: bool
+    /// The face is used the other way round, so its loops run backwards too.
+    turned: bool = false
+}
+fn FaceParts.turn(mut p: sc.cad.step.FaceParts) {
+    p.same_sense = !p.same_sense
+    p.turned = !p.turned
+}
+fn File.face(f: sc.cad.step.File, id: u64) -> Option<sc.cad.step.FaceParts> {
+    let kind = f.kind(id)
+    if kind == "ORIENTED_FACE" {
+        // ORIENTED_FACE(name, *, #face, sense)
+        let .Some(inner) = f.link_at(id, 2) else { return .None }
+        if f.kind(inner) == "ORIENTED_FACE" { return .None }
+        let .Some(parts) = f.face(inner) else { return .None }
+        if !(f.flag(f.arg(id, 3)) ?? true) { parts.turn() }
+        return .Some(move parts)
+    }
+    if (kind != "ADVANCED_FACE" && kind != "FACE_SURFACE") || f.arity(id) < 4 { return .None }
+    let .Some(surface) = f.link_at(id, 2) else { return .None }
+    .Some(sc.cad.step.FaceParts { bounds: f.links(f.arg(id, 1)), surface, same_sense: f.flag(f.arg(id, 3)) ?? true })
+}
+
+/// One edge of a loop and whether it runs from its first vertex to its second.
+@derive(Copy, Eq, Show) struct Step { edge: u64, forward: bool }
+
+enum Loop {
+    Edges(Vec<sc.cad.step.Step>)
+    /// Corner points joined by straight lines.
+    Points(Vec<u64>)
+    /// A single point, such as the pole of a full ball.
+    Vertex(u64)
+}
+/// The loop of a face bound, turned to run the way the bound says.
+fn File.bound(f: sc.cad.step.File, id: u64) -> Option<sc.cad.step.Loop> {
+    let .Some(ring) = f.link_at(id, 1) else { return .None }
+    let sense = f.flag(f.arg(id, 2)) ?? true
+    match f.kind(ring) {
+        "EDGE_LOOP" => {
+            let steps: Vec<sc.cad.step.Step> = []
+            for oriented in f.links(f.arg(ring, 1)) {
+                if f.kind(oriented) != "ORIENTED_EDGE" { continue }
+                if f.link_at(oriented, 3) is .Some(edge) { steps.push(sc.cad.step.Step { edge, forward: (f.flag(f.arg(oriented, 4)) ?? true) == sense }) }
+            }
+            if !sense { steps.reverse() }
+            .Some(.Edges(move steps))
+        }
+        "POLY_LOOP" => {
+            let points = f.links(f.arg(ring, 1))
+            if !sense { points.reverse() }
+            .Some(.Points(move points))
+        }
+        "VERTEX_LOOP" => if f.link_at(ring, 1) is .Some(v) { .Some(.Vertex(v)) } else { .None }
+        _ => .None
+    }
+}
+
+/// An edge: its two vertices, the curve it lies on, and whether it runs the way that curve does.
+@derive(Copy, Eq, Show) struct EdgeParts { from: u64, to: u64, curve: u64, same_sense: bool }
+fn File.edge(f: sc.cad.step.File, id: u64) -> Option<sc.cad.step.EdgeParts> {
+    if f.kind(id) != "EDGE_CURVE" { return .None }
+    let .Some(from) = f.link_at(id, 1) else { return .None }
+    let .Some(to) = f.link_at(id, 2) else { return .None }
+    let .Some(curve) = f.link_at(id, 3) else { return .None }
+    .Some(sc.cad.step.EdgeParts { from, to, curve, same_sense: f.flag(f.arg(id, 4)) ?? true })
+}
+
+/// The curve in space behind the wrappers that also describe it on its surfaces, or cut a piece out of it.
+fn File.plain_curve(f: sc.cad.step.File, id: u64) -> Option<u64> {
+    let at = id
+    for _ in 0..8u64 {
+        match f.kind(at) {
+            "" => return .None
+            "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => {
+                let .Some(next) = f.link_at(at, 1) else { return .None }
+                at = next
+            }
+            _ => return .Some(at)
+        }
+    }
+    .None
+}
+
+fn File.surface_kind(f: sc.cad.step.File, id: u64) -> str {
+    if f.is_spline(id, "SURFACE") { return "BSplineSurface" }
+    match f.kind(id) {
+        "" => "Unknown"
+        "PLANE" => "Plane"
+        "CYLINDRICAL_SURFACE" => "Cylinder"
+        "CONICAL_SURFACE" => "Cone"
+        "SPHERICAL_SURFACE" => "Sphere"
+        "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => "Torus"
+        other => other.clone()
+    }
+}
+fn File.curve_kind(f: sc.cad.step.File, id: u64) -> str {
+    let .Some(at) = f.plain_curve(id) else { return "Unknown" }
+    if f.is_spline(at, "CURVE") { return "BSpline" }
+    match f.kind(at) { "LINE" => "Line", "CIRCLE" => "Circle", "ELLIPSE" => "Ellipse", other => other.clone() }
+}
+/// Whether an entity is a B-spline curve or surface, alone or as one of several records.
+fn File.is_spline(f: sc.cad.step.File, id: u64, what: str) -> bool {
+    for name in ["B_SPLINE_${what}_WITH_KNOTS", "B_SPLINE_$what"] { if f.record(id, name).is_some() { return true } }
+    false
+}

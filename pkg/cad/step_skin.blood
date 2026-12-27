@@ -1,0 +1,232 @@
+namespace sc.cad.step
+
+/// What a face lies on.
+struct Skin {
+    chart: sc.cad.step.Chart
+    /// The same surface in the terms the mesh keeps, when it has them. It looks the way the chart does.
+    exact: Option<sc.Surface>
+    /// The tag faces on it get.
+    tag: str
+}
+
+priv fn skin_of(s: sc.Surface, tag: str) -> Option<sc.cad.step.Skin> {
+    if !s.is_valid() { return .None }
+    .Some(sc.cad.step.Skin { chart: Chart.of(s), exact: .Some(s), tag: tag.clone() })
+}
+priv fn exact_in(f: sc.cad.Frame, shape: sc.Shape) -> sc.Surface { sc.Surface { origin: f.origin, axis: f.z, ref_dir: f.x, shape } }
+/// A ring. One whose tube reaches the axis cuts through itself, and the face is on that of its two skins which these
+/// points of it lie on.
+priv fn ring_through(f: sc.cad.Frame, major: f64, minor: f64, touched: [sc.V3]) -> sc.Surface {
+    let outer = exact_in(f, .Torus { major, minor })
+    if major > minor { return outer }
+    let inner = exact_in(f, .Torus { major: -major, minor })
+    let (a, b) = (0.0f64, 0.0f64)
+    for p in touched {
+        a = std.f64.max(a, std.f64.abs(outer.signed_distance(p)))
+        b = std.f64.max(b, std.f64.abs(inner.signed_distance(p)))
+    }
+    if b < a { inner } else { outer }
+}
+/// The skin of a ring made by turning the circle of `frame` about the ring's axis.
+priv fn ring_facing(s: sc.Surface, frame: sc.cad.Frame) -> Option<sc.cad.step.Skin> {
+    let .Torus { major, minor } = s.shape else { return .None }
+    // The place farthest out, and the way the circle runs there.
+    let c = frame.origin.sub(s.origin)
+    let away = c.add_scaled(s.axis, -c.dot(s.axis))
+    let out = if away.len() > 0.0 { away.scale(std.f64.copysign(1.0 / away.len(), major)) } else { s.ref_dir }
+    let p = frame.origin.add_scaled(out, minor)
+    facing(skin_of(s, "step_revolve"), p, s.axis.cross(out).cross(frame.z.cross(out)))
+}
+/// A cone of the given radius at the origin of its frame, that widens by `angle` along Z or narrows when that is below zero.
+priv fn cone_in(f: sc.cad.Frame, radius: f64, angle: f64) -> sc.Surface {
+    if std.f64.abs(angle) <= 1e-7 { return exact_in(f, .Cylinder(radius)) }
+    let own = exact_in(f, .Cone { base_radius: radius, semi_angle: std.f64.abs(angle) })
+    if angle < 0.0 { own.axis = f.z.neg() }
+    own
+}
+/// Let a skin look the way a surface does whose normal at `p` is `normal`.
+priv fn facing(skin: Option<sc.cad.step.Skin>, p: sc.V3, normal: sc.V3) -> Option<sc.cad.step.Skin> {
+    let .Some(s) = skin else { return .None }
+    let out = s.clone()
+    out.chart.behind = out.chart.point(out.chart.locate(p, .None).at).1.dot(normal) < 0.0
+    .Some(move out)
+}
+
+/// Read a surface. `touched` are the points of the face on it, which say how long a swept surface has to be.
+/// `radians` turns the file's angles into radians.
+fn File.skin(f: sc.cad.step.File, id: u64, radians: f64, touched: [sc.V3]) -> Option<sc.cad.step.Skin> { f.skin_at(id, radians, touched, 0) }
+priv fn File.skin_at(f: sc.cad.step.File, id: u64, radians: f64, touched: [sc.V3], depth: u64) -> Option<sc.cad.step.Skin> {
+    if depth > 8 { return .None }
+    if f.spline_surface(id) is .Some(s) { return .Some(sc.cad.step.Skin { chart: Chart.patch(s.clone()), exact: .None, tag: "nurbs" }) }
+    match f.kind(id) {
+        "RECTANGULAR_TRIMMED_SURFACE" => {
+            let .Some(s) = f.skin_at(f.link_at(id, 1) ?? NEW, radians, touched, depth + 1) else { return .None }
+            let out = s.clone()
+            if (f.flag(f.arg(id, 6)) ?? true) != (f.flag(f.arg(id, 7)) ?? true) { out.chart.behind = !out.chart.behind }
+            return .Some(move out)
+        }
+        "CURVE_BOUNDED_SURFACE" => return f.skin_at(f.link_at(id, 1) ?? NEW, radians, touched, depth + 1)
+        "SURFACE_OF_LINEAR_EXTRUSION" => return f.extruded(id, touched)
+        "SURFACE_OF_REVOLUTION" => return f.revolved(id, touched)
+        _ => {}
+    }
+    let .Some(frame) = f.frame(f.link_at(id, 1) ?? NEW) else { return .None }
+    let r = f.number_at(id, 2) ?? 0.0
+    let s = f.number_at(id, 3) ?? 0.0
+    if !(r >= 0.0 && r < 1e100) { return .None }
+    match f.kind(id) {
+        "PLANE" => skin_of(exact_in(frame, .Plane), "step_plane")
+        "CYLINDRICAL_SURFACE" => skin_of(exact_in(frame, .Cylinder(r)), "step_cyl")
+        "CONICAL_SURFACE" => skin_of(cone_in(frame, r, s * radians), "step_cone")
+        "SPHERICAL_SURFACE" => skin_of(exact_in(frame, .Sphere(r)), "step_sphere")
+        "TOROIDAL_SURFACE" => skin_of(ring_through(frame, r, s, touched), "step_torus")
+        "DEGENERATE_TOROIDAL_SURFACE" => skin_of(exact_in(frame, .Torus { major: if f.flag(f.arg(id, 4)) ?? true { r } else { -r }, minor: s }), "step_torus")
+        _ => .None
+    }
+}
+
+/// The start and direction of a `LINE`.
+priv fn File.line(f: sc.cad.step.File, id: u64) -> Option<(sc.V3, sc.V3)> {
+    if f.kind(id) != "LINE" { return .None }
+    let .Some(p) = f.point(f.link_at(id, 1) ?? NEW) else { return .None }
+    let .Some(d) = f.direction(f.link_at(f.link_at(id, 2) ?? NEW, 1) ?? NEW) else { return .None }
+    .Some((p, d))
+}
+/// A curve to sweep, as a spline. Curves without an end cannot be written as one.
+priv fn File.profile(f: sc.cad.step.File, id: u64) -> Option<sc.cad.nurbs.Curve> {
+    match f.path(id) {
+        .Spline(c) => .Some(c.clone())
+        .Round { frame, rx, ry } => .Some(round_spline(frame, rx, ry))
+        _ => .None
+    }
+}
+
+/// `SURFACE_OF_LINEAR_EXTRUSION(name, #curve, #vector)`: U runs along the curve, V along the vector.
+priv fn File.extruded(f: sc.cad.step.File, id: u64, touched: [sc.V3]) -> Option<sc.cad.step.Skin> {
+    let .Some(curve) = f.plain_curve(f.link_at(id, 1) ?? NEW) else { return .None }
+    let .Some(d) = f.direction(f.link_at(f.link_at(id, 2) ?? NEW, 1) ?? NEW) else { return .None }
+    if f.line(curve) is .Some((p, l)) {
+        let n = l.cross(d)
+        if n.len() < 1e-9 { return .None }
+        return skin_of(exact_in(sc.cad.Frame.along(p, n, .Some(l)), .Plane), "step_extrude")
+    }
+    let .Some(c) = f.profile(curve) else { return .None }
+    if touched.is_empty() { return .None }
+    let own = [p.dot(d) for p in c.points]
+    let all = [p.dot(d) for p in touched]
+    let lo = least(all) - most(own)
+    let hi = most(all) - least(own)
+    if !(hi > lo) { return .None }
+    let points: Vec<sc.V3> = []
+    let weights: Vec<f64> = []
+    for i in 0..c.points.len() {
+        for h in [lo, hi] {
+            points.push(c.points[i].add_scaled(d, h))
+            weights.push(c.weights[i])
+        }
+    }
+    let s = sc.cad.nurbs.Surface { degree_u: c.degree, degree_v: 1, knots_u: c.knots.clone(), knots_v: [lo, lo, hi, hi], nu: c.points.len(), nv: 2, points: move points, weights: move weights }
+    .Some(sc.cad.step.Skin { chart: Chart.patch(move s), exact: .None, tag: "step_extrude" })
+}
+priv fn least(xs: [f64]) -> f64 {
+    let out = std.f64.INFINITY
+    for x in xs { out = std.f64.min(out, x) }
+    out
+}
+priv fn most(xs: [f64]) -> f64 {
+    let out = -std.f64.INFINITY
+    for x in xs { out = std.f64.max(out, x) }
+    out
+}
+
+/// `SURFACE_OF_REVOLUTION(name, #curve, #axis)`: U runs round the axis, V along the curve.
+priv fn File.revolved(f: sc.cad.step.File, id: u64, touched: [sc.V3]) -> Option<sc.cad.step.Skin> {
+    let .Some(curve) = f.plain_curve(f.link_at(id, 1) ?? NEW) else { return .None }
+    let axis = f.link_at(id, 2) ?? NEW
+    if f.kind(axis) != "AXIS1_PLACEMENT" { return .None }
+    let .Some(o) = f.point(f.link_at(axis, 1) ?? NEW) else { return .None }
+    let z = f.direction(f.link_at(axis, 2) ?? NEW) ?? sc.AXIS_Z
+    if f.line(curve) is .Some((p, l)) { return revolved_line(o, z, p, l) }
+    let path = f.path(curve)
+    if path is .Round { frame, rx, ry } { if rx == ry {
+        // A circle in a plane through the axis makes a ball or a ring.
+        let c = frame.origin.sub(o)
+        if std.f64.abs(frame.z.dot(z)) < 1e-9 && std.f64.abs(frame.z.dot(c)) < 1e-9 * (rx + c.len()) {
+            let h = z.dot(c)
+            let away = c.add_scaled(z, -h).len()
+            if away < 1e-9 * rx {
+                // Any point of the circle that is off the axis tells which way the surface looks.
+                let far = if std.f64.abs(frame.x.dot(z)) < 0.9 { (frame.x, frame.y) } else { (frame.y, frame.x.neg()) }
+                let p = frame.origin.add_scaled(far.0, rx)
+                return facing(skin_of(exact_in(sc.cad.Frame.along(frame.origin, z, .None), .Sphere(rx)), "step_revolve"), p, z.cross(p.sub(o)).cross(far.1))
+            }
+            return ring_facing(ring_through(sc.cad.Frame.along(o.add_scaled(z, h), z, .None), away, rx, touched), frame)
+        }
+    } }
+    let .Some(c) = f.profile(curve) else { return .None }
+    let points: Vec<sc.V3> = []
+    let weights: Vec<f64> = []
+    for (x, y, w) in RING {
+        for j in 0..c.points.len() {
+            let d = c.points[j].sub(o)
+            let r = d.add_scaled(z, -d.dot(z))
+            points.push(c.points[j].add_scaled(r, x - 1.0).add_scaled(z.cross(r), y))
+            weights.push(w * c.weights[j])
+        }
+    }
+    let s = sc.cad.nurbs.Surface { degree_u: 2, degree_v: c.degree, knots_u: RING_KNOTS.to_vec(), knots_v: c.knots.clone(), nu: 9, nv: c.points.len(), points: move points, weights: move weights }
+    .Some(sc.cad.step.Skin { chart: Chart.patch(move s), exact: .None, tag: "step_revolve" })
+}
+/// A line turned round an axis in the same plane: a tube, a cone or a flat disc.
+priv fn revolved_line(o: sc.V3, z: sc.V3, start: sc.V3, l: sc.V3) -> Option<sc.cad.step.Skin> {
+    let p = start
+    let off = p.sub(o)
+    if std.f64.abs(l.cross(z).dot(off)) > 1e-9 * (1.0 + off.len()) { return .None }
+    let radial = off.add_scaled(z, -off.dot(z))
+    if radial.len() < 1e-6 * (1.0 + off.len()) {
+        p = p.add(l)
+        off = p.sub(o)
+        radial = off.add_scaled(z, -off.dot(z))
+        if radial.len() < 1e-6 { return .None }
+    }
+    let r = radial.len()
+    let h = off.dot(z)
+    let normal = z.cross(radial).cross(l)
+    let frame = sc.cad.Frame.along(o.add_scaled(z, h), z, .Some(radial))
+    let (out, up) = (l.dot(radial) / r, l.dot(z))
+    let exact = if std.f64.abs(up) < 1e-9 { exact_in(frame, .Plane) } else { cone_in(frame, r, std.f64.atan(out / up)) }
+    facing(skin_of(exact, "step_revolve"), p, normal)
+}
+
+/// A B-spline surface of any kind, alone or as one of several records.
+fn File.spline_surface(f: sc.cad.step.File, id: u64) -> Option<sc.cad.nurbs.Surface> {
+    let kind = f.kind(id)
+    let whole = kind == "COMPLEX"
+    let implied = f.knot_kind(id, "SURFACE")
+    if !whole && kind != "B_SPLINE_SURFACE_WITH_KNOTS" && implied.len() == 0 { return .None }
+    // Alone, the fields start with a name: (name, degree_u, degree_v, points, form, three flags, mults, knots, spec).
+    let shift: u64 = if whole { 0 } else { 1 }
+    let base = f.record(id, if whole { "B_SPLINE_SURFACE" } else { kind }) ?? []
+    if base.len() < 3 + shift { return .None }
+    let du = f.count_at(base[shift]) ?? 0
+    let dv = f.count_at(base[shift + 1]) ?? 0
+    let rows: Vec<Vec<sc.V3>> = []
+    for row in f.items(base[shift + 2]) {
+        let .Some(points) = f.points(row) else { return .None }
+        rows.push(move points)
+    }
+    if rows.is_empty() { return .None }
+    let weights: Option<Vec<Vec<f64>>> = .None
+    if f.record(id, "RATIONAL_B_SPLINE_SURFACE") is .Some(own) { if own.len() > 0 { weights = .Some([f.numbers(row) for row in f.items(own[0])]) } }
+    if implied.len() > 0 {
+        let .Some(ku) = implied_knots(implied, du, rows.len()) else { return .None }
+        let .Some(kv) = implied_knots(implied, dv, rows[0].len()) else { return .None }
+        let .Ok(made) = try sc.cad.nurbs.Surface.new(du, dv, ku.clone(), kv.clone(), rows, weights) else { return .None }
+        return .Some(made.clone())
+    }
+    let own = f.record(id, "B_SPLINE_SURFACE_WITH_KNOTS") ?? []
+    let at: u64 = if whole { 0 } else { 8 }
+    if own.len() < at + 4 { return .None }
+    let .Ok(made) = try sc.cad.nurbs.Surface.from_step_knots(du, dv, f.counts(own[at]), f.numbers(own[at + 2]), f.counts(own[at + 1]), f.numbers(own[at + 3]), rows, weights) else { return .None }
+    .Some(made.clone())
+}

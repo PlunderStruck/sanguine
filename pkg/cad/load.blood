@@ -1,0 +1,137 @@
+namespace sc.cad
+
+/// Mesh files a model can be read from, besides STEP files and scripts.
+priv const MESHES: [str; 17] = ["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "fbx", "vox", "dxf", "svg"]
+
+fn bad_script(why: str) -> sc.Error { sc.err("sanguine-lang evaluation error: $why") }
+priv fn check_root(roots: Vec<str>, path: str) needs { std.sys.Fs } fails { sc.Error } {
+    sc.roots.check_inside_roots(roots, path, "input path") catch { e => fail sc.err("I/O error: ${e.msg}") }
+}
+
+/// Run a script on a scene of its own. Files it loads must be under `roots`, when there are any.
+pub fn eval_scene(script: str, dialect: sc.lang.Dialect, roots: Vec<str>, unit: Option<sc.units.Unit> = .None) -> sc.scene.Scene needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let scene = sc.scene.Scene.new()
+    scene.files.roots = roots.clone()
+    if unit is .Some(u) { scene.set_unit(u) }
+    let stage = sc.script.Stage.on(move scene)
+    let _ = stage.eval(sc.lang.TABLE, dialect, script) catch { e => fail bad_script(e.text()) }
+    move stage.scene
+}
+priv fn eval_model(script: str, roots: Vec<str>) -> sc.scene.Scene needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let scene = eval_scene(script, .Pipe, roots)?
+    if scene.node_names().is_empty() { fail bad_geometry("Sanguine-Pipe script produced no parts") }
+    scene
+}
+
+/// Read a model to look at: a script, a STEP file or a mesh file. A mesh file becomes one part called `part`, or with
+/// `apart` the parts it holds under their own names. A file that names no unit counts as millimetres.
+pub fn load_model(path: str, roots: Vec<str> = [], apart: bool = false) -> sc.scene.Scene needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    check_root(roots, path)?
+    let ext = (std.path.extension(path) ?? "").lower()
+    if ext == "step" || ext == "stp" { return sc.cad.step.load_scene(sc.cad.step.read_file(path)?)? }
+    if sc.lang.is_script(ext) || ext == "" { return eval_model(sc.stdio.read_script(path)?, roots)? }
+    let o = sc.import.Options {}
+    let bytes = sc.stdio.read_file(path, o.max_bytes, bad_geometry("'$path' is longer than ${o.max_bytes} bytes"))?
+    if !(MESHES.any { m => m == ext }) {
+        fail bad_option("unsupported input extension '.$ext' (supported: .sang, .step, .stp, .${std.text.join(MESHES.to_vec(), ", .")})")
+    }
+    let .Some(format) = sc.io.Format.of(ext) else { fail bad_option("unsupported input extension '.$ext'") }
+    let file = if format == .Gltf { try sc.io.read_parts_file(path, format, o, !apart) } else { try sc.io.read_parts(bytes, format, o, !apart) }
+    match move file {
+        .Ok(l) => of_mesh_file(move l)?
+        .Err(e) => fail bad_geometry(e.msg)
+    }
+}
+priv fn of_mesh_file(move l: sc.io.Loaded) -> sc.scene.Scene needs { std.tasks.Tasks } fails { sc.Error } {
+    let scene = sc.scene.Scene.new()
+    scene.max_faces_per_part = 0
+    scene.set_unit(l.unit ?? .Millimeter)
+    let names = sc.fmt.Names.new()
+    for p in move l.parts {
+        let sc.fmt.Part { name, mesh, .. } = move p
+        let _ = scene.set_part(names.unique(if name.is_empty() { "part" } else { name }), move mesh) catch { e => fail sc.err("scene error: ${e.text()}") }
+    }
+    scene
+}
+/// Read a model from a file, or from a script or STEP text given in place of a file name.
+pub fn load_model_or_text(input: str, roots: Vec<str> = [], apart: bool = false) -> sc.scene.Scene needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let text = input.trim()
+    if text.is_empty() { fail bad_geometry("empty input") }
+    if is_file(text) { return load_model(text, roots, apart)? }
+    if text.starts_with("ISO-10303-21;") { return sc.cad.step.load_scene(std.bytes.of_str(text))? }
+    eval_model(text, roots)?
+}
+/// Whether a text given as input is the name of a file rather than a script.
+fn is_file(text: str) -> bool needs { std.sys.Fs } {
+    if text.contains("\n") { return false }
+    let info = std.sys.Fs.stat(sc.roots.canonical_path(text) ?? "") catch { std.sys.IoError { .. } => return false }
+    info.kind is .File
+}
+
+/// Read any file, STEP files and scripts too, ready to be written in another format. `from` names the format when
+/// the file name does not.
+pub fn load_for_convert(path: str, from: Option<str>, dialect: sc.lang.Dialect, o: sc.convert.Options, blender: sc.export.Blender) -> sc.convert.Loaded needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let ext = sc.export.extension_key((from ?? { std.path.extension(path) ?? "" }).trim())
+    match ext {
+        "step" | "stp" => ready(sc.cad.step.load_scene(sc.cad.step.read_file(path)?)?, "step", o)?
+        "sang" | "sculta" => ready(eval_scene(sc.stdio.read_script(path)?, dialect, [], o.from_unit)?, "sang", o)?
+        _ => {
+            let format: Option<sc.io.Format> = .None
+            if from is .Some(name) { format = .Some(sc.convert.format_of(name) catch { e => fail bad_option(e.text()) }) }
+            sc.convert.load_file(path, format, o, blender) catch { e => fail bad_geometry(e.text()) }
+        }
+    }
+}
+priv fn ready(move scene: sc.scene.Scene, label: str, o: sc.convert.Options) -> sc.convert.Loaded needs { std.tasks.Tasks } fails { sc.Error } {
+    sc.convert.of_scene(move scene, label, o) catch { e => fail bad_geometry(e.text()) }
+}
+/// Turn a file into one of another format, as [[sc.convert.convert_file]] does, but also from STEP files and scripts.
+pub fn convert_cad_file(input: str, output: str, o: sc.convert.Options, blender: sc.export.Blender) -> sc.convert.Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let model = load_for_convert(input, .None, .Pipe, o, blender)?
+    model.write_file(output, .None, o, blender) catch { e => fail bad_export(e.text()) }
+}
+fn bad_export(why: str) -> sc.Error { sc.err("export error: $why") }
+
+/// What a scene can be written as: a model, a drawing or a picture.
+priv const OUTPUTS: str = ".glb, .gltf, .step, .stp, .3mf, .stl, .obj, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .svg, .pdf, .png, .jpg, .jpeg, .blend"
+
+/// Write a scene to a file in the format its name asks for, and say how many bytes that took. `view` and `size` are for pictures.
+pub fn export_scene_to_path(scene: sc.scene.Scene, path: str, view: str, size: u64, blender: sc.export.Blender) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let ext = sc.export.extension_key(std.path.extension(path) ?? "")
+    if !(OUTPUTS.split(", ").any { o => o[1..] == ext }) { fail bad_export("unsupported export extension '.$ext' (supported: $OUTPUTS)") }
+    scene.export_scene_file(path, sc.io.WriteOptions { view: view.clone(), size }, blender) catch { e => fail sc.err("scene error: ${e.text()}") }
+}
+
+/// A script that was run with some of its numbers changed.
+pub struct ParamEval { pub schema: sc.cad.ParamSchema, pub script: str, pub scene: sc.scene.Scene }
+/// Change numbers of a script as [[apply_param_overrides]] does, and run it.
+pub fn eval_with_params(script: str, overrides: Map<str, f64>, enforce_bounds: bool, roots: Vec<str> = []) -> sc.cad.ParamEval needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let (schema, changed) = apply_param_overrides(script, overrides, enforce_bounds)?
+    let scene = eval_model(changed, roots)?
+    sc.cad.ParamEval { schema: move schema, script: move changed, scene: move scene }
+}
+
+/// The most faces that copies of parts may have together to be looked at one by one.
+priv const MAX_COPY_FACES: u64 = 2_000_000
+/// The copies in a scene, each as a mesh where it stands. [[views]] puts them beside the parts.
+pub fn copies_of(scene: sc.scene.Scene) -> Vec<sc.cad.step.Part> fails { sc.Error } {
+    let out: Vec<sc.cad.step.Part> = []
+    let left = MAX_COPY_FACES
+    for c in scene.copies() {
+        for i in 0..c.places.len() {
+            let name = c.node_name(i)
+            let mesh = scene.world_mesh(name) catch { e => fail sc.err("scene error: ${e.text()}") }
+            if mesh.faces.len() > left { fail bad_geometry("the copies in this scene have more than $MAX_COPY_FACES faces together") }
+            left -= mesh.faces.len()
+            out.push(sc.cad.step.Part { name: move name, mesh: move mesh })
+        }
+    }
+    out
+}
+/// All parts of a scene, then its copies, for the functions that look at several meshes.
+pub fn views(scene: sc.scene.Scene, copies: [sc.cad.step.Part]) -> Vec<sc.cad.PartView> {
+    let out: Vec<sc.cad.PartView> = []
+    for p in scene.parts() { if (try scene.get_part(p.name)) is .Ok(m) { out.push(sc.cad.PartView { name: p.name, mesh: m }) } }
+    for c in copies { out.push(sc.cad.PartView { name: c.name, mesh: c.mesh }) }
+    out
+}

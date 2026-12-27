@@ -1,0 +1,68 @@
+namespace sc.cli
+
+/// Write every file asked for. The error says what kind of file could not be written.
+fn Job.write_files(j: Job, scene: sc.scene.Scene, blender: sc.export.Blender) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let what: sc.scene.Pick = if j.scene { .All } else { .Newest }
+    // Refuse the second file's format before the first file is replaced.
+    if j.outs.len() > 1 {
+        for path in j.outs {
+            if sc.render.Format.of_path(path).is_none() { sc.export.check_path(path, j.scene) catch { e => fail sc.err("$path: ${e.msg}") } }
+        }
+    }
+    if j.turntable is .Some(frames) { during("turntable render failed", try write_turntable(scene, what, frames, j.look.size, if j.pictures.is_empty() { "frames" } else { j.pictures[0] }))? }
+    let camera: Option<sc.render.Camera> = if j.camera is .Some(path) { .Some(during("render failed", try camera_file(path))?) } else { .None }
+    for path in j.outs {
+        if sc.render.Format.of_path(path).is_some() { during("render failed", try write_picture(scene, what, path, j.view_name, j.look, camera))? }
+        else if j.scene { let _ = during("scene export failed", kernel(try scene.export_scene_file(path, sc.io.WriteOptions {}, blender)))? }
+        else { let _ = during("export failed", kernel(try scene.export_part_file(.None, path, sc.io.WriteOptions {}, blender)))? }
+    }
+    if j.turntable.is_none() { for path in j.pictures { during("render failed", try write_picture(scene, what, path, j.view_name, j.look, camera))? } }
+    for path in j.drawings { during("draw failed", try write_drawing(scene, what, path, j.callouts, j.fits))? }
+}
+/// The error of a step, with what it was in front.
+priv fn during<T>(step: str, move r: Result<T, sc.Error>) -> T fails { sc.Error } {
+    match move r { .Ok(v) => move v, .Err(e) => fail sc.err("$step: ${e.msg}") }
+}
+priv fn kernel<T>(move r: Result<T, sc.scene.Error>) -> Result<T, sc.Error> {
+    match move r { .Ok(v) => .Ok(move v), .Err(e) => .Err(sc.err(e.text())) }
+}
+
+/// A picture, or only what is wrong with it.
+priv fn drawn(move r: Result<sc.render.Picture, sc.scene.Error>) -> sc.render.Picture fails { sc.Error } {
+    match move r { .Ok(v) => move v, .Err(e) => fail sc.err(if e is .OpFailed(why) { why.clone() } else { e.text() }) }
+}
+
+/// Write a picture, PNG or JPEG by the file's name, of a named view or of what a camera sees.
+pub fn write_picture(scene: sc.scene.Scene, what: sc.scene.Pick, path: str, view_name: str, look: sc.render.Options, camera: Option<sc.render.Camera> = .None) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let .Some(format) = sc.render.Format.of_path(path) else { fail sc.err("a picture needs a .png, .jpg or .jpeg path (got '$path')") }
+    let picture = drawn(if camera is .Some(c) { try scene.camera_picture(what, c, look) } else { try scene.picture(what, view_name, look) })?
+    store(path, picture.encode(format)?, "write")?
+}
+/// Write `frame_0000.png` and on into a folder: the model from all sides.
+pub fn write_turntable(scene: sc.scene.Scene, what: sc.scene.Pick, frames: u64, size: u64, folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let cameras = turntable(kernel(try scene.mesh(what))?.aabb(), frames, size)?
+    std.sys.Fs.make_dir_all(folder) catch { e => fail sc.err("create $folder: ${sc.stdio.io_text(e.kind)}") }
+    for i in 0..frames {
+        let picture = drawn(try scene.camera_picture(what, cameras[i]))?
+        store(std.path.join(folder, "frame_${"${10000 + i}"[1..]}.png"), picture.png(), "write")?
+    }
+}
+/// Write an engineering drawing as SVG or PDF, or the outlines as DXF. With `callouts` or fits the round holes are named on it.
+pub fn write_drawing(scene: sc.scene.Scene, what: sc.scene.Pick, path: str, callouts: bool, fits: Vec<sc.render.FitCallout>) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let kind = kind_of(path)
+    let holes = if callouts || !fits.is_empty() { bores(kernel(try scene.mesh(what))?) } else { [] }
+    let bytes = match kind {
+        "dxf" => kernel(if what == .All { try scene.export_scene(kind) } else { try scene.export_part(.None, kind) })?
+        "pdf" => kernel(try scene.blueprint_pdf(what, holes, fits))?
+        _ => std.bytes.of_str(kernel(try scene.blueprint_svg(what, holes, fits))?)
+    }
+    store(path, bytes, "operation failed: create")?
+}
+/// Write a file in one step, so that a failure never leaves half of it.
+priv fn store(path: str, bytes: [u8], doing: str) needs { std.sys.Fs } fails { sc.Error } {
+    sc.io.write_file(path, bytes) catch { e => fail sc.err("$doing $path: ${sc.stdio.io_text(e.kind)}") }
+}
+/// The round holes of a mesh that a drawing can name.
+pub fn bores(m: sc.Mesh) -> Vec<sc.render.Bore> needs { std.tasks.Tasks } {
+    [sc.render.Bore { axis: c.axis.v3(), center: c.center.v3(), radius: c.radius } for c in sc.feat.extract(m).cylinders if c.kind == .Bore && c.arc_deg >= 175.0]
+}

@@ -1,0 +1,358 @@
+namespace sc.cad.step
+
+/// Most faces and points that one file may turn into.
+const MAX_FACES: u64 = 200_000
+const MAX_VERTS: u64 = 600_000
+fn too_many_faces() -> sc.Error { bad("STEP import exceeds global output face budget ($MAX_FACES)") }
+fn too_many_verts() -> sc.Error { bad("STEP import exceeds global output vertex budget ($MAX_VERTS)") }
+
+/// One face of a solid as polygons.
+struct Piece {
+    /// Each runs against the clock as seen from outside the solid.
+    rings: Vec<Vec<u64>>
+    /// Its place in the list of faces, counted from one.
+    number: u32
+    face: u64
+    shell: u64
+    skin: u64
+    exact: Option<sc.SurfaceRef>
+    tag: str
+    /// What it takes to fill the face again with its loops the other way round, when that gives another shape.
+    again: Option<sc.cad.step.Again>
+}
+struct Again { skin: u64, rings: Vec<Vec<u64>>, sense: bool }
+
+/// A solid while it is read.
+struct Body {
+    wires: sc.cad.step.Wires
+    pieces: Vec<sc.cad.step.Piece>
+    skins: Vec<sc.cad.step.Skin>
+    /// Faces that gave nothing, by the kind of their surface.
+    skipped: Map<str, u64>
+    /// Faces that enclose nothing. They are missed only when the solid is open without them.
+    empty: Vec<str>
+    crossed: bool
+    /// Fill faces whose border lines cross as well as that can be done.
+    loose: bool
+}
+
+/// How a face came out.
+enum Made { Piece(sc.cad.step.Piece), Empty, Skipped }
+
+/// Read the faces of a solid. With `last` unset, border lines that cross end the reading, so that it can start again in finer steps.
+fn File.body(f: sc.cad.step.File, shells: [sc.cad.step.Shell], radians: f64, turn: f64, last: bool, mut work: sc.cad.step.Work) -> sc.cad.step.Body fails { sc.Error } {
+    let b = sc.cad.step.Body { wires: Wires.new(turn), pieces: [], skins: [], skipped: Map.new(), empty: [], crossed: false, loose: last }
+    let seen: Map<sc.cad.step.Shell, bool> = Map.new()
+    let known: Map<u64, u64> = Map.new()
+    let number: u32 = 0
+    for s in 0..shells.len() {
+        for face in f.shell_faces(shells[s].id) {
+            work.spend(1)?
+            let key = sc.cad.step.Shell { id: face, sense: shells[s].sense }
+            if seen.contains(key) { continue }
+            seen.insert(key, true)
+            number += 1
+            let .Some(parts) = f.face(face) else {
+                let kind = f.kind(face)
+                count_one(mut b.skipped, if kind == "" { "Unknown" } else { kind })
+                continue
+            }
+            if !shells[s].sense { parts.turn() }
+            match b.read_face(f, parts, radians, mut known, mut work)? {
+                .Piece(p) => {
+                    let own = p.clone()
+                    own.number = number
+                    own.face = face
+                    own.shell = s
+                    b.pieces.push(move own)
+                }
+                .Empty => b.empty.push(f.surface_kind(parts.surface))
+                .Skipped => count_one(mut b.skipped, f.surface_kind(parts.surface))
+            }
+            if b.crossed && !last { return b }
+            if b.wires.verts.len() > MAX_VERTS { fail too_many_verts() }
+        }
+    }
+    b
+}
+
+priv fn Body.read_face(mut b: sc.cad.step.Body, f: sc.cad.step.File, parts: sc.cad.step.FaceParts, radians: f64, mut known: Map<u64, u64>, mut work: sc.cad.step.Work) -> sc.cad.step.Made fails { sc.Error } {
+    let rings: Vec<Vec<u64>> = []
+    let bare = true
+    for bound in parts.bounds {
+        let .Some(ring) = b.wires.ring(f, bound, mut work)? else { return .Skipped }
+        if parts.turned { ring.reverse() }
+        // A single vertex as a bound marks a sheet without a border.
+        if ring.len() > 0 { bare = false }
+        if ring.len() > 2 { rings.push(ring.clone()) }
+    }
+    if rings.is_empty() && !bare { return .Empty }
+    let slot = known.get(parts.surface) ?? NEW
+    if slot == NEW {
+        let touched: Vec<sc.V3> = []
+        for r in rings { for v in r { touched.push(b.wires.verts[v]) } }
+        work.spend(1000)?
+        let .Some(skin) = f.skin(parts.surface, radians, touched) else { return .Skipped }
+        slot = b.skins.len()
+        // A swept surface is only as long as the face needs, so the next face on it gets its own.
+        if skin.tag != "step_extrude" { known.insert(parts.surface, slot) }
+        b.skins.push(skin.clone())
+    }
+    for r in rings { b.skins[slot].chart.reach_to([b.wires.verts[v] for v in r]) }
+    b.fill(slot, rings, parts.same_sense, mut work)?
+}
+
+/// Turn a face into polygons. `rings` run the way the file says, against the clock when `sense` holds.
+priv fn Body.fill(mut b: sc.cad.step.Body, slot: u64, rings: [Vec<u64>], sense: bool, mut work: sc.cad.step.Work) -> sc.cad.step.Made fails { sc.Error } {
+    let skin = b.skins[slot].clone()
+    let outward = sense != skin.chart.behind
+    let tracks: Vec<sc.cad.step.Track> = []
+    for r in rings {
+        let own = r.clone()
+        if !outward { own.reverse() }
+        let .Some(t) = skin.chart.track(own, b.wires.verts, b.wires.turn, mut work)? else { return .Skipped }
+        tracks.push(t.clone())
+    }
+    let piece = sc.cad.step.Piece { rings: [], number: 0, face: 0, shell: 0, skin: slot, exact: .None, tag: skin.tag.clone(), again: .None }
+    if skin.exact.is_some() { piece.exact = .Some(sc.SurfaceRef { id: slot.to_u32(), same_sense: outward }) }
+    let filled = skin.chart.fill(tracks, b.wires.turn, mut b.wires.verts, mut work)?
+    if filled is .Not(.Crossed) { b.crossed = true }
+    // Finer steps may part lines that cross, but nothing else.
+    if filled is .Not(.Lost) || (b.loose && filled is .Not(.Crossed)) { filled = skin.chart.fill_loose(tracks, b.wires.turn, mut b.wires.verts, mut work)? }
+    match filled {
+        .Not(_) => {
+            return if skin.chart.is_flat() && (tracks.all { t => t.is_thin() }) { .Empty } else { .Skipped }
+        }
+        .Done(filled) => {
+            if filled.directed { piece.again = .Some(sc.cad.step.Again { skin: slot, rings: rings.to_vec(), sense }) }
+            if skin.chart.is_flat() && tracks.len() == 1 && all_differ(tracks[0].ids) {
+                // A flat face without holes stays one polygon.
+                let ring = tracks[0].ids.clone()
+                if tracks[0].area() < 0.0 { ring.reverse() }
+                piece.rings.push(move ring)
+            } else { for t in filled.tris { piece.rings.push(t.to_vec()) } }
+            if !outward { for r in mut piece.rings { r.reverse() } }
+        }
+    }
+    .Piece(move piece)
+}
+fn Chart.is_flat(c: sc.cad.step.Chart) -> bool { c.sheet is .Flat(_) }
+priv fn all_differ(ids: [u64]) -> bool {
+    let seen: Map<u64, bool> = Map.new()
+    for v in ids {
+        if seen.contains(v) { return false }
+        seen.insert(v, true)
+    }
+    true
+}
+
+/// The open sides of a piece, each in the direction it runs.
+priv fn Piece.border(p: sc.cad.step.Piece) -> Vec<(u64, u64)> {
+    let open: Map<(u64, u64), bool> = Map.new()
+    for r in p.rings {
+        for i in 0..r.len() {
+            let (a, c) = (r[i], r[(i + 1) % r.len()])
+            if open.contains((c, a)) { let _ = open.remove((c, a)) } else { open.insert((a, c), true) }
+        }
+    }
+    open.keys()
+}
+
+/// Whether every side is used exactly once in each direction.
+fn is_sealed(pieces: [sc.cad.step.Piece], both_ways: bool) -> bool {
+    let sides: Map<(u64, u64), u64> = Map.new()
+    for p in pieces { for r in p.rings { for i in 0..r.len() {
+        let (a, c) = (r[i], r[(i + 1) % r.len()])
+        let key = if both_ways || a < c { (a, c) } else { (c, a) }
+        sides.insert(key, (sides.get(key) ?? 0) + 1)
+    } } }
+    if pieces.is_empty() { return false }
+    for (key, n) in sides.entries() {
+        if both_ways { if n != 1 || !sides.contains((key.1, key.0)) { return false } } else if n != 2 { return false }
+    }
+    true
+}
+
+/// Whether the faces round every point follow one another in one circle, so that no two parts only touch at a point.
+/// The pieces must be sealed.
+fn has_no_pinch(pieces: [sc.cad.step.Piece]) -> bool {
+    let after: Map<(u64, u64), u64> = Map.new()
+    let corners: Map<u64, u64> = Map.new()
+    let first: Map<u64, u64> = Map.new()
+    for p in pieces { for r in p.rings { for i in 0..r.len() {
+        let v = r[i]
+        let before = r[(i + r.len() - 1) % r.len()]
+        after.insert((before, v), r[(i + 1) % r.len()])
+        corners.insert(v, (corners.get(v) ?? 0) + 1)
+        first.insert(v, before)
+    } } }
+    for (v, n) in corners.entries() {
+        let start = first.get(v) ?? 0
+        let at = start
+        let steps: u64 = 0
+        loop {
+            at = after.get((at, v)) ?? start
+            steps += 1
+            if at == start || steps > n { break }
+        }
+        if steps != n { return false }
+    }
+    true
+}
+
+/// Join points that lie closer together than a millionth of the size of the solid, for files that do not say which edges are the same.
+fn Body.stitch(mut b: sc.cad.step.Body) {
+    let used = Vec.filled(b.wires.verts.len(), false)
+    for p in b.pieces { for r in p.rings { for v in r { used[v] = true } } }
+    let own: Vec<sc.V3> = []
+    let at = Vec.filled(used.len(), 0u64)
+    for v in 0..used.len() {
+        if !used[v] { continue }
+        at[v] = own.len()
+        own.push(b.wires.verts[v])
+    }
+    if own.is_empty() { return }
+    let near = std.f64.clamp(sc.Aabb.of(own).size().len() * 1e-6, 1e-9, 1e-4)
+    let w = sc.weld_points(own, near)
+    for p in mut b.pieces {
+        let rings: Vec<Vec<u64>> = []
+        for r in std.mem.take(mut p.rings) {
+            let ring: Vec<u64> = []
+            for v in r {
+                let k = w.to[at[v]]
+                if ring.is_empty() || ring[ring.len() - 1] != k { ring.push(k) }
+            }
+            while ring.len() > 1 && ring[ring.len() - 1] == ring[0] { let _ = ring.try_pop() }
+            if ring.len() > 2 { rings.push(move ring) }
+        }
+        p.rings = move rings
+        p.again = .None
+    }
+    b.wires.verts = w.verts.clone()
+}
+
+/// Give inner sides that lie on a side of another face a point of their own on their surface. Where a solid is as thin
+/// as a blade, two faces may both join the same two points of the border, and the skin would be pinched along that line.
+fn Body.part_sides(mut b: sc.cad.step.Body, mut work: sc.cad.step.Work) fails { sc.Error } {
+    let uses: Map<(u64, u64), u64> = Map.new()
+    for p in b.pieces { for r in p.rings { for i in 0..r.len() {
+        let key = pair(r[i], r[(i + 1) % r.len()])
+        uses.insert(key, (uses.get(key) ?? 0) + 1)
+    } } }
+    for i in 0..b.pieces.len() {
+        let own: Map<(u64, u64), u64> = Map.new()
+        for r in b.pieces[i].rings { for k in 0..r.len() {
+            let key = pair(r[k], r[(k + 1) % r.len()])
+            if (uses.get(key) ?? 0) > 2 { own.insert(key, (own.get(key) ?? 0) + 1) }
+        } }
+        if own.len() == 0 { continue }
+        let middle: Map<(u64, u64), u64> = Map.new()
+        let chart = b.skins[b.pieces[i].skin].chart.clone()
+        for (key, n) in own.entries() {
+            if n != 2 { continue }
+            work.spend(1000)?
+            let half = b.wires.verts[key.0].lerp(b.wires.verts[key.1], 0.5)
+            middle.insert(key, b.wires.verts.len())
+            b.wires.verts.push(chart.point(chart.locate(half, .None).at).0)
+        }
+        let todo = std.mem.take(mut b.pieces[i].rings)
+        todo.reverse()
+        while todo.try_pop() is .Some(r) {
+            let cut = sc.cad.cdt.NONE
+            for k in 0..3u64 { if r.len() == 3 && middle.contains(pair(r[k], r[sc.cad.cdt.next3(k)])) { cut = k } }
+            if cut == sc.cad.cdt.NONE {
+                b.pieces[i].rings.push(r)
+                continue
+            }
+            let (x, y, z) = (r[cut], r[sc.cad.cdt.next3(cut)], r[sc.cad.cdt.prev3(cut)])
+            let m = middle.get(pair(x, y)) ?? 0
+            todo.push([m, y, z])
+            todo.push([x, m, z])
+        }
+    }
+}
+
+/// Turn faces round until neighbours agree on which side is outside, with as few turns as possible. Files get the
+/// flags of single faces wrong, and one such face would spoil the volume of the whole solid.
+fn Body.agree(mut b: sc.cad.step.Body, mut work: sc.cad.step.Work) fails { sc.Error } {
+    let n = b.pieces.len()
+    let sides: Map<(u64, u64), Vec<(u64, bool)>> = Map.new()
+    let borders: Vec<Vec<(u64, u64)>> = [p.border() for p in b.pieces]
+    for i in 0..n {
+        for (x, y) in borders[i] {
+            let key = if x < y { (x, y) } else { (y, x) }
+            let list = sides.get(key) ?? []
+            list.push((i, x < y))
+            sides.insert(key, move list)
+        }
+    }
+    let flip = Vec.filled(n, false)
+    let seen = Vec.filled(n, false)
+    for first in 0..n {
+        if seen[first] { continue }
+        seen[first] = true
+        let group: Vec<u64> = [first]
+        let k: u64 = 0
+        while k < group.len() {
+            let i = group[k]
+            k += 1
+            for (x, y) in borders[i] {
+                let list = sides.get(if x < y { (x, y) } else { (y, x) }) ?? []
+                // A side with more than two faces says nothing about any two of them.
+                if list.len() != 2 { continue }
+                for (j, up) in list {
+                    if j == i || seen[j] { continue }
+                    seen[j] = true
+                    flip[j] = flip[i] != (up == (x < y))
+                    group.push(j)
+                }
+            }
+        }
+        let turned = group.count { i => flip[i] }
+        if 2 * turned > group.len() { for i in group { flip[i] = !flip[i] } }
+    }
+    for i in 0..n { if flip[i] { b.turn_round(i, borders[i], mut work)? } }
+}
+/// Turn one face round. A piece of a ball whose loops run the wrong way is the other part of the ball.
+priv fn Body.turn_round(mut b: sc.cad.step.Body, i: u64, border: [(u64, u64)], mut work: sc.cad.step.Work) fails { sc.Error } {
+    if b.pieces[i].again is .Some(a) {
+        let rings = a.rings.clone()
+        for r in mut rings { r.reverse() }
+        let (slot, sense) = (a.skin, a.sense)
+        if b.fill(slot, rings, sense, mut work)? is .Piece(p) {
+            let own = p.border()
+            if own.len() == border.len() && (own.all { s => border.any { t => t == (s.1, s.0) } }) {
+                b.pieces[i].rings = p.rings.clone()
+                return
+            }
+        }
+    }
+    b.pieces[i].flip()
+}
+priv fn Piece.flip(mut p: sc.cad.step.Piece) {
+    for r in mut p.rings { r.reverse() }
+    if p.exact is .Some(s) { p.exact = .Some(s.flipped()) }
+}
+
+/// Six times the volume that the faces of one shell enclose.
+priv fn Body.volume(b: sc.cad.step.Body, shell: u64) -> f64 {
+    let base: Option<sc.V3> = .None
+    let sum = 0.0
+    for p in b.pieces {
+        if p.shell != shell { continue }
+        for r in p.rings {
+            let o = base ?? b.wires.verts[r[0]]
+            base = .Some(o)
+            let a = b.wires.verts[r[0]].sub(o)
+            for k in 2..r.len() { sum += a.dot(b.wires.verts[r[k - 1]].sub(o).cross(b.wires.verts[r[k]].sub(o))) }
+        }
+    }
+    sum
+}
+/// Make the outer shell enclose its inside and the other shells their outside.
+fn Body.face_out(mut b: sc.cad.step.Body, shells: u64) {
+    for s in 0..shells {
+        let v = b.volume(s)
+        if (s == 0 && v < 0.0) || (s > 0 && v > 0.0) { for p in mut b.pieces { if p.shell == s { p.flip() } } }
+    }
+}

@@ -1,0 +1,141 @@
+namespace sc.print
+
+/// How a hole lies on the bed. Holes print to a different size lying down than standing up.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum BoreOrientation { Vertical, Horizontal, Angled }
+
+pub fn BoreOrientation.parse(s: str) -> sc.print.BoreOrientation fails { sc.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    match name {
+        "vertical" | "v" | "z" => .Vertical
+        "horizontal" | "h" | "xy" | "x" | "y" => .Horizontal
+        "angled" | "oblique" => .Angled
+        _ => fail sc.err("invalid bore orientation '$name' (expected vertical, horizontal, or angled)")
+    }
+}
+/// Within about 5 degrees of upright or flat counts as such.
+pub fn BoreOrientation.from_axis(axis: sc.V3) -> sc.print.BoreOrientation {
+    let len = axis.len()
+    if !std.f64.is_finite(len) || len <= 1e-12 { return .Angled }
+    let up = std.f64.abs(axis.z / len)
+    if up >= 0.996 { .Vertical } else if up <= 0.087 { .Horizontal } else { .Angled }
+}
+pub fn BoreOrientation.label(o: sc.print.BoreOrientation) -> str {
+    match o { .Vertical => "vertical", .Horizontal => "horizontal", .Angled => "angled" }
+}
+
+/// How much smaller than drawn holes came out on one printer, nozzle and material.
+@derive(Eq, Show, std.Json) pub struct FitEntry {
+    pub printer: str
+    pub nozzle_mm: f64
+    pub material: str
+    pub orientation: sc.print.BoreOrientation
+    /// Positive when the hole prints too small, so the drawn hole must grow by this much.
+    @std.Json(alias: "diametral_correction_mm") pub bore_undersize_diameter_mm: f64
+    @std.Json(omit_empty) pub notes: Option<str> = .None
+}
+/// A shop's own measurements. Empty when nothing was measured.
+@derive(Eq, Show, std.Json) pub struct FitProfile { pub units: str = "mm", pub entries: Vec<sc.print.FitEntry> = [] }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum CalibrationStatus { Calibrated, Missing }
+
+/// The fit someone asks for: a shaft, the gap around it, and what it is printed on.
+pub struct FitQuery {
+    pub printer: str
+    pub nozzle_mm: f64
+    pub material: str
+    pub orientation: sc.print.BoreOrientation
+    pub shaft_mm: f64
+    /// Gap on each side, so the hole grows by twice this.
+    pub radial_clearance_mm: f64
+}
+
+/// The hole a fit needs: what it should measure once printed, and what to draw to get that.
+@derive(Eq, Show, std.Json) pub struct Fit {
+    pub units: str = "mm"
+    pub printer_id: str
+    pub nozzle_mm: f64
+    pub material_id: str
+    pub orientation: sc.print.BoreOrientation
+    pub nominal_shaft_diameter_mm: f64
+    pub radial_clearance_mm: f64
+    pub target_finished_bore_diameter_mm: f64
+    /// `.None` when nobody measured this combination.
+    pub diametral_correction_mm: Option<f64>
+    pub compensated_cutter_diameter_mm: f64
+    pub calibration_status: sc.print.CalibrationStatus
+    @std.Json(omit_empty) pub note: Option<str> = .None
+}
+
+/// Known printers and materials answer to any of their names; unknown ones only to their own.
+priv fn printer_key(name: str) -> str {
+    if sc.print.find_printer(name) is .Some(p) { p.id.clone() } else { std.text.ascii_lower_str(name.trim()) }
+}
+priv fn material_key(name: str) -> str {
+    if sc.print.find_material(name) is .Some(m) { m.id.clone() } else { std.text.ascii_upper_str(name.trim()) }
+}
+
+/// Read and check measurements written as JSON.
+pub fn FitProfile.parse(json: str) -> sc.print.FitProfile fails { sc.Error } {
+    let p = match try std.json.decode<sc.print.FitProfile>(json) {
+        .Ok(p) => p
+        .Err(e) => fail sc.err("invalid calibration JSON: ${sc.stdio.json_text(e, json)}")
+    }
+    p.validate()?
+    p
+}
+pub fn FitProfile.load(path: str) -> sc.print.FitProfile needs { std.sys.Fs } fails { sc.Error } {
+    sc.print.FitProfile.parse(read_text(path, "calibration")?)?
+}
+priv fn read_text(path: str, what: str) -> str needs { std.sys.Fs } fails { sc.Error } {
+    sc.stdio.read_script(path) catch { e => fail sc.err("failed reading $what '$path': ${sc.stdio.read_error(e)}") }
+}
+
+pub fn FitProfile.validate(p: sc.print.FitProfile) fails { sc.Error } {
+    if std.text.ascii_lower_str(p.units.trim()) != "mm" { fail sc.err("calibration profile units must be 'mm' (got '${p.units}')") }
+    for i in 0..p.entries.len() {
+        let e = p.entries[i]
+        if e.printer.trim().is_empty() || e.material.trim().is_empty() { fail sc.err("calibration entry $i must specify non-empty printer and material") }
+        if !std.f64.is_finite(e.nozzle_mm) || e.nozzle_mm <= 0.0 { fail sc.err("calibration entry $i nozzle_mm must be finite and > 0") }
+        if !std.f64.is_finite(e.bore_undersize_diameter_mm) { fail sc.err("calibration entry $i bore_undersize_diameter_mm must be finite") }
+    }
+}
+
+/// The position of the measurement for exactly this combination. A standing hole never answers for a lying one.
+pub fn FitProfile.find(p: sc.print.FitProfile, printer: str, nozzle_mm: f64, material: str, orientation: sc.print.BoreOrientation) -> Option<u64> {
+    let want_printer = printer_key(printer)
+    let want_material = material_key(material)
+    for i in 0..p.entries.len() {
+        let e = p.entries[i]
+        if e.orientation == orientation && std.f64.abs(e.nozzle_mm - nozzle_mm) <= 1e-3
+            && printer_key(e.printer) == want_printer && material_key(e.material) == want_material { return .Some(i) }
+    }
+    .None
+}
+
+/// Work out the hole a fit needs, corrected by the measurements when there are any.
+pub fn FitProfile.resolve(p: sc.print.FitProfile, ask: sc.print.FitQuery) -> sc.print.Fit fails { sc.Error } {
+    if !std.f64.is_finite(ask.shaft_mm) || ask.shaft_mm <= 0.0 { fail sc.err("nominal_shaft_diameter_mm must be finite and > 0") }
+    if !std.f64.is_finite(ask.radial_clearance_mm) { fail sc.err("radial_clearance_mm must be finite") }
+    if !std.f64.is_finite(ask.nozzle_mm) || ask.nozzle_mm <= 0.0 { fail sc.err("nozzle_mm must be finite and > 0") }
+    let target = ask.shaft_mm + 2.0 * ask.radial_clearance_mm
+    if target <= 0.0 { fail sc.err("target finished bore diameter must be positive") }
+    let printer_id = printer_key(ask.printer)
+    let material_id = material_key(ask.material)
+    let found = p.find(printer_id, ask.nozzle_mm, material_id, ask.orientation)
+    let correction: Option<f64> = .None
+    let note: Option<str> = .None
+    if found is .Some(i) {
+        correction = .Some(p.entries[i].bore_undersize_diameter_mm)
+        note = p.entries[i].notes.clone()
+    } else {
+        note = .Some("missing calibration for printer=$printer_id nozzle=${sc.fixed(ask.nozzle_mm, 2)}mm material=$material_id orientation=${ask.orientation.label()} (other orientations are not inherited)")
+    }
+    let cutter = target + (correction ?? 0.0)
+    if cutter <= 0.0 { fail sc.err("compensated cutter diameter must be positive") }
+    sc.print.Fit {
+        printer_id: move printer_id, nozzle_mm: ask.nozzle_mm, material_id: move material_id, orientation: ask.orientation
+        nominal_shaft_diameter_mm: ask.shaft_mm, radial_clearance_mm: ask.radial_clearance_mm
+        target_finished_bore_diameter_mm: target, diametral_correction_mm: correction, compensated_cutter_diameter_mm: cutter
+        calibration_status: if found.is_some() { .Calibrated } else { .Missing }, note: move note
+    }
+}

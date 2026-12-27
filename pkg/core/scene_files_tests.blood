@@ -1,0 +1,169 @@
+namespace sc.scene
+
+priv fn why_not<T>(move r: Result<T, sc.Error>) -> str { match move r { .Ok(_) => "", .Err(e) => e.msg.clone() } }
+priv fn slab() -> sc.Mesh { sc.prim.box(100.0, 50.0, 20.0, 1) }
+
+test "a file that names its unit is brought into the unit of the scene" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        for ext in ["glb", "gltf", "3mf", "usda", "usdz", "dae", "amf"] {
+            for unit in [sc.units.Unit.Millimeter, .Inch, .Meter] {
+                let s = Scene.new()
+                s.now.unit = .Millimeter
+                s.insert_asset("slab.$ext", sc.io.write_mesh(slab(), ext, unit: unit)?)
+                let size = s.load_asset_mesh("slab.$ext")?.0.aabb().size()
+                let k = unit.meters_per_unit() / 0.001
+                assert size.sub(sc.v3(100.0 * k, 50.0 * k, 20.0 * k)).len() < 1e-5 * k * 100.0
+            }
+        }
+        // The others hold bare numbers.
+        for ext in ["stl", "obj", "ply", "off"] {
+            let s = Scene.new()
+            s.now.unit = .Millimeter
+            s.insert_asset("slab.$ext", sc.io.write_mesh(slab(), ext, unit: .Inch)?)
+            assert s.load_asset_mesh("slab.$ext")?.0.aabb().size().sub(sc.v3(100.0, 50.0, 20.0)).len() < 1e-3
+        }
+        // What the caller says about the axes wins, in every format.
+        for ext in ["glb", "stl", "3mf", "dae"] {
+            let s = Scene.new()
+            s.insert_asset("a.$ext", sc.io.write_mesh(slab(), ext, .{ yup: .Some(false) })?)
+            assert s.load_asset_mesh("a.$ext", .Some(true))?.0.aabb().size().sub(sc.v3(100.0, 20.0, 50.0)).len() < 1e-3
+        }
+    }
+}
+
+test "files handed to a scene are found first and the oldest goes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = Scene.new()
+        for i in 0..33 { s.insert_asset("f$i", [i.to_u8()]) }
+        s.insert_asset("f5", [99])
+        assert s.asset_names().len() == 32 && s.asset("f0").is_none() && s.asset_names()[0] == "f1" && s.read_sandboxed_asset_bytes("f5")?.view_of() == [99u8]
+        std.sys.write_text("/f1", "disk")?
+        assert s.read_sandboxed_asset_bytes("/f1")?.len() == 4 && s.read_sandboxed_asset_bytes("f1")?.len() == 1
+        s.files.max_bytes = 3
+        s.insert_asset("big", [0, 0, 0, 0])
+        assert why_not(try s.read_sandboxed_asset_bytes("big")) == "asset 'big' exceeds max size (3 bytes)"
+        assert why_not(try s.read_sandboxed_asset_bytes("/f1")) == "read /f1: not a plain file of at most 3 bytes"
+        s.files.max_bytes = 1_000_000
+        // A name without an extension is a GLB.
+        s.insert_asset("logo", sc.io.write_mesh(slab(), "glb", .{})?)
+        assert s.load_asset_mesh("logo")?.0.triangulated().faces.len() == 12
+        assert why_not(try s.load_asset_mesh("nothing")).starts_with("unsupported import extension '.' (supported: .glb, ") && why_not(try s.load_asset_mesh("nothing.stl")) == "read nothing.stl: no such file"
+        s.insert_asset("a.iges", [1])
+        assert why_not(try s.load_asset_mesh("a.iges")).starts_with("unsupported import extension '.iges'")
+    }
+}
+
+test "a scene reads only where it may" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in/sub")?
+        std.sys.Fs.make_dir_all("/out")?
+        let stl = sc.io.write_mesh(slab(), "stl", .{})?
+        for p in ["/in/a.stl", "/in/sub/a.stl", "/out/a.stl"] { std.sys.Fs.write(p, stl)? }
+        let s = Scene.new()
+        assert s.load_asset_mesh("/out/a.stl")?.0.faces.len() == 12
+        s.files.root = .Some("/in")
+        assert why_not(try s.load_asset_mesh("/in/sub/../a.stl")).is_empty()
+        assert why_not(try s.load_asset_mesh("/in/../out/a.stl")) == "filesystem import path '/in/../out/a.stl' escapes allowed directory '/in'"
+        s.files.root = .Some("/none")
+        assert why_not(try s.load_asset_mesh("/in/a.stl")) == "invalid filesystem import root '/none': no such file"
+        s.files.root = .Some("/in/a.stl")
+        assert why_not(try s.load_asset_mesh("/in/a.stl")) == "invalid filesystem import root '/in/a.stl': it is no folder"
+        s.files.root = .Some("/in")
+        s.files.roots = ["/out"]
+        assert why_not(try s.load_asset_mesh("/in/a.stl")).is_empty() && why_not(try s.load_asset_mesh("/out/a.stl")).is_empty()
+        std.test.assert_eq("outside", why_not(try s.load_asset_mesh("/a.stl")), "filesystem import path '/a.stl' is outside the allowed --root folder(s): /in, /out")
+        s.files.allow = false
+        assert why_not(try s.load_asset_mesh("/in/a.stl")) == "filesystem import disabled in sandboxed mode; upload '/in/a.stl' in request assets"
+        assert why_not(try s.load_asset_mesh("/in/a.step")).starts_with("filesystem import disabled in sandboxed mode. ") && why_not(try s.load_asset_mesh("/in/a.step")).ends_with(", then attach the GLB as an asset or load it with native sanguine")
+        assert why_not(try s.read_sandboxed_asset_bytes("/in/a.stl")).starts_with("filesystem import disabled")
+        s.insert_asset("/in/a.stl", stl.clone())
+        assert s.load_asset_mesh("/in/a.stl")?.0.faces.len() == 12
+    }
+}
+
+test "included scripts are found beside the one that includes them" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/lib")?
+        std.sys.write_text("/w/lib/a.sang", "a = 1")?
+        std.sys.Fs.write("/w/bad.sang", [255u8, 254])?
+        let s = Scene.new()
+        assert s.load_include_text("/w/lib/a.sang", .None)? == Include { text: "a = 1", key: "/w/lib/a.sang", dir: .Some("/w/lib") }
+        s.files.script_dir = .Some("/w")
+        assert s.load_include_text("lib/a.sang", .None)?.key == "/w/lib/a.sang" && s.load_include_text("../lib/a.sang", .Some("/w/lib"))?.key == "/w/lib/a.sang"
+        assert why_not(try s.load_include_text("bad.sang", .None)) == "include 'bad.sang' is not valid UTF-8"
+        assert why_not(try s.load_include_text("gone.sang", .None)).starts_with("cannot read include 'gone.sang': ")
+        s.insert_asset("/w/lib/a.sang", std.bytes.of_str("a = 2"))
+        s.insert_asset("top", std.bytes.of_str("t = 1"))
+        assert s.load_include_text("lib/a.sang", .None)? == Include { text: "a = 2", key: "asset:/w/lib/a.sang", dir: .Some("/w/lib") }
+        assert s.load_include_text("top", .Some("/w"))? == Include { text: "t = 1", key: "asset:top", dir: .None }
+        let long = Vec.filled(2_097_153, 32u8)
+        std.sys.Fs.write("/w/long", long)?
+        s.insert_asset("long2", move long)
+        for name in ["long", "long2"] { assert why_not(try s.load_include_text(name, .None)) == "include '$name' exceeds maximum size (2097152 bytes)" }
+        s.files.allow = false
+        assert why_not(try s.load_include_text("bad.sang", .None)).starts_with("filesystem import disabled in sandboxed mode")
+    }
+}
+
+/// A file with a part in a group that stands somewhere and one that does not.
+priv fn rig(at: f64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let s = Scene.new()
+    let _ = s.add_box("arm", 1.0, 1.0, 1.0, sc.v3(at, 0.0, 0.0))?
+    let _ = s.add_box("base", 2.0, 2.0, 2.0, sc.ZERO)?
+    s.set_part_group("arm", "rig/arm")?
+    s.set_group_pivot("rig", .Point(sc.v3(at, 0.0, 0.0)))?
+    s.glb()?
+}
+test "a whole file is placed as one edit, with the places of its groups when asked" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let s = Scene.new()
+            s.insert_asset("a.glb", rig(3.0)?)
+            s.insert_asset("b.glb", rig(5.0)?)
+            let _ = s.add_box("own", 1.0, 1.0, 1.0, sc.ZERO)?
+            s.push_undo()
+            let (names, note) = s.import_scene("a.glb", .None, true)?
+            assert names == ["arm", "base"]
+            assert note == .None
+            assert s.part_names() == ["arm", "base", "own"]
+            assert s.get_part("arm")?.aabb().center().sub(sc.v3(3.0, 0.0, 0.0)).len() < 1e-6 && s.part_group("arm") == .Some("rig/arm")
+            assert std.text.join([f.0.clone() for f in s.group_frames()], ",") == "rig,rig/arm"
+            // The inner group has no pivot of its own, so it stands at the origin.
+            assert [sc.fixed(f.1.translation.x, 3) for f in s.group_frames()] == ["3.000", "0.000"]
+            // The same file fits again, one with other places does not, and changes nothing.
+            let _ = s.import_scene("a.glb", .None, true)?
+            let before = s.glb()?
+            assert why(try s.import_scene("b.glb", .None, true)) == "operation failed: conflicting group frame 'rig'" && s.glb()? == before
+            // Without the places the ones imported before are forgotten, and pivots set on them.
+            s.set_group_pivot("rig", .Base)?
+            s.set_part_group("own", "hand")?
+            s.set_group_pivot("hand", .Center)?
+            let _ = s.import_scene("b.glb", .None, false)?
+            assert [f.0.clone() for f in s.group_frames()] == ["hand"]
+            // All of it is one step.
+            s.undo()?
+            assert s.group_frames().len() == 3 && s.get_part("arm")?.aabb().center().x < 3.1
+
+            // A part that is refused takes the others back out.
+            let few = Scene.new()
+            few.insert_asset("a.glb", rig(3.0)?)
+            few.max_faces_per_part = 5
+            let was = few.revision()
+            assert why(try few.import_scene("a.glb", .None, true)).contains("exceeding safety budget") && few.part_names().is_empty() && few.revision() == was && few.group_frames().is_empty()
+            assert why(try few.undo()) == "nothing to undo"
+            assert why(try few.import_scene("none.glb", .None, false)).starts_with("operation failed: read none.glb: no such file")
+        }
+    }
+}
+test "parts without names take the name of the file" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let s = Scene.new()
+            for (path, name) in [("/x/my part.v2.off", "my part.v2"), ("b.off", "b"), (" .off", "mesh")] {
+                assert why_not(try s.load_parts(path)).contains("no such file")
+                s.insert_asset(path, sc.fmt.off.write(sc.prim.box(1.0, 1.0, 1.0, 0))?)
+                assert s.load_parts(path)?.0[0].name == name
+            }
+        }
+    }
+}

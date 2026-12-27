@@ -1,0 +1,413 @@
+namespace sc.cad.step
+
+/// The triangles of a face, each against the clock as seen from the side the sheet looks to.
+struct Filled {
+    tris: Vec<[u64; 3]>
+    /// Whether the loops running the other way would have enclosed the rest of the sheet instead.
+    directed: bool
+}
+enum Fill { Done(sc.cad.step.Filled), Not(sc.cad.step.Trouble) }
+
+/// Whether the sheet is a closed body on its own, like a ball.
+fn Chart.is_body(c: sc.cad.step.Chart) -> bool { c.wrap.x > 0.0 && (c.wrap.y > 0.0 || (c.low.is_some() && c.high.is_some())) }
+
+/// The rim that a pole is on the map: a whole round of the same vertex.
+priv fn Chart.pole_rim(c: sc.cad.step.Chart, high: bool, start: f64, tracks: [sc.cad.step.Track], turn: f64, mut verts: Vec<sc.V3>) -> Option<sc.cad.step.Track> {
+    let .Some(v) = (if high { c.high } else { c.low }) else { return .None }
+    let id = NEW
+    for t in tracks { for i in 0..t.at.len() { if t.at[i].y == v { id = t.ids[i] } } }
+    if id == NEW {
+        id = verts.len()
+        verts.push(c.point(sc.v2(start, v)).0)
+    }
+    let n = std.f64.ceil(360.0 / turn - 1e-9).to_u64()
+    .Some(sc.cad.step.Track { ids: Vec.filled(n, id), at: [sc.v2(start + c.wrap.x * (i.to_f64() / n.to_f64()), v) for i in 0..n], round: sc.v2(c.wrap.x, 0.0) })
+}
+
+/// A value that lies in none of the given stretches of a circle of length `wrap`: the middle of the widest gap.
+priv fn gap(stretches: Vec<(f64, f64)>, wrap: f64) -> Option<f64> {
+    if stretches.is_empty() { return .Some(0.0) }
+    let list = [(std.f64.rem_euclid(s.0, wrap), s.1 - s.0) for s in stretches]
+    list.sort_by { a, b => if a.0 < b.0 { .Less } else if b.0 < a.0 { .Greater } else { .Equal } }
+    let reach = list[list.len() - 1].0 + list[list.len() - 1].1 - wrap
+    for (from, long) in list { reach = std.f64.max(reach, from + long - wrap) }
+    let best = 0.0
+    let at = 0.0
+    for (from, long) in list {
+        if from - reach > best {
+            best = from - reach
+            at = 0.5 * (from + reach)
+        }
+        reach = std.f64.max(reach, from + long)
+    }
+    if best > 1e-6 * wrap { .Some(at) } else { .None }
+}
+
+/// Two rims that together bound the whole of a closed sheet, along lines that no hole crosses.
+priv fn Chart.whole(c: sc.cad.step.Chart, holes: [sc.cad.step.Track], turn: f64, mut verts: Vec<sc.V3>) -> Option<(sc.cad.step.Track, sc.cad.step.Track)> {
+    let start = if holes.len() > 0 { holes[0].at[0] } else { sc.v2(0.0, 0.0) }
+    if c.wrap.y == 0.0 {
+        let .Some(low) = c.pole_rim(false, start.x, holes, turn, mut verts) else { return .None }
+        let .Some(high) = c.pole_rim(true, start.x, holes, turn, mut verts) else { return .None }
+        return .Some((low.clone(), high.clone()))
+    }
+    let v = gap([(h.lo().y, h.hi().y) for h in holes], c.wrap.y)
+    let u = gap([(h.lo().x, h.hi().x) for h in holes], c.wrap.x)
+    let along_u = v.is_some()
+    let .Some(at) = (if along_u { v } else { u }) else { return .None }
+    let n = std.f64.ceil(360.0 / turn - 1e-9).to_u64()
+    let line: Vec<sc.V2> = [if along_u { sc.v2(start.x + c.wrap.x * (i.to_f64() / n.to_f64()), at) } else { sc.v2(at, start.y + c.wrap.y * (i.to_f64() / n.to_f64())) } for i in 0..n]
+    let ids: Vec<u64> = []
+    for p in line {
+        ids.push(verts.len())
+        verts.push(c.point(p).0)
+    }
+    let round = if along_u { sc.v2(c.wrap.x, 0.0) } else { sc.v2(0.0, c.wrap.y) }
+    let low = sc.cad.step.Track { ids: move ids, at: move line, round }
+    let high = low.clone()
+    high.shift(if along_u { sc.v2(0.0, c.wrap.y) } else { sc.v2(-c.wrap.x, 0.0) })
+    .Some((low.clone(), high.clone()))
+}
+
+/// How far a rim lies to the left of a line that runs the way the rims go.
+priv fn height(t: sc.cad.step.Track) -> f64 {
+    let sum = 0.0
+    for p in t.at { sum += if t.round.x != 0.0 { p.y } else { -p.x } }
+    sum / t.at.len().to_f64()
+}
+/// Whether a point is to the left of a rim that goes round and round.
+priv fn Track.has_on_left(t: sc.cad.step.Track, q: sc.V2) -> bool {
+    // With the rim going along x, that is above it. A line down from there then crosses the rim an odd number of times.
+    let along = t.round.x != 0.0
+    let wrap = std.f64.abs(t.round.x + t.round.y)
+    let turned = [if along { p } else { sc.v2(p.y, -p.x) } for p in t.at]
+    turned.push(turned[0].add(sc.v2(wrap, 0.0)))
+    let at = if along { q } else { sc.v2(q.y, -q.x) }
+    let odd = false
+    for i in 1..turned.len() {
+        let (a, b) = (turned[i - 1], turned[i])
+        let x = at.x + rounds_up(at.x, std.f64.min(a.x, b.x), wrap)
+        // The end of one side is the start of the next, and only one of the two has it.
+        while x < std.f64.max(a.x, b.x) {
+            if a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x) < at.y { odd = !odd }
+            x += wrap
+        }
+    }
+    odd
+}
+/// Turn a rim so that it goes onward, and say whether it did.
+priv fn onward(t: sc.cad.step.Track) -> (sc.cad.step.Track, bool) {
+    if t.round.x + t.round.y > 0.0 { (t.clone(), true) } else { (t.turned(), false) }
+}
+
+/// Sort loops that go round into the rim with the face on its left and the one with the face on its right.
+priv fn Chart.rims(c: sc.cad.step.Chart, round: [sc.cad.step.Track], tracks: [sc.cad.step.Track], turn: f64, mut verts: Vec<sc.V3>) -> Option<(sc.cad.step.Track, sc.cad.step.Track)> {
+    for t in round {
+        let one = (t.round.y == 0.0 && std.f64.abs(t.round.x) == c.wrap.x) || (t.round.x == 0.0 && std.f64.abs(t.round.y) == c.wrap.y)
+        if !one || (t.round.x == 0.0) != (round[0].round.x == 0.0) { return .None }
+    }
+    let (a, a_low) = onward(round[0])
+    if round.len() == 1 {
+        let up = if c.low.is_some() && c.high.is_some() { a_low } else { c.high.is_some() }
+        let .Some(pole) = c.pole_rim(up, a.at[0].x, tracks, turn, mut verts) else { return .None }
+        return .Some(if up { (a.clone(), pole.clone()) } else { (pole.clone(), a.clone()) })
+    }
+    if round.len() != 2 { return .None }
+    let (b, b_low) = onward(round[1])
+    let again = if a.round.x != 0.0 { c.wrap.y } else { c.wrap.x }
+    if again == 0.0 { return .Some(if height(a) <= height(b) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }) }
+    let a_first = if a_low != b_low { a_low } else { height(a) <= height(b) }
+    let (low, high) = if a_first { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+    let up = std.f64.rem_euclid(height(high) - height(low), again)
+    let by = up - (height(high) - height(low))
+    high.shift(if low.round.x != 0.0 { sc.v2(0.0, again * std.f64.round(by / again)) } else { sc.v2(-again * std.f64.round(by / again), 0.0) })
+    .Some((low.clone(), high.clone()))
+}
+
+/// Whole rounds that bring `x` to `from` or up to one round above it.
+priv fn rounds_up(x: f64, from: f64, wrap: f64) -> f64 { if wrap > 0.0 { wrap * std.f64.ceil((from - x) / wrap) } else { 0.0 } }
+
+/// The loops moved by whole rounds to where the outer one is.
+fn Chart.beside(c: sc.cad.step.Chart, tracks: [sc.cad.step.Track], outer: u64) -> Vec<sc.cad.step.Track> {
+    let (lo, hi) = (tracks[outer].lo(), tracks[outer].hi())
+    let slack = hi.sub(lo).scale(1e-6)
+    let all: Vec<sc.cad.step.Track> = []
+    for t in tracks {
+        let own = t.clone()
+        own.shift(sc.v2(rounds_up(own.lo().x, lo.x - slack.x, c.wrap.x), rounds_up(own.lo().y, lo.y - slack.y, c.wrap.y)))
+        all.push(move own)
+    }
+    all
+}
+fn largest(tracks: [sc.cad.step.Track]) -> u64 {
+    let out: u64 = 0
+    for i in 0..tracks.len() { if std.f64.abs(tracks[i].area()) > std.f64.abs(tracks[out].area()) { out = i } }
+    out
+}
+
+/// Draw the loops of a face that needs no cutting: each triangle an odd number of lines in belongs to it.
+priv fn Chart.plain(c: sc.cad.step.Chart, tracks: [sc.cad.step.Track], outer: u64) -> sc.cad.step.Bordered {
+    let (lo, hi) = (tracks[outer].lo(), tracks[outer].hi())
+    let all = c.beside(tracks, outer)
+    let (most_lo, most_hi) = (lo, hi)
+    for t in all {
+        most_lo = sc.v2(std.f64.min(most_lo.x, t.lo().x), std.f64.min(most_lo.y, t.lo().y))
+        most_hi = sc.v2(std.f64.max(most_hi.x, t.hi().x), std.f64.max(most_hi.y, t.hi().y))
+    }
+    let f = Filling.new(most_lo, most_hi, c.stretch(lo, hi))
+    let .Some(at) = f.put_all(all) else { return .Not(.Crossed) }
+    for here in at {
+        for i in 0..here.len() {
+            let next = here[(i + 1) % here.len()]
+            if here[i] != next && !f.net.draw(here[i], next) { return .Not(.Crossed) }
+        }
+    }
+    f.inside = f.net.inside()
+    .Ready(move f)
+}
+
+/// Fill the part of a sheet that loops enclose. Each loop has the face on its left.
+fn Chart.fill(c: sc.cad.step.Chart, loops: [sc.cad.step.Track], turn: f64, mut verts: Vec<sc.V3>, mut work: sc.cad.step.Work) -> sc.cad.step.Fill fails { sc.Error } {
+    // A seam that is a loop of its own bounds nothing.
+    let tracks = [t.clone() for t in loops if !t.is_slit()]
+    let round = [t.clone() for t in tracks if t.is_round()]
+    let flat = [t.clone() for t in tracks if !t.is_round()]
+    let outer = largest(flat)
+    let directed = c.is_body() && round.len() < 2 || c.wrap.y > 0.0
+    let border = if round.is_empty() && flat.len() > 0 && (!c.is_body() || flat[outer].area() > 0.0) { c.plain(flat, outer) } else {
+        if round.is_empty() && !c.is_body() { return .Not(.Lost) }
+        let rims = if round.is_empty() { c.whole(flat, turn, mut verts) } else { c.rims(round, tracks, turn, mut verts) }
+        let .Some((low, high)) = rims else { return .Not(.Lost) }
+        // Each hole goes to the round that starts where the low rim does.
+        let base = low.at[0]
+        let near = high.clone()
+        near.shift(if low.round.x != 0.0 { sc.v2(c.wrap.x * std.f64.round((base.x - near.at[0].x) / c.wrap.x), 0.0) } else { sc.v2(0.0, c.wrap.y * std.f64.round((base.y - near.at[0].y) / c.wrap.y)) })
+        let holes: Vec<sc.cad.step.Track> = []
+        for h in flat {
+            let own = h.clone()
+            let mid = own.lo().add(own.hi()).scale(0.5)
+            let from = if low.round.x != 0.0 { sc.v2(base.x, height(low)) } else { sc.v2(-height(low) - c.wrap.x, base.y) }
+            own.shift(sc.v2(rounds_up(mid.x, from.x, c.wrap.x), rounds_up(mid.y, from.y, c.wrap.y)))
+            // A rim can go far up and down, and what counts is where it is beside the hole.
+            let across = if low.round.x != 0.0 { sc.v2(0.0, c.wrap.y) } else { sc.v2(c.wrap.x, 0.0) }
+            for by in [0.0f64, -1.0, 1.0] {
+                let q = own.at[0].add(across.scale(by))
+                if low.has_on_left(q) && !near.has_on_left(q) {
+                    own.shift(across.scale(by))
+                    break
+                }
+            }
+            holes.push(move own)
+        }
+        c.strip(low, near, holes, turn, mut verts)
+    }
+    let f = match border {
+        .Not(why) => return .Not(why)
+        .Ready(f) => f.clone()
+    }
+    let start = f.net.steps
+    work.spend(start)?
+    f.add_inner(c, tracks, turn, mut verts, mut work)?
+    work.spend(f.net.steps - start)?
+    let tris: Vec<[u64; 3]> = []
+    for t in 0..f.net.tri.len() {
+        if !f.inside[t] { continue }
+        let v = f.net.tri[t]
+        let (x, y, z) = (f.ids[v[0]], f.ids[v[1]], f.ids[v[2]])
+        if x != y && y != z && z != x { tris.push([x, y, z]) }
+    }
+    if keeps_border(tris, tracks) { .Done(sc.cad.step.Filled { tris: without_flaps(tris), directed }) } else { .Not(.Lost) }
+}
+
+/// The triangle with its least corner first, running the same way.
+priv fn least_first(t: [u64; 3]) -> (u64, u64, u64) {
+    if t[0] < t[1] && t[0] < t[2] { (t[0], t[1], t[2]) } else if t[1] < t[2] { (t[1], t[2], t[0]) } else { (t[2], t[0], t[1]) }
+}
+/// Leave out triangles that lie back to back. A point near a pole can hang between two places of the pole on the map
+/// that are one on the sheet.
+priv fn without_flaps(tris: [[u64; 3]]) -> Vec<[u64; 3]> {
+    let count: Map<(u64, u64, u64), u64> = Map.new()
+    for t in tris { count.insert(least_first(t), (count.get(least_first(t)) ?? 0) + 1) }
+    [t for t in tris if !count.contains(least_first([t[0], t[2], t[1]]))]
+}
+
+fn pair(a: u64, b: u64) -> (u64, u64) { if a < b { (a, b) } else { (b, a) } }
+priv fn toggle(mut odd: Map<(u64, u64), bool>, a: u64, b: u64) {
+    if a == b { return }
+    let key = pair(a, b)
+    if odd.contains(key) { let _ = odd.remove(key) } else { odd.insert(key, true) }
+}
+/// Whether the open sides of the triangles are just the sides of the loops.
+fn keeps_border(tris: [[u64; 3]], tracks: [sc.cad.step.Track]) -> bool {
+    let odd: Map<(u64, u64), bool> = Map.new()
+    for t in tris { for k in 0..3u64 { toggle(mut odd, t[k], t[sc.cad.cdt.next3(k)]) } }
+    for t in tracks { for i in 0..t.ids.len() { toggle(mut odd, t.ids[i], t.ids[(i + 1) % t.ids.len()]) } }
+    tris.len() > 0 && odd.len() == 0
+}
+
+/// Most points added inside one face.
+priv const MAX_INNER: u64 = 20_000
+
+/// Add points inside the face until the sheet turns little from one to the next.
+priv fn Filling.add_inner(mut f: sc.cad.step.Filling, c: sc.cad.step.Chart, tracks: [sc.cad.step.Track], turn: f64, mut verts: Vec<sc.V3>, mut work: sc.cad.step.Work) fails { sc.Error } {
+    if c.sheet is .Flat(_) { return }
+    let lo = sc.v2(std.f64.INFINITY, std.f64.INFINITY)
+    let hi = sc.v2(-std.f64.INFINITY, -std.f64.INFINITY)
+    for t in 0..f.net.tri.len() {
+        if !f.inside[t] { continue }
+        for v in f.net.tri[t] {
+            let p = f.spot(v)
+            lo = sc.v2(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+            hi = sc.v2(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+        }
+    }
+    if !(hi.x > lo.x && hi.y > lo.y) { return }
+    let cost = if c.sheet is .Patch(p) { (p.surface.degree_u + 1) * (p.surface.degree_v + 1) } else { 1 }
+    let (us, vs) = c.lines(lo, hi, if tracks.len() > 0 { tracks[0].at[0].x } else { lo.x }, turn)
+    work.spend(us.len() * vs.len() * (2 * cost + 4))?
+    for i in 0..us.len() {
+        for j in 0..vs.len() {
+            let at = sc.v2(us[i], vs[j])
+            let long = c.local(at)
+            let (wide, tall) = (least_gap(us, i) * long.x, least_gap(vs, j) * long.y)
+            // Where lines of the map run together, as they do near a pole, only some of them get points. In the hole of a
+            // ring they do as well, but there the sheet turns from one to the next.
+            let every: u64 = 1
+            while every < 64 && wide * every.to_f64() < 0.5 * tall {
+                work.spend(3 * cost)?
+                if c.bend(at, sc.v2(at.x + 2.0 * every.to_f64() * least_gap(us, i), at.y)) > 1.1 * turn { break }
+                every *= 2
+            }
+            if i % every != 0 { continue }
+            let (t, k) = f.net.room_for(sc.v2(at.x * f.scale.x, at.y * f.scale.y))
+            if t == sc.cad.cdt.NONE || !f.inside[t] || (k != sc.cad.cdt.NONE && f.net.wall[t][k] > 0) || verts.len() > 4_000_000 { continue }
+            let p = c.point(at).0
+            if f.is_near_border(t, p, 0.35 * std.f64.min(wide * every.to_f64(), tall), verts) { continue }
+            let q = sc.v2(at.x * f.scale.x, at.y * f.scale.y)
+            let _ = if k == sc.cad.cdt.NONE { f.net.split_inside(t, q) } else { f.net.split_side(t, k, q) }
+            f.ids.push(verts.len())
+            verts.push(p)
+            f.inside.push(true)
+            f.inside.push(true)
+        }
+    }
+    f.split_bent(c, 1.5 * turn, cost, mut verts, mut work)?
+    f.lay_down(c, turn, cost, verts, mut work)?
+}
+priv fn least_gap(xs: [f64], i: u64) -> f64 {
+    let out = std.f64.INFINITY
+    if i > 0 { out = xs[i] - xs[i - 1] }
+    if i + 1 < xs.len() { out = std.f64.min(out, xs[i + 1] - xs[i]) }
+    out
+}
+/// Whether a point in triangle `t` lies closer than `reach` to a border line or corner nearby.
+priv fn Filling.is_near_border(f: sc.cad.step.Filling, t: u64, p: sc.V3, reach: f64, verts: [sc.V3]) -> bool {
+    for k in 0..3u64 {
+        if verts[f.ids[f.net.tri[t][k]]].sub(p).len() < reach || f.is_near_line(t, k, p, reach, verts) { return true }
+        if f.net.wall[t][k] > 0 { continue }
+        for j in 0..3u64 { if f.is_near_line(f.net.side[t][k], j, p, reach, verts) { return true } }
+    }
+    false
+}
+priv fn Filling.is_near_line(f: sc.cad.step.Filling, t: u64, k: u64, p: sc.V3, reach: f64, verts: [sc.V3]) -> bool {
+    f.net.wall[t][k] > 0 && gap_to(p, verts[f.ids[f.net.tri[t][k]]], verts[f.ids[f.net.tri[t][sc.cad.cdt.next3(k)]]]) < reach
+}
+/// How far a point is from the piece of line from `a` to `b`.
+priv fn gap_to(p: sc.V3, a: sc.V3, b: sc.V3) -> f64 {
+    let d = b.sub(a)
+    let l = d.dot(d)
+    let t = if l > 0.0 { std.f64.clamp(p.sub(a).dot(d) / l, 0.0, 1.0) } else { 0.0 }
+    p.sub(a.add_scaled(d, t)).len()
+}
+
+/// How well a triangle lies on the sheet: 1 when both look the same way, less the more it stands off. `ways` is how
+/// the sheet looks at each point. A triangle between two places of a pole is nothing on the sheet, and does well.
+priv fn Filling.lies(f: sc.cad.step.Filling, v: [u64; 3], verts: [sc.V3], ways: [sc.V3]) -> f64 {
+    let (x, y, z) = (f.ids[v[0]], f.ids[v[1]], f.ids[v[2]])
+    if x == y || y == z || z == x { return 1.0 }
+    let own = verts[y].sub(verts[x]).cross(verts[z].sub(verts[x])).normalized()
+    own.dot(ways[v[0]].add(ways[v[1]]).add(ways[v[2]]).normalized())
+}
+/// Swap inner sides until triangles lie on the sheet as well as they can. The map bends shapes, so what is even
+/// there may stand off the sheet: three neighbours on a rim can make a triangle that lies in the plane of the rim.
+priv fn Filling.lay_down(mut f: sc.cad.step.Filling, c: sc.cad.step.Chart, turn: f64, cost: u64, verts: [sc.V3], mut work: sc.cad.step.Work) fails { sc.Error } {
+    let good = sc.cad.sin_cos_deg(turn).1
+    work.spend((cost + 1) * f.ids.len())?
+    let ways = [if v < 3 { sc.ZERO } else { c.point(f.spot(v)).1 } for v in 0..f.ids.len()]
+    let lies = [if f.inside[t] { f.lies(f.net.tri[t], verts, ways) } else { 1.0 } for t in 0..f.net.tri.len()]
+    let todo: Vec<(u64, u64)> = []
+    for t in 0..lies.len() { if lies[t] < good { for k in 0..3u64 { todo.push((t, k)) } } }
+    if todo.is_empty() { return }
+    // A pole and a cut are at several places of the map, so a new side must not join points that are joined already.
+    let joined: Map<(u64, u64), u64> = Map.new()
+    for t in 0..f.net.tri.len() {
+        if !f.inside[t] { continue }
+        for k in 0..3u64 {
+            let key = pair(f.ids[f.net.tri[t][k]], f.ids[f.net.tri[t][sc.cad.cdt.next3(k)]])
+            joined.insert(key, (joined.get(key) ?? 0) + 1)
+        }
+    }
+    while todo.try_pop() is .Some((t, k)) {
+        if f.net.wall[t][k] > 0 { continue }
+        let s = f.net.side[t][k]
+        let old = std.f64.min(lies[t], lies[s])
+        if old >= good { continue }
+        let (a, b, e) = (f.net.tri[t][k], f.net.tri[t][sc.cad.cdt.next3(k)], f.net.tri[t][sc.cad.cdt.prev3(k)])
+        let d = f.net.tri[s][sc.cad.cdt.prev3(f.net.back_side(t, k))]
+        if f.ids[a] == f.ids[b] || f.ids[d] == f.ids[e] { continue }
+        if !f.net.can_flip(t, k) { continue }
+        work.spend(1)?
+        let (one, two) = (f.lies([a, d, e], verts, ways), f.lies([d, b, e], verts, ways))
+        let better = if f.ids[a] == f.ids[d] || f.ids[a] == f.ids[e] { f.is_nearer_pole(a, b, d, e) } else if f.ids[b] == f.ids[d] || f.ids[b] == f.ids[e] { f.is_nearer_pole(b, a, d, e) } else { std.f64.min(one, two) > old + 1e-6 && (joined.get(pair(f.ids[d], f.ids[e])) ?? 0) == 0 }
+        if !better { continue }
+        work.spend(6 * cost)?
+        if c.bend(f.spot(d), f.spot(e)) > std.f64.max(1.5 * turn, c.bend(f.spot(a), f.spot(b))) { continue }
+        f.net.flip(t, k)
+        joined.insert(pair(f.ids[a], f.ids[b]), (joined.get(pair(f.ids[a], f.ids[b])) ?? 2) - 2)
+        joined.insert(pair(f.ids[d], f.ids[e]), (joined.get(pair(f.ids[d], f.ids[e])) ?? 0) + 2)
+        lies[t] = one
+        lies[s] = two
+        for j in 0..3u64 {
+            todo.push((t, j))
+            todo.push((s, j))
+        }
+    }
+}
+/// A side from pole place `pole` to `far` has the pole again on one side, `d` or `e`, and another point on the other.
+/// Whether that point lies nearer the pole, so that it should hold this part of the pole and not `far`.
+priv fn Filling.is_nearer_pole(f: sc.cad.step.Filling, pole: u64, far: u64, d: u64, e: u64) -> bool {
+    let (again, point) = if f.ids[d] == f.ids[pole] { (d, e) } else { (e, d) }
+    let v = f.net.at[pole].y
+    f.net.at[again].y == v && f.ids[point] != f.ids[pole] && std.f64.abs(f.net.at[point].y - v) < std.f64.abs(f.net.at[far].y - v)
+}
+
+/// Split inner sides along which the sheet turns by more than `limit` degrees.
+priv fn Filling.split_bent(mut f: sc.cad.step.Filling, c: sc.cad.step.Chart, limit: f64, cost: u64, mut verts: Vec<sc.V3>, mut work: sc.cad.step.Work) fails { sc.Error } {
+    let added: u64 = 0
+    for _ in 0..12u64 {
+        let bent: Vec<(u64, u64)> = []
+        for t in 0..f.net.tri.len() {
+            if !f.inside[t] { continue }
+            for k in 0..3u64 {
+                let (a, b) = (f.net.tri[t][k], f.net.tri[t][sc.cad.cdt.next3(k)])
+                if a > b || f.net.wall[t][k] > 0 || f.ids[a] == f.ids[b] { continue }
+                work.spend(3 * cost)?
+                if c.bend(f.spot(a), f.spot(b)) > limit { bent.push((a, b)) }
+            }
+        }
+        if bent.is_empty() { return }
+        for (a, b) in bent {
+            let .Some((t, k)) = f.net.side_between(a, b) else { continue }
+            if f.net.wall[t][k] > 0 || !f.inside[t] || added >= MAX_INNER { continue }
+            let p = f.net.at[a].lerp(f.net.at[b], 0.5)
+            if !f.net.fits(t, k, p) { continue }
+            let v = f.net.split_side(t, k, p)
+            f.ids.push(verts.len())
+            verts.push(c.point(f.spot(v)).0)
+            f.inside.push(true)
+            f.inside.push(true)
+            added += 1
+        }
+        if added >= MAX_INNER { return }
+    }
+}

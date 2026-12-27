@@ -1,0 +1,213 @@
+namespace sc.bevel
+
+/// A bevelled part and, for each of its faces, the old face it came from or takes its looks from.
+///
+/// `strips` has the faces of each selected edge and `corners` the face of each patch; an empty range where nothing is left.
+priv struct Built { mesh: sc.Mesh, donors: Vec<u64>, sources: Vec<Source>, strips: Vec<(u64, u64)>, corners: Vec<(u64, u64)> }
+
+/// How the new faces are named and which looks they get.
+@derive(Copy) priv struct Finish {
+    op_id: u32
+    /// Lanes take the material of the nearer face instead of the first one.
+    share: bool
+    /// Give every flat new face its own plane, even the narrow ones that only follow a curve.
+    plain: bool
+}
+
+/// The new skin at the part `t` of the asked size.
+priv struct Pour { pts: Vec<sc.V3>, same: sc.Groups, old: u64 }
+priv fn pour(m: sc.Mesh, k: Skin, loops: [Vec<Vec<u64>>], t: f64, tol: f64) -> Pour {
+    let pts = m.verts.clone()
+    for s in k.spots { pts.push(spot_at(s, t)) }
+    let same = sc.Groups.new(pts.len())
+    // Where a side has shrunk to nothing, its two ends become one point.
+    for parts in loops {
+        for r in parts {
+            for i in 0..r.len() {
+                let a = r[i]
+                let b = r[if i + 1 == r.len() { 0 } else { i + 1 }]
+                if pts[a].sub(pts[b]).len() <= tol { same.join(a, b) }
+            }
+        }
+    }
+    for e in 0..k.low.len() {
+        let lanes = k.low[e].marks.len()
+        for i in 0..lanes {
+            let a = m.verts.len() + k.low[e].ids[k.low[e].marks[i]]
+            let b = m.verts.len() + k.high[e].ids[k.high[e].marks[lanes - 1 - i]]
+            if pts[a].sub(pts[b]).len() <= tol { same.join(a, b) }
+        }
+    }
+    Pour { pts: move pts, same: move same, old: m.verts.len() }
+}
+/// A loop of points with doubled points and dead ends taken out. Empty when nothing is left.
+priv fn Pour.clean(mut p: Pour, ring: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    p.clean_into(ring, mut out)
+    out
+}
+/// The same, in a list that is used again and again.
+priv fn Pour.clean_into(mut p: Pour, ring: [u64], mut out: Vec<u64>) {
+    out.clear()
+    for raw in ring {
+        let id = p.same.find(raw)
+        if out.len() > 0 && out[out.len() - 1] == id { continue }
+        if out.len() > 1 && out[out.len() - 2] == id && raw != id {
+            let _ = out.try_pop()
+            continue
+        }
+        out.push(id)
+    }
+    while out.len() > 1 && out[0] == out[out.len() - 1] { let _ = out.try_pop() }
+    if out.len() < 3 { out.clear() }
+}
+
+/// The loop of face `fi` with every corner replaced, or nothing when a corner became several points.
+priv fn moved_ring(m: sc.Mesh, k: Skin, fi: u64) -> Option<Vec<u64>> {
+    let ring = m.faces[fi].ring.view()
+    let out: Vec<u64> = Vec.with_capacity(ring.len())
+    for i in 0..ring.len() {
+        let at = k.at[k.starts[fi] + i]
+        if at.len() > 1 { return .None }
+        out.push(if at.is_empty() { ring[i] } else { m.verts.len() + at[0] })
+    }
+    .Some(out)
+}
+/// Whether the loop is still a good flat face: no part of it turned over or was squeezed to almost nothing.
+priv fn still_good(before: sc.Mesh, fi: u64, pts: [sc.V3], ring: [u64], normal: sc.V3) -> bool {
+    let probe = sc.Mesh.new()
+    for id in ring { probe.verts.push(pts[id]) }
+    let _ = probe.add_face(every(ring.len()), 0, "")
+    let least = 0.01 * before.face_area(fi)
+    let sum: f64 = 0.0
+    for t in probe.triangulate_face(0) {
+        let a = probe.verts[t[0]]
+        let up = probe.verts[t[1]].sub(a).cross(probe.verts[t[2]].sub(a)).dot(normal) / 2.0
+        if up <= 0.0 { return false }
+        sum += up
+    }
+    sum >= least && std.f64.abs(sum - probe.face_area(0)) <= 1e-6 * sum
+}
+
+/// Fill the new border of a region: one polygon when it has no holes, else triangles.
+priv fn fill(mut p: Pour, normal: sc.V3, loops: [Vec<u64>]) -> Vec<Vec<u64>> fails { sc.Error } {
+    let x = sc.ortho_ref_dir(normal, .None)
+    let y = normal.cross(x)
+    let outer: Vec<sc.sketch.Outline> = []
+    let holes: Vec<sc.sketch.Outline> = []
+    for raw in loops {
+        let ids = p.clean(raw)
+        if ids.is_empty() { continue }
+        let points = [sc.v2(p.pts[i].dot(x), p.pts[i].dot(y)) for i in ids]
+        let o = sc.sketch.Outline { points: move points, ids: move ids }
+        if sc.sketch.signed_area(o.points) >= 0.0 { outer.push(move o) } else { holes.push(move o) }
+    }
+    if outer.len() == 0 && holes.len() == 0 { return [] }
+    if outer.len() != 1 { fail sc.err("bevel: a flat face comes apart at this width") }
+    if holes.is_empty() { return [outer[0].ids.clone()] }
+    let tris = sc.sketch.triangulate_with_holes(outer[0], holes)
+    if tris.is_empty() { fail sc.err("bevel: a flat face with holes could not be filled at this width") }
+    [[t[0], t[1], t[2]] for t in tris]
+}
+
+/// Put the loop of lane `s` of strip `e` into `out`, and answer the old face on its side.
+priv fn lane_loop(m: sc.Mesh, k: Skin, picked: Picked, e: u64, s: u64, mut out: Vec<u64>) -> u64 {
+    let f0 = picked.first[e].face.to_u64()
+    let f1 = picked.second[e].face.to_u64()
+    // The first face walks from `a` to `b`, so at `a` it lies on the ccw side of the edge and at `b` on the cw side.
+    let up = picked.first[e].forward
+    let n = k.low[e].marks.len() - 1
+    out.clear()
+    add_turned(mut out, if up { k.low[e] } else { k.high[e] }, n - s - 1, m.verts.len())
+    add_turned(mut out, if up { k.high[e] } else { k.low[e] }, s, m.verts.len())
+    if s < n / 2 { f0 } else if s >= (n + 1) / 2 { f1 } else { std.num.min(f0, f1) }
+}
+/// Add the points of a lane at one end of its strip, last one first.
+priv fn add_turned(mut out: Vec<u64>, e: End, lane: u64, shift: u64) {
+    let last = e.marks[lane + 1]
+    for i in 0..last + 1 - e.marks[lane] { out.push(shift + e.ids[last - i]) }
+}
+
+/// Build the part: old faces first and in order, then the strips in the order of the edges, then the corners.
+priv fn assemble(w: Work, k: Skin, loops: [Vec<Vec<u64>>], t: f64, how: Finish) -> Built fails { sc.Error } {
+    let m = w.m
+    let p = pour(m, k, loops, t, w.tol)
+    let out = m.without_geometry()
+    let donors: Vec<u64> = []
+    let sources: Vec<Source> = []
+    let spans: Vec<sc.SmoothSpan> = []
+    let keeps: Vec<Option<bool>> = Vec.filled(w.regions.faces.len(), .None)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let id = w.regions.of[fi]
+        let rule = m.face_smooth(fi)
+        let same = id == NONE || w.regions.faces[id].all { g => k.at[k.starts[g]..k.starts[g + 1]].all { c => c.is_empty() } }
+        if same {
+            out.faces.push(f.clone())
+            donors.push(fi)
+            sc.push_span(mut spans, out.faces.len(), rule)
+            continue
+        }
+        let kept = keeps[id] ?? keeps_shape(w, k, p.pts, id)
+        keeps[id] = .Some(kept)
+        if !kept && w.regions.faces[id][0] != fi { continue }
+        let rings: Vec<Vec<u64>> = if kept { [p.clean(moved_ring(m, k, fi) ?? [])] } else { fill(mut p, w.regions.normal[id], loops[id])? }
+        for ring in rings {
+            if ring.is_empty() { continue }
+            out.faces.push(f.with_ring(sc.Ring.from(ring)))
+            donors.push(fi)
+            sc.push_span(mut spans, out.faces.len(), rule)
+        }
+    }
+    let strips: Vec<(u64, u64)> = []
+    let corners: Vec<(u64, u64)> = []
+    // Only a part with looks of its own asks later which old faces a new one touches.
+    let has_looks = m.faces.any { f => f.uvs.len() > 0 || f.colors.len() > 0 }
+    let raw: Vec<u64> = []
+    let ring: Vec<u64> = []
+    for e in 0..w.picked.keys.len() {
+        let from = out.faces.len()
+        let near = [w.picked.first[e].face.to_u64(), w.picked.second[e].face.to_u64()]
+        for s in 0..k.low[e].marks.len() - 1 {
+            let donor = lane_loop(m, k, w.picked, e, s, mut raw)
+            p.clean_into(raw, mut ring)
+            if ring.is_empty() { continue }
+            let fi = out.add_face(ring, how.op_id, "bevel")
+            let like = if how.share { donor } else { near[0] }
+            out.faces[fi].mat_id = m.faces[like].mat_id
+            donors.push(donor)
+            if has_looks { sources.push(Source { face: fi, u: w.picked.keys[e].0, v: w.picked.keys[e].1, faces: near.to_vec() }) }
+            sc.push_span(mut spans, out.faces.len(), m.face_smooth(like))
+        }
+        strips.push((from, out.faces.len()))
+    }
+    for c in k.patches {
+        raw.clear()
+        for i in c.ring.view() { raw.push(p.old + i) }
+        p.clean_into(raw, mut ring)
+        corners.push((out.faces.len(), out.faces.len() + (if ring.is_empty() { 0 } else { 1 })))
+        if ring.is_empty() { continue }
+        let fi = out.add_face(ring, how.op_id, "bevel_corner")
+        out.faces[fi].mat_id = m.faces[c.face].mat_id
+        if has_looks && c.among != NONE { sources.push(Source { face: fi, u: c.v, v: NONE, faces: k.touched[c.among].clone() }) }
+        donors.push(c.face)
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(c.face))
+    }
+    if spans.len() > 1 { out.smooth_spans = move spans }
+    out.verts = std.mem.take(mut p.pts)
+    out.compact_unused_verts()
+    tag_exact(w, k, t, strips, corners, how.plain, mut out)
+    let done = Built { mesh: move out, donors: move donors, sources: move sources, strips: move strips, corners: move corners }
+    dress(m, w.regions, mut done)
+    done
+}
+/// Whether the old faces of a region can stay as they are, with their corners moved.
+priv fn keeps_shape(w: Work, k: Skin, pts: [sc.V3], id: u64) -> bool {
+    let faces = w.regions.faces[id]
+    for fi in faces {
+        let .Some(ring) = moved_ring(w.m, k, fi) else { return false }
+        if faces.len() == 1 && w.m.faces[fi].ring.is_simple() { return true }
+        if !still_good(w.m, fi, pts, ring, w.regions.normal[id]) { return false }
+    }
+    true
+}

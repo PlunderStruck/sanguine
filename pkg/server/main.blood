@@ -1,0 +1,137 @@
+/// The HTTP server: `sanguine-server [--bind ADDRESS:PORT] [--workers N] [--timeout SECONDS]`.
+namespace sc.server
+
+/// Starts this program as a helper that does the work of one worker.
+priv const ENGINE: str = "--engine"
+priv const MOST_WORKERS: u64 = 64
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    let args = [a.clone() for a in std.os.args()]
+    provide { std.tasks.PoolTasks } {
+        if args.len() == 1 && args[0] == ENGINE { return engine() }
+        if sc.stdio.asked_about(args, "sanguine-server", VERSION, HELP) is .Some(text) { return sc.stdio.exit_code(try sc.stdio.print(text)) }
+        let s = Setup.read(args, std.os.cpu_count()) catch { e => {
+            std.sys.Stdio.eprintln("ERR: ${e.msg}")
+            return 2
+        } }
+        match try open(s) {
+            .Ok(_) => 0
+            .Err(e) => { std.sys.Stdio.eprintln("ERR: ${e.msg}"); 1 }
+        }
+    }
+}
+
+priv const HELP: str = "sanguine-server $VERSION — headless 3D HTTP microservice
+USAGE: sanguine-server [--bind 127.0.0.1:8080] [--workers 4] [--timeout 120]
+       sanguine-server --version | --help
+ENDPOINTS:
+  GET  /health
+  GET  /spec[?dialect=compact|gbnf=1|topic=patterns|deform|curves|forms|uv|remesh|scene|stdlib|limits]
+  POST /v1/eval
+  POST /v1/process"
+
+/// What the arguments and the environment come to.
+@derive(Eq, Show) pub struct Setup {
+    pub bind: str = "127.0.0.1:8080"
+    pub workers: u64
+    /// How long one request may be worked on.
+    pub limit_secs: u64 = 120
+}
+/// `cpus` is how many processors there are. A number that is none counts as not given.
+pub fn Setup.read(args: Vec<str>, cpus: u64) -> Setup needs { std.sys.Env } fails { sc.Error } {
+    let usual = std.num.clamp(cpus, 1, 8)
+    let s = Setup { workers: worker_count(std.sys.Env.var("SANGUINE_WORKERS") ?? "", usual) }
+    if std.sys.Env.var("SANGUINE_BIND") is .Some(b) { s.bind = b }
+    if sc.stdio.above_zero(std.sys.Env.var("SANGUINE_TIMEOUT_SECS") ?? "") is .Some(n) { s.limit_secs = std.num.min(n, 86_400) }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        if !(name is "--bind" | "-b" | "--workers" | "-w" | "--timeout" | "-t") { fail sc.err("unknown argument '$name' (run `sanguine-server --help`)") }
+        if i + 1 == args.len() { fail sc.err("$name requires a value (run `sanguine-server --help`)") }
+        let value = args[i + 1].clone()
+        match name {
+            "--bind" | "-b" => { s.bind = value }
+            "--workers" | "-w" => { s.workers = worker_count(value, usual) }
+            _ => { s.limit_secs = std.num.min(sc.stdio.above_zero(value) ?? s.limit_secs, 86_400) }
+        }
+        i += 2
+    }
+    s
+}
+priv fn worker_count(text: str, usual: u64) -> u64 { std.num.clamp(std.num.parse_u64(text) ?? usual, 1, MOST_WORKERS) }
+
+/// The addresses that `bind` names: numbers, or a name such as `localhost`.
+priv fn addresses(bind: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { sc.Error } {
+    if (try std.sys.SocketAddr.parse(bind)) is .Ok(a) { return [a] }
+    let pair = std.text.rsplit_once(bind, ":") catch { _ => fail sc.err("invalid socket address") }
+    let port = std.num.parse_u64(pair.after) ?? 65_536
+    if port > 65_535 || pair.before.is_empty() { fail sc.err("invalid port value") }
+    let hosts = std.sys.Dns.resolve(pair.before) catch { _ => fail sc.err("failed to lookup address information") }
+    std.sys.SocketAddr.from_dns(hosts, port.to_u16()) catch { _ => fail sc.err("failed to lookup address information") }
+}
+priv fn listen(bind: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { sc.Error } {
+    let why = "no address"
+    for a in addresses(bind)? {
+        match move try std.sys.Net.listen(a, std.sys.ListenOptions {}) {
+            .Ok(fd) => return move fd
+            .Err(e) => { why = sc.stdio.io_text(e.kind) }
+        }
+    }
+    fail sc.err(why)
+}
+
+priv fn open(s: Setup) needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let listener = listen(s.bind) catch { e => fail sc.err("failed to bind ${s.bind}: ${e.msg}") }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let shown = if s.bind.ends_with(":0") { "${s.bind[..s.bind.len() - 1]}$port" } else { s.bind }
+    std.sys.Stdio.eprintln("sanguine-server $VERSION listening on http://$shown (workers=${s.workers})")
+    let over = try host(listener, s)
+    std.sys.Net.close_quiet(move listener)
+    if over is .Err(e) { fail sc.err("the server cannot go on: ${sc.stdio.io_text(e.kind)}") }
+}
+/// Let the hall and the workers run.
+priv fn host(listener: std.os.Fd, s: Setup) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: WAKER })?
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(s.workers * 8)
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    // Every worker may have a client, and so may every place in the queue. The others are those that come and go.
+    let limits = Limits { guests: std.num.max(512, s.workers * 9 + 128) }
+    let program = std.sys.Process.self_path() ?? "/proc/self/exe"
+    let over = scope {
+        let crew = Vec.new_linear()
+        for _ in 0..s.workers { crew.push_linear(fork { work_apart(program, s.limit_secs, jobs, done, waker) }) }
+        let over = try serve(listener, move poller, Desk.new(s.workers, sc.lang.TABLE), limits, jobs, done)
+        jobs.close()
+        crew.drain_with { move t => t.join_ok() }
+        over
+    }
+    waker.release()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    over?
+}
+priv fn work_apart(program: str, limit_secs: u64, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Stdio, std.sys.Process } {
+    let helper = std.sync.Mutex.new(sc.stdio.Helper.new(program, [ENGINE], ""))
+    labour_with(helper, limit_secs, jobs, done, waker)
+    std.sync.Mutex.into_inner(move helper).end()
+}
+priv fn labour_with(helper: std.sync.Mutex<sc.stdio.Helper>, limit_secs: u64, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Stdio, std.sys.Process } {
+    provide { Apart(helper, limit_secs) } { labour(jobs, done, waker) }
+}
+
+/// Be a helper: do what the messages on standard input ask, until it closes.
+priv fn engine() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    let table = sc.lang.TABLE
+    let asked: std.sync.Channel<Vec<Vec<u8>>> = std.sync.Channel.new(1)
+    scope {
+        let ears = fork { sc.stdio.hear(asked) }
+        while (try asked.recv()) is .Ok(parts) {
+            if parts.len() == 2 { sc.stdio.reply(work(std.text.from_utf8_lossy(parts[0]), parts[1], table).packed()) }
+        }
+        ears.join_ok()
+    }
+    std.sync.Channel.release(move asked)
+    0
+}

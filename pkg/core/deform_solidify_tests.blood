@@ -1,0 +1,203 @@
+namespace sc.deform
+
+priv fn solid_said(m: sc.Mesh, thickness: f64, offset: f64, open_top: bool) -> str needs { std.tasks.Tasks } { try { let _ = sc.deform.solidify(m, thickness, 1, offset: offset, open_top: open_top)?; "" } catch { sc.Error { msg } => msg } }
+
+test "a hollow box has walls of exactly the thickness" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(2.0, 3.0, 4.0, 1)
+        let grown: fn(f64) -> f64 = { d => (2.0 + 2.0 * d) * (3.0 + 2.0 * d) * (4.0 + 2.0 * d) }
+        for (offset, outer, inner) in [(-1.0f64, 0.0f64, -0.1f64), (1.0, 0.1, 0.0), (0.0, 0.05, -0.05), (-0.5, 0.025, -0.075), (std.f64.NAN, 0.0, -0.1), (-7.0, 0.0, -0.1)] {
+            let out = sc.deform.solidify(m, 0.1, 5, offset: offset)?
+            assert is_sound(out) && is_near(out.signed_volume(), grown(outer) - grown(inner), 1e-12)
+            assert out.verts.len() == 16 && out.faces.len() == 12
+            for i in 0..12 { assert out.faces[i].tags.at(0) == (if i % 2 == 0 { "outer" } else { "cavity" }) && out.faces[i].op_id == 5 }
+            assert out.faces[0].tags.to_vec()[1..] == m.faces[0].tags.to_vec()[..]
+        }
+        // An open top leaves a cup with a rim of four faces.
+        let cup = sc.deform.solidify(m, 0.1, 5, open_top: true)?
+        assert is_sound(cup) && is_near(cup.signed_volume(), 24.0 - 1.8 * 2.8 * 3.9, 1e-12)
+        assert [f.lineage for f in cup.faces if f.tags.has("rim")].len() == 4
+    }
+}
+
+test "an open sheet becomes a plate" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.Mesh.new()
+        for y in 0..4u64 { for x in 0..5u64 { let _ = m.add_vert(sc.v3(x.to_f64(), y.to_f64(), 0.0)) } }
+        for y in 0..3u64 { for x in 0..4u64 { let _ = m.add_face([y * 5 + x, y * 5 + x + 1, y * 5 + x + 6, y * 5 + x + 5], 1, "sheet") } }
+        for t in [0.25f64, -0.25] {
+            for offset in [-1.0f64, 0.0, 1.0] {
+                let out = sc.deform.solidify(m, t, 2, offset: offset)?
+                assert is_sound(out) && is_near(out.signed_volume(), 3.0, 1e-12)
+                assert is_near(out.aabb().center().z, 0.5 * offset * t, 1e-15)
+            }
+        }
+    }
+}
+
+/// The least and most distance between the plane of each face and the corners it was moved to.
+priv fn wall_range(m: sc.Mesh, out: sc.Mesh) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = 0.0
+    for fi in 0..m.faces.len() {
+        let n = m.face_normal(fi)
+        let sides = out.faces[2 * fi].ring.len()
+        for i in 0..sides {
+            let d = out.verts[out.faces[2 * fi].ring.at(i)].sub(out.verts[out.faces[2 * fi + 1].ring.at(sides - 1 - i)]).dot(n)
+            lo = std.f64.min(lo, d)
+            hi = std.f64.max(hi, d)
+        }
+    }
+    (lo, hi)
+}
+
+test "no wall is thinner than asked except along razor edges, and corners of three faces are exact" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 931, trials: 200) { mut t =>
+            let m = any_part(mut t)
+            let k = anywhere(mut t, mut m)
+            let wall = between_reals(mut t, 0.001, 0.04) * k
+            let offset = between_reals(mut t, -1.0, 1.0)
+            let made = try { sc.deform.solidify(m, wall, 2, offset: offset)? }
+            if made is .Ok(out) {
+                let (lo, hi) = wall_range(m, out)
+                let ok = out.is_closed_solid() && sc.check.compute(out).is_valid_solid() && !sc.check.has_self_intersections(out) && out.faces.len() == 2 * m.faces.len()
+                // Four or more faces round a corner cannot all be met exactly, but nearly so on a fine skin.
+                let is_sharp = corner_moves(m, [i for i in 0..m.faces.len()]).any { d => d.len() > MAX_MITER - 1e-9 }
+                ok && (lo >= wall * (1.0 - 1e-6) || is_sharp) && hi <= wall * 1.5
+            } else { wall > 0.01 * k }
+        }
+        verify.property(seed: 932, trials: 60) { mut t =>
+            let m = sc.prim.cylinder(0.5, 1.0, t.pick(30) + 3, 1)
+            m.rotate_deg(between_reals(mut t, 0.0, 360.0), between_reals(mut t, 0.0, 360.0), 0.0)
+            let out = sc.deform.solidify(m, 0.05, 2, offset: between_reals(mut t, -1.0, 1.0)) ?? { return false }
+            let (lo, hi) = wall_range(m, out)
+            is_near(lo, 0.05, 1e-12) && is_near(hi, 0.05, 1e-12)
+        }
+    }
+}
+
+test "the narrowest cone holds every direction, and nothing narrower does" {
+    verify.property(seed: 933, trials: 300) { mut t =>
+        let n: Vec<sc.V3> = []
+        for _ in 0..t.pick(7) + 1 {
+            // Repeats and directions in one plane are the hard ones.
+            if n.len() > 0 && t.pick(4) == 0 { n.push(n[t.pick(n.len())]) }
+            else { n.push(sc.v3(t.pick(5).to_f64() - 2.0, t.pick(5).to_f64() - 2.0, 1.0 + t.pick(3).to_f64()).normalized()) }
+        }
+        let axis = narrowest_cone(n)
+        let reach = 1.0
+        for d in n { reach = std.f64.min(reach, d.dot(axis)) }
+        let ok = is_near(axis.len(), 1.0, 1e-12)
+        // Any other axis nearby leaves some direction further away.
+        for _ in 0..20 {
+            let other = axis.add(sc.v3(between_reals(mut t, -0.3, 0.3), between_reals(mut t, -0.3, 0.3), between_reals(mut t, -0.3, 0.3))).normalized()
+            let least = 1.0
+            for d in n { least = std.f64.min(least, d.dot(other)) }
+            ok = ok && least <= reach + 1e-9
+        }
+        ok
+    }
+}
+
+/// A turned column whose rows of faces lie close together at both ends, closer than the wall is thick.
+priv fn fine_column(turn: f64, open: bool) -> sc.Mesh fails { sc.Error } {
+    let rows: Vec<sc.prim.Section> = []
+    for z in [0.0f64, 0.004, 0.02, 0.06, 0.1, 0.2, 0.24, 0.28, 0.296, 0.3] {
+        let a = turn * z / 0.3
+        let outline: Vec<sc.V2> = []
+        for i in 0..36u64 {
+            let p = 10.0 * i.to_f64() 
+            let r = 0.08 + 0.02 * std.f64.cos(sc.radians(3.0 * p)) - (if open { 0.1 } else { 0.0 }) * z
+            outline.push(sc.v2(r * std.f64.cos(sc.radians(p + a)), r * std.f64.sin(sc.radians(p + a))))
+        }
+        rows.push(sc.prim.Section { z: z, outline: move outline })
+    }
+    sc.prim.loft(rows, 1, align: false)?
+}
+
+test "flat ends with fine rows of faces beside them still get an even floor" {
+    provide { std.tasks.PoolTasks } {
+        for (turn, slim) in [(0.0f64, false), (40.0, false), (60.0, true)] {
+            let m = fine_column(turn, slim)?
+            assert is_sound(m)
+            for open in [false, true] {
+                let out = sc.deform.solidify(m, 0.01, 2, open_top: open)?
+                assert is_sound(out)
+                let inside = [i for i in 0..out.verts.len() if out.faces.any { f => f.tags.has("cavity") && f.ring.contains(i) }]
+                let lowest = std.f64.INFINITY
+                for i in inside { lowest = std.f64.min(lowest, out.verts[i].z) }
+                assert is_near(lowest, m.aabb().min.z + 0.01, 1e-12)
+                assert sc.check.compute(out).components == (if open { 1u64 } else { 2 })
+            }
+        }
+    }
+}
+
+test "walls that do not fit are refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(0.4, 0.4, 1.0, 1)
+        assert solid_said(m, 0.35, -1.0, true) == "solidify thickness (0.35) inverts offset faces / self-intersects; reduce thickness"
+        assert solid_said(m, 0.0, -1.0, false) == "solidify thickness must be non-zero"
+        assert solid_said(m, std.f64.INFINITY, -1.0, false) == "solidify thickness must be finite (got inf)"
+        assert solid_said(sc.Mesh.new(), 0.1, -1.0, false) == "solidify: empty mesh"
+        let round = sc.prim.sphere(1.0, 24, 16, 1)
+        assert solid_said(round, 0.1, -1.0, true) == "open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)"
+        let sheet = sc.Mesh.new()
+        for p in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { let _ = sheet.add_vert(sc.v3(p.0, p.1, 0.0)) }
+        let _ = sheet.add_face([0, 1, 2, 3], 1, "")
+        assert solid_said(sheet, 0.1, -1.0, true) == "solidify: no faces left after removing top"
+    }
+}
+
+test "exact surfaces move with the wall, materials and shading stay" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.cylinder(0.5, 1.0, 24, 1)
+        for i in 0..m.faces.len() { m.faces[i].mat_id = (i % 3).to_u16() }
+        let out = sc.deform.solidify(m, 0.1, 2, offset: -1.0)?
+        for i in 0..m.faces.len() {
+            assert out.faces[2 * i].mat_id == (i % 3).to_u16() && out.faces[2 * i + 1].mat_id == (i % 3).to_u16()
+            for (at, n) in [(2 * i, 1.0f64), (2 * i + 1, -1.0)] {
+                if out.faces[at].surface is .Some(s) {
+                    let f = out.faces[at]
+                    for v in f.ring.view() { assert std.f64.abs(out.surfaces[s.id.to_u64()].signed_distance(out.verts[v])) < 2e-3 }
+                    if m.faces[i].surface is .Some(w) { assert s.same_sense == (w.same_sense == (n > 0.0)) }
+                }
+            }
+        }
+        assert out.smooth == m.smooth
+    }
+}
+
+test "walls that meet in the middle leave nothing to hollow out" {
+    provide { std.tasks.PoolTasks } {
+        for (x, z) in [(0.3f64, 0.9f64), (0.9, 0.3)] {
+            let slab = sc.prim.box(x, 1.4, z, 1)
+            for t in [0.16f64, 0.2, 0.46] { assert solid_said(slab, t, -1.0, false).ends_with("inverts offset faces / self-intersects; reduce thickness") }
+            assert solid_said(slab, 0.14, -1.0, false) == ""
+        }
+    }
+}
+
+test "bumpy sheets get walls, or are refused" {
+    provide { std.tasks.PoolTasks } {
+        // Faces with four corners are bent here, so many have no plane of their own to end at.
+        let made: u64 = 0
+        verify.property(seed: 934, trials: 400) { mut t =>
+            let (n, k) = (3 + t.pick(3), 3 + t.pick(3))
+            let grid = [[sc.v3(i.to_f64(), j.to_f64(), between_reals(mut t, -1.0, 1.0)) for j in 0..k] for i in 0..n]
+            let m = sc.prim.sheet(grid, between_reals(mut t, 0.02, 0.3), false, 1) ?? { return true }
+            let out = sc.deform.solidify(m, between_reals(mut t, 0.01, 0.3), 2, offset: between_reals(mut t, -1.0, 1.0)) ?? { return true }
+            made += 1
+            is_sound(out) || !is_sound(m)
+        }
+        assert made > 40
+    }
+}
+
+test "a wall far too thick for a fine skin is refused soon" {
+    provide { std.tasks.PoolTasks } {
+        let gear = sc.prim.bevel_gear(25, 0.05, 45.0, 0.5, 20.0, 0.0, 1)?
+        assert solid_said(gear, 0.25, -1.0, false).ends_with("inverts offset faces / self-intersects; reduce thickness")
+    }
+}

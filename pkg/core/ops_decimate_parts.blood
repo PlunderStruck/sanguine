@@ -1,0 +1,271 @@
+namespace sc.ops
+
+/// The sum of squared distances to a set of planes, each with a weight, as a function of the place.
+@derive(Copy) priv struct Quadric { xx: f64, xy: f64, xz: f64, yy: f64, yz: f64, zz: f64, x: f64, y: f64, z: f64, c: f64 }
+priv const NO_PLANES: Quadric = Quadric { xx: 0.0, xy: 0.0, xz: 0.0, yy: 0.0, yz: 0.0, zz: 0.0, x: 0.0, y: 0.0, z: 0.0, c: 0.0 }
+/// The plane through `p` across the unit direction `n`.
+priv fn plane_quadric(n: sc.V3, p: sc.V3, w: f64) -> Quadric {
+    let d = -n.dot(p)
+    Quadric { xx: w * n.x * n.x, xy: w * n.x * n.y, xz: w * n.x * n.z, yy: w * n.y * n.y, yz: w * n.y * n.z, zz: w * n.z * n.z, x: w * n.x * d, y: w * n.y * d, z: w * n.z * d, c: w * d * d }
+}
+priv fn quadric_sum(a: Quadric, b: Quadric) -> Quadric {
+    Quadric { xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz, x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, c: a.c + b.c }
+}
+priv fn quadric_at(q: Quadric, p: sc.V3) -> f64 {
+    let e = p.x * (q.xx * p.x + 2.0 * (q.xy * p.y + q.xz * p.z + q.x)) + p.y * (q.yy * p.y + 2.0 * (q.yz * p.z + q.y)) + p.z * (q.zz * p.z + 2.0 * q.z) + q.c
+    std.f64.max(e, 0.0)
+}
+/// Where the sum is smallest, if the planes settle that.
+priv fn quadric_best(q: Quadric) -> Option<sc.V3> {
+    let c00 = q.yy * q.zz - q.yz * q.yz
+    let c01 = q.xz * q.yz - q.xy * q.zz
+    let c02 = q.xy * q.yz - q.xz * q.yy
+    let det = q.xx * c00 + q.xy * c01 + q.xz * c02
+    let size = q.xx + q.yy + q.zz
+    if !(std.f64.abs(det) > 1e-6 * size * size * size) { return .None }
+    let c11 = q.xx * q.zz - q.xz * q.xz
+    let c12 = q.xy * q.xz - q.xx * q.yz
+    let c22 = q.xx * q.yy - q.xy * q.xy
+    let p = sc.v3(-(c00 * q.x + c01 * q.y + c02 * q.z) / det, -(c01 * q.x + c11 * q.y + c12 * q.z) / det, -(c02 * q.x + c12 * q.y + c22 * q.z) / det)
+    if p.is_finite() { .Some(p) } else { .None }
+}
+
+/// How freely a vertex may move. A vertex on a line between two regions may only slide along it, and one where lines
+/// end, meet or turn stays.
+@derive(Copy, Eq) priv enum Hold { Free, Line, Fixed }
+
+/// A triangle on its way to a coarser mesh.
+priv struct Tri {
+    ids: [u64; 3]
+    /// The face it was cut from, and which way it looked at first.
+    face: u64
+    n: sc.V3
+    alive: bool = true
+    uv: [[f32; 2]; 3]
+    color: [[f32; 4]; 3]
+}
+
+/// A mesh that is being made coarser. Places are measured in a frame in which the mesh has size 1.
+priv struct Shrink {
+    verts: Vec<sc.V3>
+    /// The vertex of the mesh that still stands in its old place there, for each vertex that has not moved.
+    old: Vec<Option<u64>>
+    tris: Vec<Tri>
+    around: Vec<Vec<u64>>
+    quadrics: Vec<Quadric>
+    hold: Vec<Hold>
+    /// Edges between regions that must stay apart, by their two vertices.
+    lines: Set<(u64, u64)>
+    /// How far colours and texture places have slipped at each vertex.
+    slip: Vec<f64>
+    alive: Vec<bool>
+    has_uvs: Vec<bool>
+    has_colors: Vec<bool>
+    /// Whether any face has either.
+    is_painted: bool
+    /// 1 over the width of the texture map.
+    uv_scale: f64
+    /// Whether the faces round a vertex lie on exact surfaces, which new places would leave.
+    exact: Vec<bool>
+}
+
+/// Edges that bend by more than this stay sharp.
+priv const SHARP_DEG: f64 = 40.0
+
+priv fn shrink_of(m: sc.Mesh) -> Shrink {
+    let bb = m.aabb()
+    let scale = 1.0 / std.f64.max(bb.size().len(), 1e-300)
+    let mid = bb.center()
+    let nv = m.verts.len()
+    let s = Shrink {
+        verts: [p.sub(mid).scale(scale) for p in m.verts], old: [.Some(v) for v in 0..nv], tris: [], around: [Vec.with_capacity(8) for _ in 0..nv]
+        quadrics: Vec.filled(nv, NO_PLANES), hold: Vec.filled(nv, Hold.Free), lines: Set.new(), slip: Vec.filled(nv, 0.0), alive: Vec.filled(nv, true)
+        has_uvs: [f.has_uvs() for f in m.faces], has_colors: [f.has_colors() for f in m.faces], is_painted: m.faces.any({ f => f.has_uvs() || f.has_colors() })
+        uv_scale: uv_scale_of(m), exact: Vec.filled(nv, false)
+    }
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        let f = m.faces[fi]
+        for c in cuts {
+            let ids = [f.ring.at(c[0]), f.ring.at(c[1]), f.ring.at(c[2])]
+            if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] { continue }
+            let t = Tri { ids, face: fi, n: tri_normal(s.verts, ids).normalized(), uv: [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], color: [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]] }
+            for k in 0..3u64 {
+                if s.has_uvs[fi] { t.uv[k] = f.uvs[c[k]] }
+                if s.has_colors[fi] { t.color[k] = f.colors[c[k]] }
+                s.around[ids[k]].push(s.tris.len())
+                if f.surface.is_some() { s.exact[ids[k]] = true }
+            }
+            s.tris.push(move t)
+        }
+    }
+    for ti in 0..s.tris.len() {
+        let t = s.tris[ti]
+        let twice = tri_normal(s.verts, t.ids).len()
+        let q = plane_quadric(t.n, s.verts[t.ids[0]], 0.5 * twice)
+        for v in t.ids { s.quadrics[v] = quadric_sum(s.quadrics[v], q) }
+    }
+    mark_lines(m, mut s)
+    s
+}
+priv fn uv_scale_of(m: sc.Mesh) -> f64 {
+    let lo = std.f32.INFINITY
+    let hi = -std.f32.INFINITY
+    for f in m.faces { for c in f.uvs { for x in c { lo = std.f32.min(lo, x); hi = std.f32.max(hi, x) } } }
+    if hi > lo { 1.0 / (hi - lo).to_f64() } else { 1.0 }
+}
+@inline priv fn tri_normal(verts: [sc.V3], ids: [u64; 3]) -> sc.V3 { verts[ids[1]].sub(verts[ids[0]]).cross(verts[ids[2]].sub(verts[ids[0]])) }
+@inline priv fn corner_at(ids: [u64; 3], v: u64) -> Option<u64> { if ids[0] == v { .Some(0) } else if ids[1] == v { .Some(1) } else if ids[2] == v { .Some(2) } else { .None } }
+
+/// Find the edges that must stay: open ones, sharp ones, and those between two colours, materials, names, exact
+/// surfaces or pieces of a texture map.
+priv fn mark_lines(m: sc.Mesh, mut s: Shrink) {
+    let adj = sc.EdgeAdjacency.from_loops([sc.Ring.tri(t.ids[0], t.ids[1], t.ids[2]) for t in s.tris])
+    let sharp = std.f64.cos(sc.radians(SHARP_DEG))
+    let ends: Vec<Vec<u64>> = [[] for _ in s.verts]
+    for e in 0..adj.len() {
+        let on = adj.sides(e)
+        let (a, b) = adj.key(e)
+        if on.len() > 2 || (on.len() == 2 && on[0].forward == on[1].forward) {
+            s.hold[a] = .Fixed
+            s.hold[b] = .Fixed
+        }
+        let is_line = on.len() != 2 || {
+            let x = s.tris[on[0].face.to_u64()]
+            let y = s.tris[on[1].face.to_u64()]
+            (x.face != y.face && are_apart(m, x.face, y.face)) || x.n.dot(y.n) < sharp || differ_along(s, x, y, a) || differ_along(s, x, y, b)
+        }
+        if !is_line { continue }
+        let _ = s.lines.insert((a, b))
+        ends[a].push(b)
+        ends[b].push(a)
+        // Sliding along the line is free, leaving it sideways is not.
+        let along = s.verts[b].sub(s.verts[a])
+        for side in on {
+            let across = along.cross(s.tris[side.face.to_u64()].n).normalized()
+            let q = plane_quadric(across, s.verts[a], along.len_sq())
+            s.quadrics[a] = quadric_sum(s.quadrics[a], q)
+            s.quadrics[b] = quadric_sum(s.quadrics[b], q)
+        }
+    }
+    for v in 0..s.verts.len() {
+        if s.hold[v] == .Fixed || ends[v].is_empty() { continue }
+        s.hold[v] = .Fixed
+        if ends[v].len() == 2 {
+            let p = s.verts[v]
+            if p.sub(s.verts[ends[v][0]]).normalized().dot(s.verts[ends[v][1]].sub(p).normalized()) >= sharp { s.hold[v] = .Line }
+        }
+    }
+    // Fans that only share a point would grow together.
+    for v in 0..s.verts.len() { if s.hold[v] == .Free && !is_one_fan(s, v) { s.hold[v] = .Fixed } }
+}
+/// Whether two vertices are the ends of an edge that must stay. Both ends of one are never free.
+@inline priv fn is_line(s: Shrink, a: u64, b: u64) -> bool { s.hold[a] != .Free && s.hold[b] != .Free && s.lines.contains(sc.edge_key(a, b)) }
+/// Whether all triangles at `v` hang together by its edges.
+priv fn is_one_fan(s: Shrink, v: u64) -> bool {
+    let list = s.around[v].view_of()
+    if list.len == 0 { return true }
+    if list.len > 64 { return fan_of(s, v, list, 0, false).len() == list.len }
+    // A bit for each triangle: those not reached yet, and those whose neighbours are still to be looked for.
+    let left = (~0u64 >> (64 - list.len)) & ~1
+    let todo = 1u64
+    while todo != 0 {
+        let ids = s.tris[list[std.u64.trailing_zeros(todo)]].ids
+        todo = todo & (todo - 1)
+        let look = left
+        while look != 0 {
+            let k = std.u64.trailing_zeros(look)
+            look = look & (look - 1)
+            let o = s.tris[list[k]].ids
+            if (ids.any { w => w != v && corner_at(o, w).is_some() }) {
+                left = left & ~(1 << k)
+                todo = todo | (1 << k)
+            }
+        }
+    }
+    left == 0
+}
+/// Whether two faces belong to different regions of the part.
+priv fn are_apart(m: sc.Mesh, a: u64, b: u64) -> bool {
+    let f = m.faces[a]
+    let g = m.faces[b]
+    if f.mat_id != g.mat_id || f.tags != g.tags || f.has_uvs() != g.has_uvs() || f.has_colors() != g.has_colors() || !m.face_smooth(a).same(m.face_smooth(b)) { return true }
+    if f.surface == g.surface { return false }
+    let is_round: fn(sc.Mesh, Option<sc.SurfaceRef>) -> bool = { m, r => if r is .Some(x) { !(m.surfaces[x.id.to_u64()].shape is .Plane) } else { false } }
+    is_round(m, f.surface) || is_round(m, g.surface)
+}
+/// Whether the colours or texture places of two triangles differ at their common vertex `v`.
+priv fn differ_along(s: Shrink, x: Tri, y: Tri, v: u64) -> bool {
+    let i = corner_at(x.ids, v) ?? 0
+    let j = corner_at(y.ids, v) ?? 0
+    if s.has_uvs[x.face] { for k in 0..2u64 { if std.f32.abs(x.uv[i][k] - y.uv[j][k]) > 1e-6 { return true } } }
+    if s.has_colors[x.face] { for k in 0..4u64 { if std.f32.abs(x.color[i][k] - y.color[j][k]) > 1e-3 { return true } } }
+    false
+}
+/// The triangles of `list` at `v` that hang together with `list[start]`. With `stop`, lines keep them apart.
+priv fn fan_of(s: Shrink, v: u64, list: [u64], start: u64, stop: bool) -> Vec<u64> {
+    if list.is_empty() { return [] }
+    let out: Vec<u64> = [list[start]]
+    let head: u64 = 0
+    while head < out.len() {
+        let t = s.tris[out[head]].ids
+        head += 1
+        for w in t {
+            if w == v || (stop && is_line(s, v, w)) { continue }
+            for o in list { if s.tris[o].alive && !out.contains(o) && corner_at(s.tris[o].ids, w) is .Some(_) { out.push(o) } }
+        }
+    }
+    out
+}
+
+/// An edge with its numbers turned so that the smallest one goes first: by cost, then by the highest ends and age.
+@derive(Copy) priv struct Rung { cost: u64, ends: u64, age: u64 }
+@inline(always) priv fn is_before(a: Rung, b: Rung) -> bool {
+    if a.cost != b.cost { return a.cost < b.cost }
+    if a.ends != b.ends { a.ends < b.ends } else { a.age < b.age }
+}
+/// A heap in which each edge stands before four others, so that fewer steps lead to the bottom.
+priv struct Cheapest { rungs: Vec<Rung> }
+priv fn cheapest(lists: [Vec<Cheap>]) -> Cheapest {
+    let h = Cheapest { rungs: [] }
+    for l in lists { for e in l { h.rungs.push(rung(e)) } }
+    let n = h.rungs.len()
+    if n > 1 { for i in 0..(n + 2) / 4 { sink(mut h, (n + 2) / 4 - 1 - i, h.rungs[(n + 2) / 4 - 1 - i]) } }
+    h
+}
+/// Costs are never below zero, so their bits have the same order.
+@inline priv fn rung(e: Cheap) -> Rung { Rung { cost: e.cost.to_bits(), ends: ~((e.u << 32) | e.v), age: ~e.age } }
+/// Put `x` at place `i` or, as long as others below go first, further down.
+priv fn sink(mut h: Cheapest, i: u64, x: Rung) {
+    let i = i
+    let n = h.rungs.len()
+    while 4 * i + 1 < n {
+        let first = 4 * i + 1
+        for k in first + 1..std.num.min(4 * i + 5, n) { if is_before(h.rungs[k], h.rungs[first]) { first = k } }
+        if !is_before(h.rungs[first], x) { break }
+        h.rungs[i] = h.rungs[first]
+        i = first
+    }
+    h.rungs[i] = x
+}
+priv fn add_cheap(mut h: Cheapest, e: Cheap) {
+    let x = rung(e)
+    let i = h.rungs.len()
+    h.rungs.push(x)
+    while i > 0 && is_before(x, h.rungs[(i - 1) / 4]) {
+        h.rungs[i] = h.rungs[(i - 1) / 4]
+        i = (i - 1) / 4
+    }
+    h.rungs[i] = x
+}
+priv fn pop_cheapest(mut h: Cheapest) -> Option<Cheap> {
+    let last = h.rungs.try_pop()?
+    let top = last
+    if h.rungs.len() > 0 {
+        top = h.rungs[0]
+        sink(mut h, 0, last)
+    }
+    .Some(Cheap { cost: std.f64.from_bits(top.cost), u: ~top.ends >> 32, v: ~top.ends & 4294967295, age: ~top.age })
+}

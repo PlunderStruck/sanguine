@@ -1,0 +1,253 @@
+namespace sc.render
+
+/// A named look at the model and the part of the picture it fills.
+priv struct Panel { label: str, axes: Axes, x: u64, y: u64, w: u64, h: u64 }
+
+priv const FRONT: sc.V3 = sc.V3 { x: 0.0, y: 1.0, z: 0.0 }
+priv const RIGHT: sc.V3 = sc.V3 { x: -1.0, y: 0.0, z: 0.0 }
+priv const TOP: sc.V3 = sc.V3 { x: 0.0, y: 0.0, z: -1.0 }
+priv const SLANT: sc.V3 = sc.V3 { x: -1.0, y: 1.0, z: -0.78 }
+
+/// Width and height of a named view asked for at `size` pixels.
+pub fn picture_size(size: u64) -> u64 { std.num.min(std.num.max(size, 128), MAX_SIZE) }
+
+/// A view more than eight times as long as it is high shows only the model's edge.
+priv fn edge_on(a: f64, b: f64) -> bool {
+    let hi = std.f64.max(a, b)
+    let lo = std.f64.min(a, b)
+    hi > 0.0 && (lo <= 0.0 || hi / lo > 8.0)
+}
+/// Front, right, top and a slanted view. A straight view that would show only an edge gives way to another slanted one.
+priv fn quad(extent: sc.V3, wide: u64, high: u64) -> Vec<Panel> {
+    let (left, top) = (wide / 2, high / 2)
+    let (right, low) = (wide - left, high - top)
+    let out: Vec<Panel> = [
+        Panel { label: "F", axes: axes(FRONT, sc.AXIS_Z), x: 0, y: 0, w: left, h: top }
+        Panel { label: "R", axes: axes(RIGHT, sc.AXIS_Z), x: left, y: 0, w: right, h: top }
+        Panel { label: "T", axes: axes(TOP, sc.AXIS_Y), x: 0, y: top, w: left, h: low }
+        Panel { label: "ISO", axes: axes(SLANT, sc.AXIS_Z), x: left, y: top, w: right, h: low }
+    ]
+    let thin = [edge_on(extent.x, extent.z), edge_on(extent.y, extent.z), edge_on(extent.x, extent.y)]
+    let names: [view str; 3] = ["ISO-B", "ISO-L", "ISO-F"]
+    let looks = [sc.v3(-1.0, -1.0, -0.78), sc.v3(1.0, -1.0, -0.78), sc.v3(1.0, 1.0, -0.78)]
+    let used: u64 = 0
+    for i in 0..3 {
+        if !thin[i] { continue }
+        out[i].label = names[used].to_owned()
+        out[i].axes = axes(looks[used], sc.AXIS_Z)
+        used += 1
+    }
+    out
+}
+priv fn panels(name: str, extent: sc.V3, wide: u64, high: u64) -> Vec<Panel> fails { sc.Error } {
+    let key = std.text.ascii_lower_str(name)
+    let (label, a) = match key {
+        "quad" | "all" => return quad(extent, wide, high)
+        "front" | "f" => ("FRONT", axes(FRONT, sc.AXIS_Z))
+        "back" | "b" => ("BACK", axes(FRONT.neg(), sc.AXIS_Z))
+        "right" | "r" => ("RIGHT", axes(RIGHT, sc.AXIS_Z))
+        "left" | "l" => ("LEFT", axes(RIGHT.neg(), sc.AXIS_Z))
+        "top" | "t" => ("TOP", axes(TOP, sc.AXIS_Y))
+        "iso" | "hero" => ("ISO", axes(SLANT, sc.AXIS_Z))
+        _ => fail sc.err("unknown render view '$key' (expected quad|front|back|right|left|top|iso)")
+    }
+    [Panel { label, axes: a, x: 0, y: 0, w: wide, h: high }]
+}
+/// The name in a view such as `camera:front_left`, which asks for a camera of the scene; empty for plain `camera`.
+pub fn camera_name(view: str) -> Option<str> {
+    if view == "camera" { return .Some("") }
+    if view.starts_with("camera:") { .Some(view["camera:".len()..].trim()) } else { .None }
+}
+/// Refuse a name that [`picture`] knows no view for.
+pub fn check_view(name: str) fails { sc.Error } { let _ = panels(name, sc.ZERO, MAX_SIZE, MAX_SIZE)? }
+
+priv fn bounds_of(parts: [view sc.Mesh]) -> sc.Aabb {
+    let box = sc.Aabb.empty()
+    for p in parts { for v in p.verts { if v.is_finite() { box.include(v) } } }
+    box
+}
+
+/// Where a `Section` picture of these parts cuts them for view `name`: the plane's direction and
+/// its distance along it. The caller cuts the joined parts there, tags the new faces `bisect_cap`
+/// and draws the half behind the plane in `Section` mode.
+pub fn section_plane(parts: [view sc.Mesh], name: str) -> Option<(sc.V3, f64)> {
+    let box = bounds_of(parts)
+    if !box.is_valid() { return .None }
+    let key = std.text.ascii_lower_str(name)
+    let dir = match key {
+        "back" | "b" => sc.AXIS_Y
+        "right" | "r" => sc.AXIS_X
+        "left" | "l" => sc.AXIS_X.neg()
+        "top" | "t" => sc.AXIS_Z
+        _ => sc.AXIS_Y.neg()
+    }
+    .Some((dir, box.center().dot(dir)))
+}
+
+/// Points per piece when projecting, large enough to be worth a thread.
+priv const POINTS: u64 = 16384
+
+/// Frame the whole model in a panel, drawn `zoom` times as large as it ends up.
+priv fn fitted(s: Stage, p: Panel, o: sc.render.Options, full: u64, zoom: u64) -> Shot needs { std.tasks.Tasks } {
+    let a = p.axes
+    let pieces = [(i * POINTS, std.num.min((i + 1) * POINTS, s.points.len())) for i in 0..(s.points.len() + POINTS - 1) / POINTS]
+    let boxes = std.tasks.par_map_dynamic(pieces, 1) { r =>
+        let box = sc.Aabb.empty()
+        for v in s.points.view_of()[r.0..r.1] {
+            let q = sc.v3(v.dot(a.right), v.dot(a.up), v.dot(a.fwd))
+            if q.is_finite() { box.include(q) }
+        }
+        box
+    }
+    let box = sc.Aabb.empty()
+    for b in boxes { box = box.join(b) }
+    if !box.is_valid() { box = sc.Aabb { min: sc.ZERO, max: sc.ZERO } }
+    let w = p.w.to_f64()
+    let h = p.h.to_f64()
+    let label = if o.hide_labels { 0.0 } else { std.f64.min(22.0, h * 0.12) }
+    let ruled = o.mode == .Scale
+    let left = if ruled { std.f64.min(22.0, w * 0.12) } else { 0.0 }
+    let foot = if ruled { std.f64.min(18.0, h * 0.10) } else { 0.0 }
+    let fill = if ruled { 0.78 } else { 0.86 }
+    let size = box.max.sub(box.min)
+    let span = size.max(sc.V3.splat(thinnest(size)))
+    let z = zoom.to_f64()
+    let fit = Fit {
+        lo: box.min, hi: box.max
+        cx: (left + 0.5 * (w - left)) * z
+        cy: (label + 0.5 * (h - label - foot)) * z
+        scale: std.f64.min(fill * (w - left) / span.x, fill * (h - label - foot) / span.y) * z
+    }
+    let mid = middle(fit)
+    let points: Vec<[f32; 3]> = Vec.filled(s.points.len(), [0.0; 3])
+    std.tasks.par_for_chunks_mut(mut points, POINTS) { c, mut out =>
+        for i in 0..out.len() {
+            let v = s.points[c * POINTS + i]
+            out[i] = [
+                (fit.cx + (v.dot(a.right) - mid.x) * fit.scale).to_f32()
+                (fit.cy - (v.dot(a.up) - mid.y) * fit.scale).to_f32()
+                ((v.dot(a.fwd) - box.min.z) / span.z).to_f32()
+            ]
+        }
+    }
+    Shot {
+        w: p.w * zoom, h: p.h * zoom, axes: a, lens: .None, points: move points, fit: .Some(fit), grounded: p.label == "ISO"
+        left: p.x * zoom, top: p.y * zoom, full_h: full * zoom, transparent: o.transparent
+    }
+}
+
+/// Copy the drawn panels into one picture, shrinking them when they were drawn larger.
+priv fn compose(panels: [Panel], drawn: [Canvas], w: u64, h: u64, zoom: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let rows: u64 = 16
+    std.tasks.par_for_chunks_mut(mut out, w * 4 * rows) { c, mut piece =>
+        for i in 0..piece.len() / (w * 4) {
+            let y = c * rows + i
+            for k in 0..panels.len() {
+                let p = panels[k]
+                if y < p.y || y >= p.y + p.h { continue }
+                let at = (i * w + p.x) * 4
+                let to = at + p.w * 4
+                if zoom == 1 { copy_row(row_of(drawn[k].ink, drawn[k].stride, y - p.y), mut piece[at..to]) } else {
+                    let top = (y - p.y) * 2
+                    shrink_rows(row_of(drawn[k].ink, drawn[k].stride, top), row_of(drawn[k].ink, drawn[k].stride, top + 1), mut piece[at..to])
+                }
+            }
+        }
+    }
+    out
+}
+priv fn copy_row(ink: [u32], mut out: [u8]) {
+    let n = out.len() / 4
+    let x: u64 = 0
+    while x + 8 <= n {
+        std.simd.u32x8.store(std.simd.u32x8.load_slice(ink, x), mut out, x * 4)
+        x += 8
+    }
+    for i in x..n { std.bytes.store_u32_le_slice(mut out, i * 4, ink[i]) }
+}
+priv fn shrink_rows(a: [u32], b: [u32], mut out: [u8]) {
+    for x in 0..out.len() / 4 {
+        let four = [a[x * 2], a[x * 2 + 1], b[x * 2], b[x * 2 + 1]]
+        for i in 0..4 {
+            let sum: u32 = 2
+            for c in four { sum += channel(c, i.to_u32()) }
+            out[x * 4 + i] = (sum >> 2).to_u8()
+        }
+    }
+}
+
+/// Draw the parts as one model, from a named side: `quad`, `front`, `back`, `right`, `left`, `top` or `iso`.
+///
+/// A `Section` picture expects parts already cut at [`section_plane`].
+pub fn picture(parts: [view sc.Mesh], name: str, o: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+    let size = sc.render.picture_size(o.size)
+    let high = if o.height == 0 { size } else { sc.render.picture_size(o.height) }
+    let box = bounds_of(parts)
+    let views = panels(name, box.size(), size, high)?
+    if !parts.any({ p => p.verts.len() > 0 }) || !parts.any({ p => p.faces.len() > 0 }) { fail sc.err("cannot render empty mesh") }
+    if o.mode == .Photo {
+        if o.transparent { fail sc.err("a photo always has a background") }
+        return photo_views(parts, views, size, high, o)?
+    }
+    let s = stage(parts, o.mode, o.crease_deg)
+    let zoom: u64 = if o.aa { 2 } else { 1 }
+    let shots = std.tasks.par_map_dynamic(views, 1) { p => fitted(s, p, o, high, zoom) }
+    let drawn = std.tasks.par_map_dynamic(shots, 1) { shot => draw(s, shot) }
+    let out = sc.render.Picture { w: size, h: high, rgba: compose(views, drawn, size, high, zoom), transparent: o.transparent }
+    for i in 0..views.len() { annotate(mut out, views[i], shots[i], drawn[i], o, zoom, views.len() == 1, box) }
+    if views.len() > 1 && !o.hide_labels {
+        let all = Rect { x0: 0, y0: 0, x1: size.to_i64(), y1: high.to_i64() }
+        across(mut out, 0, all.x1, all.y1 / 2, DIVIDER, all)
+        down(mut out, all.x1 / 2, 0, all.y1, DIVIDER, all)
+    }
+    out
+}
+priv fn annotate(mut out: sc.render.Picture, p: Panel, shot: Shot, c: Canvas, o: sc.render.Options, zoom: u64, only: bool, box: sc.Aabb) {
+    let r = Rect { x0: p.x.to_i64(), y0: p.y.to_i64(), x1: (p.x + p.w).to_i64(), y1: (p.y + p.h).to_i64() }
+    if o.mode == .Scale {
+        if shot.fit is .Some(f) {
+            let z = zoom.to_f64()
+            let shown = Fit { cx: f.cx / z + p.x.to_f64(), cy: f.cy / z + p.y.to_f64(), scale: f.scale / z, ..f }
+            let slanted = p.label.starts_with("ISO")
+            let e = box.size()
+            let banner = if slanted || only { "${tick_text(e.x)}X${tick_text(e.y)}X${tick_text(e.z)}${o.unit}" } else { "" }
+            draw_scale(mut out, r, shown, slanted, banner, o.unit) { x, y =>
+                let free = true
+                for dy in 0..zoom {
+                    let row = row_of(c.depth, c.stride, (y.to_u64() - p.y) * zoom + dy)
+                    for dx in 0..zoom { free = free && row[(x.to_u64() - p.x) * zoom + dx] > EMPTY }
+                }
+                free
+            }
+        }
+    }
+    if o.hide_labels { return }
+    let note = match o.mode {
+        .Shaded | .Photo => ""
+        .Section => "-SEC"
+        .Wire => "-WIRE"
+        .Scale => "-SCALE"
+    }
+    write(mut out, r.x0 + 8, r.y0 + 8, "${p.label}$note", 2, INK)
+}
+
+/// Draw the parts as a free camera sees them. Whatever is behind the camera is cut away. The size is the camera's own.
+pub fn camera_picture(parts: [view sc.Mesh], camera: sc.render.Camera, o: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+    match o.mode {
+        .Photo => return camera_photo(parts, camera, o)?
+        .Section | .Scale => fail sc.err("mode ${o.mode.name()} needs a named view such as front or iso, not a camera")
+        .Shaded | .Wire => {}
+    }
+    let f = frame(camera)?
+    let cut = [clipped(f, p) for p in parts]
+    let seen: Vec<view sc.Mesh> = []
+    for i in 0..parts.len() {
+        if cut[i] is .Some(m) { let v: view sc.Mesh = m; seen.push(v) } else { let v: view sc.Mesh = parts[i]; seen.push(v) }
+    }
+    let s = stage(seen, o.mode, o.crease_deg)
+    let zoom: u64 = if o.aa { 2 } else { 1 }
+    let drawn = [draw(s, camera_shot(Frame { scale: f.scale * zoom.to_f64(), w: f.w * zoom, h: f.h * zoom, ..f }, s, false))]
+    let all = [Panel { label: "", axes: f.axes, x: 0, y: 0, w: f.w, h: f.h }]
+    sc.render.Picture { w: f.w, h: f.h, rgba: compose(all, drawn, f.w, f.h, zoom), transparent: false }
+}

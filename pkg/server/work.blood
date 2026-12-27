@@ -1,0 +1,171 @@
+namespace sc.server
+
+// The requests that take work: run a script, or change a model. They read and write nothing but the request and the answer.
+
+/// Most statements a script may run.
+priv const MOST_STATEMENTS: u64 = 1_024
+
+/// Why a request could not be done, with the status that says whose fault it is.
+struct Trouble { status: u64, why: str }
+/// What was made, or that the request itself is wrong.
+priv fn asked<T>(move r: std.Result<T, sc.Error>) -> T fails { Trouble } { match move r { .Ok(v) => move v, .Err(e) => fail Trouble { status: 400, why: e.msg.clone() } } }
+/// What was made, or that what the request asks for cannot be.
+priv fn made<T>(move r: std.Result<T, sc.Error>) -> T fails { Trouble } { match move r { .Ok(v) => move v, .Err(e) => fail Trouble { status: 422, why: e.msg.clone() } } }
+priv fn shown<T>(move r: std.Result<T, sc.scene.Error>, status: u64) -> T fails { Trouble } {
+    match move r {
+        .Ok(v) => move v
+        .Err(.OpFailed { why }) => fail Trouble { status, why }
+        .Err(e) => fail Trouble { status, why: e.text() }
+    }
+}
+
+/// Do what a request to `path` asks.
+pub fn work(path: str, body: [u8], table: sc.lang.Table) -> Answer needs { std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let done = try {
+        let args = arguments(body)?
+        provide { std.sys.Fs.Empty } { if path == "/v1/eval" { eval(args, table, from)? } else { process(args, from)? } }
+    }
+    match move done { .Ok(a) => move a, .Err(t) => Answer.bad(t.status, t.why) }
+}
+priv fn arguments(body: [u8]) -> std.json.Value fails { Trouble } {
+    let text = std.text.from_utf8_slice(body) catch { _ => fail Trouble { status: 400, why: "invalid JSON: the body is not UTF-8 text" } }
+    std.json.Value.parse(text) catch { b => fail Trouble { status: 400, why: "invalid JSON: ${sc.stdio.json_text(b, text)}" } }
+}
+priv fn format(args: std.json.Value, key: str, otherwise: str) -> str fails { sc.Error } { sc.stdio.format_name(sc.stdio.text(args, key)? ?? otherwise) }
+priv fn count(args: std.json.Value, key: str) -> Option<u64> fails { sc.Error } { sc.stdio.argument(args, key, "a whole number that is not negative") { v => v.as_u64() }? }
+priv fn unit(args: std.json.Value) -> sc.units.Unit fails { sc.Error } { if sc.stdio.text(args, "unit")? is .Some(u) { sc.units.parse(u)? } else { .Meter } }
+
+/// Everything a request to run a script says.
+struct Script {
+    code: str
+    dialect: sc.lang.Dialect
+    format: str
+    size: u64
+    part: Option<str>
+    scene: sc.scene.Scene
+}
+fn Script.read(args: std.json.Value) -> Script fails { sc.Error } {
+    let .Some(code) = sc.stdio.value_at(args, "code").as_str() else { fail sc.err("missing 'code' string") }
+    let scene = sc.scene.Scene.new()
+    scene.files.allow = false
+    scene.strict_manifold = sc.stdio.flag(args, "strict", true)?
+    scene.now.unit = unit(args)?
+    let spoken = sc.stdio.text(args, "dialect")? ?? "pipe"
+    let dialect = sc.lang.Dialect.parse_name(spoken) catch { e => fail sc.err(e.text()) }
+    match sc.stdio.value_at(args, "assets") {
+        .Null => {}
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let name = keys[i]
+                let .Some(text) = values[i].as_str_view() else { fail sc.err("asset '$name' must be a base64 string") }
+                scene.insert_asset(name, sc.codec.base64_decode(text, MOST_BODY) catch { e => fail sc.err("asset '$name' base64 decode: ${e.msg}") })
+            }
+        }
+        _ => fail sc.err("'assets' must be an object of base64 strings")
+    }
+    Script { code: code.clone(), dialect, format: format(args, "format", "json")?, size: count(args, "size")? ?? 512, part: sc.stdio.text(args, "part")?, scene }
+}
+
+@derive(std.Json) priv struct Seen { boolean_approximate: bool, diff: str, elapsed_ms: f64, ok: bool, parts: Map<str, sc.check.Invariants>, text: str, warnings: Vec<str> }
+@derive(std.Json) priv struct Doubtful { error: str, ok: bool, warnings: Vec<str> }
+
+priv fn eval(args: std.json.Value, table: sc.lang.Table, from: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } { run(asked(try Script.read(args))?, table, from)? }
+fn run(move s: Script, table: sc.lang.Table, from: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let Script { code, dialect, format, size, part, scene } = move s
+    let stage = sc.script.Stage.on(move scene)
+    stage.max_statements = MOST_STATEMENTS
+    let seen = stage.eval(table, dialect, code) catch { e => fail Trouble { status: 422, why: e.text() } }
+    if format == "text" { return timed(Answer.text(seen.text), from) }
+    if format == "json" {
+        let ms = std.f64.round(ms_since(from) * 100.0) / 100.0
+        let all = Seen { ok: seen.ok, boolean_approximate: seen.boolean_approximate, elapsed_ms: ms, text: seen.text.clone(), parts: seen.parts.clone(), diff: seen.diff.clone(), warnings: seen.warnings.clone() }
+        return timed(Answer.json(200, sc.stdio.sorted(std.json.encode(all))), from)
+    }
+    // A cut had to shift its tool. That is worth a look before anybody uses the shape.
+    if seen.boolean_approximate {
+        let why = "SANGUINE_BOOLEAN_APPROXIMATE: request format=json to review the shifted Boolean before exporting"
+        return Answer.json(422, std.json.encode(Doubtful { error: why, ok: false, warnings: seen.warnings.clone() }))
+    }
+    let what: sc.scene.Pick = if part is .Some(name) { .One { name: name.clone() } } else { .Newest }
+    let mesh = shown(try stage.scene.mesh(what), 422)?
+    let inv = shown(try stage.scene.measured(what), 422)?
+    let bytes = match format {
+        "png" => asked(try sc.render.png([mesh], "quad", sc.render.Options { size }))?
+        "svg" => std.bytes.of_str(asked(try sc.render.blueprint_svg([mesh], part ?? "SANGUINE PART", unit: stage.scene.now.unit.symbol()))?)
+        _ => shown(try stage.scene.export_mesh(mesh, format), 400)?
+    }
+    file(move bytes, format, inv, from)
+}
+priv fn process(args: std.json.Value, from: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let .Some(asset) = sc.stdio.value_at(args, "asset_base64").as_str() else { fail Trouble { status: 400, why: "missing 'asset_base64'" } }
+    let input = asked(try format(args, "input_format", "glb"))?
+    let output = asked(try format(args, "output_format", "glb"))?
+    let size = asked(try count(args, "size"))? ?? 512
+    let yup = asked(try sc.stdio.argument(args, "yup", "a boolean") { v => v.as_bool() })?
+    let factor = asked(try scale(args))?
+    let centre = asked(try sc.stdio.flag(args, "center_z0", false))?
+    let ratio = asked(try sc.stdio.argument(args, "decimate", "a number") { v => v.as_f64() })?
+    let target = asked(try count(args, "target_faces"))?
+    let scene = sc.scene.Scene.new()
+    scene.files.allow = false
+    scene.now.unit = asked(try unit(args))?
+    if sc.io.Format.of(input).is_none() { fail Trouble { status: 422, why: sc.import.unsupported_extension(input).msg.clone() } }
+    let name = "asset.$input"
+    scene.insert_asset(name, asked(try sc.codec.base64_decode(asset, MOST_BODY))?)
+
+    let mesh = made(try scene.load_asset_mesh(name, yup))?.0
+    if factor is .Some(k) { mesh.scale(k) }
+    if centre {
+        let box = mesh.aabb()
+        let c = box.center()
+        mesh.translate(sc.v3(-c.x, -c.y, -box.min.z))
+    }
+    if ratio.is_some() || target.is_some() { mesh = made(try sc.ops.decimate_mesh(mesh, ratio ?? 1.0, target, 1))? }
+    let bytes = match output {
+        "png" => asked(try sc.render.png([mesh], "quad", sc.render.Options { size }))?
+        "svg" => std.bytes.of_str(asked(try sc.render.blueprint_svg([mesh], "PROCESSED ITEM", unit: scene.now.unit.symbol()))?)
+        _ => shown(try scene.export_mesh(mesh, output), 400)?
+    }
+    file(move bytes, output, sc.check.compute(mesh), from)
+}
+/// How much larger to make the model along each axis.
+priv fn scale(args: std.json.Value) -> Option<sc.V3> fails { sc.Error } {
+    let v = sc.stdio.value_at(args, "scale")
+    if v.is_null() { return .None }
+    let k: Vec<f64> = []
+    if v.as_f64() is .Some(s) { k = [s, s, s] } else if v.is_array() && v.len() == 3 {
+        for i in 0..3 { if v.at_view(i) is .Some(item) && item.as_f64() is .Some(s) { k.push(s) } }
+    }
+    if k.len() != 3 { fail sc.err("'scale' must be a non-zero number or 3-element array [sx, sy, sz]") }
+    if k.any({ s => !std.f64.is_finite(s) || std.f64.abs(s) <= 1e-9 }) { fail sc.err("'scale' values must be finite and non-zero") }
+    .Some(sc.v3(k[0], k[1], k[2]))
+}
+
+/// A model or a picture, with its measures in the headers.
+priv fn file(move bytes: Vec<u8>, format: str, inv: sc.check.Invariants, from: u64) -> Answer {
+    let a = timed(Answer { status: 200, kind: kind_of(format), body: move bytes }, from)
+    a.headers.push(Header { name: "X-Sanguine-Watertight", value: "${inv.watertight}" })
+    a.headers.push(Header { name: "X-Sanguine-NonManifold", value: "${inv.non_manifold_edges}" })
+    a.headers.push(Header { name: "X-Sanguine-Verts", value: "${inv.verts}" })
+    a.headers.push(Header { name: "X-Sanguine-Faces", value: "${inv.faces}" })
+    a
+}
+priv fn ms_since(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1e6 }
+/// Say how long it took.
+priv fn timed(move a: Answer, from: u64) -> Answer {
+    a.headers.push(Header { name: "X-Sanguine-Exec-Ms", value: std.text.fmt_f64_fixed(ms_since(from), 2) })
+    a
+}
+priv fn kind_of(format: str) -> str {
+    match format {
+        "glb" => "model/gltf-binary"
+        "obj" => "text/plain; charset=utf-8"
+        "stl" => "model/stl"
+        "3mf" => "model/3mf"
+        "step" | "stp" => "application/step"
+        "png" => "image/png"
+        "svg" => "image/svg+xml"
+        _ => "application/octet-stream"
+    }
+}

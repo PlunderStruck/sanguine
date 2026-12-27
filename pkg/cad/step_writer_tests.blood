@@ -1,0 +1,92 @@
+namespace sc.cad.step
+
+// Files of this program's own STEP writer, read back.
+
+/// A placed copy of a mesh.
+priv fn moved(m: sc.Mesh, by: sc.V3) -> sc.Mesh {
+    let out = m.clone()
+    out.translate(by)
+    out
+}
+
+test "groups come back as assemblies and separate bodies of one part keep numbered names" {
+    provide { std.tasks.PoolTasks } {
+        let body = sc.prim.box(100.0, 100.0, 100.0, 1)
+        let lid = moved(sc.prim.box(100.0, 100.0, 20.0, 1), sc.v3(0.0, 0.0, 60.0))
+        let pin_0 = moved(sc.prim.cylinder(5.0, 15.0, 16, 1), sc.v3(-30.0, -30.0, 120.0))
+        let pin_1 = moved(pin_0, sc.v3(60.0, 60.0, 0.0))
+        let bolts = moved(sc.prim.box(4.0, 4.0, 10.0, 1), sc.v3(0.0, 80.0, 0.0))
+        bolts.append(moved(bolts, sc.v3(20.0, 0.0, 0.0)))
+        let text = sc.step.write_scene([
+            sc.step.Part { name: "body", mesh: body, group: "asm/main" }, sc.step.Part { name: "lid", mesh: lid, group: "asm/main" }
+            sc.step.Part { name: "pin_0", mesh: pin_0, group: "asm/fasteners" }, sc.step.Part { name: "pin_1", mesh: pin_1, group: "asm/fasteners" }
+            sc.step.Part { name: "bolts", mesh: bolts, group: "asm/fasteners" }
+        ], meters_per_unit: 0.001)?
+        let i = load(text)?
+        assert i.defect_summary() == .None && i.summary.unit == "mm"
+        let links = [("sanguine_scene", "asm"), ("asm", "main"), ("main", "body"), ("main", "lid"), ("asm", "fasteners"), ("fasteners", "pin_0"), ("fasteners", "pin_1"), ("fasteners", "bolts")]
+        for (parent, child) in links { assert i.summary.assembly.any { x => x.parent == parent && x.child == child } }
+        assert i.summary.assembly.len() == links.len()
+        assert [s.name.clone() for s in i.summary.solids] == ["body", "lid", "pin_0", "pin_1", "bolts_0", "bolts_1"]
+        assert [p.name.clone() for p in i.parts] == ["body", "lid", "pin_0", "pin_1", "bolts_0", "bolts_1"]
+        // Everything stands where it stood.
+        for (k, m) in [(0u64, body), (1, lid), (2, pin_0), (3, pin_1)] {
+            let (was, is_) = (m.aabb(), i.parts[k].mesh.aabb())
+            assert was.min.sub(is_.min).len() < 1e-9 && was.max.sub(is_.max).len() < 1e-9
+        }
+    }
+}
+
+test "bodies the writer makes come back closed, with their names, places and volumes" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 41, trials: 150) { mut t =>
+            let r = 0.5 + t.pick(100).to_f64() / 20.0
+            let h = 0.2 + t.pick(100).to_f64() / 10.0
+            let slim = r * (0.05 + t.pick(90).to_f64() / 100.0)
+            let segs = 16 + 4 * t.pick(6)
+            let pi = std.f64.PI
+            // The last number is how much of the volume flat faces may lose, or zero where planes and cylinders make it exact.
+            let (m, exact, loss) = match t.pick(6) {
+                0 => (sc.prim.box(r, h, slim, 1), r * h * slim, 0.0f64)
+                1 => (sc.prim.cylinder(r, h, segs, 1), pi * r * r * h, 0.0f64)
+                2 => {
+                    let .Ok(m) = try sc.prim.pipe(r, slim, h, segs, 1) else { return false }
+                    (m.clone(), pi * (r * r - slim * slim) * h, 0.0f64)
+                }
+                3 => (sc.prim.cone(r, slim, h, segs, 1), pi * h * (r * r + r * slim + slim * slim) / 3.0, 0.02f64)
+                4 => (sc.prim.sphere(r, segs, segs / 2, 1), 4.0 / 3.0 * pi * r * r * r, 0.04f64)
+                _ => (sc.prim.torus(r, slim, segs, segs, 1), 2.0 * pi * pi * r * slim * slim, 0.04f64)
+            }
+            let k = std.f64.pow(10.0, t.pick(7).to_f64() - 3.0)
+            m.scale(sc.V3.splat(k))
+            if t.pick(3) > 0 { m.rotate_deg(180.0 * part(mut t), 180.0 * part(mut t), 180.0 * part(mut t)) }
+            if t.pick(2) > 0 { m.translate(sc.v3(part(mut t), part(mut t), part(mut t)).scale(50.0 * k)) }
+            let unit = [sc.units.Unit.Millimeter, .Meter, .Inch, .Centimeter][t.pick(4)]
+            let .Ok(text) = try sc.step.write(m, meters_per_unit: unit.meters_per_unit()) else { return false }
+            let why = trouble(text, exact * k * k * k, loss, m.aabb(), unit)
+            if why != "" { let _ = dbg("$why for ${sc.num(r)} ${sc.num(slim)} ${sc.num(h)} times ${sc.num(k)}") }
+            why == ""
+        }
+    }
+}
+priv fn trouble(text: str, exact: f64, loss: f64, was: sc.Aabb, unit: sc.units.Unit) -> str {
+    let i = match try load(text) {
+        .Ok(i) => i
+        .Err(e) => return e.msg.clone()
+    }
+    if i.defect_summary() is .Some(why) { return why }
+    if i.summary.unit != unit.symbol() { return "unit is ${i.summary.unit}" }
+    if i.parts.len() != 1 || i.parts[0].name != "sanguine_solid" { return "${i.parts.len()} parts" }
+    let m = i.parts[0].mesh.clone()
+    let size = was.size().len()
+    if m.aabb().min.sub(was.min).len() > 0.02 * size || m.aabb().max.sub(was.max).len() > 0.02 * size { return "the box moved" }
+    if loss > 0.0 {
+        let v = m.signed_volume() / exact
+        return if v > 1.0 - loss && v < 1.0 + 1e-9 { "" } else { "volume is ${sc.num(v)} of the exact one" }
+    }
+    let v = match try sc.cad.analytic_solid(m) {
+        .Ok(s) => (s.exact_volume ?? 0.0) / exact
+        .Err(e) => return e.msg.clone()
+    }
+    if std.f64.abs(v - 1.0) < 1e-11 { "" } else { "exact volume is ${sc.num(v)} of the true one" }
+}

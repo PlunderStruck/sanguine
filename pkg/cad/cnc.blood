@@ -1,0 +1,265 @@
+namespace sc.cad
+
+// Can this part be milled, drilled or turned? Six checks in millimetres.
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum CncMachine { ThreeAxis, FiveAxis, Lathe }
+pub fn CncMachine.parse(text: str) -> sc.cad.CncMachine fails { sc.Error } {
+    let name = text.trim().lower()
+    match name {
+        "3axis" | "3-axis" | "vmc" | "mill" => .ThreeAxis,
+        "5axis" | "5-axis" | "trunnion" => .FiveAxis,
+        "lathe" | "turning" | "swiss" => .Lathe,
+        _ => fail bad_option("unknown CNC machine '$name' (use 3axis, 5axis, or lathe)"),
+    }
+}
+pub fn CncMachine.label(m: sc.cad.CncMachine) -> str {
+    match m { .ThreeAxis => "3-axis VMC", .FiveAxis => "5-axis Mill", .Lathe => "CNC Lathe" }
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum CncMaterial { Alu6061, Steel304, Brass360, Delrin }
+pub fn CncMaterial.parse(text: str) -> sc.cad.CncMaterial fails { sc.Error } {
+    let name = text.trim().lower()
+    match name {
+        "alu6061" | "al6061" | "aluminum" | "aluminium" => .Alu6061,
+        "steel304" | "steel" | "ss304" => .Steel304,
+        "brass360" | "brass" => .Brass360,
+        "delrin" | "pom" | "acetal" | "plastic" => .Delrin,
+        _ => fail bad_option("unknown CNC material '$name' (use alu6061, steel304, brass360, or delrin)"),
+    }
+}
+priv fn material_name(m: sc.cad.CncMaterial) -> str {
+    match m { .Alu6061 => "Alu6061", .Steel304 => "Steel304", .Brass360 => "Brass360", .Delrin => "Delrin" }
+}
+/// The thinnest wall that machining leaves standing without chatter.
+pub fn CncMaterial.min_wall_mm(m: sc.cad.CncMaterial) -> f64 { match m { .Steel304 => 0.5, .Alu6061 | .Brass360 => 0.8, .Delrin => 1.5 } }
+
+@derive(Copy, Show) pub struct CncOptions {
+    pub machine: sc.cad.CncMachine = .ThreeAxis
+    pub material: sc.cad.CncMaterial = .Alu6061
+    /// The smallest cutter that should be needed for the inside corners of pockets.
+    pub min_endmill_radius_mm: f64 = 1.0
+    /// Millimetres per model unit. Left out, the unit of the scene decides.
+    pub scale_to_mm: Option<f64> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum CncCheckStatus { Pass, Warn, Fail }
+@derive(Eq, Show, std.Json) pub struct CncCheck {
+    pub id: str
+    pub status: sc.cad.CncCheckStatus
+    pub summary: str
+    pub hint: Option<str>
+}
+@derive(Eq, Show, std.Json) pub struct CncReport {
+    pub part_name: str
+    pub machine: sc.cad.CncMachine
+    pub material: sc.cad.CncMaterial
+    pub overall: sc.cad.CncCheckStatus
+    pub size_mm: sc.cad.Xyz
+    pub bore_count: u64
+    pub estimated_setups: u64
+    pub undercut_area_mm2: f64
+    /// Only for 3-axis machines.
+    @std.Json(omit_empty) pub accessibility: Option<sc.cad.AccessibilityReport>
+    pub checks: Vec<sc.cad.CncCheck>
+}
+
+priv fn pass(id: str, summary: str) -> sc.cad.CncCheck { sc.cad.CncCheck { id: id.clone(), status: .Pass, summary: summary.clone(), hint: .None } }
+priv fn warn(id: str, summary: str, hint: str) -> sc.cad.CncCheck { sc.cad.CncCheck { id: id.clone(), status: .Warn, summary: summary.clone(), hint: .Some(hint.clone()) } }
+priv fn refuse(id: str, summary: str, hint: str) -> sc.cad.CncCheck { sc.cad.CncCheck { id: id.clone(), status: .Fail, summary: summary.clone(), hint: .Some(hint.clone()) } }
+
+/// A drilled hole.
+@derive(Copy) struct Bore { diameter: f64, height: f64, axis: sc.V3 }
+
+/// Check one part.
+pub fn audit_cnc_mesh(name: str, mesh: sc.Mesh, how: sc.cad.CncOptions) -> sc.cad.CncReport needs { std.tasks.Tasks } fails { sc.Error } {
+    if mesh.verts.is_empty() || mesh.faces.is_empty() { fail bad_geometry("cannot run CNC DFM on empty mesh '$name'") }
+    let scale = how.scale_to_mm ?? 1.0
+    if !std.f64.is_finite(scale) || scale <= 0.0 { fail bad_option("scale to millimetres must be a positive number, not ${sc.num(scale)}") }
+    if !(how.min_endmill_radius_mm >= 0.0) { fail bad_option("smallest cutter radius must be zero or more, not ${sc.num(how.min_endmill_radius_mm)}") }
+    let m = mesh.clone()
+    if scale != 1.0 { m.scale(sc.V3.splat(scale)) }
+
+    let inv = sc.check.compute(m)
+    let feats = sc.feat.extract(m)
+    let size = std.f64.max(m.aabb().size().len(), 1e-6)
+    let skin = skin_of(m, size)
+    let bores = bores_of(m, feats, size)
+    let checks: Vec<sc.cad.CncCheck> = [
+        if inv.is_valid_solid() { pass("watertight_solid", "closed manifold solid (V=${m.verts.len()}, F=${m.faces.len()})") } else {
+            refuse("watertight_solid", "non-watertight mesh (boundary=${inv.boundary_edges}, non_manifold=${inv.non_manifold_edges})"
+                "CAM toolpaths require a watertight closed solid; repair open seams first")
+        }
+        depth_check(bores)
+        corner_check(m, skin, size, how)
+        wall_check(feats.wall_thickness, how.material)
+        drill_check(bores)
+    ]
+    let access: Option<sc.cad.AccessibilityReport> = .None
+    let setups: u64 = 1
+    if how.machine == .ThreeAxis {
+        let a = accessibility(m, skin, size)
+        setups = a.setup_directions.len()
+        checks.push(reach_check(a))
+        access = .Some(a)
+    } else {
+        let axes = distinct_axes(bores)
+        setups = if how.machine == .Lathe { std.num.max(axes, 1) } else if axes > 3 { 2 } else { 1 }
+        let on = how.machine.label()
+        checks.push(if setups <= 2 { pass("setup_accessibility", "$setups estimated setup(s) on $on ($axes bore axis/axes)") } else {
+            warn("setup_accessibility", "$setups setups required on $on ($axes distinct bore axes)"
+                "align features to fewer orthogonal faces or switch to 5-axis indexing")
+        })
+    }
+    let overall: sc.cad.CncCheckStatus = if checks.any({ c => c.status == .Fail }) { .Fail } else if checks.any({ c => c.status == .Warn }) { .Warn } else { .Pass }
+    let undercut = if access is .Some(a) { a.inaccessible_area_mm2 } else { 0.0 }
+    sc.cad.CncReport {
+        part_name: name.clone(), machine: how.machine, material: how.material, overall, size_mm: sc.cad.xyz_of(feats.size.v3()), bore_count: bores.len()
+        estimated_setups: setups, undercut_area_mm2: undercut, accessibility: access, checks
+    }
+}
+/// Check every part of a scene whose lengths are in `unit`. Empty parts are left out.
+pub fn audit_cnc_parts(parts: [sc.cad.PartView], unit: sc.units.Unit, how: sc.cad.CncOptions) -> Vec<sc.cad.CncReport> needs { std.tasks.Tasks } fails { sc.Error } {
+    let own = sc.cad.CncOptions { scale_to_mm: .Some(how.scale_to_mm ?? unit.meters_per_unit() * 1000.0), ..how }
+    let out: Vec<sc.cad.CncReport> = []
+    for p in parts {
+        if p.mesh.verts.is_empty() || p.mesh.faces.is_empty() { continue }
+        out.push(sc.cad.audit_cnc_mesh(p.name, p.mesh, own)?)
+    }
+    if out.is_empty() { fail bad_geometry("scene contains no parts") }
+    out
+}
+
+/// Every hole. The feature list stops at 32 and drops the narrowest, which are the ones that break drills,
+/// so a longer list is made from the exact walls.
+priv fn bores_of(m: sc.Mesh, feats: sc.feat.MeshFeatures, size: f64) -> Vec<Bore> {
+    let out: Vec<Bore> = [Bore { diameter: c.diameter, height: c.height, axis: c.axis.v3() } for c in feats.cylinders if c.kind == .Bore]
+    let exact: Vec<Bore> = [Bore { diameter: 2.0 * w.radius, height: w.hi - w.lo, axis: w.axis } for w in sc.feat.round_walls(m, size) if w.bore && w.arc_deg > 175.0]
+    if exact.len() > out.len() { exact } else { out }
+}
+priv fn depth_check(bores: [Bore]) -> sc.cad.CncCheck {
+    let id = "bore_depth_ratio"
+    if bores.is_empty() { return pass(id, "no drilled bores detected") }
+    let ratio = 0.0
+    let worst = ""
+    for b in bores {
+        if b.diameter > 1e-6 && b.height / b.diameter > ratio {
+            ratio = b.height / b.diameter
+            worst = "Ø${sc.fixed(b.diameter, 2)}mm × ${sc.fixed(b.height, 2)}mm deep (L/D=${sc.fixed(ratio, 1)})"
+        }
+    }
+    // A depth of exactly four or eight widths keeps its better mark in spite of rounding.
+    if ratio <= 4.0 + 1e-9 {
+        pass(id, "${bores.len()} bore(s), max L/D=${sc.fixed(ratio, 2)} ($worst)")
+    } else if ratio <= 8.0 + 1e-9 {
+        warn(id, "deep bore detected: $worst", "L/D > 4 requires peck drilling or parabolic flute drills; keep <= 4x where possible")
+    } else {
+        refuse(id, "excessive bore aspect ratio: $worst", "widen bore diameter, reduce depth, or drill from both sides")
+    }
+}
+priv fn drill_check(bores: [Bore]) -> sc.cad.CncCheck {
+    let id = "standard_drill_size"
+    if bores.is_empty() { return pass(id, "no bores to check") }
+    let odd: Vec<str> = ["Ø${sc.fixed(b.diameter, 3)}mm" for b in bores if !is_standard_metric_drill(b.diameter)]
+    if odd.is_empty() { return pass(id, "all ${bores.len()} bore(s) match standard metric drill/ream sizes") }
+    warn(id, "non-standard bore diameter(s): ${std.text.join(odd, ", ")}"
+        "use standard 0.5mm/1.0mm drill increments or plan helical interpolation / boring bar")
+}
+/// Tapping drills for M2 to M12 that are not on a half millimetre.
+priv const TAP_DRILLS: [f64; 6] = [1.6, 2.05, 3.3, 4.2, 6.8, 10.2]
+fn is_standard_metric_drill(diameter: f64) -> bool {
+    if !std.f64.is_finite(diameter) { return false }
+    let step = if diameter <= 25.0 { 0.5 } else { 1.0 }
+    let nearest = std.f64.round(diameter / step) * step
+    // A hole of 5.48 or 2.52 mm is right on the limit, where the last bit of its measure must not decide.
+    let rounding = 1e-9
+    nearest > 0.0 && std.f64.abs(diameter - nearest) <= 0.02 + rounding || (TAP_DRILLS.any { d => std.f64.abs(diameter - d) <= 0.03 + rounding })
+}
+priv fn wall_check(wall: Option<sc.feat.WallThicknessReport>, material: sc.cad.CncMaterial) -> sc.cad.CncCheck {
+    let id = "thin_wall_chatter"
+    let .Some(w) = wall else { return pass(id, "wall thickness check skipped (insufficient opposing faces)") }
+    let least = material.min_wall_mm()
+    let (thin, floor, name) = (sc.fixed(w.p01, 2), sc.fixed(least, 2), material_name(material))
+    if w.p01 < least * 0.7 {
+        refuse(id, "wall_p01=${thin}mm (min=${sc.fixed(w.min, 2)}mm) is below $name CNC minimum ${floor}mm"
+            "thicken walls to >= ${floor}mm to avoid deflection and machining chatter")
+    } else if w.p01 < least {
+        warn(id, "thin wall_p01=${thin}mm approaches $name floor ${floor}mm", "target >= ${floor}mm wall thickness for rigid milling")
+    } else {
+        pass(id, "wall_p01=${thin}mm (med=${sc.fixed(w.median, 2)}mm) >= $name floor ${floor}mm")
+    }
+}
+priv fn corner_check(m: sc.Mesh, skin: Skin, size: f64, how: sc.cad.CncOptions) -> sc.cad.CncCheck {
+    let id = "internal_corner_radius"
+    let tool = sc.fixed(how.min_endmill_radius_mm, 2)
+    let sharp: u64 = if how.machine == .Lathe { 0 } else { sharp_pocket_corners(m, skin) }
+    if sharp > 0 {
+        return warn(id, "$sharp sharp internal concave edge(s) with R=0mm detected"
+            "add vertical pocket fillets R >= ${tool}mm (or dogbone relief) because rotating endmills cannot cut sharp 90° internal corners")
+    }
+    // A wall that goes all the way round is a drilled hole, not a corner.
+    let least = std.f64.INFINITY
+    for w in sc.feat.round_walls(m, size) { if w.bore && w.arc_deg < 350.0 { least = std.f64.min(least, w.radius) } }
+    if least == std.f64.INFINITY {
+        pass(id, "no tight or sharp internal pocket corners detected")
+    } else if least + 1e-4 >= how.min_endmill_radius_mm {
+        pass(id, "smallest internal concave fillet R=${sc.fixed(least, 2)}mm >= min tool R=${tool}mm")
+    } else {
+        warn(id, "tight internal fillet R=${sc.fixed(least, 2)}mm < target endmill R=${tool}mm"
+            "increase internal corner radius to >= ${tool}mm or use a smaller micro-endmill")
+    }
+}
+priv fn is_flat(m: sc.Mesh, fi: u64) -> bool {
+    let .Some(s) = m.faces[fi].surface else { return true }
+    s.id.to_u64() >= m.surfaces.len() || m.surfaces[s.id.to_u64()].shape is .Plane
+}
+/// Count the inside edges between flat faces that a round cutter cannot make sharp. A flat-ended cutter standing on
+/// one of the two faces does make the edge sharp, as along the floor of a pocket or in an open step.
+fn sharp_pocket_corners(m: sc.Mesh, skin: Skin) -> u64 {
+    let sides = sc.check.sorted_sides(m)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = sc.check.run_end(sides, i)
+        let (s, t) = (sides[i], sides[end - 1])
+        i = end
+        let (f, g) = (s.face.to_u64(), t.face.to_u64())
+        if s.up == t.up || f == g || !is_flat(m, f) || !is_flat(m, g) { continue }
+        let n = m.face_normal(f).normalized()
+        let k = m.face_normal(g).normalized()
+        if n.dot(k) > 0.35 { continue }
+        let (a, b) = (m.verts[s.lo.to_u64()], m.verts[s.hi.to_u64()])
+        // Face `f` lies to the left of its own side, so the other face rises from it when its normal leans that way.
+        let along = if s.up { b.sub(a) } else { a.sub(b) }
+        if k.dot(n.cross(along)) <= 0.0 { continue }
+        let is_stuck = [0.02f64, 0.5, 0.98].any { at =>
+            let from = a.lerp(b, at).add_scaled(n, skin.lift).add_scaled(k, skin.lift)
+            n.dot(k) < -0.01 || !skin.is_clear(from, n, s.face) && !skin.is_clear(from, k, t.face)
+        }
+        if is_stuck { count += 1 }
+    }
+    count
+}
+priv fn distinct_axes(bores: [Bore]) -> u64 {
+    let axes: Vec<sc.V3> = []
+    for b in bores {
+        let a = b.axis.normalized()
+        if !axes.any({ known => std.f64.abs(known.dot(a)) > 0.995 }) { axes.push(a) }
+    }
+    axes.len()
+}
+priv fn reach_check(a: sc.cad.AccessibilityReport) -> sc.cad.CncCheck {
+    let id = "setup_accessibility"
+    let on = sc.cad.CncMachine.ThreeAxis.label()
+    let setups = a.setup_directions.len()
+    let dirs = std.text.join([d.label() for d in a.setup_directions], ", ")
+    let scope = "${a.machined_faces} machined face(s) excluding ${a.stock_envelope_faces} stock-envelope face(s)"
+    if a.undercut_faces > 0 {
+        refuse(id, "undercut detected on $on: ${a.undercut_faces} face(s), ${sc.fixed(a.inaccessible_area_mm2, 2)} mm² inaccessible from ±X/±Y/±Z; $setups setup(s) [$dirs] for remaining ${a.accessible_faces}/${a.machined_faces} machined faces ($scope)"
+            "eliminate internal overhangs/undercuts, add T-slot/lollipop tooling, or switch to 5-axis machining")
+    } else if setups <= 2 {
+        pass(id, "$setups setup(s) on $on [$dirs] ($scope; 0 undercuts)")
+    } else {
+        warn(id, "$setups setups required on $on [$dirs] ($scope; 0 undercuts)"
+            "align pockets/features to fewer orthogonal faces or switch to 5-axis indexing")
+    }
+}

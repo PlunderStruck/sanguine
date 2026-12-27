@@ -1,0 +1,149 @@
+namespace sc.bool
+
+/// Solids that only touch along an edge or in a point stay separate skins: each fan of faces round a corner of
+/// a `near` face gets its own copy of the point, so every edge of the result has exactly two sides.
+priv fn split_fans(mut m: sc.Mesh, near: [bool], facing: [sc.V3]) {
+    let shared = Vec.filled(m.verts.len(), false)
+    for fi in 0..m.faces.len() { if near[fi] { for v in m.faces[fi].ring.view() { shared[v] = true } } }
+    // Corners of the faces that have a shared point, numbered in a row.
+    let faces: Vec<u64> = []
+    let first: Vec<u64> = []
+    let n: u64 = 0
+    for fi in 0..m.faces.len() {
+        let hit = false
+        for v in m.faces[fi].ring.view() { if shared[v] { hit = true } }
+        if !hit { continue }
+        faces.push(fi)
+        first.push(n)
+        n += m.faces[fi].ring.len()
+    }
+    if faces.is_empty() { return }
+    let point_at: Vec<u64> = Vec.with_capacity(n)
+    let next_at: Vec<u64> = Vec.with_capacity(n)
+    let face_at: Vec<u64> = Vec.with_capacity(n)
+    let sides: Vec<Side> = Vec.with_capacity(n)
+    for k in 0..faces.len() {
+        let ring = m.faces[faces[k]].ring.view()
+        for i in 0..ring.len() {
+            let j = if i + 1 < ring.len() { i + 1 } else { 0 }
+            sides.push(Side { from: ring[i], to: ring[j], owner: first[k] + i })
+            point_at.push(ring[i])
+            next_at.push(first[k] + j)
+            face_at.push(faces[k])
+        }
+    }
+    let up = [i for i in 0..n]
+    let g = group_edges(m.verts.len(), sides)
+    let fan: Vec<Blade> = []
+    // Pairs of sides on edges with more than two, and which edge each is on.
+    let pairs: Vec<(u64, u64, u64)> = []
+    for r in 0..g.runs.len() - 1 {
+        let from = g.runs[r]
+        let to = g.runs[r + 1]
+        let s = sides[g.order[from]]
+        if to - from == 2 {
+            let t = sides[g.order[from + 1]]
+            if s.from == t.to { join_sides(mut up, next_at, s.owner, t.owner) }
+            continue
+        }
+        if to - from < 3 { continue }
+        let axis = m.verts[std.num.max(s.from, s.to)].sub(m.verts[std.num.min(s.from, s.to)]).normalized()
+        fan.clear()
+        for i in from..to {
+            let x = sides[g.order[i]]
+            let fi = face_at[x.owner]
+            let normal = if facing[fi] == sc.ZERO { m.face_normal(fi) } else { facing[fi] }
+            fan.push(Blade { sheet: x.owner, up: x.from < x.to, dir: if x.from < x.to { normal.cross(axis) } else { axis.cross(normal) } })
+        }
+        sort_round(axis, mut fan)
+        // Turning left, a side running down leads into the solid and the next one running up leads out again.
+        let open: Vec<u64> = []
+        let taken = Vec.filled(fan.len(), false)
+        for i in 0..2 * fan.len() {
+            let k = i % fan.len()
+            if taken[k] { continue }
+            if !fan[k].up { if i < fan.len() { open.push(k) } } else if open.try_pop() is .Some(j) {
+                taken[k] = true
+                taken[j] = true
+                join_sides(mut up, next_at, fan[k].sheet, fan[j].sheet)
+                pairs.push((r, fan[k].sheet, fan[j].sheet))
+            }
+        }
+    }
+    // The first fan keeps the point.
+    let owner: Map<u64, u64> = Map.new()
+    let copies: Map<(u64, u64), u64> = Map.new()
+    for k in 0..faces.len() {
+        for i in 0..m.faces[faces[k]].ring.len() {
+            let v = point_at[first[k] + i]
+            if !shared[v] { continue }
+            let root = top_of(mut up, first[k] + i)
+            let keeper = owner.get(v) ?? NONE
+            if keeper == NONE { owner.insert(v, root); continue }
+            if keeper == root { continue }
+            let id = copies.get((v, root)) ?? NONE
+            if id == NONE {
+                id = m.add_vert(m.verts[v])
+                copies.insert((v, root), id)
+            }
+            m.faces[faces[k]].ring.set(i, id)
+        }
+    }
+    part_edges(mut m, pairs, face_at, first, faces)
+}
+/// Two pairs of faces can still share an edge when both its ends stay whole, as between two caves that touch
+/// along it. Then each pair gets its own point in the middle.
+priv fn part_edges(mut m: sc.Mesh, pairs: [(u64, u64, u64)], face_at: [u64], first: [u64], faces: [u64]) {
+    // Where in its face a corner sits.
+    let place = [0u64 for _ in face_at]
+    for k in 0..faces.len() { for i in 0..m.faces[faces[k]].ring.len() { place[first[k] + i] = i } }
+    let ends = [{
+        let ring = m.faces[face_at[p.1]].ring
+        (ring.at(place[p.1]), ring.after(place[p.1]))
+    } for p in pairs]
+    // `(face, corner, new point)`: the point goes in after the corner.
+    let fresh: Vec<(u64, u64, u64)> = []
+    for i in 0..pairs.len() {
+        let stuck = false
+        let j = i
+        while j > 0 && pairs[j - 1].0 == pairs[i].0 { j -= 1 }
+        while j < pairs.len() && pairs[j].0 == pairs[i].0 {
+            if j != i && ends[i] == ends[j] { stuck = true }
+            j += 1
+        }
+        if !stuck { continue }
+        let mid = m.add_vert(m.verts[ends[i].0].lerp(m.verts[ends[i].1], 0.5))
+        for c in [pairs[i].1, pairs[i].2] { fresh.push((face_at[c], place[c], mid)) }
+    }
+    // From the last corner back, so that the earlier places stay right.
+    fresh.sort_unstable()
+    for x in 0..fresh.len() {
+        let (fi, at, mid) = fresh[fresh.len() - 1 - x]
+        add_corner(mut m.faces[fi], at, mid)
+    }
+}
+/// Put a point in the middle of the side that starts at corner `at`.
+priv fn add_corner(mut f: sc.Face, at: u64, mid: u64) {
+    let n = f.ring.len()
+    let to = if at + 1 == n { 0 } else { at + 1 }
+    let ids = [if i <= at { f.ring.at(i) } else if i == at + 1 { mid } else { f.ring.at(i - 1) } for i in 0..n + 1]
+    f.ring = sc.Ring.from(ids)
+    if f.uvs.len() == n { f.uvs = [if i <= at { f.uvs[i] } else if i == at + 1 { mix_uv(f.uvs[at], f.uvs[to], 0.5) } else { f.uvs[i - 1] } for i in 0..n + 1] }
+    if f.colors.len() == n { f.colors = [if i <= at { f.colors[i] } else if i == at + 1 { mix_color(f.colors[at], f.colors[to], 0.5) } else { f.colors[i - 1] } for i in 0..n + 1] }
+}
+priv fn top_of(mut up: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while up[r] != r {
+        up[r] = up[up[r]]
+        r = up[r]
+    }
+    r
+}
+/// Two sides that run opposite ways along one edge: the corners at both ends belong together.
+priv fn join_sides(mut up: Vec<u64>, next_at: [u64], s: u64, t: u64) {
+    for (x, y) in [(s, next_at[t]), (next_at[s], t)] {
+        let a = top_of(mut up, x)
+        let b = top_of(mut up, y)
+        if a < b { up[b] = a } else { up[a] = b }
+    }
+}

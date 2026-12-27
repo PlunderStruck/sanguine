@@ -1,0 +1,314 @@
+namespace sc.fem
+
+/// How strongly the elements on both sides of a cell with little material in it are kept in line with each other.
+priv const GHOST_PULL: f64 = 0.01
+/// Cells with less than this share of material get that help.
+priv const GHOST_SHARE: f64 = 0.3
+
+/// A side between two cells whose slopes must match: the first cell, the axis across the side, and how strongly.
+@derive(Copy) struct Ghost { cell: [u64; 3], axis: u64, pull: f64 }
+
+/// The stiffness of the solid on one grid. It is never written out as a matrix: a cell full of material uses the one
+/// matrix all of them share, and a cell with a part of it adds up its weights.
+struct Level {
+    fill: Fill
+    stiffness: Stiffness
+    /// Which points move: those of cells with material that are not held.
+    free: Vec<bool>
+    /// The matrix of a full cell: for points `a` and `b` a 3 by 3 block, written by columns of 4.
+    full: Vec<f64>
+    ghosts: Vec<Ghost>
+    /// Where the ghosts of each slab along the first axis start.
+    ghosts_at: Vec<u64>
+    /// Planes of points a slab adds to: 3, or 5 with ghosts between it and the next one.
+    deep: u64
+    /// Values of the parabolas at the five points, and their slopes along each axis.
+    value: [[f64; 3]; 5]
+    slope: [[[f64; 3]; 5]; 3]
+}
+fn Level.new(move fill: Fill, held: Vec<bool>, held_axis: u64, stiffness: Stiffness) -> Level {
+    let g = fill.grid
+    let free = std.Vec.filled<bool>(g.point_count(), false)
+    for c in 0..g.cell_count() { if fill.kind[c] != EMPTY { for p in points_of(g, g.cell_at(c)) { free[p] = true } } }
+    for c in 0..g.cell_count() {
+        let at = g.cell_at(c)
+        if at[held_axis] != 0 || !held[g.cell_at_side(at, held_axis)] { continue }
+        for x in 0..3u64 { for y in 0..3u64 { for z in 0..3u64 {
+            if [x, y, z][held_axis] == 0 { free[g.point(2 * at[0] + x, 2 * at[1] + y, 2 * at[2] + z)] = false }
+        } } }
+    }
+    let value = [[0.0f64; 3]; 5]
+    let slope = [[[0.0f64; 3]; 5]; 3]
+    for q in 0..5 {
+        value[q] = parabolas(G5[q])
+        let d = slopes(G5[q])
+        for a in 0..3 { for b in 0..3 { slope[a][q][b] = d[b] * 2.0 / g.h[a] } }
+    }
+    let ghosts: Vec<Ghost> = []
+    let ghosts_at: Vec<u64> = [0]
+    let deep: u64 = 3
+    for i in 0..g.n[0] {
+        for j in 0..g.n[1] { for k in 0..g.n[2] {
+            let here = g.cell(i, j, k)
+            if fill.kind[here] == EMPTY { continue }
+            for axis in 0..3 {
+                let next = [i, j, k]
+                next[axis] += 1
+                if next[axis] == g.n[axis] { continue }
+                let there = g.cell(next[0], next[1], next[2])
+                if fill.kind[there] == EMPTY || std.f64.min(fill.share[here], fill.share[there]) >= GHOST_SHARE { continue }
+                if axis == 0 { deep = 5 }
+                ghosts.push(Ghost { cell: [i, j, k], axis, pull: GHOST_PULL * stiffness.mu * std.f64.min(1.0, fill.share[here] + fill.share[there]) })
+            }
+        } }
+        ghosts_at.push(ghosts.len())
+    }
+    let l = Level { fill: move fill, stiffness, free: move free, full: [], ghosts: move ghosts, ghosts_at: move ghosts_at, deep, value, slope }
+    l.full = l.whole_cell()
+    l
+}
+/// The other two axes.
+@inline priv fn across(axis: u64) -> (u64, u64) { if axis == 0 { (1u64, 2u64) } else if axis == 1 { (0u64, 2u64) } else { (0u64, 1u64) } }
+/// The place of a cell among the cells along a side across `axis`.
+fn Grid.cell_at_side(g: Grid, at: [u64; 3], axis: u64) -> u64 {
+    let (b, c) = across(axis)
+    at[b] * g.n[c] + at[c]
+}
+priv fn points_of(g: Grid, at: [u64; 3]) -> [u64; 27] {
+    let out = [0u64; 27]
+    for a in 0..27 { out[a] = g.point(2 * at[0] + a / 9, 2 * at[1] + a / 3 % 3, 2 * at[2] + a % 3) }
+    out
+}
+
+/// The slopes of the 27 functions of an element at a point given by its values and slopes along each axis.
+priv fn gradients(v: [[f64; 3]; 3], d: [[f64; 3]; 3]) -> [[f64; 3]; 27] {
+    let out = [[0.0f64; 3]; 27]
+    for a in 0..27 {
+        let (x, y, z) = (a / 9, a / 3 % 3, a % 3)
+        out[a] = [d[0][x] * v[1][y] * v[2][z], v[0][x] * d[1][y] * v[2][z], v[0][x] * v[1][y] * d[2][z]]
+    }
+    out
+}
+/// The 3 by 3 block between two points of an element from the integrals of the products of their slopes.
+priv fn block(s: Stiffness, m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out = [[0.0f64; 3]; 3]
+    let trace = m[0][0] + m[1][1] + m[2][2]
+    for r in 0..3 {
+        for c in 0..3 { out[r][c] = s.lam * m[r][c] + s.mu * m[c][r] }
+        out[r][r] += s.mu * trace
+    }
+    out
+}
+/// The block between points `a` and `b` of a cell with these weights.
+fn Level.coupling(l: Level, w: [f64; 125], slopes_at: [[[f64; 3]; 27]], a: u64, b: u64) -> [[f64; 3]; 3] {
+    let m = [[0.0f64; 3]; 3]
+    let h = l.fill.grid.h
+    let size = h[0] * h[1] * h[2] / 8.0
+    for q in 0..125 {
+        let ga = slopes_at[q][a]
+        let gb = slopes_at[q][b]
+        let weight = w[q] * size
+        for r in 0..3 { for c in 0..3 { m[r][c] += weight * ga[r] * gb[c] } }
+    }
+    block(l.stiffness, m)
+}
+/// The slopes of all functions at the 125 points of a cell.
+fn Level.slopes_at_points(l: Level) -> Vec<[[f64; 3]; 27]> {
+    let out: Vec<[[f64; 3]; 27]> = []
+    for x in 0..5 { for y in 0..5 { for z in 0..5 {
+        out.push(gradients([l.value[x], l.value[y], l.value[z]], [l.slope[0][x], l.slope[1][y], l.slope[2][z]]))
+    } } }
+    out
+}
+priv fn Level.whole_cell(l: Level) -> Vec<f64> {
+    let w = l.fill.weights_of(FULL)
+    let at = l.slopes_at_points()
+    let out = std.Vec.filled<f64>(27 * 27 * 12, 0.0)
+    for a in 0..27 { for b in 0..27 {
+        let m = l.coupling(w, at, a, b)
+        for r in 0..3 { for c in 0..3 { out[12 * (27 * a + b) + 4 * c + r] = m[r][c] } }
+    } }
+    out
+}
+
+/// The forces that hold the solid in the shape `u`: four numbers per point, the last one unused. `u` must be zero
+/// where nothing moves. Each slab of cells adds up its own forces, and the slabs are joined in a fixed order, so the
+/// answer does not depend on how many threads there are.
+fn Level.apply(l: Level, u: [f64], mut out: [f64], mut spare: Vec<f64>) needs { std.tasks.Tasks } {
+    let g = l.fill.grid
+    let plane = 4 * g.points(1) * g.points(2)
+    let need = g.n[0] * l.deep * plane
+    if spare.len() < need { spare = std.Vec.filled<f64>(need, 0.0) }
+    std.tasks.par_for_chunks_mut(mut spare[0..need], l.deep * plane) { i, mut s => l.slab(i, u, mut s) }
+    let parts: [f64] = spare[0..need]
+    std.tasks.par_for_chunks_mut(mut out, plane) { p, mut o =>
+        o.fill(0.0)
+        let last = std.num.min(p / 2, g.n[0] - 1)
+        for i in (p.saturating_sub(l.deep - 1) + 1) / 2..=last {
+            let from = (i * l.deep + p - 2 * i) * plane
+            add_to(mut o, parts[from..from + plane])
+        }
+        for q in 0..plane / 4 { if !l.free[p * (plane / 4) + q] { for a in 0..4 { o[4 * q + a] = 0.0 } } }
+    }
+}
+@inline priv fn add_to(mut o: [f64], x: [f64]) {
+    let i: u64 = 0
+    while i < o.len {
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(o, i), std.simd.f64x4.load_slice(x, i)), mut o, i)
+        i += 4
+    }
+}
+priv fn Level.slab(l: Level, i: u64, u: [f64], mut s: [f64]) {
+    s.fill(0.0)
+    let g = l.fill.grid
+    let row = 4 * g.points(2)
+    let plane = row * g.points(1)
+    let ue = [0.0f64; 108]
+    for j in 0..g.n[1] { for k in 0..g.n[2] {
+        let kind = l.fill.kind[g.cell(i, j, k)]
+        if kind == EMPTY { continue }
+        let base = 2 * j * row + 8 * k
+        for a in 0..9 {
+            let from = 2 * i * plane + base + a / 3 * plane + a % 3 * row
+            for c in 0..12 { ue[12 * a + c] = u[from + c] }
+        }
+        let re = [0.0f64; 108]
+        if kind == FULL { times_whole(l.full, ue, mut re) } else { l.times_part((kind - CUT).to_u64() * 125, ue, mut re) }
+        for a in 0..9 {
+            let to = base + a / 3 * plane + a % 3 * row
+            for c in 0..12 { s[to + c] += re[12 * a + c] }
+        }
+    } }
+    for f in l.ghosts_at[i]..l.ghosts_at[i + 1] { l.pull_in_line(l.ghosts[f], u[2 * i * plane..u.len], mut s) }
+}
+@inline(never) priv fn times_whole(k: [f64], u: [f64], mut r: [f64]) {
+    let a: u64 = 0
+    while a < 27 {
+        let r0 = std.simd.f64x4.splat(0.0)
+        let r1 = r0
+        let r2 = r0
+        for b in 0..27u64 {
+            for c in 0..3u64 {
+                let s = std.simd.f64x4.splat(u[4 * b + c])
+                let at = 12 * (27 * a + b) + 4 * c
+                r0 = std.simd.f64x4.fma(s, std.simd.f64x4.load_slice(k, at), r0)
+                r1 = std.simd.f64x4.fma(s, std.simd.f64x4.load_slice(k, at + 324), r1)
+                r2 = std.simd.f64x4.fma(s, std.simd.f64x4.load_slice(k, at + 648), r2)
+            }
+        }
+        std.simd.f64x4.store_slice(r0, mut r, 4 * a)
+        std.simd.f64x4.store_slice(r1, mut r, 4 * a + 4)
+        std.simd.f64x4.store_slice(r2, mut r, 4 * a + 8)
+        a += 3
+    }
+}
+/// `a x0 + b x1 + c x2`.
+@inline(always) priv fn mix(m: [f64; 3], x0: simd<f64, 4>, x1: simd<f64, 4>, x2: simd<f64, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.fma(std.simd.f64x4.splat(m[2]), x2, std.simd.f64x4.fma(std.simd.f64x4.splat(m[1]), x1, std.simd.f64x4.mul(std.simd.f64x4.splat(m[0]), x0)))
+}
+/// The forces of a cell with 125 weights. Values are carried to the points one axis at a time, and forces back.
+@inline(never) priv fn Level.times_part(l: Level, weights: u64, u: [f64], mut r: [f64]) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let h = l.fill.grid.h
+    let size = h[0] * h[1] * h[2] / 8.0
+    let lam = l.stiffness.lam
+    let mu = std.simd.f64x4.splat(l.stiffness.mu)
+    let out = [zero; 27]
+    let at_u = [zero; 27]
+    for a in 0..27 { at_u[a] = std.simd.f64x4.load_slice(u, 4 * a) }
+    for qx in 0..5 {
+        let (vx, dx) = (l.value[qx], l.slope[0][qx])
+        let val = [zero; 9]
+        let der = [zero; 9]
+        for a in 0..9 {
+            val[a] = mix(vx, at_u[a], at_u[9 + a], at_u[18 + a])
+            der[a] = mix(dx, at_u[a], at_u[9 + a], at_u[18 + a])
+        }
+        let back_val = [zero; 9]
+        let back_der = [zero; 9]
+        for qy in 0..5 {
+            let (vy, dy) = (l.value[qy], l.slope[1][qy])
+            let px = [zero; 3]
+            let py = [zero; 3]
+            let pv = [zero; 3]
+            for c in 0..3 {
+                px[c] = mix(vy, der[c], der[3 + c], der[6 + c])
+                py[c] = mix(dy, val[c], val[3 + c], val[6 + c])
+                pv[c] = mix(vy, val[c], val[3 + c], val[6 + c])
+            }
+            let fx = [zero; 3]
+            let fy = [zero; 3]
+            let fz = [zero; 3]
+            for qz in 0..5 {
+                let w = l.fill.weights[weights + 25 * qx + 5 * qy + qz] * size
+                let (vz, dz) = (l.value[qz], l.slope[2][qz])
+                let gx = mix(vz, px[0], px[1], px[2])
+                let gy = mix(vz, py[0], py[1], py[2])
+                let gz = mix(dz, pv[0], pv[1], pv[2])
+                let (ax, ay, az) = (std.simd.f64x4.to_array(gx), std.simd.f64x4.to_array(gy), std.simd.f64x4.to_array(gz))
+                let t = lam * (ax[0] + ay[1] + az[2])
+                let ww = std.simd.f64x4.splat(w)
+                let sx = std.simd.f64x4.mul(ww, std.simd.f64x4.fma(mu, std.simd.f64x4.add(gx, std.simd.f64x4.from_array([ax[0], ay[0], az[0], 0.0])), std.simd.f64x4.from_array([t, 0.0, 0.0, 0.0])))
+                let sy = std.simd.f64x4.mul(ww, std.simd.f64x4.fma(mu, std.simd.f64x4.add(gy, std.simd.f64x4.from_array([ax[1], ay[1], az[1], 0.0])), std.simd.f64x4.from_array([0.0, t, 0.0, 0.0])))
+                let sz = std.simd.f64x4.mul(ww, std.simd.f64x4.fma(mu, std.simd.f64x4.add(gz, std.simd.f64x4.from_array([ax[2], ay[2], az[2], 0.0])), std.simd.f64x4.from_array([0.0, 0.0, t, 0.0])))
+                for c in 0..3 {
+                    let v = std.simd.f64x4.splat(vz[c])
+                    fx[c] = std.simd.f64x4.fma(v, sx, fx[c])
+                    fy[c] = std.simd.f64x4.fma(v, sy, fy[c])
+                    fz[c] = std.simd.f64x4.fma(std.simd.f64x4.splat(dz[c]), sz, fz[c])
+                }
+            }
+            for b in 0..3 {
+                let v = std.simd.f64x4.splat(vy[b])
+                let d = std.simd.f64x4.splat(dy[b])
+                for c in 0..3 {
+                    back_der[3 * b + c] = std.simd.f64x4.fma(v, fx[c], back_der[3 * b + c])
+                    back_val[3 * b + c] = std.simd.f64x4.fma(v, fz[c], std.simd.f64x4.fma(d, fy[c], back_val[3 * b + c]))
+                }
+            }
+        }
+        for a in 0..3 {
+            let v = std.simd.f64x4.splat(vx[a])
+            let d = std.simd.f64x4.splat(dx[a])
+            for b in 0..9 { out[9 * a + b] = std.simd.f64x4.fma(d, back_der[b], std.simd.f64x4.fma(v, back_val[b], out[9 * a + b])) }
+        }
+    }
+    for a in 0..27 { std.simd.f64x4.store_slice(out[a], mut r, 4 * a) }
+}
+
+/// The jump of the slope, and of its slope, across the middle of five points one after the other.
+priv fn jumps(h: f64) -> ([f64; 5], [f64; 5]) {
+    let (one, two) = (2.0 / h * std.f64.sqrt(h), 4.0 / (h * h) * std.f64.sqrt(h * h * h / 4.0))
+    ([0.5 * one, -2.0 * one, 3.0 * one, -2.0 * one, 0.5 * one], [two, -2.0 * two, 0.0, 2.0 * two, -two])
+}
+/// What three parabolas have in common along a length of `h`.
+priv fn overlap(h: f64) -> [[f64; 3]; 3] {
+    let s = h / 30.0
+    [[4.0 * s, 2.0 * s, -s], [2.0 * s, 16.0 * s, 2.0 * s], [-s, 2.0 * s, 4.0 * s]]
+}
+/// Pull the elements on both sides of a side into line. Without this a cell with a sliver of material would be so soft
+/// that the solver could not work with it.
+priv fn Level.pull_in_line(l: Level, f: Ghost, u: [f64], mut s: [f64]) {
+    let g = l.fill.grid
+    let step = [4 * g.points(1) * g.points(2), 4 * g.points(2), 4u64]
+    let base = 2 * f.cell[1] * step[1] + 2 * f.cell[2] * step[2]
+    let (b, c) = across(f.axis)
+    let (one, two) = jumps(g.h[f.axis])
+    let (mb, mc) = (overlap(g.h[b]), overlap(g.h[c]))
+    for jump in [one, two] {
+        let seen = [[0.0f64; 3]; 9]
+        for p in 0..9 {
+            let from = base + p / 3 * step[b] + p % 3 * step[c]
+            for q in 0..5 { for d in 0..3 { seen[p][d] += jump[q] * u[from + q * step[f.axis] + d] } }
+        }
+        for p in 0..9 {
+            let force = [0.0f64; 3]
+            for q in 0..9 {
+                let m = f.pull * mb[p / 3][q / 3] * mc[p % 3][q % 3]
+                for d in 0..3 { force[d] += m * seen[q][d] }
+            }
+            let to = base + p / 3 * step[b] + p % 3 * step[c]
+            for q in 0..5 { for d in 0..3 { s[to + q * step[f.axis] + d] += jump[q] * force[d] } }
+        }
+    }
+}

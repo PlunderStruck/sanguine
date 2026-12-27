@@ -1,0 +1,427 @@
+/// Edits of one mesh from scripts: limits, warnings and refusals.
+namespace sc.script
+
+fn rod(r: f64, h: f64, segs: u64 = 32) -> sc.Mesh { sc.prim.cylinder(r, h, segs, 1) }
+fn placed_at(move m: sc.Mesh, x: f64, y: f64, z: f64) -> sc.Mesh {
+    m.translate(sc.v3(x, y, z))
+    m
+}
+fn is_whole(p: sc.check.Invariants) -> bool { p.watertight && p.consistent_winding && p.boundary_edges == 0 && p.non_manifold_edges == 0 }
+
+test "the face limit stops smoothing at exactly the faces it would make" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        verify.property(seed: 711, trials: 60) { mut t =>
+            let levels = 1 + t.pick(3)
+            let start = match t.pick(3) {
+                0 => sc.prim.box(1.0, 2.0, 1.0, 1)
+                1 => rod(1.0, 1.0, 3 + t.pick(9))
+                _ => sc.prim.sphere(1.0, 4 + t.pick(8), 3 + t.pick(5), 1)
+            }
+            let make = "p = s | subsurf($levels)"
+            let free = stage_with([("s", start.clone())]) catch { e => return dbg(e.text()) == "" }
+            if complaint(mut free, make) != "" { return false }
+            let made = part_of(free.scene.observe(0.0), "p") catch { std.NotFound => return false }
+            let faces = made.faces
+            let tight = stage_with([("s", start.clone())]) catch { e => return dbg(e.text()) == "" }
+            tight.scene.max_faces_per_part = faces
+            if complaint(mut tight, make) != "" { return false }
+            tight.scene.max_faces_per_part = faces - 1
+            complaint(mut tight, make) == "line 1: | subsurf(): subsurf($levels) would produce ~$faces faces, exceeding max_faces_per_part (${faces - 1}). Lower levels (e.g. subsurf(1)) or reduce input segs before subsurf"
+        }
+    }
+}
+
+test "smoothing over the seam of a join warns of wrinkles, and crease=true keeps the seam clean" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let cone = sc.prim.cone(5.0, 0.0, 10.0, 32, 2)
+        cone.rotate_deg(0.0, 90.0, 0.0)
+        let parts = [("ball", sc.prim.sphere(12.0, 48, 24, 1)), ("horn", placed_at(cone, 13.0, 0.0, 0.0))]
+        let plain = stage_with(parts, true)?
+        let o = look(mut plain, "a = ball | add(horn) | subsurf(1)")?
+        assert all_warnings(o).contains("crease=true") && all_warnings(o).contains("crease=20")
+        assert plain.scene.lint(sc.check.LintOptions {}).findings.any({ f => f.code.as_str() == "SUBSURF_SEAM_WRINKLE" })
+        let creased = stage_with(parts, true)?
+        assert look(mut creased, "a = ball | add(horn) | subsurf(1, crease=true)")?.warnings.is_empty()
+        let (ridges, dents) = sc.ops.count_sharp_dihedral_edges(creased.scene.get_part("a")?, 15.0)
+        assert ridges == 0 && dents > 0
+        // The next script starts without the old finding.
+        let _ = look(mut plain, "b = box(1, 1, 1)")?
+        assert !plain.scene.lint(sc.check.LintOptions {}).findings.any({ f => f.code.as_str() == "SUBSURF_SEAM_WRINKLE" })
+    }
+}
+
+test "numbers that are cut down are announced, and those that fit are not" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (script, note) in [
+            ("p = box(1, 1, 1) | subsurf(4)", "")
+            ("p = box(1, 1, 1) | subsurf(9)", "subsurf: levels=9 clamped to 4")
+            ("p = box(1, 1, 1) | bevel(all, 0.8)", "bevel: width=0.8 clamped to")
+            ("p = c | bevel(top_rim, 0.5, segs=3)", "")
+            ("p = c | bevel(top_rim, 1.5, segs=3)", "bevel: width=1.5 clamped to")
+            ("p = box(1, 1, 1) | bevel(vertical, 0.2, segs=2)", "")
+            ("p = box(1, 1, 1) | bevel(vertical, 0.8, segs=2)", "bevel: width=0.8 clamped to")
+        ] {
+            let st = stage_with([("c", rod(1.0, 2.0))], true)?
+            let said = all_warnings(look(mut st, script)?)
+            std.test.assert_eq("$script\n$said", if note == "" { said == "" } else { said.contains(note) }, true)
+        }
+        let st = stage(true)
+        let said = all_warnings(st.eval(sc.lang.Table.new(), .Compact, "new p box 1 1 1\nbev p all 0.8\nsubdiv p 6")?)
+        assert said.contains("bevel: width=0.8 clamped to") && said.contains("subsurf: levels=6 clamped to 4")
+    }
+}
+
+test "upright edges can be rounded until the ends of a plate are half circles" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "plate = box(60, 6, 90) | bevel(vertical, 3, segs=4)")?
+        // A 54 x 6 plate and two halves of a polygon with 16 sides.
+        let volume = (54.0 * 6.0 + 0.5 * 16.0 * 9.0 * std.f64.sin(2.0 * std.f64.PI / 16.0)) * 90.0
+        assert o.warnings.is_empty() && part_of(o, "plate")?.watertight && std.f64.abs(part_of(o, "plate")?.volume - volume) < 1e-6 * volume
+        assert all_warnings(look(mut st, "plate = box(60, 6, 90) | bevel(vertical, 3.5, segs=4)")?).contains("bevel: width=3.5 clamped to 3.0000")
+    }
+}
+
+test "rims of discs with holes and steps are bevelled without touching the hole" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let parts = [("disc", rod(32.0, 4.0, 96)), ("drill", rod(6.0, 8.0)), ("post", placed_at(rod(8.0, 36.0, 48), 0.0, 0.0, 19.0))]
+        let st = stage_with(parts, true)?
+        let o = look(mut st, "plain = disc | bevel(outer_rim, 0.8)
+holed_outer = disc | cut(drill, at=[(15, 0, 0)]) | bevel(outer_rim, 0.8)
+holed_top = disc | cut(drill, at=[(15, 0, 0)]) | bevel(top_rim, 0.8)
+holed_bot = disc | cut(drill, at=[(15, 0, 0)]) | bevel(bottom_rim, 0.8)
+holed_smooth = disc | cut(drill, at=[(15, 0, 0)]) | bevel(outer_rim, 0.8, segs=3)
+holed_sharp = disc | cut(drill, at=[(15, 0, 0)]) | bevel(sharp, 0.8)
+holed_diag = disc | cut(drill, at=[(7.5, 13, 0)]) | bevel(outer_rim, 0.8)
+stepped = disc | add(post) | bevel(outer_rim, 0.8)")?
+        for name in ["plain", "holed_outer", "holed_top", "holed_bot", "holed_smooth", "holed_sharp", "holed_diag", "stepped"] {
+            std.test.assert_eq("$name is sound", part_of(o, name)?.is_valid_solid() && !sc.check.has_self_intersections(st.scene.get_part(name)?), true)
+        }
+        let hole = 0.5 * 32.0 * 36.0 * std.f64.sin(2.0 * std.f64.PI / 32.0) * 4.0
+        assert std.f64.abs(part_of(o, "plain")?.volume - hole - part_of(o, "holed_outer")?.volume) < 1e-6
+    }
+}
+
+test "bevels of several segments work on any edge and on the seam of a cut" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage_with([("drill", rod(0.8, 3.0))], true)?
+        let flat = part_of(look(mut st, "a = box(2, 2, 2) | bevel(all, 0.3, segs=1)")?, "a")?.faces
+        let o = look(mut st, "b = box(2, 2, 2) | bevel(all, 0.3, segs=4)\nd = box(3, 3, 2) | bevel(between(top, sides), 0.2, segs=3)")?
+        assert o.ok && o.warnings.is_empty() && part_of(o, "b")?.faces > 4 * flat
+        let seam = look(mut st, "c = box(4, 4, 1) | cut(drill) | bevel(seam, 0.12, segs=3)")?
+        assert seam.ok && seam.warnings.is_empty()
+        // One strip has 32 faces, so three rows on both rims have six times as many.
+        assert part_of(seam, "c")?.faces >= 6 * 32
+        assert all_warnings(look(mut st, "e = box(2, 2, 2) | bevel(all, 0.3, segs=12)")?).contains("clamped to 8")
+    }
+}
+
+test "a bevel of the top rim says when it leaves out the rim of a hole" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "plate = box(4, 3, 0.6) | cut(box(2, 1, 2))
+a = plate | bevel(all, 0.02)
+b = plate | bevel(sharp, 0.02)
+c = plate | bevel(top_rim, 0.02)
+d = plate | bevel(between(top, sides), 0.02)")?
+        assert std.f64.abs(part_of(o, "a")?.volume - part_of(o, "b")?.volume) < 1e-6
+        assert all_warnings(o).contains("top_rim skipped 1 hole rim") && all_warnings(o).contains("between(top, sides)")
+        // What goes from the rim of the hole is a prism 6 long, and a bit more at each of its four corners.
+        let ring = 0.5 * 0.02 * 0.02 * 6.0 + 4.0 / 3.0 * 0.02 * 0.02 * 0.02
+        assert std.f64.abs(part_of(o, "c")?.volume - part_of(o, "d")?.volume - ring) < 1e-9
+    }
+}
+
+test "shape= makes a bevel fuller or flatter, and 0.5 is a circle" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let oval = rod(0.2, 0.35, 48)
+        for v in mut oval.verts { v = sc.v3(v.x, 1.5 * v.y, v.z) }
+        let st = stage_with([("seat", oval)])?
+        let o = look(mut st, "plain = seat | bevel(top_rim, 0.04, segs=12)
+half = seat | bevel(top_rim, 0.04, segs=12, shape=0.5)
+full = seat | bevel(top_rim, 0.04, segs=12, shape=0.6) | bevel(bottom_rim, 0.02, segs=8, shape=0.6)
+round = seat | bevel(top_rim, 0.04, segs=12, shape=0.5) | bevel(bottom_rim, 0.02, segs=8, shape=0.5)")?
+        assert o.ok && o.warnings.is_empty() && st.scene.get_part("plain")?.verts == st.scene.get_part("half")?.verts
+        assert part_of(o, "full")?.is_valid_solid() && part_of(o, "full")?.volume > part_of(o, "round")?.volume
+        assert complaint(mut st, "b = box(1,1,1) | bevel(top_rim, 0.1, segs=4, shape=1.2)") != ""
+    }
+}
+
+test "a bevel without room is refused or closed, never open or folded" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let parts = [
+            ("ring", sc.prim.torus(0.69, 0.39, 32, 16, 1)), ("bite", sc.prim.torus(0.70, 0.20, 32, 16, 2))
+            ("wheel", sc.prim.gear(22, 0.64, 0.14, 1, sc.prim.GearOptions {})?), ("pinion", sc.prim.gear(17, 0.21, 0.72, 1, sc.prim.GearOptions {})?)
+            ("cog", sc.prim.gear(12, 0.5, 0.5, 1, sc.prim.GearOptions {})?)
+        ]
+        for script in [
+            "x = ring | cut(bite, at=(-0.89,-1.57,-0.02)) | bevel(\"all\", 0.10)"
+            "x = wheel | bevel(\"all\", 0.24) | bevel(\"all\", 0.22) | bevel(\"top_rim\", 0.29)"
+            "x = wheel | bevel(\"all\", 0.24) | bevel(\"all\", 0.22) | bevel(\"on:z>0.069\", 0.29)"
+            "x = pinion | subsurf(1) | bevel(\"all\", 0.16)"
+        ] {
+            let st = stage_with(parts)?
+            match try look(mut st, script) {
+                .Err(e) => std.test.assert_eq("$script\n${e.text()}", e.text().contains("| bevel(): bevel: "), true)
+                .Ok(o) => std.test.assert_eq(script, is_whole(part_of(o, "x")?) && !sc.check.has_self_intersections(st.scene.get_part("x")?), true)
+            }
+        }
+        // Bevels with room to spare work.
+        let st = stage_with(parts, true)?
+        assert outcome(mut st, "y = cog | bevel(\"all\", 0.05)\nz = box(2, 2, 1) | bevel(\"all\", 0.2)") == "ok"
+    }
+}
+
+test "walls that do not fit are refused, and those that just fit are made" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let parts = [
+            ("cup", sc.prim.cone(0.16, 0.72, 1.90, 32, 1)), ("pin", rod(0.22, 1.06)), ("ring", placed_at(sc.prim.torus(0.53, 0.32, 32, 16, 2), -0.56, 1.03, -1.68))
+            ("can", rod(1.0, 2.0)), ("ball", sc.prim.sphere(1.0, 32, 16, 1)), ("cog", sc.prim.gear(12, 0.5, 0.5, 1, sc.prim.GearOptions {})?)
+        ]
+        let st = stage_with(parts, true)?
+        // The first two fit, if only just. The narrow end of the cup is thinner than two walls, so its
+        // hollow ends in a tip above it; the pin keeps a channel 0.01 wide on each side of its middle.
+        let ring = 16.0 * std.f64.sin(2.0 * std.f64.PI / 32.0)
+        let slope = 0.56 / 1.90
+        let mouth = 0.72 - 0.28 * std.f64.sqrt(1.0 + slope * slope)
+        let o = look(mut st, "a = cup | shell(0.28)\nb = pin | shell(0.21)\nc = pin | add(ring) | shell(0.21)")?
+        assert std.f64.abs(part_of(o, "cup")?.volume - part_of(o, "a")?.volume - ring * mouth * mouth * mouth / (3.0 * slope)) < 1e-9
+        assert std.f64.abs(part_of(o, "pin")?.volume - part_of(o, "b")?.volume - ring * 0.01 * 0.01 * 0.85) < 1e-9
+        assert part_of(o, "c")?.is_valid_solid() && !sc.check.has_self_intersections(st.scene.get_part("c")?)
+        for (script, note) in [
+            ("a = pin | shell(0.23)", "exceeds part dimensions"), ("a = cup | shell(0.72)", "shell")
+            ("a = box(4, 4, 1) | add(box(0.3, 0.3, 3)) | shell(0.2, open_top=false)", "inside out")
+        ] {
+            let why = complaint(mut st, script)
+            std.test.assert_eq("$script: $why", why.contains(note), true)
+        }
+        for script in ["a = cup | shell(0.1) | add(box(0.5, 0.5, 0.5), at=(0, 0, 0.1))", "a = can | shell(0.1)", "a = ball | shell(0.1, open_top=false)", "a = cog | shell(0.1)"] {
+            std.test.assert_eq(script, outcome(mut st, script), "ok")
+        }
+    }
+}
+
+test "a number that makes no sense is refused by name, and the least and the most are allowed" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        for (op, note) in [
+            ("bevel(all, -0.1)", "bevel: width"), ("bevel(all, width=0)", "bevel: width"), ("remesh(-1)", "remesh: voxel_size"), ("remesh(size=-1)", "remesh: voxel_size")
+            ("decimate(2)", "decimate: ratio"), ("lod(ratio=1.001)", "decimate: ratio")
+        ] {
+            let why = complaint(mut st, "p = box(1,1,1) | $op")
+            std.test.assert_eq("$op: $why", why.contains(note), true)
+        }
+        for op in ["remesh(0)", "decimate(1)", "decimate(0.01)", "decimate(faces=6)"] { std.test.assert_eq(op, outcome(mut st, "p = box(1,1,1) | $op"), "ok") }
+    }
+}
+
+test "the kernel refuses numbers that are not finite" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+        for x in [std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN] {
+            assert (try sc.bevel.edges(m, .All, x, sc.bevel.Options { op_id: 2 })).is_err()
+            assert (try sc.ops.decimate_mesh(m, x, .None, 2)).is_err()
+        }
+    }
+}
+
+test "a part with fewer faces is still closed" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage_with([("bore", rod(0.5, 1.0)), ("screw", rod(0.2, 1.0, 24)), ("ball", sc.prim.sphere(1.2, 32, 16, 1))], true)?
+        let o = look(mut st, "flange = box(4, 2, 0.4) | bevel(\"vertical\", 0.15, segs=3) | cut(bore) | cut(screw, at=[(-1.4, -0.5, 0), (-1.4, 0.5, 0), (1.4, -0.5, 0), (1.4, 0.5, 0)])
+flange_50 = flange | decimate(0.5)
+flange_25 = flange | decimate(0.25)
+dome = ball | cut(box(3, 3, 2, z0=-2)) | shell(0.12, open_top=false)
+dome_40 = dome | decimate(0.4)
+dome_20 = dome | decimate(0.2)")?
+        for (name, from) in [("flange_50", "flange"), ("flange_25", "flange"), ("dome_40", "dome"), ("dome_20", "dome")] {
+            let p = part_of(o, name)?
+            assert p.is_valid_solid() && is_whole(p) && p.genus == part_of(o, from)?.genus && p.faces < part_of(o, from)?.faces
+        }
+    }
+}
+
+test "an outline is drawn on a face from a mesh, a flat list or points in space alike" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        // A flat list closes by itself; a line in space only when it comes back to its first point.
+        let ways = [
+            "box(1, 0.5, 4)", "[(-0.5, -0.25), (0.5, -0.25), (0.5, 0.25), (-0.5, 0.25)]"
+            "[(-0.5, -0.25, 0.5), (0.5, -0.25, 0.5), (0.5, 0.25, 0.5), (-0.5, 0.25, 0.5), (-0.5, -0.25, 0.5)]"
+        ]
+        for way in ways {
+            let o = look(mut st, "a = box(2, 2, 1) | imprint($way, top, tag=\"pad\")\nb = a | extrude(\"tag:pad\", 0.3)")?
+            assert is_whole(part_of(o, "a")?) && part_of(o, "a")?.volume == 4.0 && part_of(o, "a")?.faces > 6
+            std.test.assert_eq("raised by $way", std.f64.abs(part_of(o, "b")?.volume - 4.15) < 1e-9, true)
+        }
+    }
+}
+
+test "a grid covers a face from its origin, and leaves out the bars it is not asked for" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        // On the front of a wall 6 by 8 bars 0.2 deep and 0.5 wide: some upright, some across.
+        let o = look(mut st, "wall = box(6, 0.4, 8, z0=0)\nboth = wall | grid_on(front, du=2, dv=4, w=0.5, d=0.2)\nup = wall | grid_on(front, du=2, w=0.5, d=0.2)\nacross = wall | grid_on(front, dv=4, w=0.5, d=0.2)")?
+        for name in ["both", "up", "across"] { assert is_whole(part_of(o, name)?) }
+        let (both, up, across) = (part_of(o, "both")?.volume, part_of(o, "up")?.volume, part_of(o, "across")?.volume)
+        // Where the bars cross they count once.
+        assert both < up + across && both > std.f64.max(up, across)
+        assert complaint(mut st, "x = wall | grid_on(front, w=0.5, d=0.2)") != ""
+    }
+}
+
+test "repair says what it did under the name of the part, also when nothing was wrong" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let open = sc.prim.box(2.0, 2.0, 2.0, 1)
+        let _ = open.faces.try_pop()
+        let st = stage_with([("torn", open)])?
+        let o = look(mut st, "healed = torn | repair()\nfine = box(2, 2, 2) | repair()\nopen = torn | repair(fill_holes=false)")?
+        assert o.text.contains("repair(healed): WT=ok") && o.text.contains("holes=1") && o.text.contains("repair(fine): WT=ok") && o.text.contains("repair(open): ")
+        assert std.f64.abs(part_of(o, "healed")?.volume - 8.0) < 1e-9 && part_of(o, "fine")?.volume == 8.0 && part_of(o, "open")?.boundary_edges == 4
+    }
+}
+
+test "a pyramid of four faces beside a box is not flattened by a low target" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.box(2.0, 2.0, 2.0, 1)
+        let pyramid = sc.Mesh.new()
+        pyramid.verts = [sc.v3(5.0, 0.0, 0.0), sc.v3(6.0, 0.0, 0.0), sc.v3(5.5, 0.866, 0.0), sc.v3(5.5, 0.289, 0.816)]
+        for ids in [[0u64, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] { let _ = pyramid.add_face(ids, 2, "") }
+        let _ = pyramid.ensure_outward_winding()
+        m.append(pyramid)
+        let inv = sc.check.compute(sc.ops.decimate_mesh(m, 0.25, .Some(4), 3)?)
+        assert inv.is_valid_solid() && inv.components == 2
+    }
+}
+
+test "insets and bevels keep the material, and a doubled corner takes its texture point and colour with it" {
+    provide { std.tasks.PoolTasks } {
+        let b = sc.prim.box(2.0, 2.0, 2.0, 1)
+        b.assign_material(sc.Material { name: "copper", color: [0.8, 0.45, 0.25, 1.0], metallic: 0.9, roughness: 0.3 }, .None)
+        for m in [sc.ops.inset_faces(b, .Top, 0.2, 0.1, 2)?, sc.bevel.edges(b, .TopRim, 0.15, sc.bevel.Options { op_id: 3 })?] {
+            assert m.materials.len() == 1 && m.faces.all({ f => f.mat_id == 0 })
+        }
+        b.faces[0].uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        b.faces[0].colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]]
+        let want = b.faces[0].clone()
+        let places = [b.verts[i] for i in want.ring.view()]
+        b.verts.push(places[0])
+        let ids = want.ring.view().to_vec()
+        ids.push(b.verts.len() - 1)
+        b.faces[0].ring = sc.Ring.from(ids)
+        b.faces[0].uvs.push([0.25, 0.75])
+        b.faces[0].colors.push([1.0, 0.0, 1.0, 0.5])
+        b.weld_and_clean(1e-6)
+        let f = b.faces[0]
+        assert f.uvs == want.uvs && f.colors == want.colors && f.lineage == want.lineage && f.op_id == want.op_id && f.mat_id == want.mat_id && f.surface == want.surface
+        assert [b.verts[i] for i in f.ring.view()] == places && b.materials[0].name == "copper"
+    }
+}
+
+test "remesh takes a cell of any finite size, and fills where two shells overlap" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let b = sc.prim.box(1.0, 1.0, 1.0, 1)
+        for x in [std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN] { assert (try sc.remesh.voxel(b, x, 1)).is_err() }
+        let st = stage()
+        assert look(mut st, "p = box(1, 1, 1) | remesh(1e308)")?.ok
+        // Two cubes of 8 that share 6, one shifted by a quarter of its side.
+        let pair = sc.prim.box(2.0, 2.0, 2.0, 1)
+        pair.append(placed_at(sc.prim.box(2.0, 2.0, 2.0, 2), 0.5, 0.0, 0.0))
+        let inv = sc.check.compute(sc.remesh.voxel(pair, 0.12, 3)?)
+        assert inv.is_valid_solid() && inv.volume > 8.5 && inv.volume < 10.5
+    }
+}
+
+test "a bevel of the rim keeps the line between two materials on the top" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let half: fn(str, f64) -> sc.Mesh = { name, x =>
+            let m = sc.prim.box(3.0, 6.0, 2.0, 1)
+            m.assign_material(sc.Material { name: name.clone() }, .None)
+            m.translate(sc.v3(x, 0.0, 0.0))
+            m
+        }
+        let st = stage_with([("left", half("red", -1.5)), ("right", half("blue", 1.5))], true)?
+        let _ = look(mut st, "plate = left | add(right)\nresult = plate | bevel(top_rim, 0.2, segs=3)")?
+        let m = st.scene.get_part("result")?
+        let covered: [f64; 2] = [0.0, 0.0]
+        for i in 0..m.faces.len() {
+            let f = m.faces[i]
+            if !f.tags.has("top") { continue }
+            let right = m.face_centroid(i).x > 0.0
+            std.test.assert_eq("material", m.materials[f.mat_id.to_u64()].name, if right { "blue" } else { "red" })
+            assert f.ring.view().all({ v => if right { m.verts[v].x >= -1e-6 } else { m.verts[v].x <= 1e-6 } })
+            covered[if right { 1 } else { 0 }] += m.face_area(i)
+        }
+        for area in covered { assert std.f64.abs(area - 5.6 * 2.8) < 1e-5 }
+    }
+}
+
+test "a round seam takes less off a hole and adds less to a boss than a flat one" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "flange_s1 = box(40, 24, 6) | cut(cyl(3.5, 14, segs=24), at=[(-10, 0, 0), (10, 0, 0)]) | bevel(seam, 0.8, segs=1)
+flange_s3 = box(40, 24, 6) | cut(cyl(3.5, 14, segs=24), at=[(-10, 0, 0), (10, 0, 0)]) | bevel(seam, 0.8, segs=3)
+boss_s1 = box(30, 30, 6, z0=0) | add(cyl(6, 12, segs=28, z0=5)) | bevel(seam, 1.4, segs=1)
+boss_s4 = box(30, 30, 6, z0=0) | add(cyl(6, 12, segs=28, z0=5)) | bevel(seam, 1.4, segs=4)
+wing = loft([(0, [(0, -12), (5, -12), (5, 18), (0, 18)]), (14, [(-1.5, -6), (2.5, -6), (2.5, 18), (-1.5, 18)]), (30, [(-2.5, 2), (1.0, 2), (1.0, 16), (-2.5, 16)])], segs=12) | bevel(\"sharp:28\", 0.45, segs=3)")?
+        for name in ["flange_s1", "flange_s3", "boss_s1", "boss_s4", "wing"] { std.test.assert_eq(name, part_of(o, name)?.is_valid_solid(), true) }
+        assert part_of(o, "flange_s3")?.volume > part_of(o, "flange_s1")?.volume && part_of(o, "boss_s4")?.volume < part_of(o, "boss_s1")?.volume
+    }
+}
+
+test "a swollen box and a badge that follows a dome" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage()
+        let o = look(mut st, "base = box(2, 2, 2)
+swollen = base | offset(0.25)
+dome = sphere(3.0, segs=32)
+badge = conform(rect2d(1.2, 1.2), onto=dome, t=0.15, dir=(0, 0, -1), offset=0.02)")?
+        let badge = part_of(o, "badge")?
+        assert part_of(o, "swollen")?.watertight && std.f64.abs(part_of(o, "swollen")?.volume - 15.625) < 1e-9
+        assert badge.watertight && badge.non_manifold_edges == 0 && badge.volume > 0.05 && badge.bbox_max.v3().z > 2.8
+    }
+}
+
+test "bevel takes select=, thread takes major= and length=, and cut turns its tool" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "units(\"mm\")
+b_kw = box(90, 60, 32) | bevel(4, select=\"vertical\")
+b_pos = box(90, 60, 32) | bevel(\"vertical\", 4)
+bolt = thread(major=10, pitch=1.5, length=24)
+base = box(90, 60, 32) | shell(3)
+enclosure = base | cut(cyl(6, 12), at=[(0, -30, 14)], rot=(90, 0, 0))")?
+        assert o.ok && std.f64.abs(part_of(o, "b_kw")?.volume - part_of(o, "b_pos")?.volume) < 1e-6
+        let bolt = part_of(o, "bolt")?
+        let size = bolt.bbox_max.v3().sub(bolt.bbox_min.v3())
+        assert is_whole(bolt) && std.f64.abs(size.x - 10.0) < 0.25 && std.f64.abs(size.y - 10.0) < 0.25 && std.f64.abs(size.z - 24.0) < 0.1
+        assert is_whole(part_of(o, "enclosure")?) && part_of(o, "enclosure")?.volume < part_of(o, "base")?.volume - 50.0
+    }
+}
+
+test "what the kernel refuses is said with the name of the operation" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        for (script, note) in [
+            ("p = text3d(\"A\u{4f60}\", height=0.5, depth=0.1)", "text3d: unsupported character"), ("p = revolve([(0,0),(1,0),(-0.5,1),(0,1)])", "negative radius")
+            ("p = box(2,2,1) | inset(top, 5)", "does not fit"), ("p = box(2,2,1) | inset(top, 0)", "inset: amount"), ("p = box(2,2,1) | extrude(top, -2)", "extrude:")
+            ("p = tube([(0,0,0),(1,0,0),(0,0.05,0)], r=0.2)", "tube:"), ("p = box(2,2,2) | cut(box(3,3,3))", "empty result")
+        ] {
+            let why = complaint(mut st, script)
+            std.test.assert_eq("$script: $why", why.contains(note), true)
+        }
+    }
+}
+
+// Joining the overlapping bars took hours and all the memory of the machine. Found by random sessions.
+test "a grid of too many bars that overlap is refused soon" {
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks } {
+        let st = sc.script.Stage.on(sc.scene.Scene.new())
+        let fine = "lamp = sphere(0.25, segs=8, at=(1, 0.5, 1)) | radial(5, 0.05, union=false) | grid_on(\"z>0.1\", 0.02, w=0.01)"
+        let _ = look(mut st, fine)?
+        // Twenty thousand small faces, each with a bar that is ten times as high as the face is wide.
+        assert complaint(mut st, "x = lamp | grid_on(all, 0.062, w=0.1, d=0.1, offset=2)").contains("20860 faces are too many for bars that overlap this much")
+        st.scene.max_faces_per_part = 20_000
+        assert complaint(mut st, "x = lamp | grid_on(all, 0.062, w=0.1, d=0.1, offset=2)").contains("grid_on exceeded face limit (20002 > 20000); use wider spacing or fewer faces")
+    }
+}

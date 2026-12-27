@@ -1,0 +1,309 @@
+namespace sc.repair
+
+/// What to mend.
+@derive(Copy, Eq, Show, std.Json) pub struct RepairOptions {
+    /// Vertices closer than this become one. Zero takes a millionth of the mesh's size.
+    pub weld_tol: f64 = 0.0
+    /// Close every hole with new faces, tagged `repaired`.
+    pub fill_holes: bool = true
+    /// Turn faces so that neighbours agree and closed skins face outwards.
+    pub fix_winding: bool = true
+}
+
+/// What was mended.
+@derive(Copy, Eq, Show, std.Json) pub struct RepairReport {
+    pub welded_verts: u64 = 0
+    pub removed_degenerate_faces: u64 = 0
+    pub removed_duplicate_faces: u64 = 0
+    pub split_t_junctions: u64 = 0
+    pub pruned_non_manifold_faces: u64 = 0
+    pub flipped_faces: u64 = 0
+    pub holes_filled: u64 = 0
+    pub fill_triangles: u64 = 0
+    pub watertight_before: bool
+    pub watertight_after: bool
+    pub non_manifold_before: u64
+    pub non_manifold_after: u64
+    pub boundary_before: u64
+    pub boundary_after: u64
+}
+/// The report on one line.
+pub fn RepairReport.summary(r: sc.repair.RepairReport, name: str) -> str {
+    let closed = if r.watertight_after { "ok" } else { "OPEN" }
+    let edges = "NM=${r.non_manifold_before}->${r.non_manifold_after} B=${r.boundary_before}->${r.boundary_after}"
+    let done = "welded=${r.welded_verts} degen=${r.removed_degenerate_faces} dup=${r.removed_duplicate_faces} tjunc=${r.split_t_junctions}"
+    "repair($name): WT=$closed $edges ($done flipped=${r.flipped_faces} holes=${r.holes_filled} fill_tris=${r.fill_triangles})"
+}
+
+pub struct Repaired {
+    pub mesh: sc.Mesh
+    pub report: sc.repair.RepairReport
+    /// Why the mesh is still not closed. `.None` when it is.
+    pub problem: Option<str>
+}
+
+/// A mesh being mended, with what must be remembered about each face.
+priv struct Work {
+    m: sc.Mesh
+    /// Whether the face now runs the other way than it came in.
+    turned: Vec<bool>
+    smooth: Vec<sc.Smooth>
+    report: sc.repair.RepairReport
+}
+
+/// Mend a dirty, open, tangled or unevenly wound mesh without moving its sharp edges.
+/// A mesh that is closed and faces outwards comes back as it is.
+pub fn repair_mesh(m: sc.Mesh, o: sc.repair.RepairOptions) -> sc.repair.Repaired {
+    let before = sc.check.compute(m)
+    let w = Work {
+        m: m.clone(), turned: Vec.filled(m.faces.len(), false), smooth: [m.face_smooth(fi) for fi in 0..m.faces.len()]
+        report: sc.repair.RepairReport {
+            watertight_before: before.watertight, watertight_after: before.watertight
+            non_manifold_before: before.non_manifold_edges, non_manifold_after: before.non_manifold_edges
+            boundary_before: before.boundary_edges, boundary_after: before.boundary_edges
+        }
+    }
+    let own_tol = o.weld_tol > 0.0 && std.f64.is_finite(o.weld_tol)
+    if before.watertight && !own_tol {
+        if o.fix_winding { face_outwards(mut w, m.faces.len()) }
+        return finish(move w, m, o, false)
+    }
+    drop_unsound(mut w)
+    let size = w.m.aabb().size().len()
+    let tol = if own_tol { o.weld_tol } else { 1e-6 * size }
+    weld_faces(mut w, tol, 1e-14 * size * size)
+    let reach = std.f64.max(4.0 * tol, 1e-5 * size)
+    split_t_junctions(mut w, reach)
+    if o.fix_winding { let _ = agree(mut w) }
+    drop_excess(mut w)
+    if o.fix_winding { let _ = agree(mut w) }
+    let given = w.m.faces.len()
+    if o.fill_holes { fill_holes(mut w, reach) }
+    separate_bodies(mut w)
+    let one_sided = false
+    if o.fix_winding {
+        one_sided = !agree(mut w)
+        face_outwards(mut w, given)
+    }
+    w.turned.truncate(given)
+    finish(move w, m, o, one_sided)
+}
+
+priv fn finish(move w: Work, m: sc.Mesh, o: sc.repair.RepairOptions, one_sided: bool) -> sc.repair.Repaired {
+    for t in w.turned { if t { w.report.flipped_faces += 1 } }
+    if m.smooth_spans.len() > 0 {
+        w.m.smooth_spans = []
+        for fi in 0..w.smooth.len() { sc.push_span(mut w.m.smooth_spans, fi + 1, w.smooth[fi]) }
+    }
+    if w.report.watertight_before { return sc.repair.Repaired { mesh: move w.m, report: w.report, problem: .None } }
+    number_by_use(mut w)
+    let after = sc.check.compute(w.m)
+    w.report.watertight_after = after.watertight
+    w.report.non_manifold_after = after.non_manifold_edges
+    w.report.boundary_after = after.boundary_edges
+    let problem: Option<str> = if after.watertight { .None }
+        else if after.faces == 0 { .Some("no face with any area is left") }
+        else if after.boundary_edges > 0 && !o.fill_holes { .Some("${after.boundary_edges} open edges are left, because filling holes was switched off") }
+        else if one_sided { .Some("the faces join into a one-sided band, so no side can be the outside") }
+        else if !after.consistent_winding && !o.fix_winding { .Some("neighbouring faces run opposite ways, and turning faces was switched off") }
+        else { .Some("${after.boundary_edges} open edges and ${after.non_manifold_edges} edges with too many faces could not be joined") }
+    sc.repair.Repaired { mesh: move w.m, report: w.report, problem: move problem }
+}
+
+/// Number the vertices in the order the faces use them, leaving out those no face uses.
+priv fn number_by_use(mut w: Work) {
+    let to: Vec<u64> = Vec.filled(w.m.verts.len(), std.u64.MAX)
+    let kept: Vec<sc.V3> = Vec.with_capacity(w.m.verts.len())
+    for f in mut w.m.faces {
+        for i in 0..f.ring.len() {
+            let v = f.ring.at(i)
+            if to[v] == std.u64.MAX {
+                to[v] = kept.len()
+                kept.push(w.m.verts[v])
+            }
+            f.ring.set(i, to[v])
+        }
+    }
+    w.m.verts = move kept
+}
+
+/// Keep only the faces marked in `keep`. Returns how many went.
+priv fn keep_faces(mut w: Work, keep: [bool]) -> u64 {
+    let n: u64 = 0
+    for fi in 0..keep.len() {
+        if !keep[fi] { continue }
+        if n < fi {
+            w.m.faces.swap(n, fi)
+            w.turned[n] = w.turned[fi]
+            w.smooth[n] = w.smooth[fi]
+        }
+        n += 1
+    }
+    w.m.faces.truncate(n)
+    w.turned.truncate(n)
+    w.smooth.truncate(n)
+    keep.len() - n
+}
+
+/// Drop faces whose corners do not exist or are not finite, and vertices no face uses.
+priv fn drop_unsound(mut w: Work) {
+    let gone = keep_faces(mut w, [sc.check.is_sound(w.m, fi) for fi in 0..w.m.faces.len()])
+    w.report.removed_degenerate_faces += gone
+    w.m.compact_unused_verts()
+}
+
+/// Merge vertices closer than `tol`, then drop faces of `least` area or below and faces that are there twice.
+priv fn weld_faces(mut w: Work, tol: f64, least: f64) {
+    let points = sc.weld_points(w.m.verts, tol)
+    w.report.welded_verts = w.m.verts.len() - points.verts.len()
+    w.m.verts = std.mem.take(mut points.verts)
+    let keep: Vec<bool> = []
+    let cut: Vec<u64> = []
+    for fi in 0..w.m.faces.len() {
+        for i in 0..w.m.faces[fi].ring.len() {
+            let to = points.to[w.m.faces[fi].ring.at(i)]
+            w.m.faces[fi].ring.set(i, to)
+        }
+        let ids = tidy(w.m.faces[fi].ring.view())
+        if ids.len() < w.m.faces[fi].ring.len() { w.m.faces[fi] = pick_corners(w.m.faces[fi], ids) }
+        let ok = ids.len() >= 3 && w.m.face_area(fi) > least
+        if !ok { w.report.removed_degenerate_faces += 1 }
+        if ok && !w.m.faces[fi].ring.is_simple() { cut.push(fi) }
+        keep.push(ok)
+    }
+    // A loop that comes back to a vertex, such as a slit to a hole, uses edges twice. Its triangles do not.
+    for fi in cut {
+        keep[fi] = false
+        for t in w.m.triangulate_face_corners(fi) {
+            w.m.faces.push(pick_corners(w.m.faces[fi], [t[0], t[1], t[2]]))
+            w.turned.push(w.turned[fi])
+            w.smooth.push(w.smooth[fi])
+            keep.push(w.m.face_area(w.m.faces.len() - 1) > least)
+        }
+    }
+    let _ = keep_faces(mut w, keep)
+    w.report.removed_duplicate_faces = keep_faces(mut w, first_of_each(w.m))
+}
+/// The corners of a loop that are left without repeats and without spurs that go out and straight back.
+priv fn tidy(ids: [u64]) -> Vec<u64> {
+    let kept: Vec<u64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let n = kept.len()
+        if n > 0 && ids[kept[n - 1]] == ids[i] { continue }
+        if n > 1 && ids[kept[n - 2]] == ids[i] { kept.truncate(n - 1) } else { kept.push(i) }
+    }
+    // The same where the end meets the start.
+    let lo: u64 = 0
+    let hi = kept.len()
+    while hi - lo > 2 {
+        if ids[kept[lo]] == ids[kept[hi - 1]] { hi -= 1 }
+        else if ids[kept[lo]] == ids[kept[hi - 2]] { hi -= 2 }
+        else if ids[kept[lo + 1]] == ids[kept[hi - 1]] { lo += 1; hi -= 1 }
+        else { break }
+    }
+    if hi - lo < 3 { [] } else { kept[lo..hi].to_vec() }
+}
+/// The same face with only the corners at positions `at`.
+priv fn pick_corners(f: sc.Face, at: [u64]) -> sc.Face {
+    let ids: Vec<u64> = [f.ring.at(i) for i in at]
+    let g = f.with_ring(sc.Ring.from(ids))
+    if f.has_uvs() { g.uvs = [f.uvs[i] for i in at] }
+    if f.has_colors() { g.colors = [f.colors[i] for i in at] }
+    g
+}
+/// Marks the first of all faces with the same set of corners.
+priv fn first_of_each(m: sc.Mesh) -> Vec<bool> {
+    let marks: Vec<(u64, u64)> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        // The same whatever the order of the corners.
+        let sum: u64 = 0
+        for v in m.faces[fi].ring.view() { sum = sum.wrapping_add(scramble(v)) }
+        marks.push((sum, fi))
+    }
+    marks.sort_unstable()
+    let keep = Vec.filled(m.faces.len(), true)
+    for i in 0..marks.len() {
+        let k = i + 1
+        while keep[marks[i].1] && k < marks.len() && marks[k].0 == marks[i].0 {
+            if same_corners(m.faces[marks[i].1].ring, m.faces[marks[k].1].ring) { keep[marks[k].1] = false }
+            k += 1
+        }
+    }
+    keep
+}
+@overflow(wrap) priv fn scramble(v: u64) -> u64 {
+    let x = (v + 0x9E3779B97F4A7C15) * 0xBF58476D1CE4E5B9
+    (x ^ (x >> 29)) * 0x94D049BB133111EB
+}
+priv fn same_corners(a: sc.Ring, b: sc.Ring) -> bool {
+    let x = a.view().to_vec()
+    let y = b.view().to_vec()
+    x.sort_u64()
+    y.sort_u64()
+    x == y
+}
+
+/// Put vertices of open edges that lie within `reach` of another open edge into that edge, so both sides
+/// of a seam have the same corners.
+priv fn split_t_junctions(mut w: Work, reach: f64) {
+    let open: Vec<(u32, u32)> = []
+    let rim: Vec<u64> = []
+    let sides = sc.check.sorted_sides(w.m)
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = sc.check.run_end(sides, i)
+        if end == i + 1 {
+            open.push((sides[i].face, sides[i].at))
+            rim.push(sides[i].lo.to_u64())
+            rim.push(sides[i].hi.to_u64())
+        }
+        i = end
+    }
+    if open.is_empty() { return }
+    rim.sort_u64()
+    rim.dedup()
+    let tree = sc.bvh.build([sc.Aabb { min: w.m.verts[v], max: w.m.verts[v] } for v in rim])
+    // From the last side of a face to its first, so that positions before it stay the same.
+    open.sort_unstable()
+    open.reverse()
+    for (face, at) in open {
+        let fi = face.to_u64()
+        let a = w.m.verts[w.m.faces[fi].ring.at(at.to_u64())]
+        let b = w.m.verts[w.m.faces[fi].ring.after(at.to_u64())]
+        let along = b.sub(a)
+        let len_sq = along.len_sq()
+        if len_sq < reach * reach { continue }
+        let on: Vec<(f64, u64)> = []
+        tree.each_near_box(sc.Aabb { min: a.min(b), max: a.max(b) }, reach) { k =>
+            let p = w.m.verts[rim[k]]
+            let t = p.sub(a).dot(along) / len_sq
+            if t > 1e-5 && t < 1.0 - 1e-5 && a.add_scaled(along, t).sub(p).len() <= reach && !w.m.faces[fi].ring.contains(rim[k]) { on.push((t, rim[k])) }
+        }
+        on.sort_unstable()
+        on.reverse()
+        let next = 1.0
+        for (t, v) in on {
+            insert_corner(mut w.m.faces[fi], at.to_u64(), v, t / next)
+            next = t
+        }
+        w.report.split_t_junctions += on.len()
+    }
+}
+/// Put vertex `v` into a face's loop after position `at`, a fraction `t` of the way to the next corner.
+fn insert_corner(mut f: sc.Face, at: u64, v: u64, t: f64) {
+    let ids = f.ring.view().to_vec()
+    let next = if at + 1 < ids.len() { at + 1 } else { 0 }
+    let k = t.to_f32()
+    if f.has_uvs() {
+        let a = f.uvs[at]
+        let b = f.uvs[next]
+        f.uvs.insert(at + 1, [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]) ?? ()
+    }
+    if f.has_colors() {
+        let a = f.colors[at]
+        let b = f.colors[next]
+        f.colors.insert(at + 1, [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k]) ?? ()
+    }
+    ids.insert(at + 1, v) ?? ()
+    f.ring.set_all(ids)
+}

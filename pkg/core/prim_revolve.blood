@@ -1,0 +1,273 @@
+namespace sc.prim
+
+/// The rings a profile gives, from first to last, and whether the last joins the first.
+priv struct Lathe { at: Vec<sc.V2>, closed: bool }
+
+/// Turn a profile of (radius, z) points round the Z axis. An open profile closes to the axis. Repeat the
+/// first point at the end for a ring with a hollow centre.
+pub fn revolve(profile: [sc.V2], segs: u64, op_id: u32, max_segs: u64 = 128) -> sc.Mesh fails { sc.Error } {
+    let sides = side_count(segs, 3, max_segs)
+    let lathe = lathe_of(profile)?
+    if !lathe.closed {
+        if lathe.at[0].x > 1e-7 { lathe.at.insert(0, sc.v2(0.0, lathe.at[0].y)) ?? () }
+        let last = lathe.at[lathe.at.len() - 1]
+        if last.x > 1e-7 { lathe.at.push(sc.v2(0.0, last.y)) }
+    }
+    let at = lathe.at
+    let n = at.len()
+    let m = sc.Mesh.new()
+    let rings: Vec<Vec<u64>> = []
+    for p in at {
+        if p.x <= 1e-7 { rings.push([m.add_vert(sc.v3(0.0, 0.0, p.y))]); continue }
+        rings.push([m.add_vert(sc.v3(p.x * cos_of(j, sides), p.x * sin_of(j, sides), p.y)) for j in 0..sides])
+    }
+    let bands: Vec<Band> = []
+    for i in 0..if lathe.closed { n } else { n - 1 } {
+        let k = (i + 1) % n
+        let a = rings[i]
+        let b = rings[k]
+        if a.len() == 1 && b.len() == 1 { continue }
+        bands.push(Band { a: at[i], b: at[k], joins: bands.len() > 0 && i > 0 && rings[i - 1].len() + a.len() > 2, first: m.faces.len() })
+        for j in 0..sides {
+            let l = (j + 1) % sides
+            let _ = if a.len() == 1 { m.add_face([a[0], b[l], b[j]], op_id, "cap") }
+                else if b.len() == 1 { m.add_face([a[j], a[l], b[0]], op_id, "cap") }
+                else { m.add_face([a[j], a[l], b[l], b[j]], op_id, "profile") }
+        }
+    }
+    let size = m.aabb().size()
+    if std.f64.abs(m.signed_volume()) <= 1e-12 * size.x * size.y * std.f64.max(size.x, size.z) {
+        fail sc.err("revolve: the profile encloses no area, so there is no solid to make")
+    }
+    m.ensure_outward_winding()
+    if sides >= sc.MIN_CURVED_SEGS { tag_bands(mut m, bands, sides) }
+    m
+}
+
+/// Check a profile and drop its repeated points.
+priv fn lathe_of(profile: [sc.V2]) -> Lathe fails { sc.Error } {
+    if profile.len() < 2 { fail sc.err("revolve profile requires at least 2 (r, z) points") }
+    for i in 0..profile.len() {
+        if !sc.sketch.is_finite(profile[i]) { fail sc.err("revolve: profile point ${i} (${sc.num(profile[i].x)}, ${sc.num(profile[i].y)}) is not finite") }
+    }
+    let at: Vec<sc.V2> = []
+    for i in 0..profile.len() {
+        let p = profile[i]
+        if p.x < 0.0 {
+            fail sc.err("revolve: profile point ${i} (${sc.num(p.x)}, ${sc.num(p.y)}) has a negative radius; radii must be >= 0 (the profile is (r, z) on one side of the axis)")
+        }
+        if at.is_empty() || p.sub(at[at.len() - 1]).len() >= 1e-9 { at.push(sc.v2(std.f64.max(p.x, 0.0), p.y)) }
+    }
+    if at.len() < 2 { fail sc.err("revolve profile collapsed to fewer than 2 distinct points") }
+    let closed = at[0].sub(at[at.len() - 1]).len() < 1e-7
+    if closed { let _ = at.try_pop() }
+    Lathe { at: move at, closed }
+}
+
+/// Advice when an open profile looks like the cross-section of a ring, since [`revolve`] fills its centre.
+pub fn revolve_warning(profile: [sc.V2]) -> Option<str> fails { sc.Error } {
+    let lathe = lathe_of(profile)?
+    let n = lathe.at.len()
+    if lathe.closed || n < 3 { return .None }
+    let a = lathe.at[0]
+    let b = lathe.at[n - 1]
+    if a.x <= 1e-7 || b.x <= 1e-7 || a.y == b.y { return .None }
+    // It is one when a straight line back to the start stays clear of the profile: every point lies
+    // between the ends in height and on the same side of that line.
+    let side = 0.0
+    for p in lathe.at[1..n - 1] {
+        let t = (p.y - a.y) / (b.y - a.y)
+        if p.x <= 1e-7 || t < 0.0 || t > 1.0 { return .None }
+        let out = p.x - a.x
+        let line = (b.x - a.x) * t
+        let gap = out - line
+        if std.f64.abs(gap) <= 1e-12 * std.f64.max(std.f64.abs(out), std.f64.abs(line)) || gap * side < 0.0 { return .None }
+        side = gap
+    }
+    .Some("The open revolve profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, end the profile on its first point (${sc.num(a.x)}, ${sc.num(a.y)}).")
+}
+
+/// The faces one profile side makes, from face `first` on. `joins` when it carries on from the band before.
+@derive(Copy) priv struct Band { a: sc.V2, b: sc.V2, joins: bool, first: u64 }
+/// Bands `lo..hi` on one exact surface.
+@derive(Copy) priv struct Run { lo: u64, hi: u64, round: bool, on: sc.Surface, same_sense: bool }
+/// Bands `lo..hi`, and the round surface they make if they are an arc.
+@derive(Copy) priv struct Stretch { lo: u64, hi: u64, arc: Option<sc.Surface> }
+
+/// Profile arcs become spheres and tori; straight sides become cylinders, cones and planes.
+priv fn tag_bands(mut m: sc.Mesh, bands: [Band], sides: u64) {
+    let runs: Vec<Run> = []
+    let b: u64 = 0
+    while b < bands.len() {
+        let end = b + 1
+        while end < bands.len() && bands[end].joins { end += 1 }
+        // Computed arcs go first, or a rough one would swallow the short straight side between two of them.
+        for exact in split_arcs(bands, b, end, 4, 1e-7) {
+            let parts: Vec<Stretch> = if exact.arc.is_some() { [exact] } else { split_arcs(bands, exact.lo, exact.hi, 3, ARC_SLACK) }
+            for part in parts {
+                if part.arc is .Some(on) { runs.push(Run { lo: part.lo, hi: part.hi, round: true, on, same_sense: faces_out(m, bands[part.lo].first, on) }) }
+                else { for k in part.lo..part.hi { add_straight(m, mut runs, bands, k) } }
+            }
+        }
+        b = end
+    }
+    for r in runs {
+        let id = m.add_surface(r.on)
+        for k in r.lo..r.hi { for j in 0..sides { m.faces[bands[k].first + j].surface = .Some(sc.SurfaceRef { id, same_sense: r.same_sense }) } }
+    }
+}
+/// Give band `k` its flat, straight or slanted surface, carrying on the one before when it fits.
+priv fn add_straight(m: sc.Mesh, mut runs: Vec<Run>, bands: [Band], k: u64) {
+    let on = straight_surface(m, bands[k])
+    let same_sense = faces_out(m, bands[k].first, on)
+    let last = runs.len()
+    if last > 0 && runs[last - 1].hi == k && bands[k].joins && !runs[last - 1].round && runs[last - 1].same_sense == same_sense && same_surface(runs[last - 1].on, on) {
+        runs[last - 1].hi = k + 1
+    } else {
+        runs.push(Run { lo: k, hi: k + 1, round: false, on, same_sense })
+    }
+}
+priv fn faces_out(m: sc.Mesh, fi: u64, s: sc.Surface) -> bool { m.face_normal(fi).dot(s.unit_normal(m.face_centroid(fi))) >= 0.0 }
+
+priv fn straight_surface(m: sc.Mesh, band: Band) -> sc.Surface {
+    let a = band.a
+    let b = band.b
+    if std.f64.abs(b.y - a.y) <= 1e-9 { return sc.Surface.plane(sc.v3(0.0, 0.0, a.y), if m.face_normal(band.first).z >= 0.0 { sc.AXIS_Z } else { sc.AXIS_Z.neg() }) }
+    if std.f64.abs(b.x - a.x) <= 1e-9 { return sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, a.x) }
+    let narrow = if a.x < b.x { a } else { b }
+    let wide = if a.x < b.x { b } else { a }
+    let axis = if wide.y > narrow.y { sc.AXIS_Z } else { sc.AXIS_Z.neg() }
+    sc.Surface.cone(sc.v3(0.0, 0.0, narrow.y), axis, narrow.x, std.f64.atan((wide.x - narrow.x) / std.f64.abs(wide.y - narrow.y)))
+}
+priv fn same_surface(a: sc.Surface, b: sc.Surface) -> bool {
+    match (a.shape, b.shape) {
+        (.Plane, .Plane) => a.axis.dot(b.axis) >= 1.0 - 1e-8 && std.f64.abs(b.origin.sub(a.origin).dot(a.axis)) <= 1e-6,
+        (.Cylinder(ra), .Cylinder(rb)) => std.f64.abs(ra - rb) <= 1e-6,
+        (.Cone { base_radius: ra, semi_angle: sa }, .Cone { base_radius: rb, semi_angle: sb }) => {
+            let tip_a = a.origin.sub(a.axis.scale(ra / std.f64.tan(sa)))
+            let tip_b = b.origin.sub(b.axis.scale(rb / std.f64.tan(sb)))
+            a.axis.dot(b.axis) >= 1.0 - 1e-8 && std.f64.abs(sa - sb) <= 1e-5 && tip_a.sub(tip_b).len() <= 1e-5
+        }
+        _ => false,
+    }
+}
+
+/// How far, as a part of its size, a profile point may lie off the arc it belongs to. Profiles are often
+/// typed with three or four digits.
+priv const ARC_SLACK: f64 = 1.5e-3
+
+/// Cut bands `lo..end` into arcs of `least` sides or more, and the stretches between them.
+priv fn split_arcs(bands: [Band], lo: u64, end: u64, least: u64, slack: f64) -> Vec<Stretch> {
+    let parts: Vec<Stretch> = []
+    let b = lo
+    while b < end {
+        let arc = longest_arc(bands, b, end, least, slack)
+        // Leave this side out when the arc is longer without it.
+        if arc is .Some(a) && longest_arc(bands, b + 1, end, least, slack) is .Some(next) && next.hi - next.lo > a.hi - a.lo { arc = .None }
+        let last = parts.len()
+        if arc is .Some(a) { parts.push(a) }
+        else if last > 0 && parts[last - 1].arc.is_none() { parts[last - 1].hi = b + 1 }
+        else { parts.push(Stretch { lo: b, hi: b + 1, arc: .None }) }
+        b = parts[parts.len() - 1].hi
+    }
+    parts
+}
+/// The longest run of `least` or more sides from `lo` on that steps round one circle.
+priv fn longest_arc(bands: [Band], lo: u64, end: u64, least: u64, slack: f64) -> Option<Stretch> {
+    if end < lo + least { return .None }
+    let at: Vec<sc.V2> = [bands[lo].a]
+    for b in bands[lo..end] { at.push(b.b) }
+    for k in 0..end - lo - least + 1 {
+        let hi = end - k
+        let arc = arc_surface(at[0..hi - lo + 1], slack)
+        if arc.is_some() { return .Some(Stretch { lo, hi, arc }) }
+    }
+    .None
+}
+/// The sphere or torus the arc through `at` makes, if it is one.
+priv fn arc_surface(at: [sc.V2], slack: f64) -> Option<sc.Surface> {
+    let m = at.len() - 1
+    let lo = at[0]
+    let hi = at[0]
+    for p in at {
+        lo = sc.v2(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+        hi = sc.v2(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+    }
+    let span = hi.sub(lo).len()
+    if span <= 1e-7 { return .None }
+    let whole = at[m].sub(at[0]).len() <= 1e-5 * span
+    let ends: (u64, u64, u64) = if whole { (0, m / 3, 2 * m / 3) } else { (0, m / 2, m) }
+    let .Some(first) = through(at[ends.0], at[ends.1], at[ends.2], span) else { return .None }
+    // Most runs are nowhere near an arc: turn those away before the slower fit.
+    let guess = first.sub(at[0]).len()
+    for p in at { if std.f64.abs(p.sub(first).len() - guess) > 0.05 * span { return .None } }
+
+    let pts = if whole { at[0..m] } else { at }
+    let c = settled(pts, settled(pts, first, true), true)
+    let r = mean_distance(pts, c)
+    if !std.f64.is_finite(r) || r <= 1e-7 || r > 1e4 * span { return .None }
+    let ball = std.f64.abs(c.x) <= slack * r
+    if ball {
+        c = settled(pts, settled(pts, sc.v2(0.0, c.y), false), false)
+        r = mean_distance(pts, c)
+    }
+    // A shallow arc has a radius far larger than itself; what counts there is its own size.
+    let room = slack * std.f64.min(r, span)
+    for p in at { if !(std.f64.abs(p.sub(c).len() - r) <= room) { return .None } }
+    if !steps_round(at, c) { return .None }
+    if ball { return .Some(sc.Surface.sphere(sc.v3(0.0, 0.0, c.y), r)) }
+    if c.x > r * (1.0 + 1e-4) { .Some(sc.Surface.torus(sc.v3(0.0, 0.0, c.y), sc.AXIS_Z, c.x, r)) } else { .None }
+}
+/// The centre of the circle through three points.
+priv fn through(p: sc.V2, q: sc.V2, s: sc.V2, span: f64) -> Option<sc.V2> {
+    let a = q.sub(p)
+    let b = s.sub(p)
+    let det = 2.0 * a.cross(b)
+    if std.f64.abs(det) <= 1e-12 * span * span { return .None }
+    .Some(p.add(sc.v2(b.y * a.len_sq() - a.y * b.len_sq(), a.x * b.len_sq() - b.x * a.len_sq()).scale(1.0 / det)))
+}
+priv fn mean_distance(pts: [sc.V2], c: sc.V2) -> f64 {
+    let sum = 0.0
+    for p in pts { sum += p.sub(c).len() }
+    sum / pts.len().to_f64()
+}
+/// Move a circle's centre one step nearer the best fit. `sideways` lets it leave the axis.
+priv fn settled(pts: [sc.V2], c: sc.V2, sideways: bool) -> sc.V2 {
+    let r = mean_distance(pts, c)
+    let xx = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    let gx = 0.0
+    let gy = 0.0
+    for p in pts {
+        let d = c.sub(p)
+        let len = d.len()
+        if len <= 1e-12 { return c }
+        let u = d.scale(1.0 / len)
+        xx += u.x * u.x
+        xy += u.x * u.y
+        yy += u.y * u.y
+        gx += u.x * (len - r)
+        gy += u.y * (len - r)
+    }
+    if !sideways { return if yy > 1e-9 { sc.v2(c.x, c.y - gy / yy) } else { c } }
+    let det = xx * yy - xy * xy
+    if det > 1e-9 { sc.v2(c.x - (yy * gx - xy * gy) / det, c.y - (xx * gy - xy * gx) / det) } else { c }
+}
+/// Do the points go one way round `c` in fine and fairly even steps, over a real piece of the circle?
+/// Steps over 30 degrees are corners someone drew.
+priv fn steps_round(at: [sc.V2], c: sc.V2) -> bool {
+    let total: f64 = 0.0
+    let before: f64 = 0.0
+    for i in 1..at.len() {
+        let a = at[i - 1].sub(c)
+        let b = at[i].sub(c)
+        let step = std.f64.atan2(a.cross(b), a.dot(b))
+        let size = std.f64.abs(step)
+        if size < 1e-3 || size > sc.radians(30.01) { return false }
+        if before != 0.0 && (step * before < 0.0 || step / before < 0.15 || step / before > 6.5) { return false }
+        before = step
+        total += size
+    }
+    total >= 0.2 && total <= std.f64.TAU + 1e-3
+}

@@ -1,0 +1,199 @@
+/// A model of many parts, with the way back. A scene keeps every mesh once, in a store where it never changes again.
+/// What is shown now, every undo step and every checkpoint are small tables that name meshes by their number, so a step
+/// back costs a table and no mesh.
+///
+/// Blood values are owned, and its shared pointer (`std.sync.Shared`) must be given back by hand, which would make every
+/// scene a thing to give back by hand too. Numbers need neither that nor counting: when the store has doubled, the meshes
+/// that no table names any more are thrown out (see `scene_store.blood`).
+namespace sc.scene
+
+/// Why a scene refused something.
+@derive(Eq, Show) pub enum Error {
+    UnknownPart { name: str, known: str }
+    UnknownCheckpoint { name: str, known: str }
+    NoCheckpoints
+    NothingToUndo
+    EmptyScene
+    OpFailed { why: str }
+    /// The part is no sound solid, and the scene is strict.
+    InvariantViolation { part: str, reason: str }
+}
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .UnknownPart { name, known } => "unknown part '$name' (existing parts: $known)"
+        .UnknownCheckpoint { name, known } => if known.is_empty() { "unknown checkpoint '$name'" } else { "unknown checkpoint '$name' (existing checkpoints: $known)" }
+        .NoCheckpoints => "no checkpoints saved (save one with tx checkpoint, or use undo)"
+        .NothingToUndo => "nothing to undo"
+        .EmptyScene => "scene has no parts to export"
+        .OpFailed(why) => "operation failed: $why"
+        .InvariantViolation { part, reason } => "invariant violation on '$part': $reason (auto-rolled back)"
+    }
+}
+/// What an operation gave, or its error as the scene's own.
+fn done<T>(move r: Result<T, sc.Error>) -> T fails { Error } {
+    match move r { .Ok(v) => move v, .Err(e) => fail .OpFailed(e.msg.clone()) }
+}
+
+/// One part: its name, and which mesh of the store it shows.
+@derive(Eq) pub struct Part {
+    pub name: str
+    priv mesh: u64
+    /// Where it hangs in the tree of groups, such as `car/wheels`, or empty.
+    pub group: str = ""
+    /// Counts up over the life of a scene, so the highest is the part changed last.
+    priv made: u64
+    /// It only served to make other parts, so the lint passes over it.
+    pub helper: bool = false
+}
+/// A set of copies of one mesh. Each has a name of its own: that of the set, or `peg_0`, `peg_1`, .. when there are several.
+@derive(Eq) pub struct Copies {
+    pub name: str
+    priv mesh: u64
+    pub places: Vec<sc.inst.Trs>
+    pub group: str = ""
+}
+pub fn Copies.node_name(c: Copies, i: u64) -> str { if c.places.len() == 1 { c.name.clone() } else { "${c.name}_$i" } }
+
+/// Everything undo, checkpoints and failed edits bring back.
+@derive(Eq) pub struct State {
+    /// In name order, like all lists here.
+    priv parts: Vec<Part> = []
+    priv copies: Vec<Copies> = []
+    priv pivots: Vec<(str, sc.Pivot)> = []
+    priv frames: Vec<(str, sc.inst.Trs)> = []
+    priv scalars: Vec<(str, f64)> = []
+    /// Forms a script gave a name, under the numbers by which its host keeps them.
+    priv forms: Vec<(str, u64)> = []
+    /// Length unit of all coordinates.
+    pub unit: sc.units.Unit = .Meter
+    pub settings: sc.export.Settings = sc.export.Settings {}
+    pub cameras: Vec<sc.export.Camera> = []
+    pub lights: Vec<sc.export.Light> = []
+    /// A cut or union in the history had to shift its tool. Once that happened no part is known to be exact.
+    pub boolean_approximate: bool = false
+    /// How far flat faces may stray from the round shape they stand for.
+    pub chord_tol: Option<f64> = .None
+    priv chord_capped: bool = false
+    priv ops: u32 = 0
+    priv made: u64 = 0
+}
+
+/// A cut that was asked for, as reports list it.
+@derive(Eq, Show, std.Json) pub struct SectionNote {
+    pub part: str
+    pub z: f64
+    pub area: f64
+    pub perimeter: f64
+    pub loops: u64
+    pub bbox_min: sc.spatial.Pair
+    pub bbox_max: sc.spatial.Pair
+    pub size: sc.spatial.Pair
+}
+
+pub struct Scene {
+    pub now: State = State {}
+    /// Refuse every part that is not a sound solid.
+    pub strict_manifold: bool = false
+    /// The most faces one part may have. 0 sets no limit.
+    pub max_faces_per_part: u64 = 200_000
+    pub files: Files = Files {}
+    /// Answers to questions a script asked, for the next report.
+    pub notes: Vec<str> = []
+    pub warnings: Vec<str> = []
+    /// Creases that smoothing may have wrinkled, for the lint.
+    pub seam_warnings: Vec<str> = []
+    pub sections: Vec<SectionNote> = []
+    priv revision: u64 = 0
+    priv rendered: Option<u64> = .None
+    priv exported: Option<u64> = .None
+    priv store: Store = Store {}
+    priv history: History = History {}
+}
+pub fn Scene.new() -> Scene { Scene {} }
+
+/// Counts up whenever parts, units or groups change, or a step is taken back.
+pub fn Scene.revision(s: Scene) -> u64 { s.revision }
+/// Remember that the scene as it is now has been drawn.
+pub fn Scene.mark_rendered(mut s: Scene) { s.rendered = .Some(s.revision) }
+/// Remember that the scene as it is now has been written to a file.
+pub fn Scene.mark_exported(mut s: Scene) { s.exported = .Some(s.revision) }
+pub fn Scene.last_rendered_revision(s: Scene) -> Option<u64> { s.rendered }
+pub fn Scene.last_exported_revision(s: Scene) -> Option<u64> { s.exported }
+/// Whether a picture was made and the scene changed since.
+pub fn Scene.is_stale_since_render(s: Scene) -> bool { s.rendered is .Some(r) && r < s.revision }
+/// Whether a file was written and the scene changed since.
+pub fn Scene.is_stale_since_export(s: Scene) -> bool { s.exported is .Some(r) && r < s.revision }
+/// One line on whether the last picture and file still show the scene. With `only_if_stale`, `.None` when they do.
+pub fn Scene.sync_status(s: Scene, only_if_stale: bool = false) -> Option<str> {
+    if only_if_stale && !s.is_stale_since_render() && !s.is_stale_since_export() { return .None }
+    let slot: fn(Option<u64>, u64) -> str = { at, now => if at is .Some(r) { "r$r${if r == now { "(ok)" } else { "(stale)" }}" } else { "none" } }
+    .Some("sync: rev=r${s.revision} render=${slot(s.rendered, s.revision)} export=${slot(s.exported, s.revision)}")
+}
+
+/// Change the unit all coordinates are in. The numbers stay. This is an edit of its own that can be undone.
+pub fn Scene.set_unit(mut s: Scene, unit: sc.units.Unit) {
+    if s.now.unit == unit { return }
+    s.push_undo()
+    s.now.unit = unit
+    s.revision += 1
+}
+/// Set how far flat faces may stray from the round shapes they stand for, in model units, or `.None` for no limit.
+pub fn Scene.set_chord_tol(mut s: Scene, tol: Option<f64>) {
+    s.now.chord_tol = tol
+    s.now.chord_capped = false
+}
+/// Say that a round shape needed more segments for the tolerance than there may be.
+pub fn Scene.record_chord_cap_exceeded(mut s: Scene, move warning: str) {
+    s.now.chord_capped = true
+    s.warnings.push(move warning)
+}
+
+/// Remember a number by name. Undo and checkpoints bring it back.
+pub fn Scene.set_scalar(mut s: Scene, name: str, value: f64) {
+    let _ = drop_row(mut s.now.forms, name)
+    put_row(mut s.now.scalars, name, value)
+}
+/// Remember a form by name, as the number its host keeps it under. Undo and checkpoints bring it back.
+pub fn Scene.set_form(mut s: Scene, name: str, id: u64) {
+    let _ = drop_row(mut s.now.scalars, name)
+    put_row(mut s.now.forms, name, id)
+}
+/// All remembered forms, in name order.
+pub fn Scene.forms(s: Scene) -> view Vec<(str, u64)> { s.now.forms }
+/// The numbers of all forms that the scene, or a step or checkpoint it can go back to, still knows by name.
+pub fn Scene.forms_in_reach(s: Scene) -> Vec<u64> {
+    let out = [f.1 for f in s.now.forms]
+    for step in s.store.steps { for f in step.forms { if !out.contains(f.1) { out.push(f.1) } } }
+    out
+}
+pub fn Scene.get_scalar(s: Scene, name: str) -> Option<f64> { if row_of(s.now.scalars, name) is .Some(i) { .Some(s.now.scalars[i].1) } else { .None } }
+/// All remembered numbers, in name order.
+pub fn Scene.scalars(s: Scene) -> view Vec<(str, f64)> { s.now.scalars }
+pub fn Scene.clear_scalars(mut s: Scene) { s.now.scalars.clear() }
+
+/// Note the answer to a question, with the numbers of a cut kept apart for reports.
+pub fn Scene.push_section(mut s: Scene, part: str, r: sc.spatial.SectionReport) {
+    s.notes.push(r.summary(part))
+    s.sections.push(SectionNote { part: part.clone(), z: r.z, area: r.area, perimeter: r.perimeter, loops: r.loops, bbox_min: r.bbox_min, bbox_max: r.bbox_max, size: r.size })
+}
+/// Hand out the notes gathered so far and start over.
+pub fn Scene.take_notes(mut s: Scene) -> Vec<str> {
+    s.sections.clear()
+    std.mem.replace(mut s.notes, [])
+}
+pub fn Scene.take_warnings(mut s: Scene) -> Vec<str> { std.mem.replace(mut s.warnings, []) }
+
+/// A number for the next operation. Faces remember which one made them.
+pub fn Scene.next_op(mut s: Scene) -> u32 {
+    s.now.ops += 1
+    s.now.ops
+}
+
+fn State.part_at(n: State, name: str) -> Option<u64> {
+    let i = first_from(n.parts.len(), { i => n.parts[i].name < name })
+    if i < n.parts.len() && n.parts[i].name == name { .Some(i) } else { .None }
+}
+fn State.copies_at(n: State, name: str) -> Option<u64> {
+    let i = first_from(n.copies.len(), { i => n.copies[i].name < name })
+    if i < n.copies.len() && n.copies[i].name == name { .Some(i) } else { .None }
+}

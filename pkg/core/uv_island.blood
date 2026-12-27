@@ -1,0 +1,311 @@
+namespace sc.uv
+
+/// The surface to lay out, moved to the origin and scaled to a total area of one, so that every limit
+/// in this namespace holds for a model of any size.
+priv struct Skin {
+    mesh: view sc.Mesh
+    pts: Vec<sc.V3>
+    /// How a model point became one of `pts`: `(p - shift) * scale`.
+    shift: sc.V3
+    scale: f64
+    normal: Vec<sc.V3>
+    centre: Vec<sc.V3>
+    area: Vec<f64>
+    /// Face `f` is cut into `tris[first[f]..first[f + 1]]`, as places in its loop.
+    first: Vec<u64>
+    tris: Vec<[u64; 3]>
+    tri_area: Vec<f64>
+    /// The faces next to each face, in order.
+    near: Vec<Vec<Link>>
+}
+/// An edge that joins a face to exactly one other.
+@derive(Copy) priv struct Link { face: u64, len: f64 }
+
+priv fn skin_of(m: sc.Mesh) -> Skin fails { sc.Error } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail sc.err("unwrap: empty mesh") }
+    for i in 0..m.verts.len() { if !m.verts[i].is_finite() { fail sc.err("unwrap: vertex $i is not a finite point") } }
+    let bb = m.aabb()
+    let size = bb.size().len()
+    let shift = bb.min.add(bb.max.sub(bb.min).scale(0.5))
+    let first: Vec<u64> = [0]
+    let tris: Vec<[u64; 3]> = []
+    let tri_area: Vec<f64> = []
+    let total = 0.0
+    for fi in 0..m.faces.len() {
+        let ids = m.faces[fi].ring.view()
+        m.triangulate_face_into(fi, mut tris)
+        for t in first[fi]..tris.len() {
+            let a = m.verts[ids[tris[t][0]]].sub(shift).div(size)
+            let b = m.verts[ids[tris[t][1]]].sub(shift).div(size)
+            let c = m.verts[ids[tris[t][2]]].sub(shift).div(size)
+            let area = 0.5 * b.sub(a).cross(c.sub(a)).len()
+            tri_area.push(area)
+            total += area
+        }
+        first.push(tris.len())
+    }
+    let scale = 1.0 / (size * std.f64.sqrt(total))
+    if !(total > 0.0 && std.f64.is_finite(scale)) { fail sc.err("unwrap: the mesh has no surface area") }
+    for a in mut tri_area { a = a / total }
+    let pts = [p.sub(shift).scale(scale) for p in m.verts]
+
+    let normal: Vec<sc.V3> = Vec.with_capacity(m.faces.len())
+    let centre: Vec<sc.V3> = Vec.with_capacity(m.faces.len())
+    let area: Vec<f64> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let mid = sc.ZERO
+        for v in m.faces[fi].ring.view() { mid = mid.add(pts[v]) }
+        centre.push(mid.div(std.f64.max(m.faces[fi].ring.len().to_f64(), 1.0)))
+        let sum = 0.0
+        for t in first[fi]..first[fi + 1] { sum += tri_area[t] }
+        area.push(sum)
+        normal.push(if sum > SLIVER { sc.loop_normal(pts, m.faces[fi].ring.view()).normalized() } else { sc.ZERO })
+    }
+
+    let near: Vec<Vec<Link>> = [[] for _ in 0..m.faces.len()]
+    let edges = m.build_adjacency()
+    for e in 0..edges.len() {
+        let sides = edges.sides(e)
+        if sides.len() != 2 || sides[0].face == sides[1].face { continue }
+        let f = sides[0].face.to_u64()
+        let g = sides[1].face.to_u64()
+        let (u, v) = edges.key(e)
+        let len = pts[u].sub(pts[v]).len()
+        near[f].push(Link { face: g, len })
+        near[g].push(Link { face: f, len })
+    }
+    for l in mut near { l.sort_by_key { x => x.face } }
+    Skin { mesh: m, pts: move pts, shift, scale, normal: move normal, centre: move centre, area: move area, first: move first, tris: move tris, tri_area: move tri_area, near: move near }
+}
+/// Below this share of the whole surface a face or triangle has no shape worth keeping.
+priv const SLIVER: f64 = 1e-14
+
+/// One piece of the skin laid flat.
+priv struct Island {
+    faces: Vec<u64>
+    /// The corners of each face, as places in `pts`.
+    loops: Vec<sc.Ring>
+    /// The piece just fits the box from (0, 0) to (`w`, `h`) and has the area it has on the skin.
+    pts: Vec<sc.V2>
+    w: f64
+    h: f64
+    /// Triangles that came out flipped, empty or on top of others.
+    bad: u64
+    /// Unrolled from an exact surface, so flattening it again could only make it worse.
+    exact: bool
+}
+priv fn longer(i: Island) -> f64 { std.f64.max(i.w, i.h) }
+priv fn any_bad(islands: [Island]) -> bool {
+    for i in islands { if i.bad > 0 { return true } }
+    false
+}
+/// Do all faces look towards `front`, give or take the angle whose cosine is `least`?
+priv fn facing(skin: Skin, faces: [u64], front: sc.V3, least: f64) -> bool {
+    for f in faces { if skin.normal[f] != sc.ZERO && skin.normal[f].dot(front) < least { return false } }
+    true
+}
+
+/// Twice the signed area of triangle `abc`.
+@inline priv fn twice(a: sc.V2, b: sc.V2, c: sc.V2) -> f64 { b.sub(a).cross(c.sub(a)) }
+priv fn flat_twice(skin: Skin, loops: [sc.Ring], pts: [sc.V2], i: u64, t: u64) -> f64 {
+    let ids = loops[i].view()
+    twice(pts[ids[skin.tris[t][0]]], pts[ids[skin.tris[t][1]]], pts[ids[skin.tris[t][2]]])
+}
+
+/// Scale a flat layout to its true area, turn it to fit the smallest box, and count what went wrong in it.
+priv fn settle(skin: Skin, move faces: Vec<u64>, move loops: Vec<sc.Ring>, move pts: Vec<sc.V2>, exact: bool) -> Island {
+    let area = 0.0
+    let flat = 0.0
+    let signed = 0.0
+    for i in 0..faces.len() {
+        area += skin.area[faces[i]]
+        for t in skin.first[faces[i]]..skin.first[faces[i] + 1] {
+            let a = 0.5 * flat_twice(skin, loops, pts, i, t)
+            flat += std.f64.abs(a)
+            signed += a
+        }
+    }
+    let k = if flat > 1e-18 && area > 1e-18 { std.f64.sqrt(area / flat) } else { 1.0 }
+    let flip = if signed < 0.0 { -1.0 } else { 1.0 }
+    for p in mut pts { p = sc.v2(p.x * k * flip, p.y * k) }
+    let bad: u64 = 0
+    for i in 0..faces.len() {
+        for t in skin.first[faces[i]]..skin.first[faces[i] + 1] {
+            let a = 0.5 * flat_twice(skin, loops, pts, i, t)
+            let true_area = skin.tri_area[t]
+            let fine = if true_area <= 1e-12 { a >= -1e-12 } else { a > 1e-6 * true_area }
+            if !fine { bad += 1 }
+        }
+    }
+    let dir = snug_direction(hull(pts))
+    let low = sc.v2(std.f64.INFINITY, std.f64.INFINITY)
+    let high = sc.v2(-std.f64.INFINITY, -std.f64.INFINITY)
+    for p in mut pts {
+        p = sc.v2(p.dot(dir), dir.cross(p))
+        low = sc.v2(std.f64.min(low.x, p.x), std.f64.min(low.y, p.y))
+        high = sc.v2(std.f64.max(high.x, p.x), std.f64.max(high.y, p.y))
+    }
+    for p in mut pts { p = p.sub(low) }
+    Island { faces: move faces, loops: move loops, pts: move pts, w: high.x - low.x, h: high.y - low.y, bad, exact }
+}
+
+@derive(Copy, Eq, Ord) priv struct ByX { x: f64, y: f64 }
+/// The corners of the convex outline, counterclockwise.
+priv fn hull(pts: [sc.V2]) -> Vec<sc.V2> {
+    let keys = [ByX { x: p.x, y: p.y } for p in pts]
+    keys.sort()
+    keys.dedup()
+    let sorted = [sc.v2(k.x, k.y) for k in keys]
+    if sorted.len() < 3 { return sorted }
+    let out: Vec<sc.V2> = []
+    let add = 0u64
+    while add < 2 {
+        let base = out.len()
+        for p in sorted {
+            while out.len() >= base + 2 && twice(out[out.len() - 2], out[out.len() - 1], p) <= 0.0 { let _ = out.try_pop() }
+            out.push(p)
+        }
+        let _ = out.try_pop()
+        sorted.reverse()
+        add += 1
+    }
+    out
+}
+/// Along which direction the smallest box round a convex outline lies. One of its sides follows the outline.
+priv fn snug_direction(outline: [sc.V2]) -> sc.V2 {
+    let best = sc.v2(1.0, 0.0)
+    let least = std.f64.INFINITY
+    // Four corners at a time, the last one over again to fill up.
+    let fours: Vec<([f64; 4], [f64; 4])> = Vec.with_capacity(outline.len() / 4 + 1)
+    for i in 0..(outline.len() + 3) / 4 {
+        let at: fn([sc.V2], u64) -> sc.V2 = { all, k => all[std.num.min(k, all.len() - 1)] }
+        let four = [at(outline, 4 * i), at(outline, 4 * i + 1), at(outline, 4 * i + 2), at(outline, 4 * i + 3)]
+        fours.push(([four[0].x, four[1].x, four[2].x, four[3].x], [four[0].y, four[1].y, four[2].y, four[3].y]))
+    }
+    for i in 0..outline.len() {
+        let side = outline[if i + 1 < outline.len() { i + 1 } else { 0 }].sub(outline[i])
+        let len = side.len()
+        if len <= 1e-12 { continue }
+        let d = side.scale(1.0 / len)
+        let all: fn(f64) -> simd<f64, 4> = { x => std.simd.f64x4.splat(x) }
+        let (dx, dy, from_x, from_y) = (all(d.x), all(d.y), all(outline[i].x), all(outline[i].y))
+        let (low, high, top) = (all(std.f64.INFINITY), all(-std.f64.INFINITY), all(0.0))
+        for (xs, ys) in fours {
+            let (x, y) = (std.simd.f64x4.from_array(xs), std.simd.f64x4.from_array(ys))
+            let along = x * dx + y * dy
+            let up = dx * (y - from_y) - dy * (x - from_x)
+            low = std.simd.f64x4.min(low, along)
+            high = std.simd.f64x4.max(high, along)
+            top = std.simd.f64x4.max(top, up)
+        }
+        let area = (std.simd.f64x4.reduce_max(high) - std.simd.f64x4.reduce_min(low)) * std.simd.f64x4.reduce_max(top)
+        if area < least * (1.0 - 1e-9) {
+            least = area
+            best = d
+        }
+    }
+    best
+}
+
+/// Some faces of an island as an island of their own, at the places they already have.
+priv fn slice(skin: Skin, from: Island, places: [u64]) -> Island {
+    let moved = Vec.filled(from.pts.len(), NOWHERE)
+    let pts: Vec<sc.V2> = []
+    let faces: Vec<u64> = Vec.with_capacity(places.len())
+    let loops: Vec<sc.Ring> = Vec.with_capacity(places.len())
+    for i in places {
+        let ring = sc.Ring.new()
+        for p in from.loops[i].view() {
+            if moved[p] == NOWHERE {
+                moved[p] = pts.len()
+                pts.push(from.pts[p])
+            }
+            ring.push(moved[p])
+        }
+        faces.push(from.faces[i])
+        loops.push(move ring)
+    }
+    settle(skin, move faces, move loops, move pts, from.exact)
+}
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// Split `faces` into groups that hang together, as places in `faces`. Two neighbours stay together
+/// when `joined` says so.
+priv fn connected(skin: Skin, faces: [u64], joined: (u64, u64) -> bool) -> Vec<Vec<u64>> {
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..faces.len() { place.insert(faces[i], i) }
+    let seen = Vec.filled(faces.len(), false)
+    let out: Vec<Vec<u64>> = []
+    for start in 0..faces.len() {
+        if seen[start] { continue }
+        seen[start] = true
+        let group: Vec<u64> = [start]
+        let at: u64 = 0
+        while at < group.len() {
+            let i = group[at]
+            at += 1
+            for l in skin.near[faces[i]] {
+                if place.lookup(l.face) is .Some(j) {
+                    if !seen[j] && joined(i, j) {
+                        seen[j] = true
+                        group.push(j)
+                    }
+                }
+            }
+        }
+        group.sort()
+        out.push(move group)
+    }
+    out
+}
+
+/// The pairs of faces that share an edge in a layout, as places in `i.faces`. Faces that meet on the
+/// skin are no pair where a seam runs between them.
+priv fn joints(i: Island) -> Vec<(u64, u64)> {
+    let edges: Vec<(u64, u64, u64)> = []
+    for f in 0..i.loops.len() {
+        let ring = i.loops[f].view()
+        for k in 0..ring.len() {
+            let a = ring[k]
+            let b = ring[if k + 1 < ring.len() { k + 1 } else { 0 }]
+            edges.push((std.num.min(a, b), std.num.max(a, b), f))
+        }
+    }
+    edges.sort()
+    [(edges[k - 1].2, edges[k].2) for k in 1..edges.len() if edges[k - 1].0 == edges[k].0 && edges[k - 1].1 == edges[k].1]
+}
+/// Split the places below `n` into groups held together by those `pairs` that `joined` agrees to.
+priv fn held(n: u64, pairs: [(u64, u64)], joined: (u64, u64) -> bool) -> Vec<Vec<u64>> {
+    let sets = sc.Groups.new(n)
+    for (a, b) in pairs { if joined(a, b) { sets.join(a, b) } }
+    let place = Vec.filled(n, NOWHERE)
+    let out: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let g = sets.find(i)
+        if place[g] == NOWHERE {
+            place[g] = out.len()
+            out.push([])
+        }
+        out[place[g]].push(i)
+    }
+    out
+}
+/// Cutting a holed shape open can leave parts that hang together no more. Each becomes an island.
+priv fn torn(skin: Skin, move islands: Vec<Island>) -> Vec<Island> {
+    let out: Vec<Island> = []
+    for i in islands {
+        let parts = held(i.faces.len(), joints(i)) { _, _ => true }
+        if parts.len() == 1 { out.push(i.clone()) } else { for p in parts { out.push(slice(skin, i, p)) } }
+    }
+    out
+}
+
+/// Collects the corners of a layout. Two corners share a point when their keys are equal.
+priv struct Sheet { faces: Vec<u64>, loops: Vec<sc.Ring>, pts: Vec<sc.V2>, seen: Map<(u64, i64), u64> }
+priv fn new_sheet() -> Sheet { Sheet { faces: [], loops: [], pts: [], seen: Map.new() } }
+priv fn sheet_point(mut s: Sheet, key: (u64, i64), at: sc.V2) -> u64 {
+    if s.seen.lookup(key) is .Some(i) { return i }
+    s.seen.insert(key, s.pts.len())
+    s.pts.push(at)
+    s.pts.len() - 1
+}

@@ -1,0 +1,454 @@
+namespace sc.render
+
+/// Rows in one band. A band is the unit of work: one thread draws it from start to end.
+priv const BAND: u64 = 32
+/// Depth where nothing was drawn. Drawn depths run from 0 (near) to 1 (far).
+priv const FAR: f32 = 2.0
+priv const EMPTY: f32 = 1.5
+
+/// One view of the stage, ready to draw. `points` holds screen x, y (pixels, y down) and depth per stage point.
+priv struct Shot {
+    w: u64
+    h: u64
+    axes: Axes
+    /// Set for a perspective camera.
+    lens: Option<Lens>
+    points: Vec<[f32; 3]>
+    /// Set for the named views, which show the whole model.
+    fit: Option<Fit>
+    /// Draw the soft shadow under the model.
+    grounded: bool
+    /// Where this view's corner sits in the whole picture, and the picture's height.
+    left: u64
+    top: u64
+    full_h: u64
+    transparent: bool
+}
+
+/// Depth and colour while a view is drawn. Band `b` holds rows `b * BAND..`. Rows are `stride` long,
+/// a little more than the width, so eight pixels can always be read at once. Colours are `0xAABBGGRR`.
+priv struct Canvas { w: u64, h: u64, stride: u64, depth: Vec<Vec<f32>>, ink: Vec<Vec<u32>> }
+
+@inline priv fn row_of<T>(bands: [Vec<T>], stride: u64, y: u64) -> [T] {
+    let at = y % BAND * stride
+    bands[y / BAND][at..at + stride]
+}
+
+@inline priv fn pack(r: u32, g: u32, b: u32) -> u32 { r | (g << 8) | (b << 16) | 0xFF00_0000 }
+@inline priv fn channel(c: u32, i: u32) -> u32 { (c >> (i * 8)) & 255 }
+@inline priv fn pack_f32(c: [f32; 3]) -> u32 { pack(c[0].to_u8().to_u32(), c[1].to_u8().to_u32(), c[2].to_u8().to_u32()) }
+
+/// A triangle's shape on the pixel grid, in sixteenths of a pixel, corners from top to bottom.
+///
+/// Each side is always measured from its upper end. Two triangles that share a side therefore cut
+/// every row at the same pixel, so no pixel centre is missed and none is covered twice.
+@derive(Copy) priv struct Outline { a: [f64; 2], b: [f64; 2], c: [f64; 2] }
+
+@inline priv fn snap(p: [f32; 3]) -> [f64; 2] { [std.f64.round(p[0].to_f64() * 16.0), std.f64.round(p[1].to_f64() * 16.0)] }
+@inline priv fn outline(p: [[f32; 3]; 3]) -> Outline {
+    let a = snap(p[0])
+    let b = snap(p[1])
+    let c = snap(p[2])
+    if b[1] < a[1] { let t = a; a = b; b = t }
+    if c[1] < b[1] { let t = b; b = c; c = t }
+    if b[1] < a[1] { let t = a; a = b; b = t }
+    Outline { a, b, c }
+}
+/// Number of whole pixels whose centre is at or before `v` sixteenths, at least 0 and at most `limit`.
+@inline priv fn centres_before(v: f64, limit: f64) -> u64 {
+    std.f64.clamp(std.f64.floor((v - 8.0) * 0.0625) + 1.0, 0.0, limit).to_u64()
+}
+@inline priv fn crossing(from: [f64; 2], to: [f64; 2], y: f64) -> f64 {
+    from[0] + (y - from[1]) * (to[0] - from[0]) / (to[1] - from[1])
+}
+/// The rows the triangle may touch, within `h` rows.
+@inline priv fn rows_of(o: Outline, h: u64) -> (u64, u64) {
+    (centres_before(o.a[1], h.to_f64()), centres_before(o.c[1], h.to_f64()))
+}
+/// The pixels of row `y` the triangle covers, within `w` columns. The row must be one of [`rows_of`].
+@inline priv fn span_of(o: Outline, y: u64, w: u64) -> (u64, u64) {
+    let at = y.to_f64() * 16.0 + 8.0
+    let long = centres_before(crossing(o.a, o.c, at), w.to_f64())
+    let short = centres_before(if at <= o.b[1] { crossing(o.a, o.b, at) } else { crossing(o.b, o.c, at) }, w.to_f64())
+    if long < short { (long, short) } else { (short, long) }
+}
+
+/// A value that changes evenly across the screen, such as depth, measured from the first corner.
+@derive(Copy) priv struct Ramp { at: f64, dx: f64, dy: f64, lo: f32, hi: f32 }
+/// Turns values at the three corners into ramps.
+@derive(Copy) priv struct Slope { x: f64, y: f64, x1: f64, y1: f64, x2: f64, y2: f64, inv: f64 }
+
+@inline priv fn slope(p: [[f32; 3]; 3]) -> Slope {
+    let x = p[0][0].to_f64()
+    let y = p[0][1].to_f64()
+    let x1 = p[1][0].to_f64() - x
+    let y1 = p[1][1].to_f64() - y
+    let x2 = p[2][0].to_f64() - x
+    let y2 = p[2][1].to_f64() - y
+    let area = x1 * y2 - x2 * y1
+    // A sliver has no direction to measure a slope along, so it takes its first corner's values.
+    Slope { x, y, x1, y1, x2, y2, inv: if std.f64.abs(area) < 1e-4 { 0.0 } else { 1.0 / area } }
+}
+@inline priv fn ramp_of(s: Slope, v0: f64, v1: f64, v2: f64) -> Ramp {
+    let d1 = (v1 - v0) * s.inv
+    let d2 = (v2 - v0) * s.inv
+    Ramp {
+        at: v0, dx: d1 * s.y2 - d2 * s.y1, dy: d2 * s.x1 - d1 * s.x2
+        // Snapping to the pixel grid can put a pixel just outside the true triangle. Without
+        // these limits a face seen edge-on would show there with a depth far from its own.
+        lo: std.f64.min(std.f64.min(v0, v1), v2).to_f32(), hi: std.f64.max(std.f64.max(v0, v1), v2).to_f32()
+    }
+}
+
+/// A ramp along one row, from the first pixel the triangle covers there.
+@derive(Copy) priv struct Run { first: f32, dx: f32, lo: f32, hi: f32 }
+@inline priv fn run_of(r: Ramp, s: Slope, x: u64, y: u64) -> Run {
+    Run { first: (r.at + r.dx * (x.to_f64() + 0.5 - s.x) + r.dy * (y.to_f64() + 0.5 - s.y)).to_f32(), dx: r.dx.to_f32(), lo: r.lo, hi: r.hi }
+}
+/// The values `steps` pixels further on.
+@inline(always) priv fn eight(r: Run, steps: simd<f32, 8>) -> simd<f32, 8> {
+    min8(max8(all8(r.first) + all8(r.dx) * steps, all8(r.lo)), all8(r.hi))
+}
+
+/// How the pixels of a triangle get their colour.
+@derive(Copy) priv enum Paint {
+    Flat { colour: u32 }
+    Blend { rgb: [Ramp; 3] }
+    /// Colours over distance, divided back at each pixel, so they stick to the surface in perspective.
+    Deep { rgb: [Ramp; 3], near: Ramp }
+    Hatch
+}
+
+@inline priv fn pack8(rgb: [simd<f32, 8>; 3]) -> simd<u32, 8> {
+    let zero = all8(0.0)
+    let full = all8(255.0)
+    let r = whole8(min8(max8(rgb[0], zero), full))
+    let g = whole8(min8(max8(rgb[1], zero), full))
+    let b = whole8(min8(max8(rgb[2], zero), full))
+    r | (g << bits8(8)) | (b << bits8(16)) | bits8(0xFF00_0000)
+}
+priv const CAP: u32 = 0xFF6C_92EE
+priv const CAP_LINE: u32 = 0xFF1E_2648
+/// The paint of one row of a triangle.
+@derive(Copy) priv enum RowPaint {
+    Flat { colour: u32 }
+    Blend { rgb: [Run; 3] }
+    Deep { rgb: [Run; 3], near: Run }
+    /// Stripes seven pixels apart; `at` is where in the pattern the row starts.
+    Hatch { at: u64 }
+}
+@inline priv fn row_paint(p: Paint, s: Slope, x: u64, y: u64, shift: u64) -> RowPaint {
+    match p {
+        .Flat(colour) => .Flat(colour)
+        .Blend(c) => .Blend([run_of(c[0], s, x, y), run_of(c[1], s, x, y), run_of(c[2], s, x, y)])
+        .Deep { rgb: c, near } => .Deep { rgb: [run_of(c[0], s, x, y), run_of(c[1], s, x, y), run_of(c[2], s, x, y)], near: run_of(near, s, x, y) }
+        .Hatch => .Hatch((x + y + shift) % 7)
+    }
+}
+@inline priv fn colours(p: RowPaint, steps: simd<f32, 8>, done: u64) -> simd<u32, 8> {
+    match p {
+        .Flat(colour) => bits8(colour)
+        .Blend(rgb) => pack8([eight(rgb[0], steps), eight(rgb[1], steps), eight(rgb[2], steps)])
+        .Deep { rgb, near } => {
+            let k = all8(1.0) / eight(near, steps)
+            pack8([eight(rgb[0], steps) * k, eight(rgb[1], steps) * k, eight(rgb[2], steps) * k])
+        }
+        .Hatch(at) => {
+            let out: [u32; 8] = [CAP; 8]
+            for i in 0..8 { if (at + done + i) % 7 < 2 { out[i] = CAP_LINE } }
+            std.simd.u32x8.from_array(out)
+        }
+    }
+}
+
+/// The direction from the triangle to the eye turned round: along the view, into the scene.
+@inline priv fn sight(s: Stage, shot: Shot, t: Tri) -> sc.V3 {
+    if shot.lens is .Some(l) { s.points[t.at[0].to_u64()].sub(l.eye).normalized() } else { shot.axes.fwd }
+}
+
+priv fn paint_of(s: Stage, shot: Shot, g: Rig, ahead: Viewer, t: Tri, p: [[f32; 3]; 3], slope: Slope) -> Paint {
+    let side = s.sides[t.side.to_u64()]
+    if side.cap { return .Hatch }
+    let into = sight(s, shot, t)
+    let normals: [[f32; 3]; 3] = if t.smooth != NONE { s.smooth[t.smooth.to_u64()] } else { [unit_f32(side.normal); 3] }
+    if side.normal.dot(into) > 0.05 { for n in mut normals { n = flipped(n) } }
+    let eye = if shot.lens.is_some() { viewer(g, unit_f32(into.neg())) } else { ahead }
+    let n = lanes_of(normals)
+    let look = side.look.to_u64()
+    let c = if t.tint == NONE { lit(s.finishes[look], n, eye, g) } else { lit(coloured(s.finishes[look], s.tints[t.tint.to_u64()]), n, eye, g) }
+    if t.smooth == NONE && t.tint == NONE { return .Flat(pack_f32([c[0][0], c[1][0], c[2][0]])) }
+    if t.tint != NONE && (p[0][2] != p[1][2] || p[1][2] != p[2][2]) {
+        if shot.lens is .Some(l) {
+            let k = [nearness(l, p[0][2]), nearness(l, p[1][2]), nearness(l, p[2][2])]
+            return .Deep { rgb: ramps(slope, c, k), near: ramp_of(slope, k[0], k[1], k[2]) }
+        }
+    }
+    .Blend(ramps(slope, c, [1.0; 3]))
+}
+priv fn ramps(s: Slope, c: [[f32; 4]; 3], k: [f64; 3]) -> [Ramp; 3] {
+    let one: fn(Slope, [f32; 4], [f64; 3]) -> Ramp = { s, v, k => ramp_of(s, v[0].to_f64() * k[0], v[1].to_f64() * k[1], v[2].to_f64() * k[2]) }
+    [one(s, c[0], k), one(s, c[1], k), one(s, c[2], k)]
+}
+
+/// Lay colour `c` of opacity `a` over a pixel. A pixel can itself be see-through in a transparent picture.
+@inline priv fn over(under: u32, c: [f32; 3], a: f32) -> u32 {
+    let ua = channel(under, 3)
+    let top = a
+    let bottom = 1.0 - a
+    let alpha: u32 = 255
+    if ua != 255 {
+        let behind = ua.to_f32() / 255.0 * (1.0 - a)
+        let sum = a + behind
+        alpha = std.f32.round(sum * 255.0).to_u32()
+        top = a / sum
+        bottom = behind / sum
+    }
+    let out = alpha << 24
+    for i in 0..3 {
+        let v = c[i] * top + channel(under, i.to_u32()).to_f32() * bottom
+        out = out | (std.f32.clamp(v, 0.0, 255.0).to_u32() << (i.to_u32() * 8))
+    }
+    out
+}
+
+/// Lay eight colours over the pixels from `at` on, where `hit`.
+@inline priv fn blend(hit: simd<bool, 8>, c: simd<u32, 8>, a: f32, mut ink: [u32], at: u64) {
+    let was = std.simd.u32x8.load_slice(ink, at)
+    let full = bits8(255)
+    if !any8(hit & ((was >> bits8(24)) != full)) {
+        let out = bits8(0xFF00_0000)
+        for i in 0..3 {
+            let shift = bits8(i.to_u32() * 8)
+            let top = std.simd.u32x8.to_f32((c >> shift) & full) * all8(a)
+            out = out | (whole8(top + std.simd.u32x8.to_f32((was >> shift) & full) * all8(1.0 - a)) << shift)
+        }
+        std.simd.u32x8.store_slice(std.simd.u32x8.select(hit, out, was), mut ink, at)
+        return
+    }
+    let lanes = std.simd.boolx8.to_array(hit)
+    let words = std.simd.u32x8.to_array(c)
+    for i in 0..8 {
+        if lanes[i] { ink[at + i] = over(ink[at + i], [channel(words[i], 0).to_f32(), channel(words[i], 1).to_f32(), channel(words[i], 2).to_f32()], a) }
+    }
+}
+
+/// Draw one triangle into band `b`. Colours are worked out only when a pixel turns out to be visible.
+priv fn draw_triangle(s: Stage, shot: Shot, g: Rig, ahead: Viewer, ti: u32, b: u64, stride: u64, mut depth: [f32], mut ink: [u32]) {
+    let t = s.tris[ti.to_u64()]
+    let p = [shot.points[t.at[0].to_u64()], shot.points[t.at[1].to_u64()], shot.points[t.at[2].to_u64()]]
+    let o = outline(p)
+    let (from, to) = rows_of(o, shot.h)
+    let first = b * BAND
+    let opacity = s.sides[t.side.to_u64()].opacity
+    let sl = slope(p)
+    let z = ramp_of(sl, p[0][2].to_f64(), p[1][2].to_f64(), p[2][2].to_f64())
+    let paint: Option<Paint> = .None
+    for y in std.num.max(from, first)..std.num.min(to, first + BAND) {
+        let (x0, x1) = span_of(o, y, shot.w)
+        if x0 >= x1 { continue }
+        let x = x0
+        let line = (y - first) * stride
+        let deep = run_of(z, sl, x0, y)
+        let row: Option<RowPaint> = .None
+        let steps = std.simd.f32x8.from_array(STEPS)
+        while x < x1 {
+            let new = eight(deep, steps)
+            let old = load8(depth, line + x)
+            let hit = new < old
+            if x1 - x < 8 { hit = hit & first_lanes(x1 - x) }
+            if any8(hit) {
+                let how = row ?? {
+                    let whole = paint ?? { paint_of(s, shot, g, ahead, t, p, sl) }
+                    paint = .Some(whole)
+                    row_paint(whole, sl, x0, y, shot.left + shot.top)
+                }
+                row = .Some(how)
+                let c = colours(how, steps, x - x0)
+                if opacity >= CLEAR {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.select(hit, new, old), mut depth, line + x)
+                    let was = std.simd.u32x8.load_slice(ink, line + x)
+                    std.simd.u32x8.store_slice(std.simd.u32x8.select(hit, c, was), mut ink, line + x)
+                } else { blend(hit, c, opacity, mut ink, line + x) }
+            }
+            x += 8
+            steps = steps + all8(8.0)
+        }
+    }
+}
+
+/// Draw a feature edge into band `b`, a little in front of the surface it lies on.
+priv fn draw_edge(shot: Shot, e: [u32; 2], colour: [u32; 3], b: u64, stride: u64, depth: [f32], mut ink: [u32]) {
+    let p = shot.points[e[0].to_u64()]
+    let q = shot.points[e[1].to_u64()]
+    let x0 = p[0].to_f64()
+    let y0 = p[1].to_f64()
+    let z0 = p[2].to_f64()
+    let dx = q[0].to_f64() - x0
+    let dy = q[1].to_f64() - y0
+    let dz = q[2].to_f64() - z0
+    let steps = std.f64.ceil(std.f64.max(std.f64.abs(dx), std.f64.abs(dy)))
+    if !(steps >= 1.0 && std.f64.is_finite(steps)) { return }
+    let first = (b * BAND).to_f64()
+    let last = std.f64.min(first + BAND.to_f64(), shot.h.to_f64()) - 1.0
+    // Only the steps that can land in this band and inside the picture.
+    let (ya, yb) = within(y0, dy, first - 0.5, last + 0.5)
+    let (xa, xb) = within(x0, dx, -0.5, shot.w.to_f64() - 0.5)
+    let from = std.f64.max(std.f64.floor(std.f64.max(xa, ya) * steps) - 1.0, 0.0)
+    let to = std.f64.min(std.f64.ceil(std.f64.min(xb, yb) * steps) + 1.0, steps)
+    let i = from
+    while i <= to {
+        let t = i / steps
+        i += 1.0
+        let x = std.f64.round(x0 + dx * t)
+        let y = std.f64.round(y0 + dy * t)
+        if x < 0.0 || y < first || x >= shot.w.to_f64() || y > last { continue }
+        let z = (z0 + dz * t).to_f32()
+        // Depth steps shrink with distance in perspective. The slack must shrink too, or a near
+        // object would let far edges through.
+        let slack: f32 = if shot.lens is .Some(l) { clamp01(l.horizon - z) } else { 1.0 }
+        let at = (y - first).to_u64() * stride + x.to_u64()
+        if z - 0.0025 * slack > depth[at] + 0.001 * slack { continue }
+        let was = ink[at]
+        if channel(was, 3) < 255 {
+            ink[at] = over(was, [colour[0].to_f32(), colour[1].to_f32(), colour[2].to_f32()], 0.625)
+        } else {
+            ink[at] = pack((channel(was, 0) * 3 + colour[0] * 5) / 8, (channel(was, 1) * 3 + colour[1] * 5) / 8, (channel(was, 2) * 3 + colour[2] * 5) / 8)
+        }
+    }
+}
+/// The part of `t` in 0..1 for which `at + d * t` lies between `lo` and `hi`.
+@inline priv fn within(at: f64, d: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if d == 0.0 { return if at >= lo && at <= hi { (0.0, 1.0) } else { (1.0, 0.0) } }
+    let a = (lo - at) / d
+    let b = (hi - at) / d
+    (std.f64.max(std.f64.min(a, b), 0.0), std.f64.min(std.f64.max(a, b), 1.0))
+}
+
+/// Triangles or edges by the bands they touch, in drawing order.
+priv struct Sorted { bands: Vec<Vec<u32>>, clear: Vec<u32> }
+priv const CHUNK: u64 = 4096
+priv fn put(mut s: Sorted, i: u32, from: u64, to: u64) {
+    if from >= to { return }
+    for b in from / BAND..(to - 1) / BAND + 1 { s.bands[b].push(i) }
+}
+priv fn empty_sorted(h: u64) -> Sorted {
+    let bands: Vec<Vec<u32>> = []
+    for _ in 0..(h + BAND - 1) / BAND { bands.push([]) }
+    Sorted { bands: move bands, clear: [] }
+}
+
+/// Rows a triangle touches, empty when no pixel centre is inside it.
+@inline priv fn touched(shot: Shot, t: Tri) -> (u64, u64) {
+    let p = [shot.points[t.at[0].to_u64()], shot.points[t.at[1].to_u64()], shot.points[t.at[2].to_u64()]]
+    for c in p { if !std.f32.is_finite(c[0]) || !std.f32.is_finite(c[1]) || !std.f32.is_finite(c[2]) { return (0, 0) } }
+    let lo = std.f64.round(std.f32.min(std.f32.min(p[0][0], p[1][0]), p[2][0]).to_f64() * 16.0)
+    let hi = std.f64.round(std.f32.max(std.f32.max(p[0][0], p[1][0]), p[2][0]).to_f64() * 16.0)
+    if centres_before(lo, shot.w.to_f64()) >= centres_before(hi, shot.w.to_f64()) { return (0, 0) }
+    rows_of(outline(p), shot.h)
+}
+/// Leave out triangles that face away, set the see-through ones apart, and sort the rest into bands.
+priv fn sort_triangles(s: Stage, shot: Shot, range: (u64, u64)) -> Sorted {
+    let out = empty_sorted(shot.h)
+    for i in range.0..range.1 {
+        let t = s.tris[i]
+        let side = s.sides[t.side.to_u64()]
+        if side.normal.dot(sight(s, shot, t)) > 0.05 && !s.looks[side.look.to_u64()].double_sided { continue }
+        let (from, to) = touched(shot, t)
+        if from >= to { continue }
+        if side.opacity < CLEAR { out.clear.push(i.to_u32()) } else { put(mut out, i.to_u32(), from, to) }
+    }
+    out
+}
+priv fn sort_edges(s: Stage, shot: Shot, range: (u64, u64)) -> Sorted {
+    let out = empty_sorted(shot.h)
+    for i in range.0..range.1 {
+        let a = shot.points[s.edges[i][0].to_u64()]
+        let b = shot.points[s.edges[i][1].to_u64()]
+        if !std.f32.is_finite(a[1]) || !std.f32.is_finite(b[1]) { continue }
+        // Steps along an edge land on rounded rows.
+        let lo = std.f32.min(a[1], b[1]).to_f64()
+        let hi = std.f32.max(a[1], b[1]).to_f64()
+        let h = shot.h.to_f64()
+        let from = std.f64.clamp(std.f64.floor(lo), 0.0, h).to_u64()
+        put(mut out, i.to_u32(), from, std.f64.clamp(std.f64.ceil(hi) + 1.0, 0.0, h).to_u64())
+    }
+    out
+}
+
+/// See-through triangles from back to front, each flat patch kept together.
+priv fn back_to_front(s: Stage, shot: Shot, tris: [Sorted]) -> Vec<u32> {
+    let total: Vec<f64> = Vec.filled(s.panes.len(), 0.0)
+    let patch: Map<u32, u64> = Map.new()
+    for p in s.panes {
+        let sum = 0.0
+        for v in p.ring.view() { sum += shot.points[v][2].to_f64() }
+        total[p.group] += p.weight * (sum / p.ring.len().to_f64())
+        patch.insert(p.side, p.group)
+    }
+    let order: Vec<(u32, u64, u32)> = []
+    for c in tris {
+        for ti in c.clear {
+            let g = patch.get(s.tris[ti.to_u64()].side) ?? 0
+            order.push((far_first(total[g].to_f32()), g, ti))
+        }
+    }
+    order.sort()
+    [o.2 for o in order]
+}
+/// A whole number that sorts larger depths first.
+priv fn far_first(z: f32) -> u32 {
+    let bits = z.to_bits()
+    if bits >> 31 == 1 { bits } else { bits ^ 0x7FFF_FFFF }
+}
+
+priv fn backdrop(shot: Shot, y: u64) -> u32 {
+    if shot.transparent { return 0 }
+    let t = (shot.top + y).to_f32() / shot.full_h.to_f32()
+    pack_f32([246.0 - 12.0 * t, 248.0 - 11.0 * t, 252.0 - 8.0 * t])
+}
+
+/// Draw the opaque triangles and edges of one band.
+priv fn draw_band(s: Stage, shot: Shot, g: Rig, ahead: Viewer, tris: [Sorted], edges: [Sorted], b: u64, stride: u64) -> (Vec<f32>, Vec<u32>) {
+    let rows = std.num.min(BAND, shot.h - b * BAND)
+    let depth: Vec<f32> = Vec.filled(rows * stride, FAR)
+    let ink: Vec<u32> = Vec.with_capacity(rows * stride)
+    for y in 0..rows {
+        let c = backdrop(shot, b * BAND + y)
+        for _ in 0..stride { ink.push(c) }
+    }
+    for c in tris { for ti in c.bands[b] { draw_triangle(s, shot, g, ahead, ti, b, stride, mut depth, mut ink) } }
+    let colour: [u32; 3] = if s.mode == .Wire { [26, 34, 46] } else { [32, 42, 58] }
+    for c in edges { for ei in c.bands[b] { draw_edge(shot, s.edges[ei.to_u64()], colour, b, stride, depth, mut ink) } }
+    (move depth, move ink)
+}
+
+priv fn draw(s: Stage, shot: Shot) -> Canvas needs { std.tasks.Tasks } {
+    let g = rig(shot.axes)
+    let ahead = viewer(g, unit_f32(shot.axes.fwd.neg()))
+    let stride = shot.w + 8
+    let tris = std.tasks.par_map_dynamic(sc.shares(s.tris.len(), CHUNK), 1) { r => sort_triangles(s, shot, r) }
+    let edges = std.tasks.par_map_dynamic(sc.shares(s.edges.len(), CHUNK), 1) { r => sort_edges(s, shot, r) }
+    let bands = [b for b in 0..(shot.h + BAND - 1) / BAND]
+    let drawn = std.tasks.par_map_dynamic(bands, 1) { b => draw_band(s, shot, g, ahead, tris, edges, b, stride) }
+    let out = Canvas { w: shot.w, h: shot.h, stride, depth: [], ink: [] }
+    for d in move drawn {
+        let (depth, ink) = move d
+        out.depth.push(move depth)
+        out.ink.push(move ink)
+    }
+    let ground = shadow(s, shot)
+    let clear = empty_sorted(shot.h)
+    for ti in back_to_front(s, shot, tris) {
+        let (from, to) = touched(shot, s.tris[ti.to_u64()])
+        put(mut clear, ti, from, to)
+    }
+    let depth = out.depth.view_of()
+    std.tasks.par_for_chunks_mut(mut out.ink, 1) { b, mut band =>
+        finish_band(shot, depth, ground, b, stride, mut band[0])
+        if clear.bands[b].is_empty() { return }
+        // Nothing see-through writes depth, so the copy stays right.
+        let own = depth[b].clone()
+        for ti in clear.bands[b] { draw_triangle(s, shot, g, ahead, ti, b, stride, mut own, mut band[0]) }
+    }
+    out
+}

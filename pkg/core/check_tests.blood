@@ -1,0 +1,331 @@
+namespace sc.check
+
+priv fn tagged(m: sc.Mesh, tag: str) -> u64 { m.tag_histogram().get(tag) ?? 0 }
+
+/// Random faces over a handful of vertices: open edges, crowded edges, pinches, repeats and broken indices.
+priv fn soup(mut t: std.Tape, broken: bool) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let n = t.pick(8) + 3
+    for _ in 0..n { m.verts.push(sc.v3(t.pick(5).to_f64(), t.pick(5).to_f64(), t.pick(5).to_f64())) }
+    if t.pick(2) == 0 {
+        m = shape_box(1.0, 1.0, 1.0)
+        n = m.verts.len()
+    }
+    for _ in 0..t.pick(9) {
+        let ids: Vec<u64> = []
+        for _ in 0..t.pick(3) + 3 {
+            let id = t.pick(n)
+            if broken || !ids.contains(id) { ids.push(id) }
+        }
+        if broken && t.pick(6) == 0 { ids[0] = n + 20 }
+        if ids.len() >= 3 || broken { let _ = m.add_face(ids, 0, "") }
+    }
+    m
+}
+/// Join the members of a list that `linked` says belong together, and count the groups.
+priv fn groups_of(n: u64, linked: (u64, u64) -> bool) -> u64 {
+    let group: Vec<u64> = [i for i in 0..n]
+    let again = true
+    while again {
+        again = false
+        for i in 0..n { for j in 0..i { if group[i] != group[j] && linked(i, j) {
+            let low = std.num.min(group[i], group[j])
+            group[i] = low
+            group[j] = low
+            again = true
+        } } }
+    }
+    let n_groups: u64 = 0
+    for i in 0..n { if group[i] == i { n_groups += 1 } }
+    n_groups
+}
+priv fn has_side(f: sc.Face, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..f.ring.len() { if f.ring.at(i) == a && f.ring.after(i) == b { n += 1 } }
+    n
+}
+
+test "topology agrees with counting every edge and every fan by hand" {
+    verify.property(seed: 81, trials: 1500) { mut t =>
+        let m = soup(mut t, false)
+        let got = sc.check.topology(m)
+        let edges: u64 = 0
+        let open: u64 = 0
+        let crowded: u64 = 0
+        let agrees = true
+        for a in 0..m.verts.len() { for b in a + 1..m.verts.len() {
+            let there: u64 = 0
+            let back: u64 = 0
+            for f in m.faces { there += has_side(f, a, b); back += has_side(f, b, a) }
+            if there + back == 0 { continue }
+            edges += 1
+            if there + back == 1 { open += 1 }
+            if there + back > 2 { crowded += 1 }
+            if there > 1 || back > 1 { agrees = false }
+        } }
+        let pinched: u64 = 0
+        let used: u64 = 0
+        for v in 0..m.verts.len() {
+            let fan = [fi for fi in 0..m.faces.len() if m.faces[fi].ring.contains(v)]
+            if fan.len() > 0 { used += 1 }
+            // Rings here never repeat a vertex, so each face has one corner at `v`.
+            let fans = groups_of(fan.len()) { i, j =>
+                let shared = false
+                for w in 0..m.verts.len() {
+                    shared = shared || (has_side(m.faces[fan[i]], v, w) + has_side(m.faces[fan[i]], w, v) > 0
+                        && has_side(m.faces[fan[j]], v, w) + has_side(m.faces[fan[j]], w, v) > 0)
+                }
+                shared
+            }
+            if fans > 1 { pinched += 1 }
+        }
+        let parts = groups_of(m.faces.len()) { i, j =>
+            let hit = false
+            for k in 0..m.faces[i].ring.len() {
+                let a = m.faces[i].ring.at(k)
+                let b = m.faces[i].ring.after(k)
+                hit = hit || has_side(m.faces[j], a, b) + has_side(m.faces[j], b, a) > 0
+            }
+            hit
+        }
+        let closed = m.faces.len() > 0 && open == 0 && crowded == 0 && pinched == 0 && agrees
+        let inv = sc.check.compute(m)
+        got.edges == edges && got.boundary == open && got.non_manifold == crowded && got.pinched == pinched && got.used_verts == used
+            && got.components == parts && got.consistent_winding == agrees && got.is_closed() == closed && inv.watertight == closed
+            && sc.check.closure(m) == (closed, open, crowded)
+    }
+}
+test "broken faces are counted, never followed" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 82, trials: 1500) { mut t =>
+            let m = soup(mut t, true)
+            if m.verts.len() > 0 && t.pick(4) == 0 { m.verts[0] = sc.v3(std.f64.NAN, 0.0, 0.0) }
+            let inv = sc.check.compute(m)
+            let bad = m.faces.any { f => f.ring.view().any { v => v >= m.verts.len() } }
+            let _ = sc.check.diagnose_bad_edges(m)
+            let _ = sc.check.check_self_intersections(m, 1000)
+            let _ = sc.check.check_overlapping_components(m)
+            let _ = sc.check.blueprint(m, 0.9)
+            let groups = sc.check.topology(m).groups()
+            let listed: u64 = 0
+            for g in groups { listed += g.len() }
+            listed == m.faces.len() && (!bad || (!inv.watertight && !inv.consistent_winding && !inv.is_valid_solid() && inv.degenerate_faces > 0))
+                && sc.check.closure(m) == (inv.watertight, inv.boundary_edges, inv.non_manifold_edges)
+        }
+    }
+}
+
+test "a face with a vertex that does not exist fails the check" {
+    let box = shape_box(1.0, 1.0, 1.0)
+    box.faces[0].ring.set(2, 9999)
+    let empty = sc.Mesh.new()
+    let _ = empty.add_face([0, 1, 2, 3], 0, "")
+    let edge = sc.Mesh.new()
+    edge.verts = [sc.ZERO, sc.AXIS_X, sc.AXIS_Y]
+    let _ = edge.add_face([0, 1, 3], 0, "")
+    for m in [box, empty, edge] {
+        let inv = sc.check.compute(m)
+        assert !inv.watertight && !inv.consistent_winding && !inv.is_valid_solid() && inv.degenerate_faces >= 1
+    }
+}
+
+test "shells are counted whatever kind of faces they have" {
+    let m = sc.Mesh.new()
+    m.verts.push(sc.ZERO)
+    assert sc.check.compute(m).components == 0
+    m.append(box_at(1.0, 1.0, 1.0, sc.v3(3.0, 0.0, 0.0)))
+    let one = sc.check.compute(m)
+    assert one.components == 1 && one.watertight && one.genus == 0
+    m.append(box_at(1.0, 1.0, 1.0, sc.v3(6.0, 0.0, 0.0)).triangulated())
+    let two = sc.check.compute(m)
+    assert two.components == 2 && two.watertight && std.f64.abs(two.volume - 2.0) < 1e-12
+    // The loose vertex is in the count of vertices, not in the count of holes.
+    assert two.verts == 17 && two.genus == 0
+
+    let tet = sc.Mesh.new()
+    add_tet(mut tet, [sc.ZERO, sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z])
+    let open = tet.clone()
+    open.faces.truncate(3)
+    let pinched = tet.clone()
+    add_tet(mut pinched, [sc.ZERO, sc.AXIS_X.neg(), sc.AXIS_Y.neg(), sc.AXIS_Z.neg()])
+    let _ = pinched.weld_and_clean(1e-9)
+    let fin = tet.clone()
+    let extra = fin.add_vert(sc.v3(0.5, 0.5, -1.0))
+    let _ = fin.add_face([0, 1, extra], 0, "")
+    let turned = tet.clone()
+    turned.faces[0].reverse()
+    let p = sc.check.compute(pinched)
+    assert p.non_manifold_verts == 1 && p.boundary_edges == 0 && p.non_manifold_edges == 0 && p.consistent_winding && !p.watertight
+    for m in [tet, open, pinched, fin, turned] {
+        let a = sc.check.compute(m)
+        let both = m.clone()
+        both.append(box_at(1.0, 1.0, 1.0, sc.v3(1000.0, 1000.0, 1000.0)))
+        let b = sc.check.compute(both)
+        assert a.edges + 12 == b.edges && a.boundary_edges == b.boundary_edges && a.non_manifold_edges == b.non_manifold_edges
+        assert a.non_manifold_verts == b.non_manifold_verts && a.consistent_winding == b.consistent_winding
+        assert a.components + 1 == b.components && a.watertight == b.watertight
+    }
+}
+
+test "a face that uses one edge twice is tangled" {
+    for ids in [[0u64, 0, 1], [0, 1, 1], [0, 1, 0]] {
+        let m = shape_box(1.0, 1.0, 1.0)
+        let _ = m.add_face(ids, 0, "")
+        let inv = sc.check.compute(m)
+        assert !inv.watertight && inv.non_manifold_edges == 1
+    }
+    let m = shape_box(2.0, 1.0, 0.5)
+    let _ = m.add_face([0, 1, 2, 1, 0, 3], 0, "")
+    let inv = sc.check.compute(m)
+    assert !inv.watertight && inv.non_manifold_edges > 0
+}
+
+test "two solids that share only a corner are not one solid" {
+    let tets = sc.Mesh.new()
+    add_tet(mut tets, [sc.ZERO, sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z])
+    add_tet(mut tets, [sc.ZERO, sc.AXIS_X.neg(), sc.AXIS_Y.neg(), sc.AXIS_Z.neg()])
+    let cubes = box_at(1.0, 1.0, 1.0, sc.v3(0.5, 0.5, 0.5))
+    cubes.append(box_at(1.0, 1.0, 1.0, sc.v3(-0.5, -0.5, -0.5)))
+    let both = [tets, cubes]
+    for m in mut both {
+        assert sc.check.compute(m).is_valid_solid()
+        let _ = m.weld_and_clean(1e-9)
+        let inv = sc.check.compute(m)
+        assert inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.consistent_winding
+        assert inv.non_manifold_verts == 1 && !inv.watertight && !inv.is_valid_solid()
+    }
+}
+
+test "tags are counted per face" {
+    let m = shape_box(1.0, 1.0, 1.0)
+    for f in mut m.faces {
+        f.tags = sc.Tags.one("shared")
+        for i in 0..40u64 { f.tags.add("tag$i") }
+        f.tags.add("shared")
+    }
+    let inv = sc.check.compute(m)
+    assert inv.tags.len() == 41 && tagged(m, "shared") == 6 && tagged(m, "tag39") == 6
+}
+
+test "volume, area and shells of plain shapes match their formulas" {
+    let box = sc.check.compute(shape_box(3.0, 4.0, 5.0))
+    assert std.f64.abs(box.signed_volume - 60.0) < 1e-12 && std.f64.abs(box.surface_area - 94.0) < 1e-12
+    let c = shape_cylinder(2.0, 5.0, 24)
+    c.rotate_deg(17.0, -29.0, 41.0)
+    c.translate(sc.v3(10.0, -4.0, 3.0))
+    let inv = sc.check.compute(c)
+    let sharp = sc.check.blueprint(c, std.f64.cos(sc.radians(22.0)))
+    assert inv.volume == sharp.volume && inv.components == 1 && inv.watertight && sharp.watertight
+    assert std.f64.abs(inv.volume - 0.5 * 24.0 * 4.0 * std.f64.sin(std.f64.TAU / 24.0) * 5.0) < 1e-9
+    // Two rims are creases; the 24 sides turn 15 degrees at a time.
+    assert sharp.feature_edges.len() == 48 && sharp.smooth_edges.len() == 24
+    let two = shape_sphere(0.8, 16, 12)
+    let other = shape_sphere(0.8, 16, 12)
+    other.translate(sc.v3(5.0, 0.0, 0.0))
+    two.append(other)
+    let both = sc.check.compute(two)
+    assert both.components == 2 && both.watertight && both.genus == 0
+    assert sc.check.compute(shape_torus(2.0, 0.5, 24, 16)).genus == 1
+    assert sc.check.compute(shape_plate(6.0, 2.0, 1.0, [Hole { x: -2.0, y: 0.0, r: 0.5 }, Hole { x: 2.0, y: 0.0, r: 0.5 }])).genus == 2
+}
+
+test "volumes keep the digits that matter" {
+    for (v, text) in [
+        (0.0f64, "0.000"), (-0.0, "-0.000"), (1e-6, "1.00e-6"), (-1e-6, "-1.00e-6"), (0.00456, "0.00456"), (-0.00456, "-0.00456")
+        (0.01, "0.010"), (-0.01, "-0.010"), (1.5705, "1.571"), (-1.5705, "-1.571"), (12.345, "12.345"), (999999.999, "999999.999")
+        (2.5e7, "25000000.000")
+    ] {
+        assert sc.check.volume_text(v) == text
+        assert sc.check.volume_text(v, true) == (if v.to_bits() >> 63 == 0 { "+$text" } else { text.clone() })
+    }
+    for m in [shape_box(2.0, 3.0, 4.0), shape_box(100.0, 100.0, 0.01), shape_sphere(0.75, 24, 16)] {
+        let inv = sc.check.compute(m)
+        let want = inv.signed_volume / std.f64.pow(inv.surface_area, 1.5)
+        assert std.f64.abs(inv.compactness() - want) <= std.f64.abs(want) * 1e-14 + 1e-15
+        assert !inv.has_negligible_volume()
+    }
+}
+
+test "the summary line of a part" {
+    let inv = sc.check.compute(shape_cylinder(3.0, 8.0, 24))
+    assert inv.summary_line("peg_0") == "- peg_0: V=48 F=26 WT=ok NM=0 B=0 g=0 vol=223.620 bbox=[-3.00,-3.00,-4.00]..[3.00,3.00,4.00] size=[6.00,6.00,8.00]\n  tags: bottom(1) side(24) top(1)"
+    inv.consistent_winding = false
+    inv.non_manifold_verts = 2
+    inv.nan_verts = 1
+    inv.genus = -1
+    inv.volume = 0.00456
+    inv.bbox_min = sc.check.Triple { x: -0.0, y: -12.345, z: 0.005 }
+    inv.bbox_max = sc.check.Triple { x: 1234.56, y: 1e8, z: 9.995 }
+    inv.tags = Map.new()
+    for k in 0..10u64 { inv.tags.insert("t0$k", k * 11 + 1) }
+    assert inv.summary_line("part") == "- part: V=48 F=26 WT=BAD NM=0 B=0 NMV=2 CW=BAD NaN=1 g=-1 vol=0.00456 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56) t06(67) t07(78)"
+    inv.tags = Map.new()
+    assert inv.summary_line("part").ends_with("size=[6.00,6.00,8.00]")
+}
+
+test "links of random pairs are the sorted neighbours, once each" {
+    verify.property(seed: 24, trials: 500) { mut t =>
+        let n = t.pick(12) + 1
+        let pairs: Vec<(u32, u32)> = [(t.pick(n).to_u32(), t.pick(n).to_u32()) for _ in 0..t.pick(30)]
+        let l = sc.check.links(n, pairs)
+        let ok = true
+        for i in 0..n {
+            let want = [k.to_u32() for k in 0..n if k != i && (pairs.any { p => (p.0.to_u64() == i && p.1.to_u64() == k) || (p.1.to_u64() == i && p.0.to_u64() == k) })]
+            ok = ok && l.of(i) == want
+        }
+        ok
+    }
+}
+test "faces are linked over shared edges" {
+    let m = sc.check.shape_box(1.0, 1.0, 1.0)
+    let l = sc.check.face_links(m)
+    for fi in 0..6u64 { assert l.of(fi).len() == 4 && (l.of(fi).all { k => k.to_u64() != fi }) }
+}
+
+test "a skin without faults is measured like any other" {
+    verify.property(seed: 881, trials: 3000) { mut t =>
+        let m = sc.Mesh.new()
+        let n = t.pick(5) + 3
+        for i in 0..n + 2 { m.verts.push(sc.v3(i.to_f64(), 0.0, 0.0)) }
+        // A double cone, with some of its faces joined, folded, turned, doubled or left out.
+        for i in 0..n {
+            m.faces.push(sc.Face.new(sc.Ring.tri(i, (i + 1) % n, n), 0, 1))
+            m.faces.push(sc.Face.new(sc.Ring.tri((i + 1) % n, i, n + 1), 0, 1))
+        }
+        for _ in 0..t.pick(3) {
+            let f = t.pick(m.faces.len())
+            match t.pick(5) {
+                0 => { m.faces[f].reverse() }
+                1 => { m.faces.push(m.faces[f].clone()) }
+                2 => { let _ = m.faces.try_remove(f) }
+                3 => { m.faces[f].ring.set(t.pick(3), t.pick(n + 2)) }
+                _ => {
+                    let (a, b) = (t.pick(n + 2), t.pick(n + 2))
+                    let folded = sc.Ring.quad(a, b, a, t.pick(n + 2))
+                    if t.pick(2) == 0 { m.faces = [] }
+                    m.faces.push(sc.Face.new(folded, 0, 1))
+                }
+            }
+        }
+        if m.faces.is_empty() { return true }
+        let slow = any_topology(m)
+        match closed_topology(m) {
+            .Some(quick) => quick == slow
+            .None => !slow.is_closed() || !slow.consistent_winding || slow.pinched > 0 || slow.invalid_faces > 0
+        }
+    }
+}
+
+test "a bent face measures what its triangles do" {
+    // A square of side 2 with one corner lifted by 1. Its mean normal has the length 4.123, less than any surface through the corners.
+    let m = sc.Mesh.new()
+    for p in [sc.v3(0.0, 0.0, 0.0), sc.v3(2.0, 0.0, 0.0), sc.v3(2.0, 2.0, 1.0), sc.v3(0.0, 2.0, 0.0)] { m.verts.push(p) }
+    let _ = m.add_face([0, 1, 2, 3], 0, "")
+    let cut = sc.Mesh.new()
+    cut.verts = m.verts.clone()
+    for t in m.triangulate_face(0) { let _ = cut.add_face([t[0], t[1], t[2]], 0, "") }
+    let (whole, parts) = (compute(m), compute(cut))
+    assert std.f64.abs(whole.surface_area - parts.surface_area) < 1e-12
+    assert whole.surface_area > 4.13
+    assert std.f64.abs(whole.signed_volume - parts.signed_volume) < 1e-12
+}

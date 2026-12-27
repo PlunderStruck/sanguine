@@ -1,0 +1,384 @@
+namespace sc.repair
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(1000001).to_f64() / 1000000.0 }
+priv fn mend(m: sc.Mesh) -> sc.repair.Repaired { sc.repair.repair_mesh(m, sc.repair.RepairOptions {}) }
+priv fn volume(m: sc.Mesh) -> f64 { sc.check.compute(m).signed_volume }
+/// Without the faces that carry `tag`.
+priv fn without(m: sc.Mesh, tag: str) -> sc.Mesh {
+    let out = m.clone()
+    out.faces.retain { f => !f.tags.has(tag) }
+    out
+}
+priv fn both(a: sc.Mesh, b: sc.Mesh) -> sc.Mesh {
+    let m = a.clone()
+    m.append(b)
+    m
+}
+/// Every triangle with vertices of its own, as in an STL file, moved by up to `jitter`.
+priv fn soup(mut t: std.Tape, m: sc.Mesh, jitter: f64) -> sc.Mesh {
+    let out = sc.Mesh.new()
+    for fi in 0..m.faces.len() { for tri in m.triangulate_face(fi) {
+        let ids: Vec<u64> = []
+        for v in tri { ids.push(out.add_vert(m.verts[v].add(sc.v3(real(mut t, -jitter, jitter), real(mut t, -jitter, jitter), real(mut t, -jitter, jitter))))) }
+        let _ = out.add_face(ids, 1, "")
+    } }
+    out
+}
+priv fn some_shape(mut t: std.Tape) -> sc.Mesh {
+    match t.pick(6) {
+        0 => sc.check.shape_box(real(mut t, 1.0, 10.0), real(mut t, 1.0, 10.0), real(mut t, 1.0, 10.0))
+        1 => sc.check.shape_cylinder(real(mut t, 0.5, 5.0), real(mut t, 1.0, 8.0), t.pick(12) + 12)
+        2 => sc.check.shape_sphere(real(mut t, 0.5, 5.0), t.pick(9) + 4, t.pick(6) + 3)
+        3 => sc.check.shape_pipe(2.0, real(mut t, 0.5, 1.7), real(mut t, 1.0, 4.0), t.pick(12) + 5)
+        4 => sc.check.shape_torus(3.0, real(mut t, 0.4, 1.5), t.pick(9) + 6, t.pick(6) + 4)
+        _ => sc.check.shape_plate(9.0, 5.0, 1.0, [sc.check.Hole { x: -2.0, y: real(mut t, -1.0, 1.0), r: 1.0, n: t.pick(12) + 5 }, sc.check.Hole { x: 2.0, y: 0.3, r: real(mut t, 0.3, 1.4), n: 9 }])
+    }
+}
+
+test "a missing face, a triangle soup, a fin and a corner on an edge" {
+    let open = sc.check.shape_box(2.0, 2.0, 2.0)
+    let _ = open.faces.pop()?
+    let r = mend(open)
+    assert r.report.watertight_after && r.report.holes_filled == 1 && r.report.fill_triangles == 2 && r.problem == .None
+    assert std.f64.abs(volume(r.mesh) - 8.0) < 1e-12
+
+    // Half of the triangles turned, one face without area, one there twice.
+    let box = sc.check.shape_box(2.0, 2.0, 2.0)
+    let loose = sc.Mesh.new()
+    for fi in 0..box.faces.len() { for t in box.triangulate_face(fi) {
+        let i = [loose.add_vert(box.verts[v]) for v in t]
+        let _ = loose.add_face(if fi % 2 == 0 { [i[0], i[2], i[1]] } else { [i[0], i[1], i[2]] }, 2, "")
+    } }
+    let d = loose.add_vert(sc.ZERO)
+    let _ = loose.add_face([d, d, d], 2, "")
+    let _ = loose.add_face(loose.faces[0].ring.view().to_vec(), 2, "")
+    let s = mend(loose)
+    assert s.report.watertight_after && s.mesh.verts.len() == 8 && s.mesh.faces.len() == 12
+    assert s.report.welded_verts == 28 && s.report.removed_degenerate_faces == 1 && s.report.removed_duplicate_faces == 1 && s.report.flipped_faces == 6
+    assert std.f64.abs(volume(s.mesh) - 8.0) < 1e-12
+
+    let fin = sc.check.shape_box(2.0, 2.0, 2.0)
+    let tip = fin.add_vert(sc.v3(3.0, 0.0, 0.0))
+    let _ = fin.add_face([fin.faces[0].ring.at(0), fin.faces[0].ring.at(1), tip], 3, "")
+    assert sc.check.compute(fin).non_manifold_edges == 1
+    let f = mend(fin)
+    assert f.report.watertight_after && f.report.pruned_non_manifold_faces == 1 && f.mesh.faces.len() == 6 && f.mesh.verts.len() == 8
+
+    // The top is cut in two, but the walls below do not have the new corners.
+    let tj = sc.check.shape_box(2.0, 2.0, 2.0)
+    let a = tj.add_vert(sc.v3(0.0, -1.0, 1.0))
+    let b = tj.add_vert(sc.v3(0.0, 1.0, 1.0))
+    tj.faces[0].ring = sc.Ring.quad(4, a, b, 7)
+    let _ = tj.add_face([a, 5, 6, b], 4, "")
+    assert sc.check.compute(tj).boundary_edges > 0
+    let j = mend(tj)
+    assert j.report.watertight_after && j.report.split_t_junctions == 2 && j.report.holes_filled == 0 && std.f64.abs(volume(j.mesh) - 8.0) < 1e-12
+    assert j.report.summary("tj") == "repair(tj): WT=ok NM=0->0 B=6->0 (welded=0 degen=0 dup=0 tjunc=2 flipped=0 holes=0 fill_tris=0)"
+}
+
+test "spoiled files come back closed, right way out and as big as before" {
+    verify.property(seed: 131, trials: 400) { mut t =>
+        let base = some_shape(mut t)
+        // A closed shape without one face, or the same with every face.
+        let gone = if t.pick(4) == 3 { base.faces.len() } else { t.pick(base.faces.len()) }
+        let kept = base.clone()
+        if gone < base.faces.len() { let _ = kept.faces.remove(gone)? }
+        let bad = soup(mut t, kept, 1e-9)
+        let inside_out = t.pick(2) == 0
+        for f in mut bad.faces { if (t.pick(5) == 0) != inside_out { f.reverse() } }
+        let d = bad.add_vert(sc.v3(123.0, 456.0, 789.0))
+        let _ = bad.add_face([d, d, d], 1, "")
+        let _ = bad.add_face(bad.faces[0].ring.view().to_vec(), 1, "")
+        let fin = t.pick(2) == 0
+        if fin {
+            let tip = bad.add_vert(sc.v3(50.0, 50.0, 50.0))
+            let _ = bad.add_face([bad.faces[1].ring.at(0), bad.faces[1].ring.at(1), tip], 1, "")
+        }
+        let size = [1.0f64, 1e-4, 1e4][t.pick(3)]
+        bad.scale(sc.v3(size, size, size))
+        base.scale(sc.v3(size, size, size))
+        let r = mend(bad)
+        let inv = sc.check.compute(r.mesh)
+        let whole = volume(base)
+        // On the rim of the hole the fin counts as part of the skin.
+        let fair = !fin || r.report.pruned_non_manifold_faces > 0
+        r.report.watertight_after && inv.watertight && r.problem == .None && inv.signed_volume > 0.0 && (!fair || std.f64.abs(inv.signed_volume - whole) < 0.35 * whole)
+    }
+}
+
+test "a good mesh comes back exactly as it was" {
+    verify.property(seed: 132, trials: 300) { mut t =>
+        let m = some_shape(mut t)
+        if t.pick(2) == 0 {
+            // A hollow, with something loose in it.
+            let room = sc.check.shape_box(1.0, 0.8, 0.6)
+            room.flip_winding()
+            m = both(both(sc.check.shape_box(2.0, 2.0, 2.0), room), sc.check.shape_box(0.2, 0.2, 0.2))
+        }
+        if t.pick(3) == 0 { m = both(m, sc.check.box_at(1.0, 1.0, 1.0, sc.v3(30.0, 0.0, 0.0))) }
+        let _ = m.add_vert(sc.v3(1.0, 2.0, 3.0))
+        let size = [1.0f64, 1e-6, 1e5][t.pick(3)]
+        m.scale(sc.v3(size, size, size))
+        let r = mend(m)
+        r.mesh == m && r.problem == .None && r.report.watertight_before && r.report.watertight_after && r.report.flipped_faces == 0
+    }
+}
+
+test "a closed mesh that is inside out is only turned" {
+    let m = sc.check.shape_pipe(2.0, 1.0, 3.0, 20)
+    let wrong = m.clone()
+    wrong.flip_winding()
+    let r = mend(wrong)
+    assert r.mesh == m && r.report.flipped_faces == m.faces.len()
+    let kept = sc.repair.repair_mesh(wrong, sc.repair.RepairOptions { fix_winding: false })
+    assert kept.mesh == wrong && kept.report.flipped_faces == 0
+
+    // Turned as a whole, a hollow stays a hollow.
+    let room = sc.check.shape_box(1.0, 1.0, 1.0)
+    room.flip_winding()
+    let shell = both(sc.check.shape_box(2.0, 2.0, 2.0), room)
+    let turned = shell.clone()
+    turned.flip_winding()
+    assert mend(turned).mesh == shell
+    // So does one whose faces are mixed up.
+    for fi in [1u64, 3, 7, 8] { turned.faces[fi].reverse() }
+    let mixed = mend(turned)
+    assert mixed.report.watertight_after && std.f64.abs(volume(mixed.mesh) - 7.0) < 1e-12
+}
+
+test "bodies that touch along an edge or at a corner keep all their faces" {
+    let box = sc.check.shape_box(1.0, 1.0, 1.0)
+    let spots: Vec<sc.V3> = [sc.v3(1.0, 1.0, 0.0), sc.v3(1.0, 1.0, 1.0), sc.v3(1.0, 0.0, 1.0), sc.v3(0.0, -1.0, 1.0)]
+    for at in spots {
+        let two = both(box, sc.check.box_at(1.0, 1.0, 1.0, at))
+        two.weld_and_clean(1e-9)
+        assert !sc.check.compute(two).watertight
+        let r = mend(two)
+        assert r.report.watertight_after && r.mesh.faces.len() == 12 && r.report.pruned_non_manifold_faces == 0 && std.f64.abs(volume(r.mesh) - 2.0) < 1e-12
+        // Also when the file lost which way the faces run.
+        for fi in [0u64, 4, 5, 9] { two.faces[fi].reverse() }
+        let s = mend(two)
+        assert s.report.watertight_after && s.mesh.faces.len() == 12 && std.f64.abs(volume(s.mesh) - 2.0) < 1e-12
+    }
+}
+
+test "an edge the body touches twice is told apart" {
+    // A 3 x 3 board without the middle and one corner. Its two neighbours touch only along the line between those.
+    let m = sc.Mesh.new()
+    let full: fn(i64, i64, i64) -> bool = { x, y, z => z == 0 && x >= 0 && y >= 0 && x < 3 && y < 3 && !(x == 1 && y == 1) && !(x == 2 && y == 2) }
+    let id: fn(i64, i64, i64) -> u64 = { x, y, z => (x + 4 * y + 16 * z).to_u64() }
+    for z in 0..2i64 { for y in 0..4i64 { for x in 0..4i64 { let _ = m.add_vert(sc.v3(x.to_f64(), y.to_f64(), z.to_f64())) } } }
+    for y in 0..3i64 { for x in 0..3i64 {
+        if !full(x, y, 0) { continue }
+        let _ = m.add_face([id(x, y, 1), id(x + 1, y, 1), id(x + 1, y + 1, 1), id(x, y + 1, 1)], 0, "")
+        let _ = m.add_face([id(x, y, 0), id(x, y + 1, 0), id(x + 1, y + 1, 0), id(x + 1, y, 0)], 0, "")
+        if !full(x, y - 1, 0) { let _ = m.add_face([id(x, y, 0), id(x + 1, y, 0), id(x + 1, y, 1), id(x, y, 1)], 0, "") }
+        if !full(x, y + 1, 0) { let _ = m.add_face([id(x + 1, y + 1, 0), id(x, y + 1, 0), id(x, y + 1, 1), id(x + 1, y + 1, 1)], 0, "") }
+        if !full(x - 1, y, 0) { let _ = m.add_face([id(x, y + 1, 0), id(x, y, 0), id(x, y, 1), id(x, y + 1, 1)], 0, "") }
+        if !full(x + 1, y, 0) { let _ = m.add_face([id(x + 1, y, 0), id(x + 1, y + 1, 0), id(x + 1, y + 1, 1), id(x + 1, y, 1)], 0, "") }
+    } }
+    let before = sc.check.compute(m)
+    assert before.non_manifold_edges == 1 && before.boundary_edges == 0
+    let r = mend(m)
+    assert r.report.watertight_after && r.report.pruned_non_manifold_faces == 0 && r.mesh.faces.len() == m.faces.len() && std.f64.abs(volume(r.mesh) - 7.0) < 1e-12
+}
+
+test "walls inside a body go, and the skin stays" {
+    // Two blocks face to face share a wall once their corners are merged.
+    let two = both(sc.check.shape_box(1.0, 1.0, 1.0), sc.check.box_at(1.0, 1.0, 3.0, sc.v3(0.0, 0.0, 2.0)))
+    two.weld_and_clean(1e-9)
+    let r = mend(two)
+    assert r.report.watertight_after && r.report.removed_duplicate_faces == 1 && r.report.pruned_non_manifold_faces == 1
+    assert r.mesh.faces.len() == 10 && std.f64.abs(volume(r.mesh) - 4.0) < 1e-12 && r.report.holes_filled == 0
+    // Two fins on one edge go together.
+    let fins = sc.check.shape_box(1.0, 1.0, 1.0)
+    for p in [sc.v3(3.0, 0.0, 3.0), sc.v3(0.0, 3.0, 4.0)] {
+        let tip = fins.add_vert(p)
+        let _ = fins.add_face([6, 7, tip], 0, "")
+    }
+    let f = mend(fins)
+    assert f.report.pruned_non_manifold_faces == 2 && f.mesh.faces.len() == 6 && f.report.watertight_after
+    // A flange around the outside of a stack goes as a whole.
+    let n: u64 = 12
+    let lower = without(sc.check.shape_cylinder(1.0, 1.0, n), "top")
+    let upper = without(sc.check.shape_cylinder(1.0, 1.0, n), "bottom")
+    upper.translate(sc.v3(0.0, 0.0, 1.0))
+    let stack = both(lower, upper)
+    let rim = stack.verts.len()
+    for i in 0..n {
+        let a = std.f64.TAU * i.to_f64() / n.to_f64()
+        for k in [1.0f64, 3.0] { let _ = stack.add_vert(sc.v3(k * std.f64.cos(a), k * std.f64.sin(a), 0.5)) }
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let _ = stack.add_face([rim + 2 * i, rim + 2 * i + 1, rim + 2 * j + 1, rim + 2 * j], 0, "flange")
+    }
+    let s = mend(stack)
+    assert s.report.watertight_after && s.report.pruned_non_manifold_faces == n && s.mesh.faces.len() == 2 * n + 2
+}
+
+test "a pipe without end faces gets rings, not lids" {
+    provide { std.tasks.PoolTasks } {
+        let pipe = sc.check.shape_pipe(2.0, 1.0, 3.0, 24)
+        let open = without(without(pipe, "top"), "bottom")
+        let r = mend(open)
+        assert r.report.watertight_after && r.report.holes_filled == 4 && std.f64.abs(volume(r.mesh) - volume(pipe)) < 1e-9
+        assert !sc.check.has_self_intersections(r.mesh) && sc.check.compute(r.mesh).genus == 1
+        // A tube standing in the mouth of a wider cup is a body of its own.
+        let cup = without(sc.check.shape_cylinder(3.0, 2.0, 24), "top")
+        let tube = without(sc.check.shape_cylinder(1.0, 2.0, 24), "top")
+        assert mend(both(cup, tube)).mesh.faces.len() == 2 * (25 + 22)
+    }
+}
+
+test "plates with any holes, without their top and bottom, are closed as they were" {
+    verify.property(seed: 133, trials: 300) { mut t =>
+        let count = t.pick(6) + 1
+        let holes: Vec<sc.check.Hole> = []
+        for i in 0..count {
+            holes.push(sc.check.Hole { x: (i.to_f64() - (count - 1).to_f64() / 2.0) * 2.2, y: real(mut t, -1.5, 1.5), r: real(mut t, 0.1, 1.0), n: t.pick(20) + 4 })
+        }
+        let m = sc.check.shape_plate(2.2 * count.to_f64() + 1.0, 6.0, 1.0, holes)
+        if t.pick(2) == 0 { m.rotate_deg(real(mut t, 0.0, 90.0), real(mut t, 0.0, 90.0), real(mut t, 0.0, 90.0)) }
+        let size = [1.0f64, 1e-4, 1e4][t.pick(3)]
+        m.scale(sc.v3(size, size, size))
+        let r = mend(without(without(m, "top"), "bottom"))
+        let inv = sc.check.compute(r.mesh)
+        inv.watertight && inv.genus == count.to_i64() && std.f64.abs(inv.signed_volume - volume(m)) < 1e-9 * volume(m)
+            && r.report.holes_filled == 2 * count + 2 && std.f64.abs(inv.surface_area - sc.check.compute(m).surface_area) < 1e-9 * inv.surface_area
+    }
+}
+
+test "caps of jagged outlines cover exactly the outline" {
+    verify.property(seed: 134, trials: 300) { mut t =>
+        // A star with random spikes, some corners on one line.
+        let n = t.pick(60) + 3
+        let outline: Vec<(f64, f64)> = []
+        for i in 0..n {
+            let a = std.f64.TAU * i.to_f64() / n.to_f64()
+            let r = if t.pick(3) == 0 { 1.0 } else { real(mut t, 0.05, 3.0) }
+            outline.push((r * std.f64.cos(a), r * std.f64.sin(a)))
+        }
+        let m = sc.check.shape_extrusion(outline, 1.0)
+        let r = mend(without(m, "top"))
+        let caps = 0.0
+        for fi in 0..r.mesh.faces.len() { if r.mesh.faces[fi].tags.has("repaired") { caps += r.mesh.face_area(fi) } }
+        let top = m.face_area(1)
+        r.report.watertight_after && r.report.fill_triangles == n - 2 && std.f64.abs(caps - top) < 1e-12 * top
+    }
+}
+
+test "a bent hole is not closed along an edge that is there already" {
+    // Two sides of a corner. Seen from the front, the corner lies on the line between the far ends.
+    let m = sc.Mesh.new()
+    let v = [m.add_vert(p) for p in [sc.ZERO, sc.v3(10.0, 0.0, 0.0), sc.v3(0.0, 10.0, 0.0), sc.v3(0.0, 0.0, 10.0)]]
+    let _ = m.add_face([v[0], v[1], v[2]], 0, "")
+    let _ = m.add_face([v[0], v[1], v[3]], 0, "")
+    let r = mend(m)
+    assert r.report.watertight_after && r.report.fill_triangles == 2 && std.f64.abs(volume(r.mesh) - 500.0 / 3.0) < 1e-9
+}
+
+test "holes that meet at a corner are closed one by one" {
+    // A 4 x 4 field of a box top without two fields that touch at a corner, and a third apart.
+    let m = without(sc.check.shape_box(4.0, 4.0, 1.0), "top")
+    let at = m.verts.len()
+    for y in 0..5u64 { for x in 0..5u64 { let _ = m.add_vert(sc.v3(x.to_f64() - 2.0, y.to_f64() - 2.0, 0.5)) } }
+    for y in 0..4u64 { for x in 0..4u64 {
+        if (x == 1 && y == 1) || (x == 2 && y == 2) || (x == 3 && y == 0) { continue }
+        let a = at + 5 * y + x
+        let _ = m.add_face([a, a + 1, a + 6, a + 5], 0, "field")
+    } }
+    let r = mend(m)
+    assert r.report.watertight_after && r.report.holes_filled == 3 && r.report.fill_triangles == 6 && std.f64.abs(volume(r.mesh) - 16.0) < 1e-12
+}
+
+test "colours, texture places, surfaces and materials stay on the faces" {
+    let m = without(sc.check.shape_box(2.0, 2.0, 2.0), "right")
+    m.materials = [sc.Material.standard(), sc.Material.standard()]
+    for f in mut m.faces { f.mat_id = 1 }
+    m.faces[0].uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    m.faces[0].colors = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]
+    m.faces[1].uvs = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+    m.faces[1].reverse()
+    // A corner in the middle of the first side of the top.
+    let mid = m.add_vert(sc.v3(0.5, -1.0, 1.0))
+    m.faces[2].ring = sc.Ring.from([0, 1, 5, mid, 4])
+    m.smooth_spans = [sc.SmoothSpan { face_end: 2, smooth: sc.Smooth { angle_deg: .None } }, sc.SmoothSpan { face_end: 5, smooth: sc.Smooth {} }]
+    let r = mend(m)
+    assert r.report.watertight_after && r.report.split_t_junctions == 1 && r.report.flipped_faces == 1 && r.report.holes_filled == 1
+    let top = r.mesh.faces[0]
+    assert top.uvs == [[0.0, 0.0], [0.75, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] && top.colors[1] == [0.75, 0.0, 0.0, 1.0]
+    assert r.mesh.faces[1].uvs == [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+    assert top.surface == m.faces[0].surface && top.lineage == m.faces[0].lineage && top.op_id == 1 && r.mesh.surfaces == m.surfaces
+    assert r.mesh.faces[1].surface == .Some(sc.SurfaceRef { id: 1, same_sense: false })
+    for fi in 5..7u64 {
+        let f = r.mesh.faces[fi]
+        assert f.tags.has("repaired") && f.mat_id == 1 && f.lineage >= m.next_lineage
+    }
+    assert r.mesh.face_smooth(1).angle_deg == .None && r.mesh.face_smooth(2) == sc.Smooth {} && r.mesh.smooth_spans[r.mesh.smooth_spans.len() - 1].face_end == 7
+}
+
+test "what cannot be closed says why" {
+    // A band with half a twist has one side only.
+    let band = sc.Mesh.new()
+    let n: u64 = 12
+    for i in 0..n {
+        let a = std.f64.TAU * i.to_f64() / n.to_f64()
+        for s in [-0.5f64, 0.5] {
+            let r = 2.0 + s * std.f64.cos(a / 2.0)
+            let _ = band.add_vert(sc.v3(r * std.f64.cos(a), r * std.f64.sin(a), s * std.f64.sin(a / 2.0)))
+        }
+    }
+    for i in 0..n - 1 { let _ = band.add_face([2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2], 0, "") }
+    let _ = band.add_face([2 * n - 2, 2 * n - 1, 0, 1], 0, "")
+    let r = mend(band)
+    assert !r.report.watertight_after && r.report.boundary_after == 0 && r.report.non_manifold_after == 0
+    assert (r.problem ?? "") == "the faces join into a one-sided band, so no side can be the outside"
+    let open = without(sc.check.shape_box(2.0, 2.0, 2.0), "top")
+    let s = sc.repair.repair_mesh(open, sc.repair.RepairOptions { fill_holes: false })
+    assert !s.report.watertight_after && s.mesh.faces.len() == 5 && (s.problem ?? "") == "4 open edges are left, because filling holes was switched off"
+    assert s.report.summary("cup") == "repair(cup): WT=OPEN NM=0->0 B=4->4 (welded=0 degen=0 dup=0 tjunc=0 flipped=0 holes=0 fill_tris=0)"
+    open.faces[2].reverse()
+    let u = sc.repair.repair_mesh(open, sc.repair.RepairOptions { fix_winding: false })
+    assert (u.problem ?? "") == "neighbouring faces run opposite ways, and turning faces was switched off" && u.report.boundary_after == 0
+    let none = sc.Mesh.new()
+    assert (mend(none).problem ?? "") == "no face with any area is left"
+    let dot = none.add_vert(sc.ZERO)
+    let _ = none.add_face([dot, dot, dot], 0, "")
+    let _ = none.add_face([dot, 7, 9], 0, "")
+    assert (mend(none).problem ?? "") == "no face with any area is left" && mend(none).report.removed_degenerate_faces == 2
+}
+
+test "whatever comes in goes out closed, or with the reason" {
+    verify.property(seed: 135, trials: 4000) { mut t =>
+        let m = sc.Mesh.new()
+        // Points on a small grid touch, repeat and line up all the time.
+        let grid = t.pick(3) > 0
+        let n = t.pick(12) + 1
+        for _ in 0..n {
+            m.verts.push(if t.pick(60) == 0 { sc.v3(std.f64.NAN, 0.0, 1.0) } else if grid { sc.v3(t.pick(3).to_f64(), t.pick(3).to_f64(), t.pick(3).to_f64()) } else { sc.v3(real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0)) })
+        }
+        for _ in 0..t.pick(30) {
+            let ids: Vec<u64> = [t.pick(if t.pick(80) == 0 { n + 2 } else { n }) for _ in 0..t.pick(5) + 2]
+            let _ = m.add_face(ids, 0, "")
+        }
+        let o = sc.repair.RepairOptions { weld_tol: if t.pick(5) == 0 { 0.3 } else { 0.0 }, fill_holes: t.pick(5) > 0, fix_winding: t.pick(5) > 0 }
+        let r = sc.repair.repair_mesh(m, o)
+        let inv = sc.check.compute(r.mesh)
+        let why = r.problem ?? ""
+        let told = if inv.watertight { why == "" } else { why != "" && !why.ends_with("could not be joined") }
+        // With everything switched on, only a one-sided or an empty mesh is left open.
+        let allowed = inv.watertight || !o.fill_holes || !o.fix_winding || why.starts_with("the faces join") || inv.faces == 0
+        // What is closed stays as it is. A bent face with many corners is left out: turning it bends it another way.
+        let bent = r.mesh.faces.any { f => f.ring.len() > 3 }
+        let again = sc.repair.repair_mesh(r.mesh, sc.repair.RepairOptions { fix_winding: o.fix_winding })
+        assert told
+        assert allowed
+        assert r.report.watertight_after == inv.watertight && r.report.boundary_after == inv.boundary_edges && inv.nan_verts == 0
+        assert inv.non_manifold_edges == 0
+        assert inv.non_manifold_verts == 0
+        assert !o.fill_holes || inv.boundary_edges == 0
+        assert !inv.watertight || bent || again.mesh == r.mesh
+        true
+    }
+}

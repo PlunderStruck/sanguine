@@ -1,0 +1,128 @@
+namespace sc.mcp
+
+priv fn found(json: str, path: str) -> std.json.Value {
+    let v = std.json.Value.parse(json) ?? .Null
+    if path.is_empty() { v } else { sc.export.find(v, path) }
+}
+priv fn words(v: std.json.Value, key: str) -> Vec<str> { [(sc.export.find(v, if key.is_empty() { "$i" } else { "$i.$key" })).as_str() ?? "?" for i in 0..v.len()] }
+priv fn why<T>(move r: std.Result<T, sc.Error>) -> str { match move r { .Ok(_) => "", .Err(e) => e.msg.clone() } }
+
+test "prompts and resources can be read, and a wrong name lists the right ones" {
+    assert words(found(tools_text(), ""), "name") == ["eval", "inspect", "tx", "export"]
+    assert words(found(prompts_text(), ""), "name") == ["print-ready-part", "visual-review", "assembly-check"]
+    for name in ["print-ready-part", "visual-review", "assembly-check"] { assert found(prompt_text(name, .Null)?, "messages.0.content.type").as_str() == .Some("text") }
+    let named = prompt_text("print-ready-part", std.json.Value.parse("{\"part\":\"a \\\"bracket\\\"\\n\"}")?)?
+    assert (found(named, "messages.0.content.text").as_str() ?? "").starts_with("Design a \"bracket\" in ")
+    assert why(try prompt_text("nope", .Null)).contains("print-ready-part") && why(try prompt_text("nope", .Null)).contains("assembly-check")
+    let uris = words(found(resources_text(), ""), "uri")
+    assert uris == ["sanguine://spec", "sanguine://spec/patterns", "sanguine://spec/deform", "sanguine://spec/curves", "sanguine://spec/forms", "sanguine://spec/uv", "sanguine://spec/normals", "sanguine://spec/remesh", "sanguine://spec/scene", "sanguine://spec/stdlib", "sanguine://spec/limits"]
+    for t in sc.lang.TOPICS { std.test.assert_eq("$t can be read", uris.contains("sanguine://spec/$t"), true) }
+    for uri in uris {
+        let uri = uri.clone()
+        let body = resource_text(uri)?
+        assert (found(body, "contents.0.uri").as_str() ?? "") == uri && (found(body, "contents.0.text").as_str() ?? "").len() > 100
+    }
+    assert why(try resource_text("sanguine://spec/bogus")).contains("sanguine://spec/deform")
+}
+
+test "every topic and mode that the schema names is there" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let tools = tools_text()
+        let topics = words(found(tools, "1.inputSchema.properties.topic.enum"), "")
+        for t in sc.lang.TOPICS { std.test.assert_eq(t, topics.contains(t), true) }
+        std.test.assert_eq("normals are under uv", [t.clone() for t in topics if !sc.lang.TOPICS.to_vec().contains(t)], ["normals"])
+        let e = engine()
+        for t in topics { assert e.ok("inspect", "{\"topic\":\"$t\"}").len() > 100 }
+        assert e.ok("inspect", "{\"topic\":\"normals\"}").contains("Smooth Normals")
+        for f in ["def cbore_hole(", "def heatset_boss(", "def d_shaft("] { assert e.ok("inspect", "{\"topic\":\"stdlib\"}").contains(f) }
+        assert e.ok("eval", "{\"code\":\"a = box(2,2,2)\\ncamera((5,-6,4), (0,0,0), name='left')\"}").starts_with("OK ")
+        // A blank topic is none.
+        assert e.ok("inspect", "{\"topic\":\"   \"}").contains("parts=1")
+        let facts = e.ok("inspect", "{\"part\":\"a\"}")
+        assert facts.contains("features(a):") && facts.contains("planes(6):") && facts.contains("sym=XYZ")
+        assert e.no("nope", "{}") == "ERR: unknown tool 'nope' (valid: eval, inspect, tx, export)"
+        let modes = words(found(tools, "0.inputSchema.properties.mode.enum"), "")
+        let views = words(found(tools, "0.inputSchema.properties.view.enum"), "")
+        assert modes == ["shaded", "section", "wire", "scale", "photo"] && views == ["quad", "front", "back", "right", "left", "top", "iso", "camera"]
+        assert words(found(tools, "3.inputSchema.properties.mode.enum"), "") == modes && found(tools, "3.inputSchema.properties.view.description").as_str() == .Some("${std.text.join(views, "|")}[:NAME]")
+        views.push("camera:left")
+        for m in modes { for v in views {
+            let said = e.ask("export", "{\"path\":\"/a.png\",\"mode\":\"$m\",\"view\":\"$v\",\"size\":128,\"scene\":true}")
+            // Cuts and rulers belong to straight views.
+            if v.starts_with("camera") && (m == "section" || m == "scale") { assert said.bad && said.text.contains("needs a named view"); continue }
+            assert !said.bad && said.pictures.len() == 1 && said.pictures[0].bytes[1..4] == [80u8, 78, 71]
+        } }
+    }
+}
+
+test "an argument that no tool knows is refused with the names it has" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        assert e.ok("eval", "{\"code\":\"b = box(1, 1, 1)\"}").starts_with("OK ")
+        for (tool, args, says) in [
+            ("export", "{\"path\":\"/cam.png\",\"scene\":true,\"camera\":{\"eye\":[3,-4,2]}}", "ERR: export: unknown argument 'camera' (valid: inline, mode, part, path, paths, scene, size, view)"),
+            ("eval", "{\"code\":\"c = box(1, 1, 1)\",\"stirct\":false}", "ERR: eval: unknown argument 'stirct' (valid: code, inline, mode, out, part, scene, size, strict, view)"),
+            ("inspect", "{\"lnit\":true}", "ERR: inspect: unknown argument 'lnit' (valid: lint, part, topic)"),
+            ("tx", "{\"action\":\"checkpoint\",\"name\":\"v1\"}", "ERR: tx: unknown argument 'name' (valid: action, tag)"),
+        ] { std.test.assert_eq(tool, e.no(tool, args), says) }
+        assert e.stage.scene.part_names() == ["b"] && !there("/cam.png") && e.no("tx", "{\"action\":\"rollback\"}").contains("no checkpoints")
+        for (tool, args) in [
+            ("eval", "{\"code\":\"d = box(1, 1, 1, at=(3, 0, 0))\",\"strict\":true,\"out\":[\"/all.png\"],\"part\":\"d\",\"scene\":false,\"size\":64,\"view\":\"iso\",\"mode\":\"wire\",\"inline\":false}"),
+            ("export", "{\"path\":\"/all.png\",\"paths\":[\"/all.png\"],\"part\":\"d\",\"scene\":false,\"size\":64,\"view\":\"top\",\"mode\":\"wire\",\"inline\":false}"),
+            ("inspect", "{\"part\":\"d\",\"lint\":false}"), ("inspect", "{\"topic\":\"uv\"}"), ("tx", "{\"action\":\"checkpoint\",\"tag\":\"t\"}"),
+        ] {
+            let said = e.ask(tool, args)
+            assert !said.bad && said.pictures.is_empty()
+        }
+        assert there("/all.png")
+    }
+}
+
+test "a value of the wrong kind is refused, never read as the usual one" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        assert e.ok("eval", "{\"code\":\"a = box(1, 1, 1)\\nb = sphere(0.5, at=(3, 0, 0))\"}").starts_with("OK ")
+        let rattle = "\"code\":\"r = box(4, 4, 4) | cut(box(3, 3, 3)) | add(sphere(0.5))\""
+        for (tool, args, says) in [
+            ("export", "{\"path\":\"/t.png\",\"scene\":\"true\"}", "'scene' must be a boolean, got \"true\""), ("export", "{\"path\":\"/t.png\",\"size\":\"64\"}", "'size' must be an integer, got \"64\""),
+            ("export", "{\"path\":\"/t.png\",\"size\":-64}", "'size' must be a non-negative 32-bit integer, got -64"), ("export", "{\"path\":\"/t.png\",\"part\":[\"a\"]}", "'part' must be a string, got [\"a\"]"),
+            ("export", "{\"path\":\"/t.png\",\"view\":1}", "'view' must be a string, got 1"), ("inspect", "{\"lint\":\"true\"}", "'lint' must be a boolean, got \"true\""), ("inspect", "{\"topic\":true}", "'topic' must be a string, got true"),
+            ("tx", "{\"action\":\"checkpoint\",\"tag\":7}", "'tag' must be a string, got 7"), ("eval", "{$rattle,\"strict\":\"false\"}", "'strict' must be a boolean, got \"false\""),
+            ("eval", "{\"code\":\"c = box(1, 1, 1)\",\"out\":[\"/t.png\"],\"scene\":\"true\"}", "'scene' must be a boolean, got \"true\""),
+        ] { std.test.assert_eq(args, e.no(tool, args), "ERR: $says") }
+        for args in ["{\"part\":\"a\",\"scene\":true,\"code\":\"a = box(1,1,1)\",\"out\":[\"/t.png\"]}", "{\"part\":\"a\",\"scene\":true,\"path\":\"/t.png\"}"] {
+            assert e.no(if args.contains("code") { "eval" } else { "export" }, args).contains("Choose 'part' or 'scene=true'")
+        }
+        assert e.stage.scene.revision() == 1 && !there("/t.png") && e.no("tx", "{\"action\":\"rollback\"}").contains("no checkpoints")
+        // Null means left out, and a size may be written as a decimal number.
+        assert e.ok("export", "{\"path\":\"/t.png\",\"scene\":null,\"size\":null,\"view\":null,\"part\":null}").contains("512x512")
+        assert e.ok("export", "{\"path\":\"/t.png\",\"scene\":true,\"size\":256.0}").starts_with("OK rendered 256x256 scene")
+        assert !e.ok("eval", "{$rattle,\"strict\":false}").contains("invariant violation")
+    }
+}
+
+test "the ready-made functions give solids, and each way to draw gives a picture of its own" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let defs = [line.trim().clone() for line in e.ok("inspect", "{\"topic\":\"stdlib\"}").split("\n") if line.trim().starts_with("def ")]
+        assert defs.len() == 8
+        for made in [
+            "box(20, 20, 8, z0=0) | cut(cbore_hole(1.7, 3.2, 3.5, 8))", "heatset_boss(4.0, 2.0, 8.0, 5.5)", "snap_hook(12, 5, 1.8, 1.5, 2.0)", "gusset(10, 12, 2.5)"
+            "pip_hinge_leaf(2.0, 0.35, 1.8, 10, 14, 3.0)", "box(24, 30, 2.0, z0=0) | cut(living_hinge_cuts(7, 2.2, 16, 0.8, 2.0))", "d_shaft(4.0, 1.2, 15.0)", "box(30, 30, 8, z0=0) | cut(oring_groove(8.0, 2.4, 2.2, z0=6.2))"
+        ] {
+            let said = e.ok("eval", "{\"code\":${std.json.encode("units(\"mm\")\n${std.text.join(defs, "\n")}\np = $made")},\"strict\":true}")
+            std.test.assert_eq("$made: $said", said.contains("WT=ok NM=0 B=0"), true)
+        }
+        assert e.ok("tx", "{\"action\":\"reset\"}").starts_with("OK") && e.ok("eval", "{\"code\":\"base = box(2,2,2)\"}").starts_with("OK ")
+        let seen: Vec<Vec<u8>> = []
+        for mode in ["shaded", "section", "wire", "scale", "photo"] {
+            assert e.ok("export", "{\"paths\":[\"/$mode.png\"],\"size\":160,\"view\":\"iso\",\"mode\":\"$mode\"}").starts_with("OK")
+            let png = std.sys.Fs.read("/$mode.png")?
+            assert png_size(png) == (160, 160) && !seen.any({ p => p == png })
+            seen.push(png)
+        }
+        assert e.no("eval", "{\"code\":\"extra = box(2,2,2)\",\"out\":[\"/bad.png\"],\"mode\":\"xray\"}").contains("xray") && !there("/bad.png")
+        let now = e.ok("inspect", "{}")
+        assert now.contains("base:") && !now.contains("extra:")
+    }
+}

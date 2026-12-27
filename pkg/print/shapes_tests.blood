@@ -1,0 +1,222 @@
+namespace sc.print
+
+/// A mesh from flat polygons, each counter-clockwise seen from outside. Equal corners become one vertex.
+priv fn mesh_of(polygons: Vec<Vec<sc.V3>>) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let seen: Map<(u64, u64, u64), u64> = Map.new()
+    for poly in polygons {
+        let ids: Vec<u64> = []
+        for p in poly {
+            // Adding zero turns -0 into 0.
+            let key = ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits())
+            let id = seen.get(key) ?? m.verts.len()
+            if id == m.verts.len() {
+                let _ = m.add_vert(p)
+                seen.insert(key, id)
+            }
+            ids.push(id)
+        }
+        let _ = m.add_face(ids, 1, "")
+    }
+    m
+}
+priv fn moved(m: sc.Mesh, x: f64, y: f64, z: f64) -> sc.Mesh {
+    let out = m.clone()
+    out.translate(sc.v3(x, y, z))
+    out
+}
+priv fn both(a: sc.Mesh, b: sc.Mesh) -> sc.Mesh {
+    let out = a.clone()
+    out.append(b)
+    out
+}
+
+/// A box around the origin. Faces: top, bottom, front, back, left, right.
+priv fn box(sx: f64, sy: f64, sz: f64) -> sc.Mesh {
+    let x = 0.5 * sx
+    let y = 0.5 * sy
+    let z = 0.5 * sz
+    let m = sc.Mesh.new()
+    for p in [sc.v3(-x, -y, -z), sc.v3(x, -y, -z), sc.v3(x, y, -z), sc.v3(-x, y, -z), sc.v3(-x, -y, z), sc.v3(x, -y, z), sc.v3(x, y, z), sc.v3(-x, y, z)] { let _ = m.add_vert(p) }
+    let faces: Vec<Vec<u64>> = [[4, 5, 6, 7], [0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6], [3, 0, 4, 7], [1, 2, 6, 5]]
+    for f in faces { let _ = m.add_face(f, 1, "") }
+    m
+}
+/// A box standing on the bed.
+priv fn block(sx: f64, sy: f64, sz: f64) -> sc.Mesh { moved(box(sx, sy, sz), 0.0, 0.0, 0.5 * sz) }
+
+priv fn ring_at(r: f64, z: f64, segs: u64) -> Vec<sc.V3> {
+    [sc.v3(r * std.f64.cos(2.0 * std.f64.PI * i.to_f64() / segs.to_f64()), r * std.f64.sin(2.0 * std.f64.PI * i.to_f64() / segs.to_f64()), z) for i in 0..segs]
+}
+/// Turn a profile of (radius, height) around the z axis. It runs with the solid on its left.
+/// A profile that starts and ends on the axis is closed by it, any other by joining its ends.
+priv fn lathe(profile: Vec<(f64, f64)>, segs: u64) -> sc.Mesh {
+    let polygons: Vec<Vec<sc.V3>> = []
+    for i in 0..profile.len() {
+        let (r0, z0) = profile[i]
+        let (r1, z1) = profile[(i + 1) % profile.len()]
+        if r0 == 0.0 && r1 == 0.0 { continue }
+        let from = ring_at(r0, z0, segs)
+        let to = ring_at(r1, z1, segs)
+        if r0 == 0.0 && z0 == z1 {
+            to.reverse()
+            polygons.push(move to)
+        } else if r1 == 0.0 && z0 == z1 {
+            polygons.push(move from)
+        } else {
+            for k in 0..segs {
+                let n = (k + 1) % segs
+                if r0 == 0.0 { polygons.push([from[k], to[n], to[k]]) }
+                else if r1 == 0.0 { polygons.push([from[k], from[n], to[k]]) }
+                else { polygons.push([from[k], from[n], to[n], to[k]]) }
+            }
+        }
+    }
+    mesh_of(polygons)
+}
+/// A cone or cylinder around the origin.
+priv fn cone(r_bottom: f64, r_top: f64, h: f64, segs: u64) -> sc.Mesh { lathe([(0.0, -0.5 * h), (r_bottom, -0.5 * h), (r_top, 0.5 * h), (0.0, 0.5 * h)], segs) }
+
+/// Pull a flat outline up from `z0` to `z1`. It may run either way round.
+priv fn prism(outline: Vec<(f64, f64)>, z0: f64, z1: f64) -> sc.Mesh {
+    let ring = [sc.v2(p.0, p.1) for p in outline]
+    if outline_area(ring) < 0.0 { ring.reverse() }
+    let n = ring.len()
+    let polygons: Vec<Vec<sc.V3>> = []
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        polygons.push([a.at_z(z0), b.at_z(z0), b.at_z(z1), a.at_z(z1)])
+    }
+    polygons.push([ring[n - 1 - i].at_z(z0) for i in 0..n])
+    polygons.push([p.at_z(z1) for p in ring])
+    mesh_of(polygons)
+}
+/// The same with the outline standing up: its second number is the height, and `depth` runs along y.
+priv fn upright(outline: Vec<(f64, f64)>, depth: f64) -> sc.Mesh {
+    let m = prism(outline, 0.0, depth)
+    for p in mut m.verts { p = sc.v3(p.x, -p.z, p.y) }
+    m
+}
+/// The skin between two outlines with equally many corners, one inside the other.
+priv fn tube(outer: Vec<(f64, f64)>, inner: Vec<(f64, f64)>, z0: f64, z1: f64) -> sc.Mesh {
+    let polygons: Vec<Vec<sc.V3>> = []
+    let n = outer.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let a = sc.v2(outer[i].0, outer[i].1)
+        let b = sc.v2(outer[j].0, outer[j].1)
+        let c = sc.v2(inner[j].0, inner[j].1)
+        let d = sc.v2(inner[i].0, inner[i].1)
+        polygons.push([a.at_z(z0), b.at_z(z0), b.at_z(z1), a.at_z(z1)])
+        polygons.push([c.at_z(z0), d.at_z(z0), d.at_z(z1), c.at_z(z1)])
+        polygons.push([a.at_z(z1), b.at_z(z1), c.at_z(z1), d.at_z(z1)])
+        polygons.push([b.at_z(z0), a.at_z(z0), d.at_z(z0), c.at_z(z0)])
+    }
+    mesh_of(polygons)
+}
+/// A square block with a round hole through it. `segs` must be a multiple of 8.
+priv fn bored(half: f64, r: f64, segs: u64, z0: f64, z1: f64) -> sc.Mesh {
+    let inner = [(p.x, p.y) for p in ring_at(r, 0.0, segs)]
+    let outer = [out_to_square(p, half) for p in ring_at(1.0, 0.0, segs)]
+    tube(outer, inner, z0, z1)
+}
+priv fn out_to_square(p: sc.V3, half: f64) -> (f64, f64) {
+    let k = half / std.f64.max(std.f64.abs(p.x), std.f64.abs(p.y))
+    // Rounding must not leave the corners a hair off.
+    (std.f64.round(p.x * k * 1e9) / 1e9, std.f64.round(p.y * k * 1e9) / 1e9)
+}
+priv fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> { [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] }
+
+/// A block with a square pocket sunk into its top, `floor` above the bed.
+priv fn pocketed(outer: Vec<(f64, f64)>, inner: Vec<(f64, f64)>, floor: f64, top: f64) -> sc.Mesh {
+    let m = tube(outer, inner, 0.0, top)
+    let polygons: Vec<Vec<sc.V3>> = [[sc.v3(outer[3 - i].0, outer[3 - i].1, 0.0) for i in 0..4u64], [sc.v3(p.0, p.1, floor) for p in inner]]
+    for f in 0..m.faces.len() {
+        let poly = [m.verts[v] for v in m.faces[f].ring.view()]
+        // Every fourth face belongs to the tube's bottom, which the block closes. The bore stops at the floor.
+        if f % 4 == 3 { continue }
+        if f % 4 == 1 { for p in mut poly { if p.z == 0.0 { p.z = floor } } }
+        polygons.push(move poly)
+    }
+    mesh_of(polygons)
+}
+/// Two posts and a beam across them, seen from the front.
+priv fn arch(gap: f64) -> sc.Mesh {
+    let g = 0.5 * gap
+    upright([(-g - 6.0, 0.0), (-g, 0.0), (-g, 15.0), (g, 15.0), (g, 0.0), (g + 6.0, 0.0), (g + 6.0, 20.0), (-g - 6.0, 20.0)], 10.0)
+}
+/// A small foot with an arm that reaches far to one side.
+priv fn tipping() -> sc.Mesh { upright([(-5.0, 0.0), (5.0, 0.0), (5.0, 10.0), (55.0, 10.0), (55.0, 20.0), (-5.0, 20.0)], 10.0) }
+
+/// Walls standing on the bed under a roof slab. `ceiling` is what the roof covers beside the walls.
+priv fn roofed(walls: Vec<Vec<(f64, f64)>>, roof: Vec<(f64, f64)>, ceiling: Vec<Vec<(f64, f64)>>, height: f64, thick: f64) -> sc.Mesh {
+    let polygons: Vec<Vec<sc.V3>> = [[sc.v3(p.0, p.1, height + thick) for p in roof]]
+    for i in 0..roof.len() {
+        let a = roof[i]
+        let b = roof[(i + 1) % roof.len()]
+        polygons.push([sc.v3(a.0, a.1, height), sc.v3(b.0, b.1, height), sc.v3(b.0, b.1, height + thick), sc.v3(a.0, a.1, height + thick)])
+    }
+    for w in walls {
+        let n = w.len()
+        for i in 0..n {
+            let a = w[i]
+            let b = w[(i + 1) % n]
+            polygons.push([sc.v3(a.0, a.1, 0.0), sc.v3(b.0, b.1, 0.0), sc.v3(b.0, b.1, height), sc.v3(a.0, a.1, height)])
+        }
+        polygons.push([sc.v3(w[n - 1 - i].0, w[n - 1 - i].1, 0.0) for i in 0..n])
+    }
+    for c in ceiling { polygons.push([sc.v3(c[c.len() - 1 - i].0, c[c.len() - 1 - i].1, height) for i in 0..c.len()]) }
+    mesh_of(polygons)
+}
+
+/// What comes back from an STL file: loose triangles in single precision, joined again by position.
+priv fn through_stl(m: sc.Mesh) -> sc.Mesh {
+    let polygons: Vec<Vec<sc.V3>> = []
+    for f in 0..m.faces.len() {
+        for t in m.triangulate_face(f) {
+            polygons.push([sc.v3(m.verts[v].x.to_f32().to_f64(), m.verts[v].y.to_f32().to_f64(), m.verts[v].z.to_f32().to_f64()) for v in t])
+        }
+    }
+    mesh_of(polygons)
+}
+
+/// A pyramid on a rectangle, cut off to a ridge `tip` long. No ridge, one point.
+priv fn spear(hx: f64, hy: f64, tip: f64, h: f64) -> sc.Mesh {
+    let (a, b, c, d) = (sc.v3(-hx, -hy, 0.0), sc.v3(hx, -hy, 0.0), sc.v3(hx, hy, 0.0), sc.v3(-hx, hy, 0.0))
+    let l = sc.v3(-0.5 * tip, 0.0, h)
+    let r = sc.v3(0.5 * tip, 0.0, h)
+    if tip == 0.0 { return mesh_of([[a, d, c, b], [a, b, l], [b, c, l], [c, d, l], [d, a, l]]) }
+    mesh_of([[a, d, c, b], [b, c, r], [d, a, l], [a, b, r, l], [c, d, l, r]])
+}
+
+/// Audit with everything left to the printer and the material.
+priv fn check_on(m: sc.Mesh, printer: str, material: str) -> sc.print.Report needs { std.tasks.Tasks } fails { sc.Error } {
+    sc.print.audit(m, sc.print.printer(printer)?, sc.print.material(material)?, sc.print.AuditOptions {})
+}
+
+test "the test shapes are closed solids of the right size" {
+    let shapes: Vec<(sc.Mesh, f64)> = [
+        (box(2.0, 3.0, 4.0), 24.0)
+        (prism([(0.0, 0.0), (0.0, 2.0), (3.0, 0.0)], 1.0, 3.0), 6.0)
+        (upright(rect(0.0, 0.0, 2.0, 5.0), 3.0), 30.0)
+        (tube(rect(-2.0, -2.0, 2.0, 2.0), rect(-1.0, -1.0, 1.0, 1.0), 0.0, 5.0), 60.0)
+        (pocketed(rect(0.0, 0.0, 10.0, 10.0), rect(2.0, 2.0, 4.0, 5.0), 1.0, 4.0), 382.0)
+        (cone(1.0, 1.0, 2.0, 4), 4.0)
+        (cone(3.0, 0.0, 2.0, 4), 12.0)
+        (cone(0.0, 3.0, 2.0, 4), 12.0)
+        (lathe([(1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0)], 4), 6.0)
+        (roofed([rect(0.0, 0.0, 1.0, 2.0)], [(0.0, 0.0), (1.0, 0.0), (3.0, 0.0), (3.0, 2.0), (1.0, 2.0), (0.0, 2.0)], [rect(1.0, 0.0, 3.0, 2.0)], 4.0, 1.0), 14.0)
+        (bored(5.0, 2.0, 8, 0.0, 2.0), 200.0 - 32.0 * std.f64.sqrt(0.5))
+        (arch(4.0), 10.0 * (16.0 * 20.0 - 4.0 * 15.0))
+        (tipping(), 7000.0)
+        (spear(3.0, 4.0, 0.0, 5.0), 80.0)
+        (spear(3.0, 4.0, 6.0, 5.0), 120.0)
+        (through_stl(box(2.0, 3.0, 4.0)), 24.0)
+    ]
+    for i in 0..shapes.len() {
+        let s = skin_of(shapes[i].0)
+        std.test.assert_eq("shape $i is solid", s.is_solid(), true)
+        std.test.assert_eq("volume of shape $i", std.f64.round(s.signed_volume * 1e6), std.f64.round(shapes[i].1 * 1e6))
+    }
+}

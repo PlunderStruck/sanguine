@@ -1,0 +1,228 @@
+namespace sc.bool
+
+/// The part of an exact cylinder that the outer walls on it cover.
+@derive(Copy) priv struct Drum { from: f64, to: f64, longest: f64, walls: u64 }
+
+/// The most parts one wall goes into.
+priv const FINEST: u64 = 16
+
+/// A copy of `a` with finer walls on each round boss that `b` cuts into by less than its flat walls already lie
+/// inside the exact cylinder. Otherwise it would hang on the turn of the walls whether such a cut hits anything.
+/// `.None` when nothing needs it.
+priv fn finer_rounds(a: sc.Mesh, b: sc.Mesh) -> Option<sc.Mesh> needs { std.tasks.Tasks } {
+    let drums: Vec<Drum> = Vec.filled(a.surfaces.len(), Drum { from: std.f64.INFINITY, to: -std.f64.INFINITY, longest: 0.0, walls: 0 })
+    let any = false
+    for f in a.faces {
+        let .Some(r) = f.surface else { continue }
+        if !r.same_sense || r.id.to_u64() >= a.surfaces.len() { continue }
+        let s = a.surfaces[r.id.to_u64()]
+        let .Cylinder(radius) = s.shape else { continue }
+        let d = drums[r.id.to_u64()]
+        for i in 0..f.ring.len() {
+            let p = a.verts[f.ring.at(i)]
+            let q = a.verts[f.ring.after(i)]
+            let at = p.sub(s.origin).dot(s.axis)
+            d.from = std.f64.min(d.from, at)
+            d.to = std.f64.max(d.to, at)
+            if runs_round(s, radius, p, q) { d.longest = std.f64.max(d.longest, q.sub(p).len()) }
+        }
+        d.walls += 1
+        drums[r.id.to_u64()] = d
+        any = true
+    }
+    if !any { return .None }
+    let out: Option<sc.Mesh> = .None
+    let tree = sc.bvh.of_faces(b)
+    for id in 0..drums.len() {
+        let .Cylinder(radius) = a.surfaces[id].shape else { continue }
+        let parts = parts_needed(a, id, radius, drums[id], b, tree)
+        if parts > 1 { out = .Some(if out is .Some(m) { split_walls(m, id, radius, parts) } else { split_walls(a, id, radius, parts) }) }
+    }
+    // Walls that swell out may reach something close by.
+    if out is .Some(m) { if sc.bool.check_self_intersections(m, sc.bool.SELF_INTERSECTION_BUDGET) != .Clear { return .None } }
+    out
+}
+priv fn runs_round(s: sc.Surface, radius: f64, p: sc.V3, q: sc.V3) -> bool { std.f64.abs(q.sub(p).dot(s.axis)) <= 1e-4 * radius }
+
+/// Into how many parts each wall must go for the cut to show, or 1.
+priv fn parts_needed(a: sc.Mesh, id: u64, radius: f64, d: Drum, b: sc.Mesh, tree: sc.bvh.Tree) -> u64 needs { std.tasks.Tasks } {
+    let s = a.surfaces[id]
+    let half = 0.5 * d.longest
+    if d.walls < 6 || !(d.to > d.from) || !(half > 1e-9 * radius) || half >= radius { return 1 }
+    let sagitta = radius - std.f64.sqrt(radius * radius - half * half)
+    let p = s.origin.add(s.axis.scale(d.from))
+    let q = s.origin.add(s.axis.scale(d.to))
+    // What only touches an end cuts no wall, and no cut shows that is shallower than the finest walls are bent.
+    let skin = 1e-6 * (d.to - d.from)
+    let least = sagitta / (FINEST * FINEST).to_f64()
+    let same = 16.0 * reach_of(a, b)
+    // A cut deeper than this shows anyway.
+    let plain = sagitta / 0.75
+    let shows = false
+    // Where the tool comes in, and how close to the axis.
+    let cuts: Vec<(f64, sc.V3)> = []
+    let own: Option<sc.bvh.Tree> = .None
+    tree.each_near_box(sc.Aabb.of([p, q]).grown(radius), 0.0) { fi =>
+        if shows { return }
+        for t in b.triangulate_face(fi) {
+            let .Some(at) = nearest_to_axis(s, d.from + skin, d.to - skin, [b.verts[t[0]], b.verts[t[1]], b.verts[t[2]]]) else { continue }
+            let left = from_axis(s, at).len()
+            if radius - left <= least { continue }
+            // A tool as round as the boss itself cuts nothing off it, though its flat walls lie inside.
+            if b.faces[fi].surface is .Some(r) {
+                if r.id.to_u64() < b.surfaces.len() && from_axis(s, b.surfaces[r.id.to_u64()].project_point(at)).len() >= radius - least { continue }
+            }
+            // Neither does one that lies on the part's own skin there, such as its mirror image.
+            if radius - left < plain { cuts.push((left, at)) } else if !lies_on(a, mut own, at, same) { shows = true }
+        }
+    }
+    if shows || cuts.is_empty() { return 1 }
+    cuts.sort_unstable_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    let nearest = radius
+    for c in cuts {
+        if lies_on(a, mut own, c.1, same) { continue }
+        nearest = c.0
+        break
+    }
+    let deep = radius - nearest
+    if deep <= least { return 1 }
+    let now = 2.0 * std.f64.asin(half / radius)
+    let wanted = 2.0 * std.f64.acos(std.f64.min((nearest + 0.5 * deep) / radius, 1.0 - 1e-9))
+    std.num.min(std.num.max(std.f64.ceil(now / wanted).to_u64(), 2), FINEST)
+}
+/// Is the point on the skin of `m`? `tree` is made when first needed.
+priv fn lies_on(m: sc.Mesh, mut tree: Option<sc.bvh.Tree>, p: sc.V3, near: f64) -> bool needs { std.tasks.Tasks } {
+    if tree is .None { tree = .Some(sc.bvh.of_faces(m)) }
+    let .Some(t) = tree else { return false }
+    let on = false
+    t.each_near_box(sc.Aabb.of([p]), near) { fi =>
+        if on { return }
+        for c in m.triangulate_face(fi) { if sc.closest_on_triangle(p, m.verts[c[0]], m.verts[c[1]], m.verts[c[2]]).sub(p).len() <= near { on = true } }
+    }
+    on
+}
+
+/// Cut every wall on cylinder `id` lengthwise into `parts`, with the new points on the exact cylinder.
+/// The faces next to the walls get the same points.
+priv fn split_walls(m: sc.Mesh, id: u64, radius: f64, parts: u64) -> sc.Mesh {
+    let s = m.surfaces[id]
+    let out = m.clone()
+    out.faces.clear()
+    out.smooth_spans.clear()
+    let on_drum: fn(sc.Face, u64) -> bool = { f, id => if f.surface is .Some(r) { r.same_sense && r.id.to_u64() == id } else { false } }
+    // The first of the new points on each side that runs round, seen from its lower point.
+    let fresh: Map<(u64, u64), u64> = Map.new()
+    for f in m.faces {
+        if !on_drum(f, id) { continue }
+        for i in 0..f.ring.len() {
+            let u = std.num.min(f.ring.at(i), f.ring.after(i))
+            let v = std.num.max(f.ring.at(i), f.ring.after(i))
+            if !runs_round(s, radius, m.verts[u], m.verts[v]) || fresh.contains((u, v)) { continue }
+            fresh.insert((u, v), out.verts.len())
+            for k in 1..parts { let _ = out.add_vert(on_arc(s, m.verts[u], m.verts[v], k.to_f64() / parts.to_f64())) }
+        }
+    }
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let wall = on_drum(f, id)
+        let g = f.clone()
+        g.ring = sc.Ring.new()
+        g.uvs.clear()
+        g.colors.clear()
+        // Which corners start a side that was split.
+        let split: Vec<u64> = []
+        for i in 0..f.ring.len() {
+            let u = f.ring.at(i)
+            let v = f.ring.after(i)
+            let from = fresh.get((std.num.min(u, v), std.num.max(u, v))) ?? NONE
+            let steps = if from == NONE { 1 } else { parts }
+            if from != NONE { split.push(i) }
+            for k in 0..steps {
+                g.ring.push(if k == 0 { u } else if u < v { from + k - 1 } else { from + parts - k - 1 })
+                let t = k.to_f64() / steps.to_f64()
+                let j = if i + 1 < f.ring.len() { i + 1 } else { 0 }
+                if f.has_uvs() { g.uvs.push(mix_uv(f.uvs[i], f.uvs[j], t)) }
+                if f.has_colors() { g.colors.push(mix_color(f.colors[i], f.colors[j], t)) }
+            }
+        }
+        if wall && split.len() > 0 {
+            for part in wall_parts(out, g, s, radius, split, f.ring.len(), parts) { out.faces.push(part_of(g, part)) }
+        } else { out.faces.push(move g) }
+        if m.smooth_spans.len() > 0 { sc.push_span(mut out.smooth_spans, out.faces.len(), m.face_smooth(fi)) }
+    }
+    out
+}
+/// Corners of the flat parts a wall falls into: strips for a plain one, else triangles cut in the unrolled wall.
+priv fn wall_parts(m: sc.Mesh, g: sc.Face, s: sc.Surface, radius: f64, split: [u64], corners: u64, parts: u64) -> Vec<Vec<u64>> {
+    if corners == 4 && split.len() == 2 && split[1] == split[0] + 2 {
+        let n = g.ring.len()
+        let at = split[0]
+        return [[at + k, at + k + 1, (at + 2 * parts - k) % n, (at + 2 * parts + 1 - k) % n] for k in 0..parts]
+    }
+    let front = s.unit_normal(m.verts[g.ring.at(0)])
+    let across = s.axis.cross(front)
+    let flat = sc.Mesh.new()
+    for v in g.ring.view() {
+        let d = m.verts[v].sub(s.origin)
+        let _ = flat.add_vert(sc.v3(radius * std.f64.atan2(d.dot(across), d.dot(front)), d.dot(s.axis), 0.0))
+    }
+    let _ = flat.add_face([i for i in 0..g.ring.len()], 0, "")
+    [t.to_vec() for t in flat.triangulate_face_corners(0)]
+}
+priv fn part_of(g: sc.Face, corners: [u64]) -> sc.Face {
+    let out = g.clone()
+    out.ring = sc.Ring.from([g.ring.at(c) for c in corners])
+    if g.uvs.len() > 0 { out.uvs = [g.uvs[c] for c in corners] }
+    if g.colors.len() > 0 { out.colors = [g.colors[c] for c in corners] }
+    out
+}
+/// The point of the cylinder this part of the way from `p` round to `q`.
+priv fn on_arc(s: sc.Surface, p: sc.V3, q: sc.V3, t: f64) -> sc.V3 {
+    let m = s.unit_normal(p)
+    let n = s.unit_normal(q)
+    let half = std.f64.max(0.5 * std.f64.atan2(m.cross(n).len(), m.dot(n)), 1e-9)
+    // Equal angles, not equal steps along the chord.
+    let along = 0.5 + 0.5 * std.f64.tan((2.0 * t - 1.0) * half) / std.f64.tan(half)
+    s.project_point(p.lerp(q, along))
+}
+/// The point of a triangle nearest to the axis of `s`, among those that lie from `lo` to `hi` along it.
+priv fn nearest_to_axis(s: sc.Surface, lo: f64, hi: f64, tri: [sc.V3; 3]) -> Option<sc.V3> {
+    let ring = tri.to_vec()
+    for (at, way) in [(lo, 1.0f64), (hi, -1.0)] {
+        let kept: Vec<sc.V3> = []
+        for i in 0..ring.len() {
+            let p = ring[i]
+            let q = ring[(i + 1) % ring.len()]
+            let x = way * (p.sub(s.origin).dot(s.axis) - at)
+            let y = way * (q.sub(s.origin).dot(s.axis) - at)
+            if x >= 0.0 { kept.push(p) }
+            if (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0) { kept.push(p.lerp(q, x / (x - y))) }
+        }
+        ring = move kept
+    }
+    let best: Option<sc.V3> = .None
+    let gap = std.f64.INFINITY
+    let left = true
+    let right = true
+    for i in 0..ring.len() {
+        let p = from_axis(s, ring[i])
+        let q = from_axis(s, ring[(i + 1) % ring.len()])
+        let side = p.cross(q).dot(s.axis)
+        left = left && side > 0.0
+        right = right && side < 0.0
+        let step = q.sub(p)
+        let t = if step.len_sq() > 0.0 { std.f64.clamp(-p.dot(step) / step.len_sq(), 0.0, 1.0) } else { 0.0 }
+        let off = p.lerp(q, t).len()
+        if off < gap {
+            gap = off
+            best = .Some(ring[i].lerp(ring[(i + 1) % ring.len()], t))
+        }
+    }
+    // The axis goes right through.
+    if best.is_some() && (left || right) { .Some(s.origin) } else { best }
+}
+/// How far off the axis a point lies, and which way.
+priv fn from_axis(s: sc.Surface, p: sc.V3) -> sc.V3 {
+    let d = p.sub(s.origin)
+    d.sub(s.axis.scale(d.dot(s.axis)))
+}

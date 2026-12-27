@@ -1,0 +1,181 @@
+namespace sc.spatial
+
+/// A point in a plane, written in JSON as `[x, y]`.
+@derive(Copy, Eq, Show) pub struct Pair { pub x: f64, pub y: f64 }
+impl std.Json for sc.spatial.Pair {
+    fn to_json(t: sc.spatial.Pair, mut out: [u8], mut at: u64) {
+        let list: Vec<f64> = [t.x, t.y]
+        list.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> sc.spatial.Pair fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> sc.spatial.Pair fails { std.json.Bad } {
+        let start = at
+        let list: Vec<f64> = std.Json.from_json_at(bytes, mut at, depth)?
+        if list.len() != 2 { fail std.json.Bad { at: start, expected: "two numbers", found: .OpenList } }
+        sc.spatial.Pair { x: list[0], y: list[1] }
+    }
+    fn absent() -> sc.spatial.Pair fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "two numbers", found: .Missing } }
+}
+priv fn pair(p: sc.V2) -> sc.spatial.Pair { sc.spatial.Pair { x: p.x, y: p.y } }
+
+/// What a level cut through a mesh looks like.
+@derive(Eq, Show, std.Json) pub struct SectionReport {
+    pub z: f64
+    pub area: f64
+    pub perimeter: f64
+    pub loops: u64
+    pub bbox_min: sc.spatial.Pair
+    pub bbox_max: sc.spatial.Pair
+    pub size: sc.spatial.Pair
+}
+pub fn SectionReport.summary(s: sc.spatial.SectionReport, name: str) -> str {
+    let xy: fn(sc.spatial.Pair) -> str = { p => "[${sc.fixed(p.x, 3)},${sc.fixed(p.y, 3)}]" }
+    "section($name, z=${sc.fixed(s.z, 3)}): loops=${s.loops} area=${sc.fixed(s.area, 4)} perim=${sc.fixed(s.perimeter, 4)} xy=${xy(s.bbox_min)}..${xy(s.bbox_max)} size=${xy(s.size)}"
+}
+
+/// Where the cut enters or leaves a triangle: on the side between two vertices, low one first.
+@derive(Copy) priv struct Gate { lo: u64, hi: u64, seg: u32 }
+/// One outline of a cut. It is open where the skin is.
+pub struct Outline { pub points: Vec<sc.V2>, pub closed: bool }
+/// The outlines of a level cut, each with the solid on its left: outer ones turn counter-clockwise, holes
+/// clockwise. A vertex at height `z` counts as above it, so the cut runs just below level faces.
+pub fn section_loops(m: sc.Mesh, z: f64) -> Vec<sc.spatial.Outline> {
+    let bb = m.aabb()
+    if !(z > bb.min.z) || !(z <= bb.max.z) { return [] }
+    let ends: Vec<(sc.V2, sc.V2)> = []
+    let ins: Vec<Gate> = []
+    let outs: Vec<Gate> = []
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        if !sc.check.is_sound(m, fi) { continue }
+        if !(ring.any { v => m.verts[v].z >= z }) || !(ring.any { v => m.verts[v].z < z }) { continue }
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        for c in cuts {
+            let v = [ring[c[0]], ring[c[1]], ring[c[2]]]
+            let from: Option<sc.V2> = .None
+            let to: Option<sc.V2> = .None
+            for k in 0..3u64 {
+                let a = v[k]
+                let b = v[if k == 2 { 0 } else { k + 1 }]
+                let down = m.verts[a].z >= z
+                if down == (m.verts[b].z >= z) { continue }
+                // Always measured from the same end, so both triangles at this side get the same point.
+                let p = m.verts[std.num.min(a, b)]
+                let q = m.verts[std.num.max(a, b)]
+                let at = p.lerp(q, (z - p.z) / (q.z - p.z)).xy()
+                let gate = Gate { lo: std.num.min(a, b), hi: std.num.max(a, b), seg: ends.len().to_u32() }
+                // Going round a triangle seen from outside, the solid is on the left from the way down to the way up.
+                if down {
+                    from = .Some(at)
+                    ins.push(gate)
+                } else {
+                    to = .Some(at)
+                    outs.push(gate)
+                }
+            }
+            if from is .Some(p) { if to is .Some(q) { ends.push((p, q)) } }
+        }
+    }
+    let next = follow(mut ins, mut outs, ends, sc.v2(bb.size().x, bb.size().y).len())
+    let used = Vec.filled(ends.len(), false)
+    let found: Vec<sc.spatial.Outline> = []
+    let has_before = Vec.filled(ends.len(), false)
+    for n in next { if n != NONE { has_before[n.to_u64()] = true } }
+    // Open chains first, from their start.
+    for pass in 0..2u64 {
+        for s in 0..ends.len() {
+            if used[s] || (pass == 0 && has_before[s]) { continue }
+            let points: Vec<sc.V2> = []
+            let at = s.to_u32()
+            while at != NONE && !used[at.to_u64()] {
+                used[at.to_u64()] = true
+                points.push(ends[at.to_u64()].0)
+                if next[at.to_u64()] == NONE { points.push(ends[at.to_u64()].1) }
+                at = next[at.to_u64()]
+            }
+            found.push(sc.spatial.Outline { points: move points, closed: pass == 1 })
+        }
+    }
+    found
+}
+priv const NONE: u32 = std.u32.MAX
+priv fn gate_order(a: Gate, b: Gate) -> std.Ordering { a.lo.cmp(b.lo).then(a.hi.cmp(b.hi)).then(a.seg.cmp(b.seg)) }
+/// Which segment follows each segment. Segments that share a side of two triangles are joined first.
+/// What is left over, as in a mesh whose faces are not welded, goes to the nearest open end.
+priv fn follow(mut ins: Vec<Gate>, mut outs: Vec<Gate>, ends: [(sc.V2, sc.V2)], size: f64) -> Vec<u32> {
+    let next: Vec<u32> = Vec.filled(ends.len(), NONE)
+    ins.sort_by { a, b => gate_order(a, b) }
+    outs.sort_by { a, b => gate_order(a, b) }
+    let starts: Vec<u32> = []
+    let stops: Vec<u32> = []
+    let i: u64 = 0
+    for o in outs {
+        while i < ins.len() && (ins[i].lo < o.lo || (ins[i].lo == o.lo && ins[i].hi < o.hi)) {
+            starts.push(ins[i].seg)
+            i += 1
+        }
+        if i < ins.len() && ins[i].lo == o.lo && ins[i].hi == o.hi {
+            next[o.seg.to_u64()] = ins[i].seg
+            i += 1
+        } else {
+            stops.push(o.seg)
+        }
+    }
+    while i < ins.len() {
+        starts.push(ins[i].seg)
+        i += 1
+    }
+    if starts.is_empty() || stops.is_empty() { return next }
+    starts.sort_unstable()
+    stops.sort_unstable()
+    let tree = sc.bvh.build([sc.Aabb.of([ends[s.to_u64()].0.at_z(0.0)]) for s in starts])
+    let taken = Vec.filled(starts.len(), false)
+    for s in stops {
+        let p = ends[s.to_u64()].1
+        let hit = tree.nearest(p.at_z(0.0), 1e-4 * size) { k => if taken[k] { std.f64.INFINITY } else { ends[starts[k].to_u64()].0.sub(p).len_sq() } }
+        if hit is .Some(h) {
+            taken[h.item] = true
+            next[s.to_u64()] = starts[h.item]
+        }
+    }
+    next
+}
+
+/// Measure a level cut through a mesh at height `z`.
+pub fn section_z(m: sc.Mesh, z: f64) -> sc.spatial.SectionReport {
+    let size = m.aabb().size()
+    let least = 1e-9 * sc.v2(size.x, size.y).len()
+    let six = 0.0
+    let perimeter = 0.0
+    let count: u64 = 0
+    let bb = sc.Aabb.empty()
+    let o: Option<sc.V2> = .None
+    for line in sc.spatial.section_loops(m, z) {
+        // Measured from a point of the cut, so a part far from the origin keeps its digits.
+        let c = if o is .Some(p) { p } else { line.points[0] }
+        o = .Some(c)
+        let around = 0.0
+        let area = 0.0
+        for i in 0..line.points.len() {
+            let a = line.points[i]
+            let last = i + 1 == line.points.len()
+            let b = line.points[if last { 0 } else { i + 1 }]
+            if !last || line.closed { around += b.sub(a).len() }
+            area += a.sub(c).cross(b.sub(c))
+        }
+        // The tip of a cone touches the level without being cut.
+        if around <= least { continue }
+        for p in line.points { bb.include(p.at_z(0.0)) }
+        count += 1
+        perimeter += around
+        six += area
+    }
+    let none = sc.spatial.Pair { x: 0.0, y: 0.0 }
+    if count == 0 { return sc.spatial.SectionReport { z, area: 0.0, perimeter: 0.0, loops: 0, bbox_min: none, bbox_max: none, size: none } }
+    sc.spatial.SectionReport {
+        z, area: 0.5 * std.f64.abs(six), perimeter, loops: count
+        bbox_min: pair(bb.min.xy()), bbox_max: pair(bb.max.xy()), size: pair(bb.size().xy())
+    }
+}

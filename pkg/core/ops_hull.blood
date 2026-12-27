@@ -1,0 +1,183 @@
+namespace sc.ops
+
+/// A triangle of a growing hull. `next[k]` is the triangle beyond the side from corner `k`. `above` lists the points
+/// that still stick out over it.
+priv struct HullTri { ids: [u64; 3], next: [u64; 3], n: sc.V3, alive: bool = true, above: Vec<u64> }
+/// How far a point must stick out to count, as a share of the size of all points.
+priv const HULL_NEAR: f64 = 1e-9
+
+/// The smallest solid without dents around a set of points. Its corners are some of the points. Points that would stick
+/// out by less than a billionth of its size are passed over.
+pub fn convex_hull_points(points: [sc.V3], op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if points.len() < 4 { fail sc.err("hull: requires at least 4 non-coplanar 3D points") }
+    if !(points.all { p => p.is_finite() }) { fail sc.err("hull: input contains non-finite vertex coordinates") }
+    let eps = HULL_NEAR * sc.Aabb.of(points).size().len()
+    let some = [i for i in 0..points.len()]
+    let tris = hull_of(points, some, eps)?
+    // A point in the middle of a side or an edge may have come in before the corners round it. It would leave slivers.
+    for _ in 0..4u64 {
+        let corners = hull_corners(points, tris, eps)
+        if corners.len() < 4 || corners.len() == some.len() { break }
+        some = move corners
+        tris = hull_of(points, some, eps)?
+    }
+    let out = sc.Mesh.new()
+    let names: Map<u64, u64> = Map.new()
+    for t in tris {
+        if !t.alive { continue }
+        let ids: Vec<u64> = [ {
+            if !names.contains(v) { names.insert(v, out.add_vert(points[v])) }
+            names.get(v) ?? 0
+        } for v in t.ids]
+        let _ = out.add_face(ids, op_id, "hull")
+    }
+    out.certify(true, true)
+    out
+}
+
+priv fn hull_of(points: [sc.V3], some: [u64], eps: f64) -> Vec<HullTri> fails { sc.Error } {
+    let tris = first_hull(points, some, eps)?
+    share_out(points, eps, some, mut tris, [0, 1, 2, 3])
+    let todo: Vec<u64> = [0, 1, 2, 3]
+    while todo.try_pop() is .Some(t) {
+        if !tris[t].alive || tris[t].above.is_empty() { continue }
+        let (n, o) = (tris[t].n, points[tris[t].ids[0]])
+        let p = farthest(points, tris[t].above, eps, o) { q => q.sub(o).dot(n) }
+        for x in raise(points, eps, t, p, mut tris) { todo.push(x) }
+    }
+    tris
+}
+/// The vertices where at least three flat sides of a hull meet.
+priv fn hull_corners(points: [sc.V3], tris: [HullTri], eps: f64) -> Vec<u64> {
+    // The largest triangle of a flat side tells best how it lies.
+    let order = [(-tri_normal(points, tris[t].ids).len(), t) for t in 0..tris.len() if tris[t].alive]
+    order.sort()
+    let side: Vec<Option<u64>> = Vec.filled(tris.len(), .None)
+    for (_, start) in order {
+        if side[start].is_some() { continue }
+        side[start] = .Some(start)
+        let todo: Vec<u64> = [start]
+        while todo.try_pop() is .Some(t) {
+            for o in tris[t].next {
+                if side[o].is_none() && (tris[o].ids.to_vec().all { v => std.f64.abs(points[v].sub(points[tris[start].ids[0]]).dot(tris[start].n)) <= eps }) {
+                    side[o] = .Some(start)
+                    todo.push(o)
+                }
+            }
+        }
+    }
+    let at: Map<u64, Vec<u64>> = Map.new()
+    for t in 0..tris.len() {
+        let .Some(s) = side[t] else { continue }
+        for v in tris[t].ids {
+            let known = at.get(v) ?? []
+            if !known.contains(s) {
+                known.push(s)
+                at.insert(v, known)
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    at.for_each { v, sides => if sides.len() > 2 { out.push(v) } }
+    out
+}
+
+/// Four points that span as much as a quick look can find, as triangles that look outwards.
+priv fn first_hull(points: [sc.V3], some: [u64], eps: f64) -> Vec<HullTri> fails { sc.Error } {
+    let distinct: Vec<sc.V3> = []
+    for p in points { if distinct.len() < 4 && !distinct.contains(p) { distinct.push(p) } }
+    if distinct.len() < 4 { fail sc.err("hull: requires at least 4 distinct non-coplanar points") }
+    let mid = sc.Aabb.of(points).center()
+    let a = farthest(points, some, 0.0, mid) { p => p.sub(mid).len() }
+    let o = points[a]
+    let b = farthest(points, some, 0.0, o) { p => p.sub(o).len() }
+    let along = points[b].sub(o).normalized()
+    let c = farthest(points, some, eps, o) { p => p.sub(o).cross(along).len() }
+    let across = along.cross(points[c].sub(o))
+    if !(across.len() > eps) { fail sc.err("hull: input points are collinear (zero volume)") }
+    let n = across.normalized()
+    let d = farthest(points, some, eps, o) { p => std.f64.abs(p.sub(o).dot(n)) }
+    if !(std.f64.abs(points[d].sub(o).dot(n)) > eps) || sc.orient3d(o, points[b], points[c], points[d]) == 0.0 { fail sc.err("hull: input points are coplanar (zero volume)") }
+    let (x, y) = if sc.orient3d(o, points[b], points[c], points[d]) < 0.0 { (b, c) } else { (c, b) }
+    [
+        hull_tri(points, [a, x, y], [1, 2, 3])
+        hull_tri(points, [x, a, d], [0, 3, 2])
+        hull_tri(points, [y, x, d], [0, 1, 3])
+        hull_tri(points, [a, y, d], [0, 2, 1])
+    ]
+}
+/// The one of `some` that lies farthest out. Of those within `eps` of it, the one farthest from `o`: that is a corner,
+/// and not a point in the middle of a flat side.
+priv fn farthest(points: [sc.V3], some: [u64], eps: f64, o: sc.V3, far: (sc.V3) -> f64) -> u64 {
+    let most = -std.f64.INFINITY
+    for i in some { most = std.f64.max(most, far(points[i])) }
+    let best = some[0]
+    let wide = -1.0
+    for i in some {
+        let w = points[i].sub(o).len_sq()
+        if w > wide && far(points[i]) >= most - eps {
+            wide = w
+            best = i
+        }
+    }
+    best
+}
+priv fn hull_tri(points: [sc.V3], ids: [u64; 3], next: [u64; 3]) -> HullTri { HullTri { ids, next, n: tri_normal(points, ids).normalized(), above: [] } }
+@inline priv fn hull_sees(points: [sc.V3], t: HullTri, p: u64) -> bool { sc.orient3d(points[t.ids[0]], points[t.ids[1]], points[t.ids[2]], points[p]) > 0.0 }
+
+/// Give each point to one of the triangles it sticks out over. The others are inside and done with.
+priv fn share_out(points: [sc.V3], eps: f64, some: [u64], mut tris: Vec<HullTri>, to: [u64]) {
+    for p in some {
+        for t in to {
+            if points[p].sub(points[tris[t].ids[0]]).dot(tris[t].n) > eps && hull_sees(points, tris[t], p) {
+                tris[t].above.push(p)
+                break
+            }
+        }
+    }
+}
+
+/// Take away every triangle that point `p` can see, starting from `start`, and join the rim they leave to `p`.
+priv fn raise(points: [sc.V3], eps: f64, start: u64, p: u64, mut tris: Vec<HullTri>) -> Vec<u64> {
+    let gone: Vec<u64> = [start]
+    tris[start].alive = false
+    // Sides of the rim by their first corner, each with the last one and the triangle beyond.
+    let rim: Map<u64, (u64, u64)> = Map.new()
+    let first = p
+    let head: u64 = 0
+    while head < gone.len() {
+        let t = gone[head]
+        head += 1
+        for k in 0..3u64 {
+            let o = tris[t].next[k]
+            if !tris[o].alive { continue }
+            if hull_sees(points, tris[o], p) {
+                tris[o].alive = false
+                gone.push(o)
+            }
+        }
+    }
+    for t in gone {
+        for k in 0..3u64 {
+            let o = tris[t].next[k]
+            if !tris[o].alive { continue }
+            first = tris[t].ids[k]
+            rim.insert(first, (tris[t].ids[(k + 1) % 3], o))
+        }
+    }
+    let base = tris.len()
+    let count = rim.len()
+    let u = first
+    for i in 0..count {
+        let (v, o) = rim.get(u) ?? (first, 0)
+        tris.push(hull_tri(points, [u, v, p], [o, base + (i + 1) % count, base + (i + count - 1) % count]))
+        for k in 0..3u64 { if tris[o].ids[k] == v { tris[o].next[k] = base + i } }
+        u = v
+    }
+    let new = [i for i in base..tris.len()]
+    for t in gone {
+        let some = std.mem.take(mut tris[t].above)
+        share_out(points, eps, some, mut tris, new)
+    }
+    new
+}

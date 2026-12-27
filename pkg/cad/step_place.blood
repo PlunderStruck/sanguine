@@ -1,0 +1,225 @@
+namespace sc.cad.step
+
+/// Where a part goes: each axis of its own space and its origin, in the space of the whole.
+@derive(Copy, Eq, Show) struct Place { x: sc.V3, y: sc.V3, z: sc.V3, at: sc.V3 }
+const STAY: sc.cad.step.Place = sc.cad.step.Place { x: sc.AXIS_X, y: sc.AXIS_Y, z: sc.AXIS_Z, at: sc.ZERO }
+
+fn Place.dir(p: sc.cad.step.Place, d: sc.V3) -> sc.V3 { p.x.scale(d.x).add_scaled(p.y, d.y).add_scaled(p.z, d.z) }
+fn Place.point(p: sc.cad.step.Place, q: sc.V3) -> sc.V3 { p.at.add(p.dir(q)) }
+/// First `inner`, then `outer`.
+fn Place.after(outer: sc.cad.step.Place, inner: sc.cad.step.Place) -> sc.cad.step.Place {
+    sc.cad.step.Place { x: outer.dir(inner.x), y: outer.dir(inner.y), z: outer.dir(inner.z), at: outer.point(inner.at) }
+}
+/// The move that carries frame `from` onto frame `to`, stretched by `size`. Equal frames give no move at all, without rounding.
+priv fn carry(from: sc.cad.Frame, to: sc.cad.Frame, size: f64) -> sc.cad.step.Place {
+    if from == to && size == 1.0 { return STAY }
+    let axis = [to.dir_out(from.dir_in(d)).scale(size) for d in [sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z]]
+    let p = sc.cad.step.Place { x: axis[0], y: axis[1], z: axis[2], at: sc.ZERO }
+    p.at = to.origin.sub(p.dir(from.origin))
+    p
+}
+
+/// Move a mesh with its exact surfaces. `size` also stretches it.
+fn place_mesh(m: sc.Mesh, p: sc.cad.step.Place, size: f64) -> sc.Mesh {
+    let out = m.clone()
+    if size != 1.0 { out.scale(sc.v3(size, size, size)) }
+    if p == STAY { return out }
+    let k = p.x.len()
+    for v in mut out.verts { v = p.point(v) }
+    for s in mut out.surfaces {
+        s.origin = p.point(s.origin)
+        s.axis = p.dir(s.axis).normalized()
+        s.ref_dir = p.dir(s.ref_dir).normalized()
+        if k != 1.0 { s.shape = grown(s.shape, k) }
+    }
+    if p.x.cross(p.y).dot(p.z) < 0.0 { out.flip_winding() }
+    out
+}
+priv fn grown(s: sc.Shape, k: f64) -> sc.Shape {
+    // A turn leaves lengths a rounding step off, which must not touch the radius.
+    if std.f64.abs(k - 1.0) < 1e-12 { return s }
+    match s {
+        .Plane => .Plane
+        .Cylinder(radius) => .Cylinder(radius * k)
+        .Cone { base_radius, semi_angle } => .Cone { base_radius: base_radius * k, semi_angle }
+        .Sphere(radius) => .Sphere(radius * k)
+        .Torus { major, minor } => .Torus { major: major * k, minor: minor * k }
+        // Files hold these as splines.
+        .Rolled { .. } => s
+    }
+}
+
+/// Most copies of solids that one file may place.
+priv const MAX_PLACED: u64 = 10_000
+
+/// How the representations of a file hang together. Each number is a representation unless said otherwise.
+struct Assembly {
+    /// Joined representations that describe the same thing, each pointing toward one that stands for all.
+    same: Map<u64, u64>
+    /// The representation an item, such as a solid, is listed in.
+    home: Map<u64, u64>
+    unit: Map<u64, sc.cad.step.Units>
+    /// Where a representation is used inside others.
+    uses: Map<u64, Vec<(u64, sc.cad.step.Place)>>
+    /// The units the whole model comes out in.
+    main: sc.cad.step.Units
+}
+
+/// The representation that stands for `rep`. Shortens the way there for the next time.
+priv fn Assembly.lead(mut a: sc.cad.step.Assembly, rep: u64) -> u64 {
+    let at = rep
+    loop {
+        let next = a.same.get(at) ?? at
+        if next == at { return at }
+        let after = a.same.get(next) ?? next
+        a.same.insert(at, after)
+        at = after
+    }
+}
+priv fn Assembly.join(mut a: sc.cad.step.Assembly, x: u64, y: u64) {
+    let (p, q) = (a.lead(x), a.lead(y))
+    if p != q { a.same.insert(std.num.max(p, q), std.num.min(p, q)) }
+}
+/// What lengths in a representation are multiplied by to come out in the units of the model.
+fn Assembly.size(a: sc.cad.step.Assembly, rep: Option<u64>) -> f64 {
+    let own = if rep is .Some(r) { a.unit.get(r) ?? a.main } else { a.main }
+    if own.symbol == a.main.symbol { own.size } else { own.size * (own.symbol.meters() / a.main.symbol.meters()) }
+}
+fn Assembly.radians(a: sc.cad.step.Assembly, rep: Option<u64>) -> f64 { if rep is .Some(r) { (a.unit.get(r) ?? a.main).radians } else { a.main.radians } }
+
+/// Read how solids are placed. A file without assemblies places every solid once, where it is drawn.
+fn File.assembly(f: sc.cad.step.File) -> sc.cad.step.Assembly {
+    let a = sc.cad.step.Assembly { same: Map.new(), home: Map.new(), unit: Map.new(), uses: Map.new(), main: f.default_units() }
+    let units: Map<u64, Option<sc.cad.step.Units>> = Map.new()
+    let relations: Vec<u64> = []
+    let maps: Vec<u64> = []
+    // Which part a relation places in which: the products named beside it say so even when the file swaps the two.
+    let placed: Map<u64, u64> = Map.new()
+    let shape_of: Map<u64, u64> = Map.new()
+    for e in f.entities {
+        let kind = f.kinds[e.kind].clone()
+        if kind == "SHAPE_DEFINITION_REPRESENTATION" {
+            if f.link_at(e.id, 0) is .Some(shape) { if f.link_at(shape, 2) is .Some(product) { shape_of.insert(product, f.link_at(e.id, 1) ?? NEW) } }
+            continue
+        }
+        if kind == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
+            if f.link_at(e.id, 0) is .Some(relation) { if f.link_at(e.id, 1) is .Some(shape) { placed.insert(relation, f.link_at(shape, 2) ?? NEW) } }
+            continue
+        }
+        if kind == "MAPPED_ITEM" { maps.push(e.id) }
+        if kind.ends_with("REPRESENTATION_RELATIONSHIP") || (kind == "COMPLEX" && f.record(e.id, "REPRESENTATION_RELATIONSHIP").is_some()) { relations.push(e.id) }
+        if !kind.ends_with("SHAPE_REPRESENTATION") || e.count < 3 { continue }
+        for item in f.links(f.arg(e.id, 1)) { if !a.home.contains(item) { a.home.insert(item, e.id) } }
+        let .Some(context) = f.link_at(e.id, 2) else { continue }
+        if !units.contains(context) { units.insert(context, f.context_units(context)) }
+        let own = units.get(context) ?? .None
+        if own is .Some(u) { a.unit.insert(e.id, u) }
+    }
+    for solid in f.solids() {
+        let rep = a.home.get(solid) ?? NEW
+        if a.unit.contains(rep) {
+            a.main = a.unit.get(rep) ?? a.main
+            break
+        }
+    }
+    let moved = a.join_plain(f, relations)
+    for relation in moved { a.place_relation(f, relation, placed, shape_of) }
+    for item in maps { a.place_map(f, item) }
+    a
+}
+
+/// The two representations of a relation.
+priv fn File.related(f: sc.cad.step.File, relation: u64) -> Option<(u64, u64)> {
+    let own = f.record(relation, "REPRESENTATION_RELATIONSHIP") ?? (f.record(relation, "SHAPE_REPRESENTATION_RELATIONSHIP") ?? [])
+    if own.len() < 4 { return .None }
+    let .Some(a) = f.link(own[2]) else { return .None }
+    let .Some(b) = f.link(own[3]) else { return .None }
+    .Some((a, b))
+}
+/// Join representations that relate without a move, and give back the relations that have one.
+priv fn Assembly.join_plain(mut a: sc.cad.step.Assembly, f: sc.cad.step.File, relations: [u64]) -> Vec<u64> {
+    let moved: Vec<u64> = []
+    for relation in relations {
+        if f.record(relation, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").is_some() {
+            moved.push(relation)
+            continue
+        }
+        if f.related(relation) is .Some((x, y)) { a.join(x, y) }
+    }
+    moved
+}
+
+priv fn Assembly.place_relation(mut a: sc.cad.step.Assembly, f: sc.cad.step.File, relation: u64, placed: Map<u64, u64>, shape_of: Map<u64, u64>) {
+    let .Some((first, second)) = f.related(relation) else { return }
+    let own = f.record(relation, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") ?? []
+    if own.is_empty() { return }
+    let .Some(move_id) = f.link(own[0]) else { return }
+    if f.kind(move_id) != "ITEM_DEFINED_TRANSFORMATION" { return }
+    let .Some(from) = f.frame(f.link_at(move_id, 2) ?? NEW) else { return }
+    let .Some(to) = f.frame(f.link_at(move_id, 3) ?? NEW) else { return }
+    let use_of = placed.get(relation) ?? NEW
+    let part = shape_of.get(f.link_at(use_of, 4) ?? NEW) ?? NEW
+    let whole = shape_of.get(f.link_at(use_of, 3) ?? NEW) ?? NEW
+    let (one, two) = (a.lead(first), a.lead(second))
+    let swapped = part != NEW && whole != NEW && one != two && a.lead(part) == two && a.lead(whole) == one
+    if swapped { a.add_use(second, first, to, from, 1.0) } else { a.add_use(first, second, from, to, 1.0) }
+}
+/// `MAPPED_ITEM(name, #map, #target)` draws the representation of its map again, somewhere else.
+priv fn Assembly.place_map(mut a: sc.cad.step.Assembly, f: sc.cad.step.File, item: u64) {
+    let .Some(map) = f.link_at(item, 1) else { return }
+    let .Some(from) = f.frame(f.link_at(map, 0) ?? NEW) else { return }
+    let .Some(part) = f.link_at(map, 1) else { return }
+    let whole = a.home.get(item) ?? NEW
+    let target = f.link_at(item, 2) ?? NEW
+    if whole == NEW { return }
+    if f.frame(target) is .Some(to) { a.add_use(part, whole, from, to, 1.0) }
+    if f.kind(target) == "CARTESIAN_TRANSFORMATION_OPERATOR_3D" {
+        // CARTESIAN_TRANSFORMATION_OPERATOR_3D(name, #axis1, #axis2, #origin, scale, #axis3)
+        let .Some(origin) = f.point(f.link_at(target, 3) ?? NEW) else { return }
+        let z = f.direction(f.link_at(target, 5) ?? NEW) ?? sc.AXIS_Z
+        let x = sc.ortho_ref_dir(z, .Some(f.direction(f.link_at(target, 1) ?? NEW) ?? sc.AXIS_X))
+        let y = z.cross(x)
+        let given = f.direction(f.link_at(target, 2) ?? NEW) ?? y
+        if given.dot(y) < 0.0 { y = y.neg() }
+        let size = f.number_at(target, 4) ?? 1.0
+        if size > 0.0 { a.add_use(part, whole, from, sc.cad.Frame { origin, x, y, z }, size) }
+    }
+}
+/// Lengths in both frames are first brought into the units of the model.
+priv fn Assembly.add_use(mut a: sc.cad.step.Assembly, part: u64, whole: u64, from: sc.cad.Frame, to: sc.cad.Frame, size: f64) {
+    let (f, t) = (from, to)
+    f.origin = f.origin.scale(a.size(.Some(part)))
+    t.origin = t.origin.scale(a.size(.Some(whole)))
+    let (p, w) = (a.lead(part), a.lead(whole))
+    if p == w { return }
+    let list = a.uses.get(p) ?? []
+    list.push((w, carry(f, t, size)))
+    a.uses.insert(p, move list)
+}
+
+/// Every place where a representation ends up in the whole model.
+fn Assembly.places(mut a: sc.cad.step.Assembly, rep: Option<u64>) -> Vec<sc.cad.step.Place> fails { sc.Error } {
+    let .Some(r) = rep else { return [STAY] }
+    let out: Vec<sc.cad.step.Place> = []
+    let first = a.lead(r)
+    let budget = MAX_PLACED * 4
+    a.climb(first, STAY, [first], mut out, mut budget)?
+    out
+}
+priv fn Assembly.climb(
+    a: sc.cad.step.Assembly, rep: u64, so_far: sc.cad.step.Place, path: Vec<u64>, mut out: Vec<sc.cad.step.Place>, mut budget: u64,
+) fails { sc.Error } {
+    if budget == 0 || out.len() >= MAX_PLACED { fail bad("STEP import exceeds global instance budget ($MAX_PLACED)") }
+    budget -= 1
+    let uses = a.uses.get(rep) ?? []
+    let used = false
+    for (whole, place) in uses {
+        // An assembly inside itself would never end.
+        if path.contains(whole) || path.len() > 64 { continue }
+        used = true
+        let longer = path.clone()
+        longer.push(whole)
+        a.climb(whole, place.after(so_far), longer, mut out, mut budget)?
+    }
+    if !used { out.push(so_far) }
+}

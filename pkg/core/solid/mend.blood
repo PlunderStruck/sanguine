@@ -1,0 +1,592 @@
+namespace sc.solid
+
+// Cleaning up along the borders of a drawn part. Near a sharp rim the cubes catch only bits of the thin wedge, and all of
+// those get corners on the rim itself. Between them lie triangles that are folded over, or stand on no surface at all.
+// Moving one corner onto a neighbour on the same rim takes them away, and leaves every other triangle on its surface.
+
+/// A drawn skin with the number of each triangle's surface, or `NONE`. `want` is the number of the
+/// surface that a triangle without one should be on but for a corner beside it, and `fixed` marks those that went over to another one. `around` lists the triangles at each corner, and `held` marks corners
+/// that must stay as they are. No corner leaves the `tips`. Corners
+/// closer than a hundredth of `tol` say nothing about the shape. `met` keeps what took long to find.
+struct Sorted { verts: Vec<sc.V3>, tris: Vec<sc.solid.Tri>, on: Vec<u32>, want: Vec<u32>, fixed: Vec<bool>, all: Vec<Sheet>, around: Vec<Vec<u32>>, held: Vec<bool>, tips: Vec<Tip>, tol: f64, met: Map<u32, Met> }
+/// Where the surfaces with these numbers meet near a corner that was at `from`, if they do.
+struct Met { from: sc.V3, numbers: Vec<u32>, at: Option<sc.V3> }
+
+fn Sorted.list_corners(mut k: Sorted) {
+    k.around = [Vec.new() for _ in 0..k.verts.len()]
+    for i in 0..k.tris.len() { for v in k.tris[i].v { k.around[v.to_u64()].push(i.to_u32()) } }
+}
+fn Sorted.at(k: Sorted, v: u32) -> sc.V3 { k.verts[v.to_u64()] }
+/// Twice the area of these corners as a direction, and the longest side squared.
+priv fn lean_and_side(a: sc.V3, b: sc.V3, c: sc.V3) -> (sc.V3, f64) {
+    (b.sub(a).cross(c.sub(a)), sc.greater(b.sub(a).len_sq(), sc.greater(c.sub(b).len_sq(), a.sub(c).len_sq())))
+}
+/// Whether a triangle on this surface faces the wrong way, or not nearly the right one. Splinters face anywhere, but for
+/// those on a plane.
+fn Sorted.folded(k: Sorted, on: u32, a: sc.V3, b: sc.V3, c: sc.V3) -> bool {
+    let (n, long) = lean_and_side(a, b, c)
+    let l = n.len()
+    if on == NONE || l <= (if k.is_flat(on) { 1e-8 } else { 1e-3 }) * long { return false }
+    k.all[on.to_u64()].normal(a.add(b).add(c).scale(1.0 / 3.0)).dot(n) < 0.7 * l
+}
+/// Two corners in one place: cubes next to each other may both find the point where three surfaces meet.
+fn one_spot(a: sc.V3, b: sc.V3) -> bool { a.sub(b).len() <= 10.0 * hair(a) }
+priv fn Sorted.as_one(k: Sorted, a: sc.V3, b: sc.V3) -> bool { a.sub(b).len() <= sc.greater(0.01 * k.tol, 10.0 * hair(a)) }
+/// Whether a triangle is one of a few that stand apart from the rest of their surface.
+priv fn Sorted.alone(k: Sorted, i: u32) -> bool {
+    let on = k.on[i.to_u64()]
+    let found: Vec<u32> = [i]
+    let next: u64 = 0
+    while next < found.len() {
+        let t = k.tris[found[next].to_u64()]
+        next += 1
+        for c in 0..3u64 { for j in k.across(t.v[c], t.v[(c + 1) % 3]) { if k.on[j.to_u64()] == on && !found.contains(j) { found.push(j) } } }
+        if found.len() > LONE { return false }
+    }
+    true
+}
+priv const LONE: u64 = 4
+/// The triangles with a side between these two corners.
+fn Sorted.across(k: Sorted, a: u32, b: u32) -> Vec<u32> { [i for i in k.around[a.to_u64()] if k.tris[i.to_u64()].v.any({ w => w == b })] }
+fn Sorted.is_flat(k: Sorted, on: u32) -> bool { on != NONE && k.all[on.to_u64()].on.shape is .Plane }
+/// The plane next to a triangle on a round surface that has all of its corners as well. The triangle belongs to that one.
+priv fn Sorted.flat_beside(k: Sorted, i: u32) -> Option<u32> {
+    let v = k.tris[i.to_u64()].v
+    let on = k.on[i.to_u64()]
+    if on == NONE || k.is_flat(on) { return .None }
+    for w in v { for j in k.around[w.to_u64()] {
+        let p = k.on[j.to_u64()]
+        if k.is_flat(p) && v.all({ x => k.all[p.to_u64()].holds(k.at(x)) }) { return .Some(p) }
+    } }
+    .None
+}
+/// Whether the three corners are in one line.
+fn Sorted.is_line(k: Sorted, v: [u32; 3]) -> bool {
+    let (n, long) = lean_and_side(k.at(v[0]), k.at(v[1]), k.at(v[2]))
+    n.len() <= 1e-9 * long
+}
+/// A triangle to get rid of: without length, folded over, off its surface, or on no surface while all around it are.
+fn Sorted.is_bad(k: Sorted, i: u32) -> bool {
+    let t = k.tris[i.to_u64()]
+    if k.as_one(k.at(t.v[0]), k.at(t.v[1])) || k.as_one(k.at(t.v[1]), k.at(t.v[2])) || k.as_one(k.at(t.v[2]), k.at(t.v[0])) { return true }
+    if k.is_line(t.v) { return true }
+    let on = k.on[i.to_u64()]
+    if k.flat_beside(i).is_some() { return true }
+    if on == NONE { return k.want[i.to_u64()] != NONE || t.v.all({ v => k.around[v.to_u64()].any({ j => k.on[j.to_u64()] != NONE }) }) }
+    k.folded(on, k.at(t.v[0]), k.at(t.v[1]), k.at(t.v[2])) || !k.fixed[i.to_u64()] && k.alone(i) && k.other_name(i) is .Some(_)
+}
+priv fn Sorted.suits(k: Sorted, i: u32, on: u32) -> bool {
+    let v = k.tris[i.to_u64()].v
+    // With all corners on the border of a plane and a round surface, a triangle is on both, but it is flat.
+    if k.is_flat(k.on[i.to_u64()]) && !k.is_flat(on) { return false }
+    v.all({ w => k.all[on.to_u64()].holds(k.at(w)) }) && !k.folded(on, k.at(v[0]), k.at(v[1]), k.at(v[2]))
+}
+/// The surface of a larger patch next to this triangle, if the triangle lies on it just as well.
+priv fn Sorted.other_name(k: Sorted, i: u32) -> Option<u32> {
+    let t = k.tris[i.to_u64()]
+    let mine = k.on[i.to_u64()]
+    if mine == NONE && k.want[i.to_u64()] != NONE && k.suits(i, k.want[i.to_u64()]) { return .Some(k.want[i.to_u64()]) }
+    for c in 0..3u64 { for j in k.across(t.v[c], t.v[(c + 1) % 3]) {
+        let on = k.on[j.to_u64()]
+        if on == mine || on == NONE || k.alone(j) { continue }
+        if k.suits(i, on) { return .Some(on) }
+    } }
+    .None
+}
+fn Sorted.rename(mut k: Sorted, i: u32, on: u32) {
+    let s = k.all[on.to_u64()]
+    if k.on[i.to_u64()] != on { k.tris[i.to_u64()].mat = s.mat }
+    k.on[i.to_u64()] = on
+    k.fixed[i.to_u64()] = true
+    let v = k.tris[i.to_u64()].v
+    k.tris[i.to_u64()].n = [k.facing(s, v, 0), k.facing(s, v, 1), k.facing(s, v, 2)]
+}
+fn Sorted.is_tip(k: Sorted, v: u32) -> bool { k.tips.any({ t => one_spot(k.at(v), t.p) }) }
+/// The surface's direction at a corner of a triangle. A tip has none of its own: there it is that of the triangle's middle.
+fn Sorted.facing(k: Sorted, s: Sheet, v: [u32; 3], c: u64) -> sc.V3 {
+    s.normal(if k.is_tip(v[c]) { k.at(v[0]).add(k.at(v[1])).add(k.at(v[2])).scale(1.0 / 3.0) } else { k.at(v[c]) })
+}
+/// The skin's direction at a corner of a triangle on no surface. Beside a crease only the inside of the triangle tells it.
+fn Sorted.skin_at(k: Sorted, mut s: Near, v: [u32; 3], c: u64) -> sc.V3 {
+    let mid = k.at(v[0]).add(k.at(v[1])).add(k.at(v[2])).scale(1.0 / 3.0)
+    s.at(s.drop(k.at(v[c]).lerp(mid, 0.05))).g.normalized()
+}
+
+/// How badly a triangle with these corners follows its surface, or the true skin if it is on none, seen from its middle
+/// and those of its sides: 1 is as far off or as far askew as it may be.
+fn Sorted.astray(k: Sorted, mut s: Near, on: u32, a: sc.V3, b: sc.V3, c: sc.V3) -> f64 {
+    if k.is_flat(on) || k.tol <= 0.0 { return 0.0 }
+    let mid = a.add(b).add(c).scale(1.0 / 3.0)
+    let g = if on == NONE { s.at(mid).g.normalized() } else { k.all[on.to_u64()].normal(mid) }
+    let far = k.gap(mut s, on, a, b, c)
+    let (n, long) = lean_and_side(a, b, c)
+    let l = n.len()
+    // Nobody sees which way a splinter faces.
+    sc.greater(far / k.tol, if l <= 1e-3 * long { 0.0 } else { (1.0 - g.dot(n) / l) / ASKEW })
+}
+/// How far the middle of a triangle and those of its sides are from its surface, or the true skin if it is on none.
+fn Sorted.gap(k: Sorted, mut s: Near, on: u32, a: sc.V3, b: sc.V3, c: sc.V3) -> f64 {
+    let far = 0.0
+    for p in [a.add(b).add(c).scale(1.0 / 3.0), a.lerp(b, 0.5), b.lerp(c, 0.5), c.lerp(a, 0.5)] { far = sc.greater(far, std.f64.abs(if on == NONE { s.at(p).d } else { k.all[on.to_u64()].at(p) })) }
+    far
+}
+/// One less the cosine of 12 degrees.
+priv const ASKEW: f64 = 0.0218524
+/// What `astray` says of a triangle that is more than half a right angle off, and what others may be for a while.
+priv const FOLDED: f64 = 13.0
+priv const PATIENCE: f64 = 4.0
+/// The same for triangle `i`.
+fn Sorted.off(k: Sorted, mut s: Near, i: u32) -> f64 {
+    let (v, on) = (k.tris[i.to_u64()].v, k.on[i.to_u64()])
+    while s.told.len() <= i.to_u64() { s.told.push(Told { v: [0, 0, 0], on: NONE, off: 0.0 }) }
+    let t = s.told[i.to_u64()]
+    if t.v == v && t.on == on { return t.off }
+    let off = k.astray(mut s, on, k.at(v[0]), k.at(v[1]), k.at(v[2]))
+    s.told[i.to_u64()] = Told { v, on, off }
+    off
+}
+/// Whether a triangle, as `lean_and_side` tells of it, is no wider than what counts as nothing.
+priv fn is_splinter(n: sc.V3, long: f64, tol: f64) -> bool { n.len_sq() <= (0.01 * tol).pow(2.0) * long }
+/// How bad it is for a triangle on this surface to have these corners: 0 for a good one. None when it must not.
+fn Sorted.harm(k: Sorted, on: u32, a: sc.V3, b: sc.V3, c: sc.V3, old: sc.V3) -> Option<u64> {
+    // Without length, but that can be put right next.
+    if k.as_one(a, b) || k.as_one(b, c) || k.as_one(c, a) { return .Some(1) }
+    let (n, long) = lean_and_side(a, b, c)
+    if n.len() <= 1e-7 * long { return .None }
+    if on == NONE { return if n.dot(old) <= 0.0 { .None } else { .Some(0) } }
+    .Some(if k.folded(on, a, b, c) { 1 } else { 0 })
+}
+/// No corner takes more triangles than this together with the one that moves onto it. A long rim would else end up in
+/// one corner, and every step looks at all triangles round it.
+priv const MOST_ROUND: u64 = 48
+/// How many bad triangles fewer there are when corner `u` goes to where `v` is. None when it cannot: every triangle
+/// that stays must keep its surface, and the skin must stay closed.
+fn Sorted.gain(k: Sorted, u: u32, v: u32) -> Option<i64> {
+    if !k.can_go(u, v) { return .None }
+    let to = k.at(v)
+    let still = one_spot(k.at(u), to)
+    let gain: i64 = 0
+    for i in k.around[u.to_u64()] {
+        let t = k.tris[i.to_u64()]
+        let was = k.is_bad(i)
+        if was { gain += 1 }
+        if t.v.any({ w => w == v }) { continue }
+        if still {
+            if was { gain -= 1 }
+            continue
+        }
+        let on = k.on[i.to_u64()]
+        if on != NONE && !k.all[on.to_u64()].holds(to) { return .None }
+        let (old, long) = lean_and_side(k.at(t.v[0]), k.at(t.v[1]), k.at(t.v[2]))
+        let q = [if t.v[0] == u { to } else { k.at(t.v[0]) }, if t.v[1] == u { to } else { k.at(t.v[1]) }, if t.v[2] == u { to } else { k.at(t.v[2]) }]
+        let .Some(h) = k.harm(on, q[0], q[1], q[2], old) else { return .None }
+        // One corner after the other that goes along a straight border would leave splinters that lie across each other.
+        if h == 0 && is_splinter(old, long, k.tol) == false {
+            let (new, side) = lean_and_side(q[0], q[1], q[2])
+            if is_splinter(new, side, k.tol) { return .None }
+        }
+        gain -= h.to_i64()
+    }
+    .Some(gain)
+}
+/// Whether corner `u` may go to where `v` is, and the skin stays closed when it does.
+fn Sorted.can_go(k: Sorted, u: u32, v: u32) -> bool {
+    let still = one_spot(k.at(u), k.at(v))
+    if k.held[u.to_u64()] || k.held[v.to_u64()] || k.is_tip(u) && !still { return false }
+    if !still && k.around[u.to_u64()].len() + k.around[v.to_u64()].len() > MOST_ROUND { return false }
+    let shared: u64 = 0
+    let near: Vec<u32> = []
+    for i in k.around[u.to_u64()] {
+        let t = k.tris[i.to_u64()]
+        for w in t.v { if w != u && !near.contains(w) { near.push(w) } }
+        if t.v.any({ w => w == v }) { shared += 1 }
+    }
+    if shared != 2 { return false }
+    let common: Vec<u32> = []
+    for i in k.around[v.to_u64()] { for w in k.tris[i.to_u64()].v { if w != u && w != v && near.contains(w) && !common.contains(w) { common.push(w) } } }
+    common.len() == 2 && near.len() >= 3
+}
+/// Whether the triangles around corner `u` follow the skin as well as they did, or as asked, when it goes to `to`. Those
+/// at corner `v` go away. With all corners on a round surface a triangle can still cut through it.
+priv fn Sorted.keeps_close(k: Sorted, mut s: Near, u: u32, v: u32, to: sc.V3) -> bool {
+    if k.as_one(k.at(u), to) { return true }
+    // How much worse others may get to be rid of one that is folded over. `follow` puts that right.
+    let allowed = 1.0
+    for i in k.around[u.to_u64()] {
+        let t = k.tris[i.to_u64()].v
+        let on = k.on[i.to_u64()]
+        if k.is_flat(on) || t.any({ w => w == v }) { continue }
+        let off = k.astray(mut s, on, if t[0] == u { to } else { k.at(t[0]) }, if t[1] == u { to } else { k.at(t[1]) }, if t[2] == u { to } else { k.at(t[2]) })
+        if off <= allowed || off <= k.off(mut s, i) { continue }
+        if allowed == 1.0 { for j in k.around[u.to_u64()] { if k.off(mut s, j) > FOLDED { allowed = PATIENCE } } }
+        if off > allowed { return false }
+    }
+    true
+}
+/// How two triangles can divide their four corners the other way: their numbers, the corner that each has for itself, the
+/// surface that both are on then, and how many bad ones fewer there are.
+priv struct Flip { i: u32, j: u32, c: u32, d: u32, on: u32, gain: i64 }
+/// The surface that two triangles can share: the one that they are on, or that of a good one if the other, a bad one, has
+/// all of its corners on it as well. Between three corners on a sharp rim, that one lies flat across the rim.
+priv fn Sorted.shared(k: Sorted, i: u32, j: u32) -> u32 {
+    let (a, b) = (k.on[i.to_u64()], k.on[j.to_u64()])
+    if a == b { return a }
+    for (x, on, other) in [(i, a, b), (j, b, a)] {
+        let v = k.tris[x.to_u64()].v
+        if other == NONE || on != NONE && !k.is_line(v) && !k.folded(on, k.at(v[0]), k.at(v[1]), k.at(v[2])) { continue }
+        if v.all({ v => k.all[other.to_u64()].holds(k.at(v)) }) { return other }
+    }
+    NONE
+}
+/// The other way to divide the corners of the two triangles with a side from `a` to `b`, if it can be done.
+fn Sorted.turned(k: Sorted, mut s: Near, a: u32, b: u32) -> Option<Flip> {
+    let two = k.across(a, b)
+    if two.len() != 2 { return .None }
+    let on = k.shared(two[0], two[1])
+    if on == NONE { return .None }
+    let t = k.tris[two[0].to_u64()].v
+    // The first is the one that runs from `a` to `b`.
+    let (i, j) = if (t[0] == a && t[1] == b) || (t[1] == a && t[2] == b) || (t[2] == a && t[0] == b) { (two[0], two[1]) } else { (two[1], two[0]) }
+    let c = k.third(i, a, b)
+    let d = k.third(j, a, b)
+    if c == d || k.across(c, d).len() > 0 || [a, b, c, d].any({ v => k.held[v.to_u64()] }) { return .None }
+    let .Some(x) = k.harm(on, k.at(a), k.at(d), k.at(c), sc.ZERO) else { return .None }
+    let .Some(y) = k.harm(on, k.at(d), k.at(b), k.at(c), sc.ZERO) else { return .None }
+    let off = sc.greater(k.astray(mut s, on, k.at(a), k.at(d), k.at(c)), k.astray(mut s, on, k.at(d), k.at(b), k.at(c)))
+    if off > 1.0 && off > sc.greater(k.off(mut s, i), k.off(mut s, j)) { return .None }
+    let was: u64 = 0
+    for x in two {
+        let v = k.tris[x.to_u64()].v
+        was += if k.on[x.to_u64()] != on { 1 } else { k.harm(on, k.at(v[0]), k.at(v[1]), k.at(v[2]), sc.ZERO) ?? 1 }
+    }
+    .Some(Flip { i, j, c, d, on, gain: was.to_i64() - x.to_i64() - y.to_i64() })
+}
+fn Sorted.third(k: Sorted, i: u32, a: u32, b: u32) -> u32 {
+    let v = k.tris[i.to_u64()].v
+    if v[0] != a && v[0] != b { v[0] } else if v[1] != a && v[1] != b { v[1] } else { v[2] }
+}
+/// Divide them that way.
+fn Sorted.turn(mut k: Sorted, a: u32, b: u32, way: Flip) {
+    k.cross_over(a, b, way.i, way.j)
+    for x in [way.i, way.j] { k.rename(x, way.on) }
+}
+/// Triangle `i` runs from `a` to `b` and `j` back. After this their common side goes between their other corners.
+fn Sorted.cross_over(mut k: Sorted, a: u32, b: u32, i: u32, j: u32) {
+    let (c, d) = (k.third(i, a, b), k.third(j, a, b))
+    k.tris[i.to_u64()].v = [a, d, c]
+    k.tris[j.to_u64()].v = [d, b, c]
+    k.around[a.to_u64()] = [x for x in k.around[a.to_u64()] if x != j]
+    k.around[b.to_u64()] = [x for x in k.around[b.to_u64()] if x != i]
+    k.around[c.to_u64()].push(j)
+    k.around[d.to_u64()].push(i)
+}
+/// Two corners in one place, or as good as, with a pair of triangles between them that share a side: take the two away
+/// and make one corner of the two. Says whether it did.
+priv fn Sorted.zip(mut k: Sorted, mut s: Near, a: u32, b: u32) -> bool {
+    let two = k.across(a, b)
+    if two.len() != 2 { return false }
+    let t = k.tris[two[0].to_u64()].v
+    let (i, j) = if (t[0] == a && t[1] == b) || (t[1] == a && t[2] == b) || (t[2] == a && t[0] == b) { (two[0], two[1]) } else { (two[1], two[0]) }
+    let (c, d) = (k.third(i, a, b), k.third(j, a, b))
+    if c == d || !k.as_one(k.at(c), k.at(d)) || k.across(c, d).len() > 0 { return false }
+    let was = (k.tris[i.to_u64()], k.tris[j.to_u64()], [k.around[x.to_u64()].clone() for x in [a, b, c, d]])
+    k.cross_over(a, b, i, j)
+    if k.may_join(mut s, c, d) { k.go(c, d); return true }
+    if k.may_join(mut s, d, c) { k.go(d, c); return true }
+    k.tris[i.to_u64()] = was.0
+    k.tris[j.to_u64()] = was.1
+    let n: u64 = 0
+    for x in [a, b, c, d] {
+        k.around[x.to_u64()] = was.2[n].clone()
+        n += 1
+    }
+    false
+}
+fn Sorted.go(mut k: Sorted, u: u32, v: u32) {
+    let mine = k.around[u.to_u64()].clone()
+    k.around[u.to_u64()].clear()
+    for i in mine {
+        let t = k.tris[i.to_u64()]
+        if t.v.any({ w => w == v }) {
+            for w in t.v { if w != u { k.around[w.to_u64()] = [j for j in k.around[w.to_u64()] if j != i] } }
+            // An empty triangle: it is left out in the end.
+            k.tris[i.to_u64()].v = [v, v, v]
+            continue
+        }
+        for c in 0..3u64 { if t.v[c] == u {
+            t.v[c] = v
+            t.n[c] = if k.on[i.to_u64()] != NONE { k.facing(k.all[k.on[i.to_u64()].to_u64()], t.v, c) } else { UNLIT }
+        } }
+        k.tris[i.to_u64()] = t
+        k.around[v.to_u64()].push(i)
+    }
+}
+
+/// The place where all surfaces around corner `u` meet, if it is not there yet, and how many bad triangles fewer there are
+/// with the corner there.
+priv fn Sorted.slide(mut k: Sorted, mut s: Near, u: u32) -> Option<(sc.V3, i64)> {
+    if k.held[u.to_u64()] || k.is_tip(u) { return .None }
+    let on: Vec<Sheet> = []
+    let numbers: Vec<u32> = []
+    let long = 0.0
+    for i in k.around[u.to_u64()] {
+        let n = if k.on[i.to_u64()] == NONE { k.want[i.to_u64()] } else { k.on[i.to_u64()] }
+        if n == NONE { return .None }
+        for w in k.tris[i.to_u64()].v { long = sc.greater(long, k.at(w).sub(k.at(u)).len()) }
+        if !numbers.contains(n) {
+            numbers.push(n)
+            on.push(k.all[n.to_u64()])
+        }
+    }
+    let known: Option<Option<sc.V3>> = if k.met.lookup(u) is .Some(m) && m.from == k.at(u) && m.numbers == numbers { .Some(m.at) } else { .None }
+    let at = known ?? meet_sheets(on, k.at(u), long)
+    if known.is_none() { k.met.insert(u, Met { from: k.at(u), numbers, at }) }
+    let .Some(p) = at else { return .None }
+    if p.sub(k.at(u)).len() > 2.0 * long || one_spot(p, k.at(u)) { return .None }
+    // Surfaces also meet where the skin does not go.
+    if std.f64.abs(s.at(p).d) > 10.0 * hair(p) || !k.keeps_close(mut s, u, NONE, p) { return .None }
+    let gain: i64 = 0
+    for i in k.around[u.to_u64()] {
+        let t = k.tris[i.to_u64()]
+        let n = if k.on[i.to_u64()] == NONE { k.want[i.to_u64()] } else { k.on[i.to_u64()] }
+        let q = [if t.v[0] == u { p } else { k.at(t.v[0]) }, if t.v[1] == u { p } else { k.at(t.v[1]) }, if t.v[2] == u { p } else { k.at(t.v[2]) }]
+        if k.is_bad(i) { gain += 1 }
+        let .Some(h) = k.harm(n, q[0], q[1], q[2], sc.ZERO) else { return .None }
+        gain -= if q.all({ x => k.all[n.to_u64()].holds(x) }) { h.to_i64() } else { 1 }
+    }
+    .Some((p, gain))
+}
+
+/// Pairs of triangles that pass through each other.
+fn Sorted.crossings(k: Sorted) -> Vec<(u32, u32)> needs { std.tasks.Tasks } {
+    let there = [i.to_u32() for i in 0..k.tris.len() if k.tris[i].v[0] != k.tris[i].v[1]]
+    [(there[p.0.to_u64()], there[p.1.to_u64()]) for p in sc.check.weave(k.verts, [k.tris[i.to_u64()].v for i in there]).crossings()]
+}
+/// Whether corner `u` can go to where `v` is, all but there already, with nothing lost.
+priv fn Sorted.may_join(k: Sorted, mut s: Near, u: u32, v: u32) -> bool {
+    let .Some(g) = k.gain(u, v) else { return false }
+    (g >= 0 || one_spot(k.at(u), k.at(v))) && k.keeps_close(mut s, u, v, k.at(v))
+}
+/// Make one corner of those that are in the same place, or as good as, wherever the skin stays closed and whole that way.
+fn Sorted.join_twins(mut k: Sorted, mut s: Near) {
+    let todo: Vec<u32> = [i.to_u32() for i in 0..k.tris.len()]
+    while !todo.is_empty() {
+        let left: Vec<u32> = []
+        let some = false
+        for i in todo {
+            let t = k.tris[i.to_u64()]
+            let twins = false
+            for c in 0..3u64 {
+                let (a, b) = (t.v[c], t.v[(c + 1) % 3])
+                if a == b || !k.as_one(k.at(a), k.at(b)) { continue }
+                twins = true
+                let (u, v) = if k.may_join(mut s, a, b) { (a, b) } else if k.may_join(mut s, b, a) { (b, a) } else { continue }
+                k.go(u, v)
+                some = true
+                break
+            }
+            if twins { left.push(i) }
+        }
+        if !some { return }
+        todo = left
+    }
+}
+/// Two corners as good as in one place can have a third one next to both, with a little pouch of skin between the three.
+/// Take that away, and make one corner of the two. Says whether it did.
+priv fn Sorted.close_pouch(mut k: Sorted, mut s: Near, u: u32, v: u32) -> bool {
+    if k.held[u.to_u64()] || k.held[v.to_u64()] || k.is_tip(u) && !one_spot(k.at(u), k.at(v)) { return false }
+    let two = k.across(u, v)
+    if two.len() != 2 { return false }
+    for i in k.around[u.to_u64()] {
+        let on = k.on[i.to_u64()]
+        if on != NONE && !k.all[on.to_u64()].holds(k.at(v)) { return false }
+    }
+    let near: Vec<u32> = []
+    for i in k.around[u.to_u64()] { for w in k.tris[i.to_u64()].v { if w != u && w != v && !near.contains(w) && !two.any({ x => k.third(x, u, v) == w }) && k.across(v, w).len() > 0 { near.push(w) } } }
+    // With more such corners there is more than one pouch, or none.
+    if near.len() != 1 { return false }
+    let w = near[0]
+    for first in two {
+        let inside: Vec<u32> = [first]
+        let next: u64 = 0
+        while next < inside.len() && inside.len() <= POUCH {
+            let t = k.tris[inside[next].to_u64()].v
+            next += 1
+            for c in 0..3u64 {
+                let (a, b) = (t[c], t[(c + 1) % 3])
+                if (a == u || a == v || a == w) && (b == u || b == v || b == w) { continue }
+                for j in k.across(a, b) { if !inside.contains(j) { inside.push(j) } }
+            }
+        }
+        if inside.len() > POUCH { continue }
+        // Only one that is as good as flat: what stands out may be all there is of something small.
+        let (from, way) = (k.at(v), k.at(w).sub(k.at(v)))
+        if inside.any({ i => k.tris[i.to_u64()].v.any({ x => {
+            let d = k.at(x).sub(from)
+            d.sub(way.scale(sc.within(d.dot(way) / sc.greater(way.len_sq(), 1e-300), 0.0, 1.0))).len() > k.tol
+        } }) }) { continue }
+        for i in inside {
+            for x in k.tris[i.to_u64()].v { k.around[x.to_u64()] = [j for j in k.around[x.to_u64()] if j != i] }
+            k.tris[i.to_u64()].v = [v, v, v]
+        }
+        k.go(u, v)
+        return true
+    }
+    false
+}
+priv const POUCH: u64 = 24
+
+/// A corner with three triangles, one of them bad, may be no more than the end of a spur along a rim, or the point of a
+/// fold. Put one triangle in place of the three, if that is no worse. Says whether it did.
+priv fn Sorted.lift_out(mut k: Sorted, mut s: Near, u: u32) -> bool {
+    let mine = k.around[u.to_u64()].clone()
+    if mine.len() != 3 || k.held[u.to_u64()] || k.is_tip(u) && !k.is_double(u) { return false }
+    let first = k.tris[mine[0].to_u64()].v
+    let c = if first[0] == u { 0u64 } else if first[1] == u { 1 } else { 2 }
+    let (a, b) = (first[(c + 1) % 3], first[(c + 2) % 3])
+    let .Some(next) = mine.find({ i => i != mine[0] && k.tris[i.to_u64()].v.any({ w => w == b }) }) else { return false }
+    let d = k.third(next, u, b)
+    if d == a || d == b || k.tris[mine[1].to_u64()].v == k.tris[mine[2].to_u64()].v { return false }
+    // The three are all there is of a piece, or a second triangle would come to lie on another one.
+    if k.across(a, b).any({ i => k.tris[i.to_u64()].v.any({ w => w == d }) }) { return false }
+    let bad: u64 = 0
+    let on = NONE
+    let worse = true
+    for i in mine {
+        if k.is_bad(i) { bad += 1 }
+        let there = k.on[i.to_u64()]
+        if there == NONE || ![a, b, d].all({ v => k.all[there.to_u64()].holds(k.at(v)) }) { continue }
+        let here = k.is_line([a, b, d]) || k.folded(there, k.at(a), k.at(b), k.at(d))
+        if on == NONE || worse && !here { on = there; worse = here }
+    }
+    if bad == 0 || on == NONE || worse && bad < 2 && !k.is_line([a, b, d]) { return false }
+    let off = k.astray(mut s, on, k.at(a), k.at(b), k.at(d))
+    if off > 1.0 {
+        let was = 0.0
+        for i in mine { was = sc.greater(was, k.off(mut s, i)) }
+        if was < off { return false }
+    }
+    for i in mine { for x in k.tris[i.to_u64()].v { k.around[x.to_u64()] = [j for j in k.around[x.to_u64()] if j != i] } }
+    for i in [mine[1], mine[2]] { k.tris[i.to_u64()].v = [a, a, a] }
+    k.tris[mine[0].to_u64()].v = [a, b, d]
+    for v in [a, b, d] { k.around[v.to_u64()].push(mine[0]) }
+    k.rename(mine[0], on)
+    true
+}
+/// Whether another corner is in the same place.
+priv fn Sorted.is_double(k: Sorted, u: u32) -> bool {
+    for v in 0..k.verts.len() { if v.to_u32() != u && !k.around[v].is_empty() && one_spot(k.verts[v], k.at(u)) { return true } }
+    false
+}
+
+/// The direction at a corner that is still to be found. That takes long, and most triangles change again before the end.
+const UNLIT: sc.V3 = sc.V3 { x: 0.0, y: 0.0, z: 0.0 }
+/// Find the directions that are missing.
+priv fn Sorted.light(mut k: Sorted, whole: sc.solid.Solid) needs { std.tasks.Tasks } {
+    let dark = [i.to_u32() for i in 0..k.tris.len() if k.tris[i].v[0] != k.tris[i].v[1] && k.tris[i].n.any({ n => n == UNLIT })]
+    let parts = std.tasks.par_map_dynamic(k.in_groups(dark, 32), 1) { few =>
+        let s = k.near_them(whole, few)
+        [(i, k.lit(mut s, i)) for i in few]
+    }
+    for part in parts { for (i, n) in part { k.tris[i.to_u64()].n = n } }
+}
+priv fn Sorted.lit(k: Sorted, mut s: Near, i: u32) -> [sc.V3; 3] {
+    let t = k.tris[i.to_u64()]
+    let on = k.on[i.to_u64()]
+    for c in 0..3u64 { if t.n[c] == UNLIT { t.n[c] = if on != NONE { k.facing(k.all[on.to_u64()], t.v, c) } else { k.skin_at(mut s, t.v, c) } } }
+    t.n
+}
+/// Trouble that is passed on farther than this along a straight side takes all corners of that side with it.
+priv const FARTHEST: u32 = 3
+/// Take away folded triangles and strays.
+fn Sorted.mend(mut k: Sorted, mut s: Near) needs { std.tasks.Tasks } {
+    s.told = []
+    k.join_twins(mut s)
+    k.mend_these(mut s, [i.to_u32() for i in 0..k.tris.len()])
+    let changed = k.unfold(mut s)
+    k.mend_these(mut s, changed)
+    k.light(s.s)
+}
+priv fn Sorted.mend_these(mut k: Sorted, mut s: Near, ids: [u32]) {
+    let todo: Vec<u32> = [i for i in ids if k.is_bad(i)]
+    let left = 64 * todo.len()
+    let slid = Vec.filled(k.verts.len(), false)
+    // How often trouble was only passed on to a corner.
+    let passed = Vec.filled(k.verts.len(), 0u32)
+    while todo.try_pop() is .Some(i) {
+        let t = k.tris[i.to_u64()]
+        if t.v[0] == t.v[1] || !k.is_bad(i) { continue }
+        if left == 0 { break }
+        left -= 1
+        if k.flat_beside(i) is .Some(on) {
+            k.rename(i, on)
+            if !k.is_bad(i) { continue }
+        } else if !k.fixed[i.to_u64()] && k.other_name(i) is .Some(on) {
+            k.rename(i, on)
+            for v in t.v { for j in k.around[v.to_u64()] { if k.is_bad(j) { todo.push(j) } } }
+            continue
+        }
+        let joined = false
+        for c in 0..3u64 {
+            let (a, b) = (t.v[c], t.v[(c + 1) % 3])
+            joined = k.zip(mut s, a, b) || k.as_one(k.at(a), k.at(b)) && (k.close_pouch(mut s, a, b) || k.close_pouch(mut s, b, a))
+            if joined { break }
+        }
+        for c in 0..3u64 { if !joined { joined = k.lift_out(mut s, t.v[c]) } }
+        if joined {
+            for v in t.v { for j in k.around[v.to_u64()] { if k.is_bad(j) { todo.push(j) } } }
+            continue
+        }
+        // The move that helps most, and of those the shortest.
+        let best: (i64, f64, u32, u32) = (-1, 0.0, NONE, NONE)
+        for c in 0..3u64 {
+            let (a, b) = (t.v[c], t.v[(c + 1) % 3])
+            let l = k.at(a).sub(k.at(b)).len_sq()
+            for (u, v) in [(a, b), (b, a)] {
+                let .Some(g) = k.gain(u, v) else { continue }
+                if (g > best.0 || g == best.0 && l < best.1) && k.keeps_close(mut s, u, v, k.at(v)) { best = (g, l, u, v) }
+            }
+        }
+        if best.0 > 0 {
+            k.go(best.2, best.3)
+            for j in k.around[best.3.to_u64()] { if k.is_bad(j) { todo.push(j) } }
+            continue
+        }
+        let done = false
+        for c in 0..3u64 {
+            let (a, b) = (t.v[c], t.v[(c + 1) % 3])
+            let .Some(way) = k.turned(mut s, a, b) else { continue }
+            if way.gain <= 0 { continue }
+            k.turn(a, b, way)
+            for v in [a, b, way.c, way.d] { for j in k.around[v.to_u64()] { if k.is_bad(j) { todo.push(j) } } }
+            done = true
+            break
+        }
+        if done { continue }
+        for u in t.v {
+            let .Some((p, g)) = k.slide(mut s, u) else { continue }
+            // A triangle on no surface may land on one folded over, but there it can be put right.
+            if g < 0 || g == 0 && (k.on[i.to_u64()] != NONE || slid[u.to_u64()]) { continue }
+            slid[u.to_u64()] = true
+            k.verts[u.to_u64()] = p
+            for j in k.around[u.to_u64()] { s.forget(j) }
+            for j in k.around[u.to_u64()] {
+                let on = if k.on[j.to_u64()] == NONE { k.want[j.to_u64()] } else { k.on[j.to_u64()] }
+                if k.suits(j, on) { k.rename(j, on) } else if k.on[j.to_u64()] == NONE {
+                    let t = k.tris[j.to_u64()].v
+                    for c in 0..3u64 { if t[c] == u { k.tris[j.to_u64()].n[c] = UNLIT } }
+                }
+                if k.is_bad(j) { todo.push(j) }
+            }
+            done = true
+            break
+        }
+        // No help by itself, but the trouble moves on to where there may be.
+        let (u, v) = (best.2.to_u64(), best.3.to_u64())
+        if !done && best.0 == 0 && passed[u] < FARTHEST && passed[v] < FARTHEST {
+            passed[v] = std.num.max(passed[u], passed[v]) + 1
+            k.go(best.2, best.3)
+            for j in k.around[best.3.to_u64()] { if k.is_bad(j) { todo.push(j) } }
+        }
+    }
+}

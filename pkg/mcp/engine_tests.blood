@@ -1,0 +1,181 @@
+namespace sc.mcp
+
+/// Ask as a client does, with the arguments as JSON text.
+fn Engine.ask(mut e: Engine, tool: str, args: str) -> Said needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } { e.call(tool, std.json.Value.parse(args) ?? .Null) }
+/// What a call says that must succeed, or that must not.
+fn Engine.ok(mut e: Engine, tool: str, args: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let said = e.ask(tool, args)
+    if said.bad { "FAILED: ${said.text}" } else { said.text }
+}
+fn Engine.no(mut e: Engine, tool: str, args: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let said = e.ask(tool, args)
+    if said.bad { said.text } else { "NOT REFUSED: ${said.text}" }
+}
+fn engine() -> Engine { Engine.new(sc.stdio.Rules {}) }
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn rev(e: Engine) -> u64 { e.stage.scene.revision() }
+priv fn names(e: Engine) -> Vec<str> { e.stage.scene.part_names() }
+priv fn has(text: str, parts: [str]) -> bool { parts.all({ p => text.contains(p) }) }
+priv fn png_size(bytes: Vec<u8>) -> (u64, u64) { (std.bytes.load_u32_be(bytes, 16).to_u64(), std.bytes.load_u32_be(bytes, 20).to_u64()) }
+
+// The kernel has an exact answer for every cut, so the scene is told that it was nudged.
+test "a scene with a nudged union is refused when strict" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let mark = "SANGUINE_BOOLEAN_APPROXIMATE"
+        for code in ["p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))", "p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))"] {
+            let exact = e.ok("eval", "{\"code\":\"$code\",\"strict\":true}")
+            assert exact.starts_with("OK ") && !exact.contains(mark)
+        }
+        e.stage.scene.now.boolean_approximate = true
+        assert e.no("eval", "{\"code\":\"q=box(1,1,1)\",\"strict\":true}").contains(mark) && names(e) == ["p"]
+        assert e.ok("eval", "{\"code\":\"q=box(1,1,1)\",\"strict\":false}").starts_with("OK ") && names(e) == ["p", "q"]
+    }
+}
+
+test "nothing is read or written outside the roots, also after a reset" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        for dir in ["/base/root", "/base/outside"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.symlink("/base/outside", "/base/root/link")?
+        std.sys.Fs.symlink("/base/outside/new.stl", "/base/root/dangling.stl")?
+        for dir in ["root", "outside"] { std.sys.write_text("/base/$dir/a.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n")? }
+        let e = Engine.new(sc.stdio.Rules { roots: sc.roots.parse_roots_from(["--root", "/base/root"], .None)? })
+        assert e.ok("eval", "{\"code\":\"b = box(1,1,1)\"}").starts_with("OK ")
+        for _ in 0..2 {
+            assert e.no("eval", "{\"code\":\"p = load(\\\"/base/outside/a.obj\\\")\"}").contains("outside the allowed --root")
+            assert e.ok("eval", "{\"code\":\"p = load(\\\"/base/root/a.obj\\\")\"}").contains("- p: V=4")
+            for p in ["../outside/b.stl", "/base/root/../outside/b.stl", "/base/outside/c.stl", "/base/root/link/d.stl", "/base/root/dangling.stl"] {
+                assert e.no("export", "{\"path\":\"$p\"}").contains("outside the allowed --root")
+                assert e.no("eval", "{\"code\":\"never = box(1,1,1)\",\"out\":[\"/base/root/ok.stl\",\"$p\"]}").contains("outside the allowed --root")
+            }
+            assert e.ok("export", "{\"path\":\"/base/root/nested/a.stl\"}").starts_with("OK exported '/base/root/nested/a.stl' V=4")
+            assert !names(e).contains("never") && !there("/base/root/ok.stl") && std.sys.Fs.list("/base/outside")?.len() == 1
+            assert e.ok("tx", "{\"action\":\"reset\"}") == "OK scene reset"
+        }
+    }
+}
+
+test "pictures come back in the order asked for, and the text says their real size" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let code = "a = box(1, 1, 1)\\nb = box(2, 1, 1, at=(3, 0, 0))"
+        assert e.no("eval", "{\"code\":\"$code\",\"out\":[\"/p.JpG\"],\"view\":\"invalid\"}").contains("view") && names(e).is_empty()
+        let said = e.ask("eval", "{\"code\":\"$code\",\"out\":[\"/p.JpG\",\"/p.png\"],\"part\":\"a\",\"size\":32,\"view\":\"iso\"}")
+        assert !said.bad && said.text.contains("128x128 iso preview") && [p.mime.clone() for p in said.pictures] == ["image/jpeg", "image/png"]
+        assert std.sys.Fs.read("/p.JpG")?.view_of() == said.pictures[0].bytes.view_of() && std.sys.Fs.read("/p.png")?.view_of() == said.pictures[1].bytes.view_of()
+        let jpeg = said.pictures[0].bytes
+        assert jpeg[0..2] == [0xffu8, 0xd8] && jpeg[jpeg.len() - 2..] == [0xffu8, 0xd9] && png_size(said.pictures[1].bytes) == (128, 128)
+        for (args, says, side) in [
+            ("{\"path\":\"/s.jpeg\",\"scene\":true,\"size\":193}", "193x193 scene quad preview", 193u64), ("{\"paths\":[\"/s.png\"],\"scene\":true,\"view\":\"top\",\"size\":96}", "OK rendered 128x128 scene top preview", 128),
+            ("{\"path\":\"/s.png\",\"view\":\"iso\",\"size\":4096}", "OK rendered 2048x2048 iso preview", 2048), ("{\"paths\":[\"/s.png\"],\"scene\":true,\"view\":\"top\",\"size\":192}", "OK rendered 192x192 scene top preview", 192),
+        ] {
+            let said = e.ask("export", args)
+            assert !said.bad && said.text.contains(says) && said.pictures.len() == 1
+            assert (said.pictures[0].width, said.pictures[0].height) == (side, side) && (said.pictures[0].mime == "image/jpeg" || png_size(said.pictures[0].bytes) == (side, side))
+        }
+        assert [sc.codec.base64_encode(std.bytes.of_str(t)) for t in ["", "f", "fo", "foo", "foob", "fooba", "foobar"]] == ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+    }
+}
+
+test "a bad request changes nothing, and a batch that breaks off says what it wrote" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/d/blocked.stl")?
+        let e = engine()
+        assert e.ok("eval", "{\"code\":\"base = box(1,1,1)\"}").starts_with("OK ")
+        e.stage.scene.strict_manifold = true
+        for bad in ["\"view\":\"sideways\"", "\"size\":-1", "\"size\":1.5", "\"size\":4294967296", "\"size\":4294967424", "\"part\":\"base\",\"scene\":true", "\"veiw\":\"top\"", "\"scene\":\"true\""] {
+            assert e.no("eval", "{\"code\":\"extra = box(2,2,2)\",\"strict\":false,\"out\":[\"/d/first.glb\",\"/d/last.PNG\"],$bad}").starts_with("ERR: ")
+            assert rev(e) == 1 && e.stage.scene.strict_manifold && std.sys.Fs.list("/d")?.len() == 1
+        }
+        assert e.no("export", "{\"paths\":[\"/d/first.glb\",\"/d/last.PNG\"],\"view\":false}").contains("'view'") && std.sys.Fs.list("/d")?.len() == 1
+        let said = e.no("export", "{\"paths\":[\"/d/first.glb\",\"/d/blocked.stl\",\"/d/last.PNG\"],\"view\":\" HERO \"}")
+        assert has(said, ["OK exported '/d/first.glb'", "ERR: export '/d/blocked.stl' failed"]) && there("/d/first.glb") && !there("/d/last.PNG")
+        // What a picture would need does not matter to a mesh.
+        assert e.ok("export", "{\"path\":\"/d/first.glb\",\"view\":\"unused\",\"size\":-1}").starts_with("OK exported")
+    }
+}
+
+test "what was drawn or exported is stale after the next change" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        assert !e.ok("eval", "{\"code\":\"base = box(2, 2, 1, z0=0)\\ntop = cyl(0.5, 1, z0=1)\"}").contains("sync:") && rev(e) == 1
+        let one = e.ok("inspect", "{\"part\":\"top\"}")
+        assert has(one, ["- top:", "sync: rev=r1 render=none export=none"]) && !one.contains("- base:")
+        assert e.no("inspect", "{\"part\":\"missing\"}").contains("missing")
+        let said = e.ask("export", "{\"paths\":[\"/i.png\",\"/a.glb\",\"/b.svg\"],\"scene\":true,\"size\":128,\"view\":\"iso\"}")
+        assert !said.bad && has(said.text, ["scene iso preview", "exported multi-node scene", "drew scene engineering blueprint"]) && said.pictures.len() == 1
+        assert ["/i.png", "/a.glb", "/b.svg"].all({ p => there(p) })
+        // A question, or an edit that is taken back, makes nothing stale.
+        assert !e.ok("eval", "{\"code\":\"clearance(base, top)\"}").contains("stale") && rev(e) == 1
+        assert e.no("eval", "{\"code\":\"base = base | cut(box(10, 10, 10))\",\"strict\":true}").starts_with("ERR: ") && rev(e) == 1
+        assert !e.stage.scene.is_stale_since_render() && !e.stage.scene.is_stale_since_export()
+        assert e.ok("eval", "{\"code\":\"base = base | cut(cyl(0.3, 2, z0=-0.5))\"}").contains("sync: rev=r2 render=r1(stale) export=r1(stale)")
+        assert e.no("export", "{\"path\":\"/bad.png\",\"view\":\"bottom_diagonal\"}") == "ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso, or a camera of the script: camera:NAME" && e.no("export", "{}") == "ERR: missing 'path' or non-empty 'paths'"
+    }
+}
+
+test "one call builds and writes, and the next one tells only what changed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let code = std.text.join(["p$i = box(1, 1, 1, at=(${i * 3}, 0, 0))" for i in 0..5], "\\n")
+        let said = e.ask("eval", "{\"code\":\"$code\",\"strict\":true,\"out\":[\"/f.png\",\"/f.glb\",\"/f.svg\"],\"scene\":true,\"size\":128,\"view\":\"iso\"}")
+        assert !said.bad && has(said.text, ["- p0:", "- p1:", "- p2:", "- p3:", "- p4:", "scene iso preview", "exported multi-node scene", "drew scene engineering blueprint"]) && said.pictures.len() == 1
+        let next = e.ok("eval", "{\"code\":\"p2 = p2 | bevel(vertical, 0.1, segs=1)\"}")
+        assert has(next, ["- p2:", "unchanged(4): p0, p1, p3, p4 (all WT=ok)", "sync: rev=r2 render=r1(stale) export=r1(stale)"]) && !next.contains("- p0:")
+        assert has(e.ok("eval", "{\"code\":\"clearance(p0, p1)\"}"), ["unchanged(5): p0, p1, p2, p3, p4 (all WT=ok)", "query: clearance(p0, p1):"])
+        assert e.no("eval", "{\"code\":\"p5 = box(1,1,1)\",\"out\":[\"\"]}").contains("'out'") && rev(e) == 2 && !names(e).contains("p5")
+    }
+}
+
+test "lint finds nothing only where something is" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let empty = e.ok("inspect", "{\"lint\":true}")
+        assert empty.contains("EMPTY_SCENE") && !empty.contains("OK lint") && !e.ok("eval", "{\"code\":\"w = 5\"}").contains("lint")
+        assert e.ok("eval", "{\"code\":\"b = box(w, 1, 1)\"}").starts_with("OK ") && e.ok("inspect", "{\"lint\":true}") == "OK lint: 0 findings"
+        let _ = e.ok("tx", "{\"action\":\"reset\"}")
+        let built = e.ok("eval", "{\"code\":\"base = box(3, 3, 1, z0=0) | bevel(vertical, 0.2)\\ntop = cyl(0.6, 1.5, segs=24) | on(base)\"}")
+        assert built.starts_with("OK ") && !built.contains("lint[")
+        assert has(e.ok("inspect", "{\"lint\":true}"), ["OK lint: 0 findings", "base<->top=CONTACT"])
+        assert has(e.ok("eval", "{\"code\":\"clash = box(2, 2, 2, at=(0.5, 0, 0.5))\\nfloat = box(1, 1, 1, z0=2.5004)\"}"), ["lint[WARN|PART_INTERSECTION]", "lint[WARN|GRAZING_GAP]"])
+        assert has(e.ok("inspect", "{\"lint\":true}"), ["PART_INTERSECTION", "GRAZING_GAP"])
+    }
+}
+
+test "an export of one part says which it left out" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let _ = e.ok("eval", "{\"code\":\"base = box(3, 3, 1, z0=0)\\ntop = cyl(0.6, 1.5) | on(base)\"}")
+        assert e.ok("export", "{\"path\":\"/nested/dir/p.png\",\"size\":64,\"view\":\"iso\"}").contains("NOTE: exported last part 'top' only (parts=2); pass scene=true for all parts") && there("/nested/dir/p.png")
+        assert !e.ok("export", "{\"path\":\"/nested/b.png\",\"part\":\"base\",\"size\":64}").contains("NOTE")
+        let said = e.no("eval", "{\"code\":\"extra = box(1, 1, 1, at=(10, 0, 0))\",\"out\":[\"/partial/ok.png\",\"/partial/bad.xyz\"],\"scene\":true,\"size\":64}")
+        assert has(said, ["- extra:", "failed after eval succeeded (scene at r2)"]) && there("/partial/ok.png")
+        let e = engine()
+        let _ = e.ok("eval", "{\"code\":\"a = box(1, 1, 1)\\n_s = box(0.5, 0.5, 0.5)\\ninst(_s, at=[(2, 0, 0), (4, 0, 0)])\"}")
+        assert has(e.ok("export", "{\"path\":\"/1.glb\"}"), ["NOTE: exported last part 'a' only", "omitted: s_0, s_1", "pass scene=true"])
+        assert !e.ok("export", "{\"path\":\"/2.glb\",\"part\":\"a\"}").contains("NOTE") && !e.ok("export", "{\"path\":\"/3.glb\",\"scene\":true}").contains("NOTE")
+    }
+}
+
+test "a copy goes by the name that lint calls it" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        let _ = e.ok("eval", "{\"code\":\"_s = box(1, 1, 1)\\ninst(_s, at=[(1, 0, 0), (2, 0, 0)])\"}")
+        assert e.ok("inspect", "{\"lint\":true}").contains("s_0<->s_1=CONTACT")
+        assert has(e.ok("inspect", "{\"part\":\"s_0\"}"), ["bbox=[0.50,-0.50,-0.50]..[1.50,0.50,0.50]", "features(s_0):"])
+        assert e.ok("export", "{\"part\":\"s_1\",\"path\":\"/s_1.glb\"}").starts_with("OK exported")
+        let _ = e.ok("eval", "{\"code\":\"back = load(\\\"/s_1.glb\\\")\"}")
+        assert e.ok("inspect", "{\"part\":\"back\"}").contains("bbox=[1.50,-0.50,-0.50]..[2.50,0.50,0.50]")
+    }
+}
+
+test "a rollback without a name goes to the latest checkpoint" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = engine()
+        assert e.no("tx", "{\"action\":\"rollback\"}").contains("no checkpoints saved")
+        let _ = e.ok("eval", "{\"code\":\"p = box(1,1,1)\"}")
+        assert e.ok("tx", "{\"action\":\"checkpoint\",\"tag\":\"before\"}") == "OK checkpoint 'before' saved (parts=1, rev=r1)"
+        let _ = e.ok("eval", "{\"code\":\"q = sphere(3)\"}")
+        assert names(e).len() == 2 && has(e.ok("tx", "{\"action\":\"rollback\"}"), ["OK rolled back to 'before'", "parts=1"]) && names(e) == ["p"]
+    }
+}

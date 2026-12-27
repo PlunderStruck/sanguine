@@ -1,0 +1,621 @@
+namespace sc.solid
+
+// A fillet looks at the angle between the two skins. Where one of them turns a sharp corner that angle jumps, and leaves a
+// step in the fillet. So such a shape is taken apart there: each side of the corner gets its own fillet, and the two are put
+// back together crisply. That is also what is wanted at the rim of a plate: the fillet goes on as far as the rim, and ends
+// flush with it.
+
+/// A part of one of the two shapes. `steps` make it, and `first..last` are the numbers of the smallest parts it has, its
+/// arms. `op` puts its one or two `kids` together. With `also` they alone do not give it back, as where their edge is
+/// rounded. `same` says that the joint and `op` are of one kind, `chain` that this is a chain of limbs, whose corners are
+/// mostly slight, and `splits` that it is to be taken apart. `faces` are flat faces that cut an arm off, for being the other
+/// faces of the same shape.
+priv struct Branch { steps: Vec<Step>, first: u64, last: u64, kids: Option<(u64, Option<u64>)>, op: Op, faces: Vec<u32> = [], also: bool = false, same: bool = false, chain: bool = false, splits: bool = false }
+/// All parts of a shape. The last one is the whole.
+priv struct Tree { all: Vec<Branch>, arms: Vec<u64> }
+/// Which arms of one shape come close to the skin of which arms of the other, and which arms of the same shape do so at
+/// places where the other one is close too.
+priv struct Meetings { across: Vec<bool>, in_a: Vec<bool>, in_b: Vec<bool>, nb: u64 }
+
+fn Op.splits_at_corners(o: Op) -> bool {
+    if o is .Join { with } | .Meet { with } { !with.square && with.kind is .Round { .. } | .Bevel { .. } } else { false }
+}
+priv fn Op.crisp(o: Op) -> Op {
+    let with = Edge { kind: .Sharp, square: false }
+    if o is .Join { .. } { .Join { with } } else { .Meet { with } }
+}
+priv fn Op.other(o: Op) -> Op { match o { .Join { with } => .Meet { with }, .Meet { with } => .Join { with }, _ => o } }
+priv fn Op.steady(o: Op) -> Op { match o { .Join { with } => .Join { with: Edge { flat: true, ..with } }, .Meet { with } => .Meet { with: Edge { flat: true, ..with } }, _ => o } }
+priv fn Op.is_bevel(o: Op) -> bool { if o is .Join { with } | .Meet { with } { with.kind is .Bevel { .. } } else { false } }
+/// How many steps a joint may take when it is taken apart, and how many cubes to look into for that.
+priv const MOST_STEPS: u64 = 4096
+priv const MOST_CUBES: u64 = 20000
+/// How many times to ask a shape with fillets of its own whether its skin is near, before believing its sharp twin.
+priv const MOST_ASKED: u64 = 4000
+
+/// The steps that join or overlap two shapes with a fillet or a bevel, apart at the corners that matter. `room` holds all
+/// places where the skins of both can be.
+priv fn with_corners(a: [Step], b: [Step], op: Op, room: sc.Aabb, mut leaves: Vec<Leaf>, mut flats: Vec<sc.solid.Profile>) -> Vec<Step> {
+    // There is nothing to bevel where the two skins have no edge between them.
+    if op.is_bevel() && !room.is_valid() { return together(a.to_vec(), b.to_vec(), op.crisp(), leaves) }
+    let (ta, tb) = (Tree { all: [], arms: [] }, Tree { all: [], arms: [] })
+    let ia = ta.grow(a, op, mut leaves, mut flats)
+    let ib = tb.grow(b, op, mut leaves, mut flats)
+    if ta.edgeless(ia, tb, ib, op, leaves, flats) { return together(a.to_vec(), b.to_vec(), op.crisp(), leaves) }
+    if ta.arms.len() * tb.arms.len() == 1 { return jointed(a.to_vec(), b.to_vec(), op, leaves, flats) }
+    // A few faces are always kept apart: the shape may be hollowed out later, and that looks at the joint from farther away.
+    let few = ta.alike(ia) * tb.alike(ib) <= 64
+    let sure = few && ta.all.all({ x => x.kids.is_none() || x.same }) && tb.all.all({ x => x.kids.is_none() || x.same })
+    let met: Option<Meetings> = if sure { .None } else { meetings(ta, tb, op, room, leaves, flats) }
+    let none: Vec<bool> = []
+    ta.mark(few, if met is .Some(m) { ta.sharply(m.in_a.clone(), leaves) } else { none.clone() })
+    tb.mark(few, if met is .Some(m) { tb.sharply(m.in_b.clone(), leaves) } else { none })
+    // With too many steps, first leave chains of limbs as they are, then rounded edges, then corners that point the other way.
+    for level in [4u64, 3, 2, 1] {
+        if weigh(ta, tb, met, level, ia, ib) <= MOST_STEPS { return apart(ta, tb, met, op, level, ia, ib, true, true, leaves, flats) }
+    }
+    jointed(a.to_vec(), b.to_vec(), op, leaves, flats)
+}
+/// Two parts with the joint between them. Where one of them is nowhere wide enough for the ball of a fillet, there is
+/// nothing for it to roll on, and they meet crisply.
+priv fn jointed(move a: Vec<Step>, move b: Vec<Step>, op: Op, leaves: [Leaf], flats: [sc.solid.Profile]) -> Vec<Step> {
+    let fits = true
+    if op is .Join { with } | .Meet { with } && with.kind is .Round { r } && !with.square {
+        let (ia, oa) = widest(a, leaves, flats)
+        let (ib, ob) = widest(b, leaves, flats)
+        fits = (if op is .Meet { .. } { sc.lesser(ia, ib) } else { sc.lesser(oa, ob) }) >= r * FITS
+    }
+    if !fits { return together(a, b, op.crisp(), leaves) }
+    if a.len() == 1 && b.len() == 1 && a[0].op is .Leaf { at: i, .. } && b[0].op is .Leaf { at: j, .. } && op is .Join { with } | .Meet { with } && with.kind is .Bevel { .. } {
+        let (square, flat) = leaves[i.to_u64()].crossing(leaves[j.to_u64()], flats)
+        let known = Edge { square, flat, ..with }
+        return together(a, b, if op is .Join { .. } { .Join { with: known } } else { .Meet { with: known } }, leaves)
+    }
+    together(a, b, op, leaves)
+}
+/// The axis and the radius of a round bar.
+priv fn Leaf.as_bar(l: Leaf, flats: [sc.solid.Profile]) -> Option<(sc.V3, f64)> {
+    let .Prism { flat, .. } = l.shape else { return .None }
+    let f = flats[flat.to_u64()]
+    let r = 0.5 * f.size().x
+    if std.f64.abs(f.size().y - 2.0 * r) > 1e-9 * r || std.f64.abs(f.area() - std.f64.PI * r * r) > 1e-9 * r * r { return .None }
+    let c = f.low().lerp(f.high(), 0.5)
+    .Some((l.at.add(l.x.scale(c.x)).add(l.y.scale(c.y)), r))
+}
+/// Whether there is sure to be no edge between two parts for a bevel to stand on.
+priv fn Tree.edgeless(ta: Tree, ia: u64, tb: Tree, ib: u64, op: Op, leaves: [Leaf], flats: [sc.solid.Profile]) -> bool {
+    if !op.is_bevel() || !ta.is_all_arms(ia) || !tb.is_all_arms(ib) { return false }
+    for x in ta.all[ia].first..ta.all[ia].last { for y in tb.all[ib].first..tb.all[ib].last {
+        let (a, b) = (ta.all[ta.arms[x]].clone(), tb.all[tb.arms[y]].clone())
+        let (.Leaf { at: i, inside_out: turned }, .Leaf { at: j, inside_out: back }) = (a.steps[a.steps.len() - 1].op, b.steps[b.steps.len() - 1].op) else { return false }
+        let .Some(edges) = leaves[i.to_u64()].plain_edges(leaves[j.to_u64()], flats) else { return false }
+        // Two overlapping shapes are what is left of two joined ones seen from the other side.
+        let meets = op is .Meet { .. }
+        if edges.any({ e => e.open_from(back != meets, a.faces, leaves) && e.swapped().open_from(turned != meets, b.faces, leaves) }) { return false }
+    } }
+    true
+}
+/// Whether a bevel between two parts has the same angle under it all along, as it has where only flat faces come close to
+/// each other, or flat faces to the straight sides that stand on them. Then it need not look for the edge that it is on.
+priv fn Tree.steady(ta: Tree, ia: u64, tb: Tree, ib: u64, met: Option<Meetings>, op: Op, leaves: [Leaf], flats: [sc.solid.Profile]) -> bool {
+    let .Some(m) = met else { return false }
+    let (pa, pb) = (ta.all[ia].clone(), tb.all[ib].clone())
+    if !op.is_bevel() || pa.splits || pb.splits || !ta.is_all_arms(ia) || !tb.is_all_arms(ib) { return false }
+    for x in pa.first..pa.last { for y in pb.first..pb.last {
+        if !m.across[x * m.nb + y] { continue }
+        let (a, b) = (ta.all[ta.arms[x]].clone(), tb.all[tb.arms[y]].clone())
+        let (.Leaf { at: i, .. }, .Leaf { at: j, .. }) = (a.steps[a.steps.len() - 1].op, b.steps[b.steps.len() - 1].op) else { return false }
+        let (square, flat) = leaves[i.to_u64()].crossing(leaves[j.to_u64()], flats)
+        if !square && !flat { return false }
+    } }
+    true
+}
+/// Whether the arms of a part are all there is to it.
+priv fn Tree.is_all_arms(t: Tree, i: u64) -> bool {
+    let b = t.all[i]
+    let .Some((l, r)) = b.kids else { return true }
+    !b.also && t.is_all_arms(l) && (if r is .Some(r) { t.is_all_arms(r) } else { true })
+}
+/// A line along which two simple shapes cross: a point of it, its direction, and where both skins face there. A circle is
+/// square to `round`.
+priv struct Ledge { at: sc.V3, way: sc.V3, na: sc.V3, nb: sc.V3, round: Option<sc.V3> = .None }
+/// The lines and circles along which two simple shapes cross, where that is easy to tell. Shapes that only touch along a line have no
+/// edge there, as where the straight side of a slot goes over into its round end.
+priv fn Leaf.plain_edges(a: Leaf, b: Leaf, flats: [sc.solid.Profile]) -> Option<Vec<Ledge>> {
+    if b.shape is .Below { .. } && !(a.shape is .Below { .. }) {
+        let .Some(e) = b.plain_edges(a, flats) else { return .None }
+        return .Some([x.swapped() for x in e])
+    }
+    if a.shape is .Below { .. } && b.shape is .Below { .. } {
+        let way = a.z.cross(b.z)
+        if way.len() < 1e-12 { return .Some([]) }
+        // From a point of the one plane, along it and square to the edge, as far as the other plane.
+        let to = way.cross(a.z)
+        return .Some([Ledge { at: a.at.add(to.scale(b.at.sub(a.at).dot(b.z) / to.dot(b.z))), way: way.normalized(), na: a.z, nb: b.z }])
+    }
+    let .Some((at, r)) = b.as_bar(flats) else { return .None }
+    // How far the edges are from the bar's axis: `off` along `n`, and then to both sides.
+    let bar = a.as_bar(flats)
+    let (n, off) = if a.shape is .Below { .. } {
+        if a.z.cross(b.z).len() < 1e-12 {
+            return .Some([Ledge { at: at.add(b.x.scale(r)).add(b.z.scale(a.at.sub(at).dot(b.z))), way: b.y, na: a.z, nb: b.x, round: .Some(b.z) }])
+        }
+        if std.f64.abs(a.z.dot(b.z)) > 1e-12 { return .None }
+        (a.z, a.at.sub(at).dot(a.z))
+    } else {
+        let .Some((mid, own)) = bar else { return .None }
+        if a.z.cross(b.z).len() > 1e-12 { return .None }
+        let to = mid.sub(at).sub(b.z.scale(mid.sub(at).dot(b.z)))
+        let apart = to.len()
+        if apart <= 1e-9 * r { return .Some([]) }
+        (to.scale(1.0 / apart), 0.5 * (apart + (r - own) * (r + own) / apart))
+    }
+    if std.f64.abs(off) >= r * (1.0 - 1e-9) { return .Some([]) }
+    let out: Vec<Ledge> = []
+    for s in [1.0f64, -1.0] {
+        let to = n.scale(off).add(b.z.cross(n).scale(s * std.f64.sqrt((r - off) * (r + off))))
+        let p = at.add(to)
+        let na = if bar is .Some((mid, own)) { let v = p.sub(mid); v.sub(b.z.scale(v.dot(b.z))).normalized() } else { a.z }
+        out.push(Ledge { at: p, way: b.z, na, nb: to.scale(1.0 / r) })
+    }
+    .Some(out)
+}
+priv fn Ledge.swapped(e: Ledge) -> Ledge { Ledge { na: e.nb, nb: e.na, ..e } }
+/// Whether the first of the two skins goes on beside the edge, outside of the second one: the bevel stands on that. Where
+/// the skin is one face of a shape, `faces` are the others, and it ends where they are. `back` turns the second one round.
+priv fn Ledge.open_from(e: Ledge, back: bool, faces: [u32], leaves: [Leaf]) -> bool {
+    let along = e.way.cross(e.na)
+    let out = if (along.dot(e.nb) > 0.0) != back { along } else { along.neg() }
+    faces.all { f =>
+        let face = leaves[f.to_u64()]
+        let beside = if e.round is .Some(axis) { axis.cross(face.z).len() < 1e-12 } else { std.f64.abs(e.way.dot(face.z)) < 1e-12 }
+        if !(face.shape is .Below { .. }) || !beside { true } else {
+            let off = e.at.sub(face.at).dot(face.z)
+            let eps = 1e-9 * (e.at.len() + face.at.len())
+            off < -eps || off <= eps && out.dot(face.z) < 1e-12
+        }
+    }
+}
+/// Whether the skins of two simple shapes are sure to cross at a right angle everywhere, or at an angle that only changes
+/// where one of them turns a corner.
+priv fn Leaf.crossing(a: Leaf, b: Leaf, flats: [sc.solid.Profile]) -> (bool, bool) {
+    if b.shape is .Below { .. } && !(a.shape is .Below { .. }) { return b.crossing(a, flats) }
+    let along = std.f64.abs(a.z.dot(b.z)) > 1.0 - 1e-15
+    match (a.shape, b.shape) {
+        (.Below { .. }, .Below { .. }) => (false, true)
+        (.Below { .. }, .Prism { .. }) => (along, false)
+        (.Below { .. }, .Lathe { flat }) => (false, along && flats[flat.to_u64()].is_straight())
+        _ => (false, false)
+    }
+}
+/// No ball larger than these fits inside a shape, or outside of it. Often much larger than the largest that does.
+priv fn widest(steps: [Step], leaves: [Leaf], flats: [sc.solid.Profile]) -> (f64, f64) {
+    let st: Vec<(f64, f64)> = []
+    let wide = std.f64.INFINITY
+    for step in steps {
+        if step.op is .Leaf { at, inside_out } {
+            let most = match leaves[at.to_u64()].shape {
+                .Box { core, r } => sc.lesser(core.x, sc.lesser(core.y, core.z)) + r
+                .Ball { r } => r
+                .Egg { radii } => sc.lesser(radii.x, sc.lesser(radii.y, radii.z))
+                .Limb { r0, r1, .. } => sc.greater(r0, r1)
+                .Below { .. } => wide
+                .Prism { flat, .. } => { let z = flats[flat.to_u64()].size(); 0.5 * sc.lesser(z.x, z.y) }
+                .Lathe { flat } => {
+                    let f = flats[flat.to_u64()]
+                    sc.lesser(0.5 * f.size().y, if f.low().x > 0.0 { 0.5 * f.size().x } else { f.high().x })
+                }
+            }
+            st.push(if inside_out { (wide, most) } else { (most, wide) })
+            continue
+        }
+        let (inside, outside) = st.try_pop() ?? (wide, wide)
+        st.push(match step.op {
+            .Join { .. } => { let (i, o) = st.try_pop() ?? (wide, wide); (wide, sc.lesser(outside, o)) }
+            .Meet { .. } => { let (i, o) = st.try_pop() ?? (wide, wide); (sc.lesser(inside, i), wide) }
+            .Grow { by } => (inside + by, outside - by)
+            _ => (wide, wide)
+        })
+    }
+    st.try_pop() ?? (wide, wide)
+}
+
+/// Add a shape and all its parts, and say where it is.
+priv fn Tree.grow(mut t: Tree, steps: [Step], op: Op, mut leaves: Vec<Leaf>, mut flats: Vec<sc.solid.Profile>) -> u64 {
+    let first = t.arms.len()
+    let n = steps.len()
+    let top = steps[n - 1].op
+    if top is .Leaf { at, inside_out } {
+        // The ball of a fillet finds its way round corners that point away from the joint. A bevel knows only the two skins
+        // right beside it, and past such a corner one of them is no longer the face that the bevel stands on.
+        let away = (op is .Meet { .. }) == inside_out
+        if away && !op.is_bevel() { return t.arm(steps.to_vec(), op) }
+        let back = if away { op.crisp().other() } else { op.crisp() }
+        let (faces, all) = leaves[at.to_u64()].sides(mut flats)
+        if faces.len() == 0 || faces.len() == 1 && all || faces.len() > 12 { return t.arm(steps.to_vec(), op) }
+        let whole: Option<u64> = .None
+        for (l, out) in faces {
+            let one = t.arm([Step { op: .Leaf { at: number_of(l, mut leaves, flats), inside_out: inside_out != out }, span: 1 }], op)
+            if whole is .Some(w) {
+                let s = together(t.all[w].steps.clone(), t.all[one].steps.clone(), back, leaves)
+                if away { t.bind(w, one, op, leaves) }
+                t.all.push(Branch { steps: s, first, last: t.arms.len(), kids: .Some((w, .Some(one))), op: back, same: !away })
+                whole = .Some(t.all.len() - 1)
+            } else { whole = .Some(one) }
+        }
+        let w = whole ?? 0
+        // The shape itself is one step, which is less work than all of its faces.
+        if all { t.all[w].steps = steps.to_vec(); return w }
+        t.all.push(Branch { steps: steps.to_vec(), first, last: t.arms.len(), kids: .Some((w, .None)), op: back, also: true })
+        return t.all.len() - 1
+    }
+    let way: Option<(bool, bool)> = match (top, op) {
+        (.Join { with }, .Join { .. }) | (.Meet { with }, .Meet { .. }) => match with.kind { .Sharp => .Some((true, false)), .Round { .. } | .Bevel { .. } => .Some((false, true)), .Soft { .. } => .None }
+        (.Join { with }, .Meet { .. }) | (.Meet { with }, .Join { .. }) => if with.kind is .Sharp { .Some((false, false)) } else { .None }
+        _ => .None
+    }
+    let mid = n - 1 - steps[n - 2].span.to_u64()
+    let .Some((same, also)) = way else {
+        // With an end square to it, a side with corners can be taken apart first and get its rounded end after that.
+        let square = if top is .Join { with } | .Meet { with } { with.square } else { false }
+        for (x, y) in [(steps[0..mid], steps[mid..n - 1]), (steps[mid..n - 1], steps[0..mid])] {
+            if !square || x.len() < 3 { continue }
+            let inner = x[x.len() - 1].op
+            let crisp = if inner is .Join { with } | .Meet { with } { with.kind is .Sharp } else { false }
+            if !crisp { continue }
+            let half = x.len() - 1 - x[x.len() - 2].span.to_u64()
+            let l = t.grow(together(x[0..half].to_vec(), y.to_vec(), top, leaves), op, mut leaves, mut flats)
+            let r = t.grow(together(x[half..x.len() - 1].to_vec(), y.to_vec(), top, leaves), op, mut leaves, mut flats)
+            t.all.push(Branch { steps: steps.to_vec(), first, last: t.arms.len(), kids: .Some((l, .Some(r))), op: inner })
+            return t.all.len() - 1
+        }
+        return t.arm(steps.to_vec(), op)
+    }
+    let chain = same && steps.all { x => if x.op is .Leaf { at, .. } { leaves[at.to_u64()].shape is .Limb { .. } | .Ball { .. } | .Egg { .. } } else { x.op is .Join { .. } | .Meet { .. } } }
+    let l = t.grow(steps[0..mid], op, mut leaves, mut flats)
+    let r = t.grow(steps[mid..n - 1], op, mut leaves, mut flats)
+    if !same && !also { t.bind(l, r, op, leaves) }
+    t.all.push(Branch { steps: steps.to_vec(), first, last: t.arms.len(), kids: .Some((l, .Some(r))), op: if also { op.crisp() } else { top }, also, same: same && !chain, chain })
+    t.all.len() - 1
+}
+/// Two parts overlap, seen from where they are joined: the flat faces of each one cut off the other one.
+priv fn Tree.bind(mut t: Tree, l: u64, r: u64, op: Op, leaves: [Leaf]) {
+    if !op.is_bevel() { return }
+    let (a, b) = (t.flat_ends(l, op, leaves), t.flat_ends(r, op, leaves))
+    for (part, faces) in [(l, b), (r, a)] {
+        for x in t.all[part].first..t.all[part].last { t.all[t.arms[x]].faces.append_cloned(faces) }
+    }
+}
+/// The flat faces behind which all of a part lies.
+priv fn Tree.flat_ends(t: Tree, i: u64, op: Op, leaves: [Leaf]) -> Vec<u32> {
+    let turned = op is .Meet { .. }
+    let b = t.all[i].clone()
+    let .Some((l, r)) = b.kids else {
+        return if b.steps.len() == 1 && b.steps[0].op is .Leaf { at, inside_out } && inside_out == turned && leaves[at.to_u64()].shape is .Below { .. } { [at] } else { [] }
+    }
+    let .Some(r) = r else { return t.flat_ends(l, op, leaves) }
+    if (b.op is .Join { .. }) != turned { return [] }
+    let out = t.flat_ends(l, op, leaves)
+    if out.len() < MOST_ENDS { out.append_move(t.flat_ends(r, op, leaves)) }
+    out
+}
+priv const MOST_ENDS: u64 = 64
+/// The number of a face in the list. One that is there already keeps its number, as a shape is often taken apart several
+/// times: only then can it be told that two parts of a recipe are the same.
+priv fn number_of(l: Leaf, mut leaves: Vec<Leaf>, flats: [sc.solid.Profile]) -> u32 {
+    let n = leaves.len()
+    for i in (if n > MOST_LOOKED { n - MOST_LOOKED } else { 0 })..n {
+        if leaves[i].same_as(l, flats) { return i.to_u32() }
+        if leaves[i].one_plane(l) is .Some(both) {
+            leaves[i] = both
+            return i.to_u32()
+        }
+    }
+    leaves.push(l)
+    n.to_u32()
+}
+priv const MOST_LOOKED: u64 = 512
+/// The one face that stands for both of these where they lie in one plane, like the ends of rods that stand on one floor.
+fn Leaf.one_plane(a: Leaf, b: Leaf) -> Option<Leaf> {
+    let (.Below { mid, reach }, .Below { mid: m, reach: r }) = (a.shape, b.shape) else { return .None }
+    if a.mat != b.mat || a.z.sub(b.z).len() > 1e-14 || std.f64.abs(b.at.sub(a.at).dot(a.z)) > 1e-14 * (a.at.len() + b.at.len()) { return .None }
+    // Both shapes lie within a ball around the two balls.
+    let (p, q) = (a.at.add(a.turned(mid)), b.at.add(b.turned(m)))
+    let gap = q.sub(p).len()
+    let (whole, at) = if gap + r <= reach { (reach, p) } else if gap + reach <= r { (r, q) } else {
+        let whole = 0.5 * (gap + reach + r)
+        (whole, p.add(q.sub(p).scale((whole - reach) / gap)))
+    }
+    let d = at.sub(a.at)
+    .Some(Leaf { shape: .Below { mid: sc.v3(d.dot(a.x), d.dot(a.y), d.dot(a.z)), reach: whole }, ..a })
+}
+priv fn Leaf.turned(l: Leaf, p: sc.V3) -> sc.V3 { l.x.scale(p.x).add(l.y.scale(p.y)).add(l.z.scale(p.z)) }
+priv fn Leaf.same_as(a: Leaf, b: Leaf, flats: [sc.solid.Profile]) -> bool {
+    if a.at != b.at || a.x != b.x || a.y != b.y || a.z != b.z || a.mat != b.mat { return false }
+    match (a.shape, b.shape) {
+        (.Below { mid, reach }, .Below { mid: m, reach: r }) => mid == m && reach == r
+        (.Prism { flat, from, to }, .Prism { flat: f, from: p, to: q }) => from == p && to == q && flats[flat.to_u64()].same_as(flats[f.to_u64()])
+        (.Lathe { flat }, .Lathe { flat: f }) => flats[flat.to_u64()].same_as(flats[f.to_u64()])
+        _ => false
+    }
+}
+priv fn Tree.arm(mut t: Tree, move steps: Vec<Step>, op: Op) -> u64 {
+    let n = t.arms.len()
+    t.arms.push(t.all.len())
+    t.all.push(Branch { steps, first: n, last: n + 1, kids: .None, op })
+    t.all.len() - 1
+}
+/// How many parts there are after taking apart only what is of the same kind as the joint.
+priv fn Tree.alike(t: Tree, i: u64) -> u64 {
+    if t.all[i].same && t.all[i].kids is .Some((l, .Some(r))) { t.alike(l) + t.alike(r) } else { 1 }
+}
+/// The bends of a cord are so slight that a ball rolls over them as if there were none. So of the arms that come close to
+/// each other, leave out those that are near each other along one cord.
+priv fn Tree.sharply(t: Tree, move met: Vec<bool>, leaves: [Leaf]) -> Vec<bool> {
+    let n = t.arms.len()
+    let limbs: Vec<Option<Leaf>> = [if t.all[i].steps.len() == 1 && t.all[i].steps[0].op is .Leaf { at, .. } && leaves[at.to_u64()].shape is .Limb { .. } { .Some(leaves[at.to_u64()]) } else { .None } for i in t.arms]
+    // The limb that goes on from the far end of each one, and whether any goes on into it.
+    let next = Vec.filled(n, NONE)
+    let led = Vec.filled(n, false)
+    for i in 0..n { for j in 0..n { if i != j && met[i * n + j] && !led[j] && next[i] == NONE && limbs[i] is .Some(a) && limbs[j] is .Some(b) && a.runs_on(b) {
+        next[i] = j.to_u32()
+        led[j] = true
+    } } }
+    for i in 0..n {
+        let .Some(a) = limbs[i] else { continue }
+        let (at, way) = (i, a.length())
+        for _ in 0..n {
+            if next[at] == NONE { break }
+            at = next[at].to_u64()
+            let .Some(b) = limbs[at] else { break }
+            // Farther along it may come back to where it was.
+            if at == i || way > 4.0 * a.wide() + b.length() && way > 8.0 * a.at.sub(b.at).len() { break }
+            met[i * n + at] = false
+            met[at * n + i] = false
+            way += b.length()
+        }
+    }
+    met
+}
+priv fn Leaf.length(l: Leaf) -> f64 { if l.shape is .Limb { len, .. } { len } else { 0.0 } }
+priv fn Leaf.wide(l: Leaf) -> f64 { if l.shape is .Limb { r0, r1, .. } { sc.greater(r0, r1) } else { 0.0 } }
+/// Whether limb `b` begins where `a` ends, and goes on almost the same way.
+priv fn Leaf.runs_on(a: Leaf, b: Leaf) -> bool {
+    let (.Limb { r1, len, tilt, .. }, .Limb { r0, tilt: other, .. }) = (a.shape, b.shape) else { return false }
+    let end = a.at.add(a.z.scale(len))
+    end.sub(b.at).len() <= 1e-9 * (r0 + end.len()) && std.f64.abs(r1 - r0) <= 1e-9 * r0 && a.z.dot(b.z) > SLIGHT && std.f64.abs(tilt - other) < 0.2
+}
+/// The cosine of twelve degrees.
+priv const SLIGHT: f64 = 0.978
+/// Decide what to take apart. `met` says which arms come close to each other.
+priv fn Tree.mark(mut t: Tree, few: bool, met: [bool]) {
+    let n = t.arms.len()
+    // Parts come before what is made of them.
+    for i in 0..t.all.len() {
+        let b = t.all[i].clone()
+        let .Some((l, r)) = b.kids else { continue }
+        let yes = b.same && few || t.all[l].splits
+        if r is .Some(r) {
+            if t.all[r].splits { yes = true }
+            if !yes && !met.is_empty() { for x in t.all[l].first..t.all[l].last { for y in t.all[r].first..t.all[r].last { if met[x * n + y] { yes = true } } } }
+        } else if !yes && !met.is_empty() { for x in b.first..b.last { for y in x + 1..b.last { if met[x * n + y] { yes = true } } } }
+        t.all[i].splits = yes
+    }
+}
+priv fn Branch.opens(b: Branch, level: u64) -> bool { b.splits && (b.same || level > 1) && (!b.also || level > 2) && (!b.chain || level > 3) }
+
+/// Whether the skins of these two parts come close anywhere.
+priv fn touching(a: Branch, b: Branch, met: Option<Meetings>) -> bool {
+    let .Some(m) = met else { return true }
+    for x in a.first..a.last { for y in b.first..b.last { if m.across[x * m.nb + y] { return true } } }
+    false
+}
+/// About how many steps `apart` makes, or more than are allowed.
+priv fn weigh(ta: Tree, tb: Tree, met: Option<Meetings>, level: u64, ia: u64, ib: u64) -> u64 {
+    let here = ta.all[ia].steps.len() + tb.all[ib].steps.len() + 1
+    if !touching(ta.all[ia], tb.all[ib], met) { return here }
+    let first = ta.all[ia].opens(level)
+    if !first && !tb.all[ib].opens(level) { return here }
+    let (kids, also) = if first { (ta.all[ia].kids, ta.all[ia].also) } else { (tb.all[ib].kids, tb.all[ib].also) }
+    let .Some((l, r)) = kids else { return here }
+    let sum = 1 + (if also { here } else { 0 }) + if first { weigh(ta, tb, met, level, l, ib) } else { weigh(ta, tb, met, level, ia, l) }
+    if r is .Some(r) && sum <= MOST_STEPS { sum += 1 + if first { weigh(ta, tb, met, level, r, ib) } else { weigh(ta, tb, met, level, ia, r) } }
+    sum
+}
+/// Whether these are the two sides of one plane, joined to a slit or overlapping in a film.
+priv fn cancels(s: [Step], slit: bool, leaves: [Leaf]) -> bool {
+    if s.len != 3 || (s[2].op is .Join { .. }) != slit { return false }
+    let (.Leaf { at: i, inside_out: a }, .Leaf { at: j, inside_out: b }) = (s[0].op, s[1].op) else { return false }
+    let (p, q) = (leaves[i.to_u64()], leaves[j.to_u64()])
+    let turned = p.z.dot(q.z) < 0.0
+    p.shape is .Below { .. } && q.shape is .Below { .. } && (a != b) != turned && p.z.cross(q.z).len() < 1e-12 && std.f64.abs(q.at.sub(p.at).dot(p.z)) <= 1e-9 * (p.at.len() + q.at.len())
+}
+/// Two parts of a joint that was taken apart, together again. A face that lies flush on the other shape leaves a film
+/// without thickness, or a slit without width. Its two skins lie on the same place and face opposite ways, so it goes.
+priv fn put_back(move a: Vec<Step>, move b: Vec<Step>, op: Op, leaves: [Leaf]) -> Vec<Step> {
+    // Joining a film changes nothing, and neither does overlapping with a slit. The other way round nothing else counts.
+    let joins = op is .Join { .. }
+    if cancels(a, !joins, leaves) || cancels(b, joins, leaves) { return b }
+    if cancels(b, !joins, leaves) || cancels(a, joins, leaves) { return a }
+    together(a, b, op, leaves)
+}
+/// The steps for two parts and the joint between them. `open_a` and `open_b` say whether they may be taken apart.
+priv fn apart(ta: Tree, tb: Tree, met: Option<Meetings>, op: Op, level: u64, ia: u64, ib: u64, open_a: bool, open_b: bool, leaves: [Leaf], flats: [sc.solid.Profile]) -> Vec<Step> {
+    let (sa, sb) = (ta.all[ia].steps.clone(), tb.all[ib].steps.clone())
+    // Without an edge between them there is nothing to round.
+    if !touching(ta.all[ia], tb.all[ib], met) { return together(sa, sb, op.crisp(), leaves) }
+    let first = open_a && ta.all[ia].opens(level)
+    if !first && !(open_b && tb.all[ib].opens(level)) {
+        let kind = if ta.edgeless(ia, tb, ib, op, leaves, flats) { op.crisp() } else if ta.steady(ia, tb, ib, met, op, leaves, flats) { op.steady() } else { op }
+        return jointed(sa, sb, kind, leaves, flats)
+    }
+    let (kids, back, also) = if first { (ta.all[ia].kids, ta.all[ia].op, ta.all[ia].also) } else { (tb.all[ib].kids, tb.all[ib].op, tb.all[ib].also) }
+    let .Some((l, r)) = kids else { return jointed(sa, sb, op, leaves, flats) }
+    let out = if first { apart(ta, tb, met, op, level, l, ib, true, open_b, leaves, flats) } else { apart(ta, tb, met, op, level, ia, l, open_a, true, leaves, flats) }
+    if r is .Some(r) {
+        let more = if first { apart(ta, tb, met, op, level, r, ib, true, open_b, leaves, flats) } else { apart(ta, tb, met, op, level, ia, r, open_a, true, leaves, flats) }
+        out = put_back(out, more, back, leaves)
+    }
+    if also { out = put_back(out, apart(ta, tb, met, op, level, ia, ib, open_a && !first, open_b && first, leaves, flats), back, leaves) }
+    out
+}
+
+/// Look where the skins of all arms come close to each other. None where that cannot be known.
+priv fn meetings(ta: Tree, tb: Tree, op: Op, room: sc.Aabb, leaves: [Leaf], flats: [sc.solid.Profile]) -> Option<Meetings> {
+    let (na, nb) = (ta.arms.len(), tb.arms.len())
+    if !room.is_valid() || !room.min.is_finite() || !room.max.is_finite() || na + nb > 2000 { return .None }
+    let reach = match op { .Join { with } | .Meet { with } => match with.kind { .Round { r } => r, .Bevel { by } => by, _ => 0.0 }, _ => 0.0 }
+    let s = Solid { steps: [], leaves: leaves.to_vec(), flats: [f.clone() for f in flats], depth: 0 }
+    let out = Meetings { across: Vec.filled(na * nb, false), in_a: Vec.filled(na * na, false), in_b: Vec.filled(nb * nb, false), nb }
+    let big = room.grown(reach)
+    let size = big.size().largest()
+    let paper = pad()
+    let left = MOST_CUBES
+    let asked = MOST_ASKED
+    let twins_a = [sharp_twin(ta.all[i].steps) for i in ta.arms]
+    let twins_b = [sharp_twin(tb.all[i].steps) for i in tb.arms]
+    let todo: Vec<(Cell, Vec<u64>, Vec<u64>)> = [(Cell { at: big.center(), h: 0.5 * size }, [i for i in 0..na], [i for i in 0..nb])]
+    // Level by level, so that all cubes are equally small when there get to be too many.
+    while !todo.is_empty() {
+        let next: Vec<(Cell, Vec<u64>, Vec<u64>)> = []
+        let last = todo[0].0.h <= sc.greater(0.25 * reach, 0.005 * size) || 8 * todo.len() > left
+        for (c, from_a, from_b) in todo {
+            left -= std.num.min(left, 1)
+            let e = sc.V3.splat(c.h)
+            if !big.overlaps(sc.Aabb { min: c.at.sub(e), max: c.at.add(e) }, 0.0) { continue }
+            let near_a = [i for i in from_a if s.comes_near(ta.all[ta.arms[i]].steps, twins_a[i], c, reach, mut paper, mut asked)]
+            if near_a.is_empty() { continue }
+            let near_b = [i for i in from_b if s.comes_near(tb.all[tb.arms[i]].steps, twins_b[i], c, reach, mut paper, mut asked)]
+            if near_b.is_empty() { continue }
+            if !last {
+                let h = 0.5 * c.h
+                for i in 0..8u64 { next.push((Cell { at: c.at.add(sc.v3(if i & 1 == 0 { -h } else { h }, if i & 2 == 0 { -h } else { h }, if i & 4 == 0 { -h } else { h })), h }, near_a.clone(), near_b.clone())) }
+                continue
+            }
+            for i in near_a {
+                for j in near_b { out.across[i * nb + j] = true }
+                for j in near_a { out.in_a[i * na + j] = true }
+            }
+            for i in near_b { for j in near_b { out.in_b[i * nb + j] = true } }
+        }
+        todo = next
+    }
+    .Some(out)
+}
+priv fn Solid.comes_near(s: sc.solid.Solid, steps: [Step], twin: Twin, c: Cell, reach: f64, mut paper: Pad, mut asked: u64) -> bool {
+    if twin.slack > 0.0 {
+        if !s.form_in(twin.steps, c, mut paper).within(reach + twin.slack) { return false }
+        if asked == 0 { return true }
+        asked -= 1
+    }
+    s.form_in(steps, c, mut paper).within(reach)
+}
+priv fn Form.within(f: Form, reach: f64) -> bool { f.min <= reach && f.max >= -reach }
+/// A shape without its rolled fillets, which take long to look at. Whatever a fillet fills is less than its radius away
+/// from both skins, or the ball would fit there. So the skin of the shape is nowhere farther than `slack` from this one's.
+priv struct Twin { steps: Vec<Step>, slack: f64 }
+priv fn sharp_twin(steps: [Step]) -> Twin {
+    let out = steps.to_vec()
+    let st: Vec<(f64, bool)> = []
+    for i in 0..out.len() {
+        match out[i].op {
+            .Leaf { .. } => { st.push((0.0, out[i].even)) }
+            .Join { with } | .Meet { with } => {
+                let (slack, even) = st.try_pop() ?? (0.0, true)
+                let (other, also) = st.try_pop() ?? (0.0, true)
+                slack = sc.greater(slack, other)
+                if with.rolls() && with.kind is .Round { r } {
+                    slack += r
+                    out[i].op = out[i].op.crisp()
+                    out[i].even = even && also
+                }
+                st.push((slack, out[i].even))
+            }
+            _ => {}
+        }
+    }
+    Twin { steps: out, slack: (st.try_pop() ?? (0.0, true)).0 }
+}
+
+/// Flat and round faces that a shape lies behind, each with whether it is inside out, and whether they alone give the
+/// shape back.
+priv fn Leaf.sides(l: Leaf, mut flats: Vec<sc.solid.Profile>) -> (Vec<(Leaf, bool)>, bool) {
+    let sharp = l.faces(flats)
+    if !sharp.is_empty() { return ([(f, false) for f in sharp], true) }
+    if l.shape is .Box { core, r } { return ([(f, false) for f in (Leaf { shape: .Box { core: core.add(sc.V3.splat(r)), r: 0.0 }, ..l }).faces(flats)], false) }
+    if l.shape is .Prism { flat, from, to } {
+        let f = flats[flat.to_u64()]
+        let mid = l.at.add(l.z.scale(0.5 * (from + to)))
+        let reach = f.low().len() + f.high().len() + to - from
+        return ([(wall(l.at.add(l.x.scale(p.x)).add(l.y.scale(p.y)), l.x.scale(n.x).add(l.y.scale(n.y)), l.mat, mid, reach), false) for (p, n) in f.outer_sides()], false)
+    }
+    let .Lathe { flat } = l.shape else { return ([], true) }
+    // Spun, a straight piece makes a flat end, a cylinder or a cone. What else there is, only the whole outline knows.
+    let out: Vec<(Leaf, bool)> = []
+    let f = flats[flat.to_u64()].clone()
+    let (lo, hi) = (f.low(), f.high())
+    let mid = l.at.add(l.z.scale(0.5 * (lo.y + hi.y)))
+    let reach = sc.v2(hi.x, 0.5 * (hi.y - lo.y)).len()
+    for (p, n) in f.outer_sides() {
+        if std.f64.abs(n.x) < 1e-12 {
+            out.push((wall(l.at.add(l.z.scale(p.y)), l.z.scale(n.y), l.mat, mid, reach), false))
+            continue
+        }
+        let bore = n.x < -1.0 + 1e-12
+        if bore && p.x < 1e-9 * reach { continue }
+        let made = try { if bore || n.x > 1.0 - 1e-12 { sc.solid.circle(p.x)? } else { sc.solid.polygon(behind(p, n, 8.0 * reach, 0.5 * (lo.y + hi.y)))?.off_axis()? } }
+        let .Ok(c) = made else { continue }
+        flats.push(c.clone())
+        let flat = flats.len().to_u32() - 1
+        out.push((Leaf { shape: if n.x * n.x > 1.0 - 1e-12 { .Prism { flat, from: lo.y, to: hi.y } } else { .Lathe { flat } }, ..l }, bore))
+    }
+    (out, false)
+}
+/// The part of a large square beside the axis that is behind a line.
+priv fn behind(p: sc.V2, n: sc.V2, size: f64, mid: f64) -> Vec<sc.V2> {
+    let all = [sc.v2(0.0, mid - size), sc.v2(size, mid - size), sc.v2(size, mid + size), sc.v2(0.0, mid + size)]
+    let out: Vec<sc.V2> = []
+    for i in 0..4u64 {
+        let (a, b) = (all[i], all[(i + 1) % 4])
+        let (da, db) = (a.sub(p).dot(n), b.sub(p).dot(n))
+        if da <= 0.0 { out.push(a) }
+        if (da < 0.0) != (db < 0.0) && da != db { out.push(a.add(b.sub(a).scale(da / (da - db)))) }
+    }
+    out
+}
+/// The flat faces of a sharp box or of a straight-sided, bulging prism: overlapping them gives the shape back.
+fn Leaf.faces(l: Leaf, flats: [sc.solid.Profile]) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    match l.shape {
+        .Box { core, r } => {
+            if r > 0.0 { return out }
+            for i in 0..3u64 {
+                let (axis, reach) = if i == 0 { (l.x, core.x) } else if i == 1 { (l.y, core.y) } else { (l.z, core.z) }
+                for side in [axis, axis.neg()] { out.push(wall(l.at.add(side.scale(reach)), side, l.mat, l.at, core.len())) }
+            }
+        }
+        .Prism { flat, from, to } => {
+            let f = flats[flat.to_u64()]
+            let ends = f.bulging_corners()
+            let m = f.low().add(f.high()).scale(0.5)
+            let mid = l.at.add(l.x.scale(m.x)).add(l.y.scale(m.y)).add(l.z.scale(0.5 * (from + to)))
+            let reach = f.size().at_z(to - from).len() * 0.5
+            for i in 0..ends.len() {
+                let (a, b) = (ends[i], ends[(i + 1) % ends.len()])
+                let along = b.sub(a)
+                let side = l.x.scale(along.y).add(l.y.scale(-along.x)).normalized()
+                out.push(wall(l.at.add(l.x.scale(a.x)).add(l.y.scale(a.y)), side, l.mat, mid, reach))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+/// A flat face at `at` that looks to `out`, of a shape within a ball around `mid`.
+fn wall(at: sc.V3, out: sc.V3, mat: u16, mid: sc.V3, reach: f64) -> Leaf {
+    // Any two directions square to `out` will do.
+    let x = out.cross(if std.f64.abs(out.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_X }).normalized()
+    let y = out.cross(x)
+    let m = mid.sub(at)
+    Leaf { at, x, y, z: out, shape: .Below { mid: sc.v3(m.dot(x), m.dot(y), m.dot(out)), reach }, mat }
+}

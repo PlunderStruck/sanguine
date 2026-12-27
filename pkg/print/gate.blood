@@ -1,0 +1,300 @@
+namespace sc.print
+
+/// A round hole found in a mesh by looking at its faces: where its wall is, before anything is measured.
+@derive(Copy, Eq, Show) pub struct Bore {
+    /// Unit direction, either way round.
+    pub axis: sc.V3
+    /// On the axis, halfway along the wall.
+    pub center: sc.V3
+    pub radius: f64
+    /// How long the wall is.
+    pub height: f64
+    /// How much of the way around the wall reaches.
+    pub arc_deg: f64
+}
+/// What the part was printed on, to work out holes that are given as a shaft and a clearance.
+pub struct SpecContext {
+    pub printer_id: str = "unknown"
+    pub nozzle_mm: f64 = 0.4
+    pub material_id: str = "unknown"
+    pub calibration: sc.print.FitProfile = sc.print.FitProfile {}
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case") pub enum FeatureStatus { Pass, Fail, Unchecked }
+@derive(Eq, Show, std.Json) pub struct ExpectedBore {
+    pub axis: Vec<f64>
+    pub center_mm: Vec<f64>
+    pub pos_tol_mm: f64
+    pub diameter_mm: f64
+    pub diameter_tol_mm: f64
+    pub kind: sc.print.BoreKind
+    @std.Json(omit_empty) pub depth_mm: Option<f64>
+    @std.Json(omit_empty) pub depth_tol_mm: Option<f64>
+}
+@derive(Eq, Show, std.Json) pub struct MeasuredBore {
+    pub axis: Vec<f64>
+    pub center_mm: Vec<f64>
+    pub diameter_mm: f64
+    pub kind: sc.print.BoreKind
+    pub through: bool
+    pub depth_mm: f64
+    pub arc_deg: f64
+}
+@derive(Eq, Show, std.Json) pub struct FeatureErrors {
+    pub position_error_mm: f64
+    pub delta_mm: Vec<f64>
+    pub diameter_error_mm: f64
+    @std.Json(omit_empty) pub depth_error_mm: Option<f64> = .None
+}
+/// How one thing the spec asks for came out.
+@derive(Eq, Show, std.Json) pub struct FeatureResult {
+    pub id: str
+    pub kind: str
+    pub status: sc.print.FeatureStatus
+    pub required: bool
+    pub units: str = "mm"
+    @std.Json(omit_empty) pub expected: Option<sc.print.ExpectedBore> = .None
+    @std.Json(omit_empty) pub measured: Option<sc.print.MeasuredBore> = .None
+    @std.Json(omit_empty) pub errors: Option<sc.print.FeatureErrors> = .None
+    @std.Json(omit_empty) pub fit: Option<sc.print.Fit> = .None
+    @std.Json(omit_empty) pub reason: Option<str> = .None
+}
+@derive(Eq, Show, std.Json) pub struct Unchecked { pub id: str, pub reason: str }
+/// Does the part have everything the spec asks for?
+@derive(Eq, Show, std.Json) pub struct SpecReport {
+    pub passed: bool
+    pub units: str = "mm"
+    pub checked_count: u64
+    pub passed_count: u64
+    pub failed_count: u64
+    pub unchecked_count: u64
+    pub detected_bore_count: u64
+    pub features: Vec<sc.print.FeatureResult>
+    pub unchecked: Vec<sc.print.Unchecked>
+}
+
+/// Measure a mesh in mm against a spec, in the mesh's own coordinates. `bores` are the holes found in it.
+/// No hole answers for two requirements.
+pub fn Spec.verify(spec: sc.print.Spec, m: sc.Mesh, bores: [sc.print.Bore], on: sc.print.SpecContext) -> sc.print.SpecReport {
+    let features: Vec<sc.print.FeatureResult> = []
+    let holes: Vec<sc.print.MeasuredBore> = []
+    if is_readable(m) {
+        if spec.bbox_mm is .Some(want) { features.push(verify_size(want, m.aabb().size())) }
+        let soup = soup_of(m)
+        for b in bores { holes.push(measure(soup, b)) }
+        let wants = [want_of(b, on) for b in spec.bores]
+        let match_of = matched(wants, holes)
+        for i in 0..wants.len() { features.push(verify_bore(wants[i], if match_of[i] is .Some(k) { .Some(holes[k].clone()) } else { .None }, holes.len())) }
+    } else {
+        if spec.bbox_mm is .Some(want) {
+            features.push(sc.print.FeatureResult { id: "bbox_mm", kind: "bbox", status: .Unchecked, required: want.required, reason: .Some("mesh is empty; size could not be measured") })
+        }
+        for b in spec.bores {
+            features.push(sc.print.FeatureResult { id: b.id.clone(), kind: "bore", status: .Unchecked, required: b.required, reason: .Some("mesh is empty; bore could not be measured") })
+        }
+    }
+    let passes = features.count { f => f.status == .Pass }
+    let fails_ = features.count { f => f.status == .Fail }
+    sc.print.SpecReport {
+        passed: !features.any({ f => f.required && f.status != .Pass }), checked_count: passes + fails_, passed_count: passes, failed_count: fails_
+        unchecked_count: features.len() - passes - fails_, detected_bore_count: holes.len()
+        unchecked: [sc.print.Unchecked { id: f.id.clone(), reason: f.reason.clone() ?? "" } for f in features if f.status == .Unchecked]
+        features: move features
+    }
+}
+
+priv fn verify_size(want: sc.print.SizeSpec, size: sc.V3) -> sc.print.FeatureResult {
+    let off = size.sub(sc.v3(want.size_mm[0], want.size_mm[1], want.size_mm[2]))
+    let worst = std.f64.max(std.f64.max(std.f64.abs(off.x), std.f64.abs(off.y)), std.f64.abs(off.z))
+    let ok = worst <= want.tol_mm + 1e-9
+    let list = [sc.fixed(v, 3) for v in want.size_mm]
+    sc.print.FeatureResult {
+        id: "bbox_mm", kind: "bbox", status: if ok { .Pass } else { .Fail }, required: want.required
+        errors: .Some(sc.print.FeatureErrors { position_error_mm: worst, delta_mm: numbers(off), diameter_error_mm: 0.0 })
+        reason: if ok { .None } else {
+            .Some("bbox size [${sc.fixed(size.x, 3)}, ${sc.fixed(size.y, 3)}, ${sc.fixed(size.z, 3)}] mm deviates by ${sc.fixed(worst, 4)} mm from [${std.text.join(list, ", ")}] ±${sc.fixed(want.tol_mm, 3)} mm")
+        }
+    }
+}
+
+/// A requirement with its diameter worked out, or why that cannot be done.
+priv struct Want { spec: sc.print.BoreSpec, axis: sc.V3, diameter: f64, fit: Option<sc.print.Fit>, unclear: Option<str> }
+priv fn want_of(b: sc.print.BoreSpec, on: sc.print.SpecContext) -> Want {
+    let out = Want { spec: b.clone(), axis: sc.AXIS_Z, diameter: b.diameter_mm ?? 0.0, fit: .None, unclear: .None }
+    try {
+        out.axis = axis_of(b.axis)?
+        if b.nominal_shaft_diameter_mm is .Some(shaft) {
+            let fit = on.calibration.resolve(sc.print.FitQuery {
+                printer: on.printer_id.clone(), nozzle_mm: on.nozzle_mm, material: on.material_id.clone()
+                orientation: sc.print.BoreOrientation.from_axis(out.axis), shaft_mm: shaft, radial_clearance_mm: b.radial_clearance_mm ?? 0.0
+            })?
+            out.diameter = b.diameter_mm ?? fit.compensated_cutter_diameter_mm
+            out.fit = .Some(move fit)
+        }
+    } catch { sc.Error { msg } => { out.unclear = .Some(msg) } }
+    out
+}
+
+/// Two directions at right angles to a unit axis and to each other.
+priv fn across_axis(axis: sc.V3) -> (sc.V3, sc.V3) {
+    let u = axis.cross(if std.f64.abs(axis.x) < 0.9 { sc.AXIS_X } else { sc.AXIS_Y }).normalized()
+    (u, axis.cross(u).normalized())
+}
+
+/// Shoot rays from the middle of a hole to see how deep and how wide it is.
+priv fn measure(s: Soup, b: sc.print.Bore) -> sc.print.MeasuredBore {
+    let (u, v) = across_axis(b.axis)
+    let ahead = floor_of(s, b, b.axis, u, v)
+    let behind = floor_of(s, b, b.axis.neg(), u, v)
+    let depth = if ahead.is_some() && behind.is_some() { b.height } else { std.f64.max((ahead ?? behind ?? 0.0) + 0.5 * b.height, b.height) }
+    // Around three rings, so that one seam or side hole does not decide.
+    let radii: Vec<f64> = []
+    for at in [-0.3 * b.height, 0.0, 0.3 * b.height] {
+        for k in 0..16u64 {
+            let dir = around(u, v, (k.to_f64() + 0.13) / 16.0)
+            if s.reach(b.center.add_scaled(b.axis, at), dir) is .Some(r) { if std.f64.abs(r - b.radius) <= 0.25 * b.radius + 0.2 { radii.push(r) } }
+        }
+    }
+    // A ray meets a flat side short of the circle through its corners, so the found radius is better while they agree.
+    let found = 2.0 * b.radius
+    let shot = if radii.len() >= 8 { 2.0 * middle(mut radii) } else { found }
+    let through = ahead.is_none() && behind.is_none()
+    sc.print.MeasuredBore {
+        axis: numbers(b.axis), center_mm: numbers(b.center), diameter_mm: if std.f64.abs(shot - found) <= 0.05 * found + 0.05 { found } else { shot }
+        kind: if through { .Through } else { .Blind }, through, depth_mm: depth, arc_deg: b.arc_deg
+    }
+}
+priv fn around(u: sc.V3, v: sc.V3, turn: f64) -> sc.V3 { u.scale(std.f64.cos(2.0 * std.f64.PI * turn)).add(v.scale(std.f64.sin(2.0 * std.f64.PI * turn))) }
+priv fn middle(mut xs: Vec<f64>) -> f64 {
+    xs.sort_unstable_by { a, b => by_size(a, b) }
+    xs[xs.len() / 2]
+}
+/// How far from its middle a hole ends in this direction, if it does. Solid behind a gap in the open does not end it.
+priv fn floor_of(s: Soup, b: sc.print.Bore, way: sc.V3, u: sc.V3, v: sc.V3) -> Option<f64> {
+    let off = std.f64.min(0.15 * b.radius, 0.25)
+    let hits: Vec<f64> = []
+    for start in [b.center, b.center.add_scaled(u, off), b.center.add_scaled(u, -off), b.center.add_scaled(v, off), b.center.add_scaled(v, -off)] {
+        if s.reach(start, way) is .Some(t) { hits.push(t) }
+    }
+    if hits.len() < 3 { return .None }
+    let floor = middle(mut hits)
+    // The tip of a drill is a little deeper than the floor beside it. A ray that slips out through a seam goes much deeper.
+    for t in hits { if t > floor && t <= floor + 2.0 * off { floor = t } }
+    let past = floor - 0.5 * b.height
+    if past > 0.01 * b.radius {
+        // Halfway from the end of the wall to what was hit, the tip of a drill still has wall around it.
+        let at = b.center.add_scaled(way, 0.5 * b.height + 0.5 * past)
+        let walled: u64 = 0
+        for k in 0..16u64 { if (s.reach(at, around(u, v, (k.to_f64() + 0.13) / 16.0)) ?? std.f64.INFINITY) <= 1.25 * b.radius + 0.2 { walled += 1 } }
+        if walled < 8 { return .None }
+    }
+    .Some(floor)
+}
+
+/// How far a hole is from where it should be, square to the axis.
+priv fn offset(w: Want, h: sc.print.MeasuredBore) -> sc.V3 {
+    let c = w.spec.center_mm
+    let at = sc.v3(h.center_mm[0], h.center_mm[1], h.center_mm[2])
+    let target = if c.len() == 3 { sc.v3(c[0], c[1], c[2]) }
+        else if std.f64.abs(w.axis.z) >= 0.99 { sc.v3(c[0], c[1], at.z) }
+        else if std.f64.abs(w.axis.x) >= 0.99 { sc.v3(at.x, c[0], c[1]) }
+        else if std.f64.abs(w.axis.y) >= 0.99 { sc.v3(c[0], at.y, c[1]) }
+        else {
+            let (u, v) = across_axis(w.axis)
+            u.scale(c[0]).add(v.scale(c[1]))
+        }
+    let off = at.sub(target)
+    off.sub(w.axis.scale(off.dot(w.axis)))
+}
+
+/// The hole for each requirement, if any is left for it.
+///
+/// Holes that are right go first, as many as can be given out. Then each requirement that is left takes the nearest hole left.
+priv fn matched(wants: [Want], holes: [sc.print.MeasuredBore]) -> Vec<Option<u64>> {
+    let pairs: Vec<(f64, f64, u64, u64)> = []
+    let fits: Vec<Vec<u64>> = [[] for _ in 0..wants.len()]
+    for i in 0..wants.len() {
+        let w = wants[i]
+        if w.unclear.is_some() { continue }
+        for k in 0..holes.len() {
+            let h = holes[k]
+            if std.f64.abs(w.axis.dot(sc.v3(h.axis[0], h.axis[1], h.axis[2]))) < 0.99 { continue }
+            // Holes on one axis differ in the last digits only. The diameter must tell them apart.
+            pairs.push((std.f64.round(offset(w, h).len() * 1e6), std.f64.abs(h.diameter_mm - w.diameter), i, k))
+            if faults(w, h).is_empty() { fits[i].push(k) }
+        }
+    }
+    let user: Vec<Option<u64>> = Vec.filled(holes.len(), .None)
+    for i in 0..wants.len() { let _ = give(i, fits, mut Vec.filled(holes.len(), false), mut user) }
+    let out: Vec<Option<u64>> = Vec.filled(wants.len(), .None)
+    for k in 0..holes.len() { if user[k] is .Some(i) { out[i] = .Some(k) } }
+    pairs.sort_by { a, b => if a.0 != b.0 { by_size(a.0, b.0) } else { by_size(a.1, b.1) } }
+    for (_, _, i, k) in pairs {
+        if out[i].is_none() && user[k].is_none() {
+            out[i] = .Some(k)
+            user[k] = .Some(i)
+        }
+    }
+    out
+}
+/// Find a hole for requirement `i`, moving others to another hole that is right for them where that helps.
+priv fn give(i: u64, fits: [Vec<u64>], mut asked: Vec<bool>, mut user: Vec<Option<u64>>) -> bool {
+    for k in fits[i] {
+        if asked[k] { continue }
+        asked[k] = true
+        let free = match user[k] { .None => true, .Some(j) => give(j, fits, mut asked, mut user) }
+        if free {
+            user[k] = .Some(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Everything that is wrong with a hole.
+priv fn faults(w: Want, h: sc.print.MeasuredBore) -> Vec<str> {
+    let b = w.spec
+    let out: Vec<str> = []
+    let off = offset(w, h)
+    if off.len() > b.pos_tol_mm + 1e-9 {
+        out.push("center offset ${sc.fixed(off.len(), 4)} mm (delta [${sc.fixed(off.x, 4)}, ${sc.fixed(off.y, 4)}, ${sc.fixed(off.z, 4)}] mm) exceeds ±${sc.fixed(b.pos_tol_mm, 4)} mm")
+    }
+    let wider = h.diameter_mm - w.diameter
+    if std.f64.abs(wider) > b.diameter_tol_mm + 1e-9 {
+        out.push("diameter ${sc.fixed(h.diameter_mm, 4)} mm deviates by ${signed(wider)} mm from ${sc.fixed(w.diameter, 4)} ±${sc.fixed(b.diameter_tol_mm, 4)} mm")
+    }
+    if h.kind != b.kind { out.push("bore is ${h.kind.label()} (depth ${sc.fixed(h.depth_mm, 3)} mm), expected ${b.kind.label()}") }
+    if b.kind == .Blind && b.depth_mm is .Some(depth) {
+        let deeper = h.depth_mm - depth
+        let slack = b.depth_tol_mm ?? b.diameter_tol_mm
+        if std.f64.abs(deeper) > slack + 1e-9 {
+            out.push("blind depth ${sc.fixed(h.depth_mm, 4)} mm deviates by ${signed(deeper)} mm from ${sc.fixed(depth, 4)} ±${sc.fixed(slack, 4)} mm")
+        }
+    }
+    out
+}
+priv fn signed(x: f64) -> str { if x < 0.0 { sc.fixed(x, 4) } else { "+${sc.fixed(x, 4)}" } }
+
+priv fn verify_bore(w: Want, hole: Option<sc.print.MeasuredBore>, found: u64) -> sc.print.FeatureResult {
+    let b = w.spec
+    let out = sc.print.FeatureResult { id: b.id.clone(), kind: "bore", status: .Unchecked, required: b.required, fit: w.fit.clone(), reason: w.unclear.clone() }
+    if w.unclear.is_some() { return out }
+    out.expected = .Some(sc.print.ExpectedBore {
+        axis: numbers(w.axis), center_mm: b.center_mm.clone(), pos_tol_mm: b.pos_tol_mm, diameter_mm: w.diameter, diameter_tol_mm: b.diameter_tol_mm
+        kind: b.kind, depth_mm: b.depth_mm, depth_tol_mm: b.depth_tol_mm
+    })
+    out.status = .Fail
+    let .Some(h) = hole else {
+        out.reason = .Some("no unmatched bore parallel to [${sc.fixed(w.axis.x, 2)}, ${sc.fixed(w.axis.y, 2)}, ${sc.fixed(w.axis.z, 2)}] found (detected $found total bore(s))")
+        return out
+    }
+    let off = offset(w, h)
+    out.errors = .Some(sc.print.FeatureErrors {
+        position_error_mm: off.len(), delta_mm: numbers(off), diameter_error_mm: h.diameter_mm - w.diameter
+        depth_error_mm: if b.depth_mm is .Some(d) { .Some(h.depth_mm - d) } else { .None }
+    })
+    let wrong = faults(w, h)
+    if wrong.is_empty() { out.status = .Pass } else { out.reason = .Some(std.text.join(wrong, "; ")) }
+    out.measured = .Some(h.clone())
+    out
+}

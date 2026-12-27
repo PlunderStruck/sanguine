@@ -1,0 +1,197 @@
+namespace sc.check
+
+/// The separate skins of a mesh, scaled to about one unit.
+priv struct Shells {
+    tris: Vec<Tri>
+    /// Shell of each triangle, and the first triangle of each shell.
+    of: Vec<u32>
+    first: Vec<u64>
+    boxes: Vec<sc.Aabb>
+    /// Signed `volume / area^1.5`: above zero for a solid, below zero for a hollow, about zero for a sheet.
+    compact: Vec<f64>
+    /// Whether the skin is closed, so that being inside it can be counted exactly.
+    sealed: Vec<bool>
+    /// Boxes this close may hold triangles that touch.
+    near: f64
+}
+/// Skins flatter than this have no inside to speak of.
+priv const SHEET: f64 = 1e-12
+priv fn Shells.is_solid(s: Shells, i: u64) -> bool { s.compact[i] > SHEET }
+priv fn Shells.is_hollow(s: Shells, i: u64) -> bool { s.compact[i] < -SHEET }
+
+/// Nothing is measured when there are fewer than `least` shells.
+priv fn shells_of(m: sc.Mesh, least: u64) -> Shells {
+    let s = Shells { tris: [], of: [], first: [], boxes: [], compact: [], sealed: [], near: 0.0 }
+    let bb = m.aabb()
+    let scale = unit_scale(bb)
+    if m.faces.is_empty() || scale == 0.0 { return s }
+    let t = sc.check.topology(m)
+    if t.components < least { return s }
+    s.sealed = sealed_groups(t, m)
+    s.near = 4.0 * limits(bb.size().largest() * scale, std.f64.max(bb.min.largest(), bb.max.largest()) * scale).touch
+    s.boxes = Vec.filled(t.components, sc.Aabb.empty())
+    s.first = Vec.filled(t.components, std.u64.MAX)
+    s.tris.reserve(m.faces.len() * 2)
+    s.of.reserve(m.faces.len() * 2)
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        face_tris(m, fi, scale, mut cuts, mut s.tris)
+        for k in s.of.len()..s.tris.len() {
+            let i = t.group[fi].to_u64()
+            s.of.push(t.group[fi])
+            s.first[i] = std.num.min(s.first[i], k)
+            s.boxes[i] = s.boxes[i].join(sc.tri_box(s.tris[k].flat.p))
+        }
+    }
+    // Measured around each shell's own middle and size, so tiny and faraway ones keep their digits.
+    let six = Vec.filled(t.components, 0.0f64)
+    let twice = Vec.filled(t.components, 0.0f64)
+    for k in 0..s.tris.len() {
+        let i = s.of[k].to_u64()
+        let grow = 1.0 / s.boxes[i].size().largest()
+        if !std.f64.is_finite(grow) { continue }
+        let c = s.boxes[i].center()
+        let p = s.tris[k].flat.p
+        let a = p[0].sub(c).scale(grow)
+        let b = p[1].sub(c).scale(grow)
+        let d = p[2].sub(c).scale(grow)
+        six[i] += a.dot(b.cross(d))
+        twice[i] += b.sub(a).cross(d.sub(a)).len()
+    }
+    s.compact = [if twice[i] > 0.0 { six[i] / 6.0 / std.f64.pow(0.5 * twice[i], 1.5) } else { 0.0 } for i in 0..t.components]
+    s
+}
+
+/// The triangles of all shells seen in one frame, for asking which shells are around a point.
+priv struct Around { points: Vec<[sc.V3; 3]>, tree: sc.bvh.Tree, shells: sc.bvh.Tree }
+priv fn around_of(s: Shells, f: Frame) -> Around {
+    let points: Vec<[sc.V3; 3]> = [[turned(f, t.flat.p[0]), turned(f, t.flat.p[1]), turned(f, t.flat.p[2])] for t in s.tris]
+    let boxes = Vec.filled(s.boxes.len(), sc.Aabb.empty())
+    for k in 0..points.len() { for p in points[k] { boxes[s.of[k].to_u64()].include(p) } }
+    let tree = sc.bvh.build([sc.tri_box(p) for p in points])
+    Around { points: move points, tree: move tree, shells: sc.bvh.build(move boxes) }
+}
+/// How many times each other shell goes round shell `own`, leaving out those that do not. A hollow counts below zero.
+priv fn Around.turns(a: Around, s: Shells, own: u64) -> Vec<(u32, i64)> {
+    if a.shells.near_box(a.shells.box_of(own), 0.0).len() < 2 { return [] }
+    let p = a.probe(s, own)
+    let up = sc.v3(0.0, 0.0, 1.0)
+    let turns: Map<u32, i64> = Map.new()
+    let _ = a.tree.any_on_ray(p, up, std.f64.INFINITY) { k =>
+        let i = s.of[k]
+        let q = a.points[k]
+        if i.to_u64() != own && s.sealed[i.to_u64()] { turns.insert(i, (turns.get(i) ?? 0) + sc.crossing_above(q[0], q[1], q[2], p)) }
+        false
+    }
+    // A skin with holes has no exact inside. Count it when it covers more than half of the view from `p`.
+    let open: Map<u32, f64> = Map.new()
+    a.shells.each_near_box(sc.Aabb { min: p, max: p }, 0.0) { i => if i != own && !s.sealed[i] { open.insert(i.to_u32(), 0.0) } }
+    if open.len() > 0 {
+        for k in 0..a.points.len() {
+            if open.contains(s.of[k]) { open.insert(s.of[k], (open.get(s.of[k]) ?? 0.0) + sc.solid_angle(a.points[k][0], a.points[k][1], a.points[k][2], p)) }
+        }
+        open.for_each { i, seen => turns.insert(i, std.f64.round(seen / (4.0 * std.f64.PI)).to_i64()) }
+    }
+    let out: Vec<(u32, i64)> = []
+    turns.for_each { i, n => if n != 0 { out.push((i, n)) } }
+    out
+}
+/// How many times the other shells surround shell `own`. A hollow takes one away again.
+priv fn Around.depth(a: Around, s: Shells, own: u64) -> i64 {
+    let sum: i64 = 0
+    for t in a.turns(s, own) { sum += t.1 }
+    sum
+}
+/// A point on shell `own` that no other shell touches: the middle of the first triangle where that is so.
+priv fn Around.probe(a: Around, s: Shells, own: u64) -> sc.V3 {
+    let size = a.shells.box_of(own).size().largest()
+    let first: Option<sc.V3> = .None
+    for k in s.first[own]..s.tris.len() {
+        if s.of[k].to_u64() != own || s.tris[k].flat.twice == 0.0 { continue }
+        let p = sc.tri_middle(a.points[k])
+        let clear = 1e-9 * size + limits(0.0, p.largest()).touch
+        let touched = a.tree.any_near_box(sc.Aabb { min: p, max: p }, clear) { j =>
+            let o = a.points[j]
+            s.of[j].to_u64() != own && sc.closest_on_triangle(p, o[0], o[1], o[2]).sub(p).len() <= clear
+        }
+        if !touched { return p }
+        if first.is_none() { first = .Some(p) }
+    }
+    if first is .Some(p) { p } else { a.shells.box_of(own).center() }
+}
+/// Whether separate shells of a mesh cross, cover part of the same plane, or whether a solid sits
+/// inside the material of another. A hollow inside a solid is fine, and so is a solid inside a hollow.
+pub fn check_overlapping_components(m: sc.Mesh) -> sc.check.OverlapCheck {
+    let s = shells_of(m, 2)
+    if s.boxes.len() < 2 { return .Clear }
+    let near = sc.bvh.build(s.boxes.clone())
+    // Only triangles that reach another shell's box can cross it.
+    let close: Vec<Tri> = []
+    let of: Vec<u32> = []
+    for k in 0..s.tris.len() {
+        let own = s.of[k].to_u64()
+        let bb = sc.tri_box(s.tris[k].flat.p)
+        if (near.any_near_box(bb, s.near) { i => i != own }) {
+            close.push(s.tris[k])
+            of.push(s.of[k])
+        }
+    }
+    try_frames(close, 40000000) { frame, budget =>
+        let tree = sc.bvh.build([turned_box(frame, t) for t in close])
+        let left = budget
+        let hit = false
+        let _ = tree.any_self_pair(s.near) { i, j =>
+            if left == 0 { return true }
+            left -= 1
+            let x = of[i].to_u64()
+            let y = of[j].to_u64()
+            if x == y { return false }
+            // Two shells are judged at their own size, wherever they are and however big the rest is.
+            let both = s.boxes[x].join(s.boxes[y])
+            let l = limits(both.size().largest(), std.f64.max(both.min.largest(), both.max.largest()))
+            hit = crosses(close[i].flat, close[j].flat, l, s.is_solid(x) && s.is_solid(y))
+            hit
+        }
+        if hit { return .Overlap }
+        if left == 0 { return .Unverified }
+        let around = around_of(s, frame)
+        for i in 0..s.boxes.len() { if s.is_solid(i) && around.depth(s, i) > 0 { return .Overlap } }
+        .Clear
+    }
+}
+pub fn has_overlapping_components(m: sc.Mesh) -> bool { sc.check.check_overlapping_components(m) == .Overlap }
+
+/// Whether some shell is inside out without being a hollow in the material around it.
+pub fn has_inverted_outer_shell(m: sc.Mesh) -> bool {
+    let s = shells_of(m, 2)
+    let around = around_of(s, WORLD)
+    for i in 0..s.boxes.len() { if s.is_hollow(i) && around.depth(s, i) < 1 { return true } }
+    false
+}
+/// Shells that are the wall of a closed hollow inside the mesh's own material. They belong to the body around them.
+pub fn count_sealed_cavities(m: sc.Mesh) -> u64 {
+    let s = shells_of(m, 2)
+    let around = around_of(s, WORLD)
+    let n: u64 = 0
+    for i in 0..s.boxes.len() { if s.is_hollow(i) && around.depth(s, i) > 0 { n += 1 } }
+    n
+}
+
+/// One group of faces that hang together, numbered as in `Topology.group`.
+pub struct Shell {
+    /// Every edge has its faces, so there is a true inside.
+    pub sealed: bool
+    /// 1 when it faces outwards, -1 when it faces inwards, 0 for a sheet with no inside.
+    pub facing: i64
+    /// The sealed shells around it.
+    pub around: Vec<u32>
+}
+/// How the shells of a mesh face and lie in one another.
+pub fn shells(m: sc.Mesh) -> Vec<sc.check.Shell> {
+    let s = shells_of(m, 1)
+    let a = around_of(s, WORLD)
+    [sc.check.Shell {
+        sealed: s.sealed[i], facing: if s.is_solid(i) { 1 } else if s.is_hollow(i) { -1 } else { 0 }
+        around: [t.0 for t in a.turns(s, i) if s.sealed[t.0.to_u64()]]
+    } for i in 0..s.boxes.len()]
+}

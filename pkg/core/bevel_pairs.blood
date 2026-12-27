@@ -1,0 +1,134 @@
+namespace sc.bevel
+
+/// What an amount means.
+@derive(Copy, Eq, Show) pub enum Measure {
+    /// How far the bevel reaches along each face, square to the edge. At a vertex: how far along each edge.
+    Offset
+    /// How wide the flat cut across the edge is.
+    Width
+    /// How deep the flat cut lies below the edge.
+    Depth
+    /// Percent of the length of the edges the cut slides along.
+    Percent
+}
+
+/// How a bevel of listed edges or vertices is made. With `clamp_margin` an amount there is no room for is cut down to
+/// that much less than the room (0.01 is one percent less); without it such an amount is refused.
+@derive(Copy) pub struct PairOptions {
+    pub measure: sc.bevel.Measure = .Offset
+    pub segments: u64 = 1
+    /// 0.5 is round, 0.25 straight, 0 hollow with a square corner, 1 the sharp corner itself.
+    pub shape: f64 = 0.5
+    pub clamp_margin: Option<f64> = .None
+    pub op_id: u32 = 0
+}
+
+/// The size asked for, the size at which the first two points meet, and the size used, all in the measure asked for.
+@derive(Copy, Eq, Show) pub struct Amounts { pub requested: f64, pub contact: Option<f64>, pub applied: f64 }
+
+/// Bevel the listed edges, given by their vertices, all by the same amount. The old faces come first and in order, then
+/// the strips in the order of the list, each from the side of its lower face, then the corners. Each half of a strip
+/// has the material of the face on its side.
+pub fn edge_pairs(m: sc.Mesh, edges: [(u64, u64)], amount: f64, o: sc.bevel.PairOptions) -> (sc.Mesh, sc.bevel.Amounts) needs { std.tasks.Tasks } fails { sc.Error } {
+    let who = "bevel_edge_pairs_profiled"
+    check_amount(who, amount, o)?
+    if !(o.shape >= 0.0 && o.shape <= 1.0) { fail sc.err("$who: shape must be in [0, 1]") }
+    if edges.is_empty() { fail sc.err("$who: empty edge list") }
+    if !sc.check.compute(m).is_valid_solid() { fail sc.err("$who: input mesh must be a closed valid solid") }
+    let adj = m.build_adjacency()
+    let picked = pick(m, adj, edges, who)?
+    let reach = [reach_for(m, adj, picked, e, amount, o.measure, who)? for e in 0..edges.len()]
+    let form = Form { segments: o.segments, shape: o.shape, by_radius: false }
+    let ways: Map<u64, u64> = Map.new()
+    let first: Option<sc.V3> = .None
+    for i in 0..tries(m) {
+        let p = plan(m, adj, picked.clone(), form, reach, true, ways.clone())?
+        let limit = most_of(p.room).0
+        let size = used_amount(who, amount, if limit < std.f64.INFINITY { .Some(limit * amount) } else { .None }, o.clamp_margin)?
+        let b = assemble(p.w, p.k, p.loops, size.applied / amount, Finish { op_id: o.op_id, share: true, plain: true })?
+        match flaw_of(mut b, m, true) {
+            .None => return (b.mesh, size)
+            .Some(.Torn(_)) | .Some(.Open { .. }) => fail sc.err("$who: resulting mesh failed solid invariants")
+            .Some(.Folded { near }) => {
+                if i == 0 { first = .Some(near) }
+                ways = p.ways.clone()
+                if !next_way(m, mut ways, near) { break }
+            }
+        }
+    }
+    fail sc.err("$who: self-intersection detected near ${place(first ?? sc.ZERO)}")
+}
+
+priv fn check_amount(who: str, amount: f64, o: sc.bevel.PairOptions) fails { sc.Error } {
+    if !std.f64.is_finite(amount) || amount <= 0.0 { fail sc.err("$who: amount must be positive and finite") }
+    if o.segments == 0 { fail sc.err("$who: segments must be >= 1") }
+    if o.clamp_margin is .Some(x) { if !(x >= 0.0 && x < 1.0) { fail sc.err("$who: clamp_margin must be in [0, 1)") } }
+}
+/// Fit the amount asked for into the room there is.
+priv fn used_amount(who: str, amount: f64, contact: Option<f64>, margin: Option<f64>) -> sc.bevel.Amounts fails { sc.Error } {
+    let applied = amount
+    if contact is .Some(c) {
+        if margin is .Some(x) { applied = std.f64.min(amount, c * (1.0 - x)) } else if amount >= c * (1.0 - 1e-9) {
+            fail sc.err("$who: requested ${sc.num(amount)} exceeds contact limit ${sc.num(c)}")
+        }
+    }
+    if applied <= 0.0 { fail sc.err("$who: applied offset collapsed to zero") }
+    sc.bevel.Amounts { requested: amount, contact, applied }
+}
+
+/// How far the strip of an edge reaches along the faces on both sides, at both ends.
+priv fn reach_for(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, e: u64, amount: f64, measure: sc.bevel.Measure, who: str) -> (Reach, Reach) fails { sc.Error } {
+    let f0 = picked.first[e].face.to_u64()
+    let f1 = picked.second[e].face.to_u64()
+    let a = m.face_normal(f0)
+    let b = m.face_normal(f1)
+    let half = std.f64.atan2(a.cross(b).len(), a.dot(b)) / 2.0
+    match measure {
+        .Offset => even(amount)
+        .Width => {
+            if std.f64.cos(half) < 1e-6 { fail sc.err("$who: degenerate dihedral for Width") }
+            even(amount / (2.0 * std.f64.cos(half)))
+        }
+        .Depth => {
+            if std.f64.sin(half) < 1e-6 { fail sc.err("$who: flat edge invalid for Depth") }
+            even(amount / std.f64.sin(half))
+        }
+        .Percent => (percent_of(m, adj, picked, e, f0, amount, who)?, percent_of(m, adj, picked, e, f1, amount, who)?)
+    }
+}
+priv fn even(x: f64) -> (Reach, Reach) { (Reach { low: x, high: x }, Reach { low: x, high: x }) }
+/// The distance from edge `e` when its ends slide `amount` percent along the next edges of face `f`.
+priv fn percent_of(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, e: u64, f: u64, amount: f64, who: str) -> Reach fails { sc.Error } {
+    let (low, high) = picked.keys[e]
+    let along = m.verts[high].sub(m.verts[low]).normalized()
+    let out: Vec<Option<f64>> = []
+    for v in [low, high] {
+        // Go round the vertex over faces in the same plane, to the edge the cut really slides along.
+        let face = f
+        let from = if v == low { high } else { low }
+        let found: Option<f64> = .None
+        for _ in 0..m.faces.len() {
+            let ring = m.faces[face].ring
+            let at = place_in(ring.view(), v)
+            if at == NONE { break }
+            let far = if ring.after(at) == from { ring_before(ring, at) } else { ring.after(at) }
+            let side = m.verts[far].sub(m.verts[v])
+            let i = adj.find(v, far) ?? NONE
+            let sides = adj.sides(i)
+            let other = if sides[0].face.to_u64() == face { sides[1] } else { sides[0] }
+            if picked.at[i] == NONE && m.face_normal(face).cross(m.face_normal(other.face.to_u64())).len() < 1e-7 && other.face.to_u64() != f {
+                face = other.face.to_u64()
+                from = far
+                continue
+            }
+            let across = along.cross(side).len()
+            if across > 1e-3 * side.len() { found = .Some(0.01 * amount * across) }
+            break
+        }
+        out.push(found)
+    }
+    // Where the next edge runs straight on there is nothing to slide along; take the other end's distance.
+    let spare = out[0] ?? (out[1] ?? 0.0)
+    if spare > 0.0 { return Reach { low: spare, high: out[1] ?? spare } }
+    fail sc.err("$who: edge ($low, $high) has no edge beside it to measure percent along")
+}

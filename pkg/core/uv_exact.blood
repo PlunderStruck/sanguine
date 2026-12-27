@@ -1,0 +1,264 @@
+namespace sc.uv
+
+priv const PI: f64 = 3.141592653589793
+/// The same angle between -180 and 180 degrees, in radians.
+priv fn wrap(a: f64) -> f64 { a - 2.0 * PI * std.f64.round(a / (2.0 * PI)) }
+
+/// Lay the faces of round surfaces flat by their formulas, which is exact for cylinders and cones.
+/// Marks the faces it used in `taken`.
+priv fn exact_islands(skin: Skin, mut taken: Vec<bool>) -> Vec<Island> {
+    let m = skin.mesh
+    let out: Vec<Island> = []
+    let seen = Vec.filled(m.faces.len(), false)
+    for start in 0..m.faces.len() {
+        let .Some(tag) = m.faces[start].surface else { continue }
+        if taken[start] || seen[start] || skin.area[start] <= SLIVER || tag.id.to_u64() >= m.surfaces.len() { continue }
+        let .Some(moved) = m.surfaces[tag.id.to_u64()].translated(skin.shift.neg()).scaled(sc.V3.splat(skin.scale)) else { continue }
+        if moved.shape is .Plane || !moved.is_valid() { continue }
+        seen[start] = true
+        let faces: Vec<u64> = [start]
+        let at: u64 = 0
+        while at < faces.len() {
+            for l in skin.near[faces[at]] {
+                if !taken[l.face] && !seen[l.face] && skin.area[l.face] > SLIVER && m.faces[l.face].surface == .Some(tag) {
+                    seen[l.face] = true
+                    faces.push(l.face)
+                }
+            }
+            at += 1
+        }
+        if faces.len() < 2 { continue }
+        faces.sort()
+        let made: Option<Vec<Island>> = match moved.shape {
+            .Plane | .Rolled { .. } => .None
+            .Cylinder(_) | .Cone { .. } => unroll(skin, moved, faces)
+            .Sphere(_) => ball(skin, moved, faces)
+            .Torus { major, minor } => tyre(skin, moved, major, minor, faces)
+        }
+        if made is .Some(islands) {
+            if any_bad(islands) { continue }
+            for f in faces { taken[f] = true }
+            for i in islands { out.push(i.clone()) }
+        }
+    }
+    out
+}
+
+/// Where a point lies round an axis.
+@derive(Copy) priv struct Round { angle: f64, height: f64, radius: f64 }
+priv fn round_axis(s: sc.Surface, p: sc.V3) -> Round {
+    let d = p.sub(s.origin)
+    let height = d.dot(s.axis)
+    let out = d.sub(s.axis.scale(height))
+    Round { angle: std.f64.atan2(out.dot(s.axis.cross(s.ref_dir)), out.dot(s.ref_dir)), height, radius: out.len() }
+}
+/// The angle in the middle of a face. Corners on the axis have none.
+priv fn face_angle(skin: Skin, s: sc.Surface, f: u64) -> f64 {
+    let sum = sc.v2(0.0, 0.0)
+    for v in skin.mesh.faces[f].ring.view() {
+        let r = round_axis(s, skin.pts[v])
+        if r.radius > ON_AXIS { sum = sum.add(sc.v2(std.f64.cos(r.angle), std.f64.sin(r.angle))) }
+    }
+    std.f64.atan2(sum.y, sum.x)
+}
+priv const ON_AXIS: f64 = 1e-6
+
+/// Unroll faces of one cylinder or cone. A patch that runs all the way round is cut open where the
+/// cut is shortest, which is through holes if there are any.
+priv fn unroll(skin: Skin, s: sc.Surface, faces: [u64]) -> Option<Vec<Island>> {
+    let angle = [face_angle(skin, s, f) for f in faces]
+    let turn = unwound(skin, faces, angle) ?? opened(skin, faces, angle)
+    let out: Vec<Island> = []
+    let groups = connected(skin, faces) { a, b => std.f64.abs(turn[b] - turn[a] - wrap(angle[b] - angle[a])) < 1.0 }
+    while groups.try_pop() is .Some(group) {
+        if roll_out(skin, s, faces, turn, group) is .Some(island) {
+            out.push(move island)
+            continue
+        }
+        // A wide cone needs nearly the full turn, so its ends would meet. Two halves have room.
+        let low = std.f64.INFINITY
+        let high = -std.f64.INFINITY
+        for i in group {
+            low = std.f64.min(low, turn[i])
+            high = std.f64.max(high, turn[i])
+        }
+        let half = 0.5 * (low + high)
+        let some = [faces[i] for i in group]
+        let parts = connected(skin, some) { a, b => (turn[group[a]] < half) == (turn[group[b]] < half) && std.f64.abs(turn[group[b]] - turn[group[a]]) < PI }
+        if parts.len() < 2 { return .None }
+        for p in parts { groups.push([group[k] for k in p]) }
+    }
+    .Some(out)
+}
+/// The angle of every face counted on past half a turn, when walking round the patch never leads
+/// back to a face with another count.
+priv fn unwound(skin: Skin, faces: [u64], angle: [f64]) -> Option<Vec<f64>> {
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..faces.len() { place.insert(faces[i], i) }
+    let turn = Vec.filled(faces.len(), std.f64.NAN)
+    turn[0] = angle[0]
+    let queue: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < queue.len() {
+        let a = queue[at]
+        at += 1
+        for l in skin.near[faces[a]] {
+            let .Some(b) = place.lookup(l.face) else { continue }
+            let there = turn[a] + wrap(angle[b] - angle[a])
+            if std.f64.is_nan(turn[b]) {
+                turn[b] = there
+                queue.push(b)
+            } else if std.f64.abs(turn[b] - there) > 1.0 {
+                return .None
+            }
+        }
+    }
+    .Some(turn)
+}
+@derive(Copy, Eq, Ord) priv struct ByAngle { angle: f64, at: u64 }
+/// The angles counted from the best place to cut a closed patch open: where the edges that have to
+/// be cut are shortest together. Among equals the back of the shape wins, opposite the start of the
+/// surface's own angle.
+priv fn opened(skin: Skin, faces: [u64], angle: [f64]) -> Vec<f64> {
+    let n = faces.len()
+    let order = [ByAngle { angle: angle[i], at: i } for i in 0..n]
+    order.sort()
+    let rank = Vec.filled(n, 0u64)
+    let place: Map<u64, u64> = Map.new()
+    for r in 0..n {
+        rank[order[r].at] = r
+        place.insert(faces[order[r].at], order[r].at)
+    }
+    // An edge is cut by every gap between the angles of its two faces, taken the short way round.
+    let change = Vec.filled(n + 1, 0.0f64)
+    for a in 0..n {
+        for l in skin.near[faces[a]] {
+            let .Some(b) = place.lookup(l.face) else { continue }
+            if wrap(angle[b] - angle[a]) < 0.0 || (angle[a] == angle[b] && rank[b] < rank[a]) { continue }
+            change[rank[a]] += l.len
+            change[rank[b]] -= l.len
+            if rank[b] < rank[a] {
+                change[0] += l.len
+                change[n] -= l.len
+            }
+        }
+    }
+    let cost: Vec<f64> = Vec.with_capacity(n)
+    let sum = 0.0
+    let least = std.f64.INFINITY
+    for r in 0..n {
+        sum += change[r]
+        cost.push(sum)
+        least = std.f64.min(least, sum)
+    }
+    let cut: u64 = 0
+    let nearest = std.f64.INFINITY
+    for r in 0..n {
+        if cost[r] > least * (1.0 + 1e-6) + 1e-9 { continue }
+        let next = if r + 1 < n { order[r + 1].angle } else { order[0].angle + 2.0 * PI }
+        let away = std.f64.abs(wrap(0.5 * (order[r].angle + next) - PI))
+        if away < nearest - 1e-6 {
+            nearest = away
+            cut = r
+        }
+    }
+    [if rank[i] <= cut { angle[i] + 2.0 * PI } else { angle[i] } for i in 0..n]
+}
+/// Lay out the faces `group` of an unwound patch. Nothing for a cone whose ends would run into each
+/// other, or when a corner lies where the surface has no place for it.
+priv fn roll_out(skin: Skin, s: sc.Surface, faces: [u64], turn: [f64], group: [u64]) -> Option<Island> {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for i in group {
+        for v in skin.mesh.faces[faces[i]].ring.view() {
+            let r = round_axis(s, skin.pts[v])
+            if r.radius <= ON_AXIS { continue }
+            low = std.f64.min(low, turn[i] + wrap(r.angle - turn[i]))
+            high = std.f64.max(high, turn[i] + wrap(r.angle - turn[i]))
+        }
+    }
+    let mid = 0.5 * (low + high)
+    let sheet = new_sheet()
+    for i in group {
+        let ring = sc.Ring.new()
+        for v in skin.mesh.faces[faces[i]].ring.view() {
+            let r = round_axis(s, skin.pts[v])
+            let a = turn[i] + wrap(r.angle - turn[i])
+            let key = (v, std.f64.round((a - r.angle) / (2.0 * PI)).to_i64())
+            match s.shape {
+                .Cylinder(radius) => {
+                    if r.radius <= ON_AXIS { return .None }
+                    ring.push(sheet_point(mut sheet, key, sc.v2(radius * (a - mid), r.height)))
+                }
+                .Cone { base_radius, semi_angle } => {
+                    if r.radius <= ON_AXIS {
+                        ring.push(sheet_point(mut sheet, (v, 0), sc.v2(0.0, 0.0)))
+                        continue
+                    }
+                    let narrow = std.f64.sin(semi_angle)
+                    if (high - low) * narrow > 1.94 * PI { return .None }
+                    let tip = s.origin.sub(s.axis.scale(base_radius / std.f64.tan(semi_angle)))
+                    let away = skin.pts[v].sub(tip).len()
+                    let at = narrow * (a - mid)
+                    ring.push(sheet_point(mut sheet, key, sc.v2(away * std.f64.cos(at), away * std.f64.sin(at))))
+                }
+                _ => return .None
+            }
+        }
+        sheet.loops.push(move ring)
+    }
+    .Some(checked(skin, settle(skin, [faces[i] for i in group], move sheet.loops, move sheet.pts, true)))
+}
+
+/// Flatten part of a sphere: whole when it is less than half a ball, otherwise as the six sides of a
+/// cube blown up to the ball.
+priv fn ball(skin: Skin, s: sc.Surface, faces: [u64]) -> Option<Vec<Island>> {
+    let sum = sc.ZERO
+    for f in faces { sum = sum.add(skin.normal[f].scale(skin.area[f])) }
+    let front = sum.normalized()
+    if facing(skin, faces, front, 0.32) {
+        let whole = flatten(skin, faces.to_vec())
+        if whole.bad == 0 { return .Some([move whole]) }
+    }
+    let y = s.axis.cross(s.ref_dir)
+    let side: Vec<u64> = Vec.with_capacity(faces.len())
+    for f in faces {
+        let d = skin.centre[f].sub(s.origin)
+        let along = [d.dot(s.ref_dir), d.dot(y), d.dot(s.axis)]
+        let top: u64 = 0
+        for k in 1..3u64 { if std.f64.abs(along[k]) > std.f64.abs(along[top]) * (1.0 + 1e-9) { top = k } }
+        side.push(2 * top + if along[top] < -TIE { 1 } else { 0 })
+    }
+    .Some([flatten(skin, [faces[i] for i in group]) for group in connected(skin, faces) { a, b => side[a] == side[b] }])
+}
+
+/// Unroll part of a ring in up to four pieces: near and far half, top and bottom half.
+priv fn tyre(skin: Skin, s: sc.Surface, major: f64, minor: f64, faces: [u64]) -> Option<Vec<Island>> {
+    let long = [face_angle(skin, s, f) for f in faces]
+    let quarter: Vec<u64> = Vec.with_capacity(faces.len())
+    for i in 0..faces.len() {
+        let near = long[i] < -TIE && long[i] > TIE - PI
+        let low = round_axis(s, skin.centre[faces[i]]).height < -TIE
+        quarter.push(if near { 2 } else { 0 } + if low { 1 } else { 0 })
+    }
+    let out: Vec<Island> = []
+    let groups = connected(skin, faces) { a, b => quarter[a] == quarter[b] }
+    for group in groups {
+        let sheet = new_sheet()
+        let some = [faces[i] for i in group]
+        for i in group {
+            let middle = if quarter[i] < 2 { 0.5 * PI } else { -0.5 * PI }
+            let over = if quarter[i] % 2 == 0 { 0.5 * PI } else { -0.5 * PI }
+            let ring = sc.Ring.new()
+            for v in skin.mesh.faces[faces[i]].ring.view() {
+                let r = round_axis(s, skin.pts[v])
+                let small = std.f64.atan2(r.height, r.radius - major)
+                ring.push(sheet_point(mut sheet, (v, 0), sc.v2(major * wrap(r.angle - middle), minor * wrap(small - over))))
+            }
+            sheet.loops.push(move ring)
+        }
+        let island = checked(skin, settle(skin, some.clone(), move sheet.loops, move sheet.pts, true))
+        out.push(if island.bad == 0 { move island } else { flatten(skin, move some) })
+    }
+    .Some(out)
+}

@@ -1,0 +1,128 @@
+namespace sc.sheet
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+priv fn on(edge: sc.sheet.FlangeEdge, length: f64, angle_deg: f64) -> sc.sheet.BendFlange { sc.sheet.BendFlange { edge, length, angle_deg } }
+priv fn bracket() -> sc.sheet.Part {
+    sc.sheet.Part {
+        name: "u_bracket", width: 60.0, depth: 30.0, thickness: 2.0, bend_radius: 2.0, material: .Some("alu5052")
+        flanges: [on(.East, 20.0, 90.0), on(.West, 20.0, -90.0)]
+        holes: [sc.sheet.Hole { x: -10.0, y: 0.0, diameter: 5.0 }, sc.sheet.Hole { x: 10.0, y: 0.0, diameter: 5.0 }]
+    }
+}
+priv fn said<T>(r: std.Result<T, sc.Error>) -> str { match r { .Ok(_) => "fine", .Err(e) => e.msg.clone() } }
+
+test "bend math matches the standard formulas" {
+    assert near(sc.sheet.material("alu5052")?.default_k_factor, 0.40, 1e-9)
+    assert sc.sheet.materials().len() >= 6
+    let c = sc.sheet.compute_bend(2.0, 2.0, 90.0, 0.40)?
+    assert near(c.bend_allowance, std.f64.PI * 0.5 * 2.8, 1e-6)
+    assert near(c.outside_setback, 4.0, 1e-6)
+    assert near(c.bend_deduction, 8.0 - std.f64.PI * 0.5 * 2.8, 1e-6)
+}
+
+test "a bracket unfolds to a layered drawing and folds to a closed exact solid" {
+    provide { std.tasks.PoolTasks } {
+        let flat = sc.sheet.unfold(bracket())?
+        let deduction = sc.sheet.compute_bend(2.0, 2.0, 90.0, 0.40)?.bend_deduction
+        assert near(flat.flat_width, 60.0 + 2.0 * (20.0 - deduction), 1e-6)
+        assert flat.bend_lines.len() == 2
+        assert flat.bend_lines.any { b => b.direction == .Up }
+        assert flat.bend_lines.any { b => b.direction == .Down }
+        let dxf = flat.to_r12_dxf()
+        for word in ["AC1009", "\nCUT\n", "\nHOLE\n", "\nBEND_UP\n", "\nBEND_DOWN\n"] { assert dxf.contains(word) }
+
+        let folded = sc.sheet.fold(bracket())?
+        assert folded.watertight
+        assert folded.volume_mm3 > 1000.0
+        assert folded.analytic_cylinders == 6
+        let step = folded.to_step()?
+        assert step.contains("MANIFOLD_SOLID_BREP")
+        assert step.contains("CYLINDRICAL_SURFACE")
+    }
+}
+
+test "bends agree with worked examples" {
+    // Thickness, inside radius, angle, k, then allowance, setback and deduction worked out by hand to four places.
+    let cases: Vec<(f64, f64, f64, f64, f64, f64, f64)> = [
+        (1.0, 1.0, 90.0, 0.33, 2.0892, 2.0, 1.9108)
+        (3.0, 3.0, 90.0, 0.5, 7.0686, 6.0, 4.9314)
+        (1.5, 3.0, 45.0, 0.4, 2.8274, 1.8640, 0.9005)
+        (2.0, 5.0, 120.0, 0.45, 12.3569, 12.1244, 11.8918)
+    ]
+    for (t, r, a, k, ba, setback, bd) in cases {
+        for sign in [1.0f64, -1.0] {
+            let c = sc.sheet.compute_bend(t, r, a * sign, k)?
+            assert near(c.bend_allowance, ba, 6e-5)
+            assert near(c.outside_setback, setback, 6e-5)
+            assert near(c.bend_deduction, bd, 1.2e-4)
+            assert c.angle_deg == a
+            assert c.neutral_radius == r + k * t
+        }
+    }
+}
+
+test "a bend outside what a brake can do is refused" {
+    assert said(try sc.sheet.compute_bend(0.0, 2.0, 90.0, 0.4)) == "invalid sheet parameter: thickness must be > 0 (got 0)"
+    assert said(try sc.sheet.compute_bend(2.0, -1.0, 90.0, 0.4)) == "invalid sheet parameter: inside_radius must be > 0 (got -1)"
+    assert said(try sc.sheet.compute_bend(2.0, 2.0, 179.5, 0.4)) == "invalid sheet parameter: angle_deg magnitude must be in (0, 179.5) (got 179.5)"
+    assert said(try sc.sheet.compute_bend(2.0, 2.0, 0.0, 0.4)) == "invalid sheet parameter: angle_deg magnitude must be in (0, 179.5) (got 0)"
+    assert said(try sc.sheet.compute_bend(2.0, 2.0, std.f64.NAN, 0.4)) == "invalid sheet parameter: angle_deg magnitude must be in (0, 179.5) (got NaN)"
+    assert said(try sc.sheet.compute_bend(2.0, 2.0, 90.0, 0.96)) == "invalid sheet parameter: k_factor must be in [0.05, 0.95] (got 0.96)"
+    assert said(try sc.sheet.compute_bend(std.f64.INFINITY, 2.0, 90.0, 0.4)) == "invalid sheet parameter: thickness must be > 0 (got inf)"
+}
+
+test "metals are found in any letter case and give their k-factor" {
+    assert sc.sheet.material(" Mild_STEEL ")?.density_g_cm3 == 7.87
+    assert said(try sc.sheet.material("wood")) == "unknown sheet material 'wood'"
+    let p = bracket()
+    assert p.effective_k_factor()? == 0.40
+    p.k_factor = .Some(0.33)
+    assert p.effective_k_factor()? == 0.33
+    p.k_factor = .Some(1.0)
+    assert said(try p.effective_k_factor()) == "invalid sheet parameter: k_factor must be in [0.05, 0.95] (got 1)"
+    p.k_factor = .None
+    p.material = .None
+    assert p.effective_k_factor()? == 0.42
+}
+
+test "a bend tighter than the metal allows is pointed out" {
+    let p = bracket()
+    assert p.warnings()?.is_empty()
+    p.material = .Some("alu6061")
+    assert p.warnings()?.len() == 2
+    assert p.warnings()?[0] == "the bend of the flange on East has an inside radius of 2 mm. Aluminum 6061-T6 may crack below 3.00 mm at this thickness"
+    p.flanges[0].bend_radius = .Some(3.0)
+    assert p.warnings()?.len() == 1
+}
+
+/// What unfolding and folding a changed bracket say, which must be the same.
+priv fn bad(change: |mut sc.sheet.Part| -> ()) -> str needs { std.tasks.Tasks } {
+    let p = bracket()
+    change(mut p)
+    let flat = said(try sc.sheet.unfold(p))
+    let folded = said(try sc.sheet.fold(p))
+    if flat == folded { flat } else { "$flat, but $folded" }
+}
+test "a part that cannot be made is refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        assert bad({ mut p => p.width = 0.0 }) == "invalid sheet parameter: width and depth must be > 0"
+        assert bad({ mut p => p.thickness = std.f64.NAN }) == "invalid sheet parameter: thickness must be > 0"
+        assert bad({ mut p => p.bend_radius = -2.0 }) == "invalid sheet parameter: bend_radius must be > 0"
+        assert bad({ mut p => p.flanges[0].length = 4.0 }) == "invalid sheet parameter: flange on East length 4.000 must exceed outside setback 4.000"
+        assert bad({ mut p => p.flanges[1].edge = .East }) == "invalid sheet parameter: there are two flanges on East, a side can have only one"
+        assert bad({ mut p => p.holes[0].diameter = 0.0 }) == "invalid sheet parameter: hole diameter must be > 0"
+        assert bad({ mut p => p.width = 8.05 }) == "geometry error: base plate is too narrow for the requested bend radii/setbacks"
+        assert bad({ mut p => p.depth = 1e7 }) == "invalid sheet parameter: a size of 10000000 mm is more than 1000000 mm"
+        assert bad({ mut p => p.holes[1].x = -7.0 }) == "invalid sheet parameter: holes 1 and 2 overlap"
+        assert bad({ mut p => p.holes[1].x = 24.0 }) == "invalid sheet parameter: hole 2 at (24, 0) with diameter 5 does not fit on the flat part of the plate, x -26.000 to 26.000, y -15.000 to 15.000"
+        assert bad({ mut p => p.material = .Some("wood") }) == "unknown sheet material 'wood'"
+    }
+}
+test "a drill goes through the plate and not through a flange that leans over it" {
+    provide { std.tasks.PoolTasks } {
+        let p = sc.sheet.Part { name: "tray", width: 100.5, depth: 30.0, thickness: 1.5, bend_radius: 0.5, flanges: [on(.North, 20.0, 120.0)], holes: [sc.sheet.Hole { x: 25.0, y: 9.84, diameter: 3.2 }] }
+        let beside = sc.sheet.fold(p)?.volume_mm3
+        p.holes[0].y = 0.0
+        assert near(beside, sc.sheet.fold(p)?.volume_mm3, 1e-6)
+    }
+}

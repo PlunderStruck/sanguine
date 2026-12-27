@@ -1,0 +1,106 @@
+namespace sc.print
+
+/// Can this printer print this material, how often does it change color, and what does that cost?
+priv fn check_material(m: sc.Mesh, s: Skin, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions, rules: Rules, mut r: sc.print.Report) {
+    r.checks.material_and_swaps = .Pass
+    let used: Vec<u16> = [f.mat_id for f in m.faces]
+    used.sort_unstable()
+    used.dedup()
+    let colors = std.num.max(used.len(), 1)
+    r.stats.unique_materials = colors
+    if material.tech != printer.tech {
+        r.note_material(.Critical, "material '${material.id}' (${material.tech.label()}) is incompatible with printer '${printer.id}' (${printer.tech.label()})")
+    }
+    if material.requires_enclosure && !printer.enclosed {
+        r.note_material(.Warning, "material '${material.id}' requires an enclosed chamber to prevent warping ('${printer.id}' is open-frame)")
+    }
+    if material.requires_hardened_nozzle && !printer.hardened_nozzle {
+        r.note_material(.Warning, "abrasive material '${material.id}' requires a hardened nozzle ('${printer.id}' ships with stock brass/stainless)")
+    }
+    let slots = printer.multi_material_slots
+    if colors > slots.to_u64() {
+        r.note_material(if printer.tech == .Fdm { .Warning } else { .Critical }, "mesh uses $colors materials, exceeding $slots multi-material slot(s) on '${printer.id}'")
+        r.last_numbers(colors, .Some(colors.to_f64()), .Some(slots.to_f64()))
+    }
+
+    let height = s.bounds.size().z
+    let layers = std.f64.clamp(std.f64.ceil(height / rules.layer_mm), 1.0, 50_000.0).to_u64()
+    let swaps = swaps_in(m, s, layers, if layers == 50_000 { height / 50_000.0 } else { rules.layer_mm })
+    let volume = std.f64.abs(s.signed_volume)
+    let plastic = volume
+    if printer.tech == .Fdm {
+        // Solid walls all round, and sparse infill in what is left.
+        let shell = std.f64.min(s.area * std.num.max(options.wall_loops, 1).to_f64() * rules.nozzle_mm, volume)
+        plastic = shell + (volume - shell) * std.f64.clamp(options.infill_ratio, 0.05, 1.0)
+    }
+    let (purge_mm3, swap_s) = swap_cost(printer, colors)
+    let part_g = plastic * 1e-3 * material.density_g_cm3
+    let purge_g = swaps.to_f64() * purge_mm3 * 1e-3 * material.density_g_cm3
+    let print_min = match printer.tech {
+        .Fdm => plastic / (std.f64.max(material.max_volumetric_flow_mm3_s, 1.0) * 0.65) / 60.0 + layers.to_f64() * 1.2 / 60.0
+        .Msla => layers.to_f64() * 3.5 / 60.0
+        .Sls => layers.to_f64() * 8.0 / 60.0
+    }
+    let swap_min = swaps.to_f64() * swap_s / 60.0
+    r.stats.ams_swap_count = swaps
+    r.stats.part_mass_g = part_g
+    r.stats.purge_mass_g = purge_g
+    r.stats.total_mass_g = part_g + purge_g
+    r.stats.print_time_min = print_min
+    r.stats.swap_time_min = swap_min
+    r.stats.total_time_min = print_min + swap_min
+    if purge_g > 0.5 * part_g && swaps > 10 {
+        r.note_material(.Warning, "high AMS/MMU purge waste: ${sc.fixed(purge_g, 1)} g purge for ${sc.fixed(part_g, 1)} g part across $swaps swaps")
+        r.last_numbers(swaps, .Some(purge_g), .Some(0.5 * part_g))
+    }
+}
+fn Report.note_material(mut r: sc.print.Report, severity: sc.print.Severity, move message: str) {
+    r.checks.material_and_swaps = r.checks.material_and_swaps.or(severity.status())
+    r.issues.push(sc.print.Issue { check: "material_and_swaps", severity, message: move message })
+}
+fn Report.last_numbers(mut r: sc.print.Report, count: u64, measured: Option<f64>, limit: Option<f64>) {
+    let i = r.issues.len() - 1
+    r.issues[i].count = count
+    r.issues[i].measured_value = measured
+    r.issues[i].threshold_value = limit
+}
+
+/// Plastic thrown away and seconds lost per change of color. A nozzle per color saves most of it.
+priv fn swap_cost(printer: sc.print.Printer, colors: u64) -> (f64, f64) {
+    let own = (printer.purge.purge_volume_mm3_per_swap, printer.purge.swap_time_s)
+    if colors <= 1 || !printer.purge.supported { (0.0, 0.0) } else if printer.toolheads > 1 && printer.toolheads.to_u64() < colors { (450.0, 55.0) } else { own }
+}
+
+/// Color changes needed when each layer starts with the color the last one ended on.
+priv fn swaps_in(m: sc.Mesh, s: Skin, layers: u64, layer_mm: f64) -> u64 {
+    let bands: Vec<(u16, u64, u64)> = []
+    for f in 0..m.faces.len() {
+        let from = layer_of(s.low(f) - s.bounds.min.z, layers, layer_mm)
+        bands.push((m.faces[f].mat_id, from, layer_of(s.high(f) - s.bounds.min.z, layers, layer_mm)))
+    }
+    bands.sort_unstable()
+    let in_layer: Vec<Vec<u16>> = [[] for _ in 0..layers]
+    // Bands of one color come in rising order, so each layer is visited once per color.
+    let done: u64 = 0
+    for i in 0..bands.len() {
+        let (color, from, to) = bands[i]
+        if i == 0 || bands[i - 1].0 != color { done = 0 }
+        for l in std.num.max(from, done)..to + 1 { in_layer[l].push(color) }
+        done = std.num.max(done, to + 1)
+    }
+    let swaps: u64 = 0
+    let loaded: Option<u16> = .None
+    for colors in in_layer {
+        let n = colors.len()
+        if n == 0 { continue }
+        let known = if loaded is .Some(c) { colors.contains(c) } else { true }
+        swaps += if known { n - 1 } else { n }
+        if n == 1 || loaded.is_none() || !known {
+            loaded = .Some(colors[n - 1])
+        } else if loaded is .Some(c) {
+            loaded = .Some(if colors[0] == c { colors[1] } else { colors[0] })
+        }
+    }
+    swaps
+}
+priv fn layer_of(height: f64, layers: u64, layer_mm: f64) -> u64 { std.num.min(std.f64.max(std.f64.floor(height / layer_mm), 0.0).to_u64(), layers - 1) }

@@ -1,0 +1,173 @@
+namespace sc.cad.nurbs
+
+/// Finds the parameters of points on or near a surface. It samples the surface once, so ask one
+/// `Finder` for all points of the same surface.
+pub struct Finder {
+    pub surface: sc.cad.nurbs.Surface
+    /// Whether the surface meets itself where U (or V) ends, as a full tube does.
+    pub closed_u: bool
+    pub closed_v: bool
+    /// Diagonal of the sampled points, the scale every tolerance is measured against.
+    pub size: f64
+    priv us: Vec<f64>
+    priv vs: Vec<f64>
+    priv points: Vec<sc.V3>
+}
+
+/// Parameter lines for the first look: a few in every knot interval, but never so many that a hostile file gets slow.
+priv fn look_lines(knots: [f64], lo: f64, hi: f64) -> Vec<f64> {
+    let inner = inner_knots(knots, lo, hi, 1)
+    if inner.len() > 23 { return [lo + (hi - lo) * (i.to_f64() / 48.0) for i in 0..49u64] }
+    let cuts: Vec<f64> = [lo]
+    cuts.append_copy(inner)
+    cuts.push(hi)
+    let per: u64 = if cuts.len() > 5 { 2 } else { 8 / (cuts.len() - 1) }
+    let out: Vec<f64> = []
+    for i in 1..cuts.len() {
+        for k in 0..per { out.push(cuts[i - 1] + (cuts[i] - cuts[i - 1]) * (k.to_f64() / per.to_f64())) }
+    }
+    out.push(hi)
+    out
+}
+
+pub fn Finder.new(move s: sc.cad.nurbs.Surface) -> sc.cad.nurbs.Finder {
+    let ((u0, u1), (v0, v1)) = s.domain()
+    let us = look_lines(s.knots_u, u0, u1)
+    let vs = look_lines(s.knots_v, v0, v1)
+    let points: Vec<sc.V3> = []
+    for u in us { for v in vs { points.push(s.eval(u, v)) } }
+    let size = sc.Aabb.of(points).size().len()
+    let near = 1e-7 * size
+    let nv = vs.len()
+    let last = (us.len() - 1) * nv
+    let closed_u = true
+    for j in 0..nv { closed_u = closed_u && points[j].sub(points[last + j]).len() <= near }
+    let closed_v = true
+    for i in 0..us.len() { closed_v = closed_v && points[i * nv].sub(points[i * nv + nv - 1]).len() <= near }
+    sc.cad.nurbs.Finder { surface: move s, closed_u, closed_v, size, us: move us, vs: move vs, points: move points }
+}
+
+/// The parameters of the point of the surface nearest `p`, and how far away it is. `near` is a guess, such as the
+/// answer for the point before on the same line: it keeps the answer on the same sheet of a surface that passes close to itself.
+pub fn Finder.find(f: sc.cad.nurbs.Finder, p: sc.V3, near: Option<sc.V2>) -> (sc.V2, f64) {
+    let good = 1e-7 * f.size
+    let best = sc.v2(f.us[0], f.vs[0])
+    let least = std.f64.INFINITY
+    if near is .Some(guess) {
+        let (uv, d) = f.refine(p, guess)
+        if d <= good { return (uv, d) }
+        if d < least {
+            least = d
+            best = uv
+        }
+    }
+    for uv in f.seeds(p) {
+        let (at, d) = f.refine(p, uv)
+        if d < least {
+            least = d
+            best = at
+        }
+        if least <= good { break }
+    }
+    // Right across a tube from the point the distance is level too. Look along both lines there for a way out.
+    for _ in 0..4u64 {
+        if least <= good { break }
+        let from: Option<sc.V2> = .None
+        let nearest = least * (1.0 - 1e-9)
+        let across: Vec<sc.V2> = [sc.v2(best.x, v) for v in f.vs]
+        for u in f.us { across.push(sc.v2(u, best.y)) }
+        for uv in across {
+            let d = f.surface.eval(uv.x, uv.y).sub(p).len()
+            if d < nearest {
+                nearest = d
+                from = .Some(uv)
+            }
+        }
+        let .Some(uv) = from else { break }
+        let (at, d) = f.refine(p, uv)
+        least = d
+        best = at
+    }
+    (best, least)
+}
+
+/// The samples nearer to `p` than all eight around them, nearest first, eight at most.
+priv fn Finder.seeds(f: sc.cad.nurbs.Finder, p: sc.V3) -> Vec<sc.V2> {
+    let nu = f.us.len()
+    let nv = f.vs.len()
+    let d = [q.sub(p).len_sq() for q in f.points]
+    let low: Vec<(f64, u64)> = []
+    for i in 0..nu {
+        for j in 0..nv {
+            let here = d[i * nv + j]
+            let lowest = true
+            for a in std.u64.saturating_sub(i, 1)..std.num.min(i + 2, nu) {
+                for b in std.u64.saturating_sub(j, 1)..std.num.min(j + 2, nv) { lowest = lowest && !(d[a * nv + b] < here) }
+            }
+            if lowest { low.push((here, i * nv + j)) }
+        }
+    }
+    low.sort_by { a, b => if a.0 < b.0 { .Less } else if b.0 < a.0 { .Greater } else { a.1.cmp(b.1) } }
+    low.truncate(8)
+    [sc.v2(f.us[at / nv], f.vs[at % nv]) for (_, at) in low]
+}
+
+priv fn into_range(x: f64, lo: f64, hi: f64, closed: bool) -> f64 {
+    if closed && (x < lo || x > hi) { return std.f64.clamp(lo + std.f64.rem_euclid(x - lo, hi - lo), lo, hi) }
+    std.f64.clamp(x, lo, hi)
+}
+
+/// Damped Gauss-Newton from `start`. It wraps round where the surface closes, slides along a border it would
+/// otherwise leave, and only ever moves closer.
+priv fn Finder.refine(f: sc.cad.nurbs.Finder, p: sc.V3, start: sc.V2) -> (sc.V2, f64) {
+    let ((u0, u1), (v0, v1)) = f.surface.domain()
+    let at = sc.v2(into_range(start.x, u0, u1, f.closed_u), into_range(start.y, v0, v1, f.closed_v))
+    let t = f.surface.eval_with_partials(at.x, at.y)
+    let d = t.point.sub(p).len()
+    for _ in 0..40u64 {
+        if !(d > 1e-15 * f.size) { break }
+        let r = p.sub(t.point)
+        let gu = t.du.dot(r)
+        let gv = t.dv.dot(r)
+        let stuck_u = !f.closed_u && ((at.x <= u0 && gu < 0.0) || (at.x >= u1 && gu > 0.0))
+        let stuck_v = !f.closed_v && ((at.y <= v0 && gv < 0.0) || (at.y >= v1 && gv > 0.0))
+        let step = tangent_step(t, gu, gv, stuck_u, stuck_v)
+        let moved = false
+        for _ in 0..10u64 {
+            let next = sc.v2(into_range(at.x + step.x, u0, u1, f.closed_u), into_range(at.y + step.y, v0, v1, f.closed_v))
+            let nt = f.surface.eval_with_partials(next.x, next.y)
+            let nd = nt.point.sub(p).len()
+            if nd < d {
+                at = next
+                t = nt
+                d = nd
+                moved = true
+                break
+            }
+            step = step.scale(0.5)
+        }
+        if !moved { break }
+    }
+    (at, d)
+}
+
+/// The step that brings the tangent plane's point under the target. At a pole, where one slope
+/// vanishes, that direction stays put.
+priv fn tangent_step(t: sc.cad.nurbs.Tangents, gu: f64, gv: f64, stuck_u: bool, stuck_v: bool) -> sc.V2 {
+    let uu = t.du.len_sq()
+    let vv = t.dv.len_sq()
+    let uv = t.du.dot(t.dv)
+    let det = uu * vv - uv * uv
+    if !stuck_u && !stuck_v && det > 1e-12 * uu * vv { return sc.v2((vv * gu - uv * gv) / det, (uu * gv - uv * gu) / det) }
+    let alone = if uu >= vv { sc.v2(gu / uu, 0.0) } else { sc.v2(0.0, gv / vv) }
+    if stuck_u && stuck_v { return sc.v2(0.0, 0.0) }
+    if stuck_u { return if vv > 0.0 { sc.v2(0.0, gv / vv) } else { sc.v2(0.0, 0.0) } }
+    if stuck_v { return if uu > 0.0 { sc.v2(gu / uu, 0.0) } else { sc.v2(0.0, 0.0) } }
+    if uu > 0.0 || vv > 0.0 { alone } else { sc.v2(0.0, 0.0) }
+}
+
+/// The parameters of the point of the surface nearest `p`. For many points, keep a [`Finder`].
+pub fn Surface.project_uv(s: sc.cad.nurbs.Surface, p: sc.V3) -> (f64, f64) {
+    let (uv, _) = sc.cad.nurbs.Finder.new(s.clone()).find(p, .None)
+    (uv.x, uv.y)
+}

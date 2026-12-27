@@ -1,0 +1,333 @@
+/// The mechanical design program: `blood run sc.cad.cli.main -- cnc-check bracket.step --material steel304`.
+namespace sc.cad.cli
+
+const VERSION: str = "0.1.0"
+priv const HELP: str = """
+sanguine-cad $VERSION — STEP/NURBS import, CNC DFM, ISO 286 fits, parametric schemas & spatial probing
+
+USAGE:
+sanguine-cad inspect-step <file.step> [--json]
+sanguine-cad import-step <file.step> [--out <path.(glb|step|3mf|stl|obj|svg|png)>] [--view quad|iso|front|top] [--size <px>] [--no-strict] [--json]
+sanguine-cad convert <input.(step|stp|sang|glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend)> [<output> | -o a,b,...] [--from FMT] [--to FMT] [--dialect pipe|compact] [--from-unit UNIT] [--to-unit|--unit UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot P] [--smooth DEG] [--size PX] [--view VIEW] [--json]
+sanguine-cad cnc-check <file.(sang|step|glb|obj|stl)> [--machine 3axis|5axis|lathe] [--material alu6061|steel304|brass360|delrin] [--min-endmill-r <mm>] [--scale <number>] [--json]
+sanguine-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]
+sanguine-cad hardware [<M2..M12>] [--json]
+sanguine-cad params <script.sang> [--set <name>=<val>]... [--no-bounds] [--out <path>] [--view <v>] [--size <px>] [--json]
+sanguine-cad probe <file.(sang|step|glb|obj|stl)> --point <x,y,z> [--part <name>] [--json]
+sanguine-cad --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal
+sanguine-cad --version
+sanguine-cad --help
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        sc.cad.cli.run(std.os.args())
+    }
+}
+/// The program without its surroundings: do what `args` ask and answer the exit code. 0 is good, 1 a failure, 2 a wrong
+/// call, and 3 a part that cannot be made or a STEP file with parts missing.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    match try command(args) {
+        .Ok(code) => code
+        .Err(stop) => { std.sys.Stdio.eprintln("error: ${stop.say}"); stop.code }
+    }
+}
+
+priv fn command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let w = sc.stdio.Words.new(args)
+    match w.next() ?? "help" {
+        "-h" | "--help" | "help" => { sc.stdio.print(HELP)?; 0 }
+        "-V" | "--version" => { sc.stdio.print("sanguine-cad $VERSION")?; 0 }
+        "--mcp" => { serve(args[1..])?; 0 }
+        "inspect-step" => inspect_step(mut w)?
+        "import-step" => import_step(mut w)?
+        "convert" => convert(mut w)?
+        "cnc-check" => cnc_check(mut w)?
+        "fit" => fit(mut w)?
+        "hardware" => hardware(mut w)?
+        "params" => params(mut w)?
+        "probe" => probe(mut w)?
+        _ => fail sc.stdio.misuse("unknown subcommand '${args[0]}' (run `sanguine-cad --help`)")
+    }
+}
+
+/// What a failed step of the work means for the program: a wrong option is a wrong call.
+fn stopped(e: sc.Error) -> sc.stdio.Stop {
+    sc.stdio.Stop { say: e.msg.clone(), code: if e.msg.starts_with(sc.cad.OPTION) || e.msg.starts_with(sc.cad.FIT) { 2 } else { 1 } }
+}
+fn done<T>(move r: std.Result<T, sc.Error>) -> T fails { sc.stdio.Stop } { match move r { .Ok(v) => move v, .Err(e) => fail stopped(e) } }
+
+/// Take in a word that is no known flag: the one name of a file, or a mistake.
+priv fn take(mut input: Option<str>, word: str) fails { sc.stdio.Stop } {
+    if word.starts_with("-") { fail sc.stdio.misuse("unknown flag '$word'") }
+    if input.is_some() { fail sc.stdio.misuse("unexpected argument '$word'") }
+    input = .Some(word.clone())
+}
+priv fn pixels(text: str) -> u64 fails { sc.stdio.Stop } { std.num.parse_u64(text) ?? { fail sc.stdio.misuse("invalid --size '$text'") } }
+priv fn number_of(flag: str, text: str) -> f64 fails { sc.stdio.Stop } { std.num.parse_f64(text) ?? { fail sc.stdio.misuse("invalid $flag '$text'") } }
+
+priv fn inspect_step(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sc.stdio.Stop } {
+    let input: Option<str> = .None
+    let json = false
+    while w.next() is .Some(a) { if a == "--json" { json = true } else { take(mut input, a)? } }
+    let path = input ?? { fail sc.stdio.misuse("missing <file.step>") }
+    let s = done(try { sc.cad.step.inspect(sc.cad.step.read_file(path)?)? })?
+    if json {
+        sc.stdio.print(sc.stdio.pretty(std.json.encode(s)))?
+        return 0
+    }
+    sc.stdio.print("STEP ${s.schema}  unit=${s.unit}  entities=${s.entity_count}  solids=${s.solids.len()}  assembly_links=${s.assembly.len()}  colors=${s.colors.len()}")?
+    for b in s.solids {
+        let color = if b.color is .Some(c) { " color=(${sc.fixed(c.rgb[0], 2)},${sc.fixed(c.rgb[1], 2)},${sc.fixed(c.rgb[2], 2)})" } else { "" }
+        sc.stdio.print("  - ${b.name} (faces=${b.face_count}$color): ${std.text.join(["$k=$n" for (k, n) in b.surfaces.entries()], ", ")}")?
+    }
+    0
+}
+
+/// What an import or a run of a script with other numbers was written to.
+fn written_json(out: Option<str>, bytes: u64) -> str { if out is .Some(p) { "{\"bytes\":$bytes,\"out\":${std.json.encode(p)}}" } else { "null" } }
+fn import_json(i: sc.cad.step.Import, parts: Vec<str>, exported: str) -> str {
+    sc.stdio.sorted("{\"summary\":${std.json.encode(i.summary)},\"parts\":${std.json.encode(parts)},\"watertight\":${i.is_watertight()},\"skipped_faces\":${std.json.encode(i.skipped_faces)},\"open_parts\":${std.json.encode(i.open_parts)},\"exported\":$exported}")
+}
+
+priv fn import_step(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let input: Option<str> = .None
+    let out: Option<str> = .None
+    let view = "iso"
+    let size: u64 = 512
+    let json = false
+    let strict = true
+    while w.next() is .Some(a) {
+        match a {
+            "--json" => json = true
+            "--strict" => strict = true
+            "--no-strict" => strict = false
+            "--out" => out = .Some(w.value("--out requires a path")?)
+            "--view" => view = w.value("--view requires a value")?
+            "--size" => size = pixels(w.value("--size requires a pixel integer")?)?
+            _ => take(mut input, a)?
+        }
+    }
+    let path = input ?? { fail sc.stdio.misuse("missing <file.step>") }
+    let i = done(try { sc.cad.step.load(sc.cad.step.read_file(path)?)? })?
+    let scene = done(try i.take_scene())?
+    let names = scene.part_names()
+    let defects = i.defect_summary()
+    let broken = !i.is_watertight()
+    let refused = strict && broken
+    let bytes: u64 = 0
+    let saved: Option<str> = .None
+    if !refused { if out is .Some(p) {
+        bytes = done(try sc.cad.export_scene_to_path(scene, p, view, size, sc.stdio.Rules.from_env().blender_of()))?
+        saved = .Some(p.clone())
+    } }
+    if json {
+        sc.stdio.print(sc.stdio.pretty(import_json(i, names, written_json(saved, bytes))))?
+    } else if !refused {
+        sc.stdio.print("Imported ${names.len()} part(s) from '$path' (unit=${i.summary.unit}): ${std.text.join(names, ", ")}")?
+        if saved is .Some(p) { sc.stdio.print("Wrote $p ($bytes bytes)")? }
+    }
+    let .Some(why) = defects else { return 0 }
+    if !refused {
+        std.sys.Stdio.eprintln("warning: ${if broken { "incomplete" } else { "inexact" }} STEP import: $why")
+        return 0
+    }
+    let hint = if out.is_some() { ". Nothing written (pass --no-strict to export anyway)" } else { " (pass --no-strict to accept)" }
+    fail sc.stdio.Stop { say: "incomplete STEP import: $why$hint", code: 3 }
+}
+
+fn cnc_json(reports: Vec<sc.cad.CncReport>) -> str { sc.stdio.sorted("{\"machinable\":${machinable(reports)},\"parts\":${std.json.encode(reports)}}") }
+priv fn machinable(reports: [sc.cad.CncReport]) -> bool { reports.all({ r => r.overall != .Fail }) }
+/// Check all parts of a model. A set of copies is checked once, or not at all when it only repeats a part.
+fn cnc_reports(scene: sc.scene.Scene, how: sc.cad.CncOptions) -> Vec<sc.cad.CncReport> needs { std.tasks.Tasks } fails { sc.Error } {
+    let copies: Vec<sc.cad.step.Part> = []
+    for c in scene.copies() {
+        if c.places.is_empty() || scene.repeats_part(c) { continue }
+        copies.push(sc.cad.step.Part { name: c.name.clone(), mesh: scene.world_mesh(c.node_name(0)) catch { e => fail sc.err("scene error: ${e.text()}") } })
+    }
+    sc.cad.audit_cnc_parts(sc.cad.views(scene, copies), scene.now.unit, how)?
+}
+
+priv fn cnc_check(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let input: Option<str> = .None
+    let how = sc.cad.CncOptions {}
+    let json = false
+    while w.next() is .Some(a) {
+        match a {
+            "--json" => json = true
+            "--machine" => how.machine = done(try sc.cad.CncMachine.parse(w.value("--machine requires a value")?))?
+            "--material" => how.material = done(try sc.cad.CncMaterial.parse(w.value("--material requires a value")?))?
+            "--min-endmill-r" => how.min_endmill_radius_mm = number_of(a, w.value("--min-endmill-r requires mm")?)?
+            "--scale" => how.scale_to_mm = .Some(number_of(a, w.value("--scale requires a number")?)?)
+            _ => take(mut input, a)?
+        }
+    }
+    let path = input ?? { fail sc.stdio.misuse("missing <file>") }
+    let reports = done(try { cnc_reports(sc.cad.load_model(path)?, how)? })?
+    if json { sc.stdio.print(sc.stdio.pretty(cnc_json(reports)))? } else { for r in reports { print_cnc(r)? } }
+    if machinable(reports) { 0 } else { 3 }
+}
+priv fn print_cnc(r: sc.cad.CncReport) needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    let undercut = if r.undercut_area_mm2 > 1e-4 { "  undercut_area=${sc.fixed(r.undercut_area_mm2, 2)} mm²" } else { "" }
+    let s = r.size_mm.at
+    sc.stdio.print("CNC DFM [${r.part_name} | ${r.machine.label()} / ${sc.stdio.bare("${r.material}")}]  overall=${sc.stdio.bare("${r.overall}")}  setups=${r.estimated_setups}$undercut  size=[${sc.fixed(s.x, 1)} x ${sc.fixed(s.y, 1)} x ${sc.fixed(s.z, 1)} mm]")?
+    if r.accessibility is .Some(a) {
+        sc.stdio.print("  machined faces: ${a.machined_faces} (excluded ${a.stock_envelope_faces} stock-envelope; rule: ${a.machined_face_rule})  dirs=[${std.text.join([d.label() for d in a.setup_directions], ", ")}]")?
+    }
+    for c in r.checks {
+        sc.stdio.print("  [${sc.stdio.bare("${c.status}").upper()}] ${c.id}: ${c.summary}")?
+        if c.hint is .Some(h) { sc.stdio.print("         hint: $h")? }
+    }
+}
+
+priv fn fit(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    let given: Vec<str> = []
+    let json = false
+    while w.next() is .Some(a) {
+        if a == "--json" { json = true } else if a.starts_with("-") { fail sc.stdio.misuse("unknown flag '$a'") } else { given.push(a) }
+    }
+    if given.len() != 3 { fail sc.stdio.usage("sanguine-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]") }
+    let size = std.num.parse_f64(given[0]) ?? { fail sc.stdio.misuse("invalid nominal diameter '${given[0]}'") }
+    let f = done(try sc.cad.compute_iso_fit(size, given[1], given[2]))?
+    if json {
+        sc.stdio.print(sc.stdio.pretty(std.json.encode(f)))?
+        return 0
+    }
+    sc.stdio.print("ISO 286 ${f.fit_designation} (${sc.fixed(f.nominal_mm, 3)} mm): ${sc.stdio.bare("${f.fit_class}")}")?
+    sc.stdio.print("  Hole  ${band(f.hole)}")?
+    sc.stdio.print("  Shaft ${band(f.shaft)}")?
+    sc.stdio.print("  Clearance: min ${sc.stdio.signed(f.min_clearance_um, 1)} um .. max ${sc.stdio.signed(f.max_clearance_um, 1)} um")?
+    0
+}
+priv fn band(b: sc.cad.ToleranceBand) -> str { "${b.symbol}: ${sc.stdio.signed(b.lower_um, 1)} .. ${sc.stdio.signed(b.upper_um, 1)} um (${sc.fixed(b.min_mm, 4)} .. ${sc.fixed(b.max_mm, 4)} mm)" }
+
+priv fn hardware(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio } fails { sc.stdio.Stop } {
+    let size: Option<str> = .None
+    let json = false
+    while w.next() is .Some(a) { if a == "--json" { json = true } else { take(mut size, a)? } }
+    if size is .Some(name) {
+        let s = done(try sc.cad.lookup_metric_fastener(name))?
+        if json {
+            sc.stdio.print(sc.stdio.pretty(std.json.encode(s)))?
+            return 0
+        }
+        sc.stdio.print("${s.size} (pitch ${sc.fixed(s.pitch_mm, 2)} mm): tap=${sc.fixed(s.tap_drill_mm, 2)} mm, clearance(close/norm/loose)=${holes(s)} mm, SHCS cbore=O${counterbore(s)} mm, hex nut AF=${sc.fixed(s.hex_nut_across_flats_mm, 1)}x${sc.fixed(s.hex_nut_thickness_mm, 1)} mm")?
+        return 0
+    }
+    let all = sc.cad.metric_fasteners()
+    if json {
+        sc.stdio.print(sc.stdio.pretty(std.json.encode(all)))?
+        return 0
+    }
+    for s in all {
+        sc.stdio.print("${sc.stdio.left(s.size, 4)} tap=${sc.stdio.right(sc.fixed(s.tap_drill_mm, 2), 4)}  clear=${holes(s)}  cbore=O${counterbore(s)}  nut_AF=${sc.fixed(s.hex_nut_across_flats_mm, 1)}")?
+    }
+    0
+}
+priv fn holes(s: sc.cad.MetricFastener) -> str { "${sc.fixed(s.clearance_close_mm, 1)}/${sc.fixed(s.clearance_normal_mm, 1)}/${sc.fixed(s.clearance_loose_mm, 1)}" }
+priv fn counterbore(s: sc.cad.MetricFastener) -> str { "${sc.fixed(s.shcs_counterbore_dia_mm, 1)}x${sc.fixed(s.shcs_counterbore_depth_mm, 1)}" }
+
+fn params_json(schema: sc.cad.ParamSchema, deltas: Vec<sc.cad.ParamDelta>, parts: Vec<str>, exported: str) -> str {
+    sc.stdio.sorted("{\"schema\":${std.json.encode(schema)},\"deltas\":${std.json.encode(deltas)},\"parts\":${std.json.encode(parts)},\"exported\":$exported}")
+}
+priv fn params(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let input: Option<str> = .None
+    let changes: Map<str, f64> = Map.new()
+    let bounds = true
+    let out: Option<str> = .None
+    let view = "iso"
+    let size: u64 = 512
+    let json = false
+    while w.next() is .Some(a) {
+        match a {
+            "--json" => json = true
+            "--no-bounds" => bounds = false
+            "--set" => {
+                let pair = w.value("--set requires <name>=<value>")?
+                let at = pair.find("=") ?? { fail sc.stdio.misuse("invalid --set '$pair' (use name=val)") }
+                let value = std.num.parse_f64(pair[at + 1..]) ?? { fail sc.stdio.misuse("invalid number '${pair[at + 1..]}' for '${pair[..at]}'") }
+                changes.insert(pair[..at].trim().clone(), value)
+            }
+            "--out" => out = .Some(w.value("--out requires a path")?)
+            "--view" => view = w.value("--view requires a value")?
+            "--size" => size = pixels(w.value("--size requires a pixel integer")?)?
+            _ => take(mut input, a)?
+        }
+    }
+    let path = input ?? { fail sc.stdio.misuse("missing <script.sang>") }
+    let script = done(try { sc.stdio.read_script(path) catch { e => fail sc.err("read '$path': ${sc.stdio.read_error(e)}") } })?
+    let before = sc.cad.extract_params(script)
+    if changes.len() == 0 && out.is_none() {
+        if json {
+            sc.stdio.print(sc.stdio.pretty(std.json.encode(before)))?
+            return 0
+        }
+        for p in before.params {
+            sc.stdio.print("  ${sc.stdio.left(p.name, 16)} = ${sc.stdio.left(sc.num(p.value), 8)} [${std.json.encode(p.min ?? 0.0)}..${std.json.encode(p.max ?? 0.0)}] ${p.unit ?? ""}")?
+        }
+        return 0
+    }
+    let made = done(try sc.cad.eval_with_params(script, changes, bounds))?
+    let deltas = sc.cad.diff_params(before, changes)
+    let bytes: u64 = 0
+    if out is .Some(p) { bytes = done(try sc.cad.export_scene_to_path(made.scene, p, view, size, sc.stdio.Rules.from_env().blender_of()))? }
+    let names = made.scene.part_names()
+    if json {
+        sc.stdio.print(sc.stdio.pretty(params_json(made.schema, deltas, names, written_json(out, bytes))))?
+        return 0
+    }
+    sc.stdio.print("Evaluated ${names.len()} part(s) with ${deltas.len()} override(s)")?
+    for d in deltas { sc.stdio.print("  ${d.name} : ${sc.num(d.baseline)} -> ${sc.num(d.current)} (${sc.stdio.signed(d.delta, 3)})")? }
+    if out is .Some(p) { sc.stdio.print("Wrote $p ($bytes bytes)")? }
+    0
+}
+
+/// The surface nearest to a point. `only` limits it to one part.
+fn probed(scene: sc.scene.Scene, at: sc.V3, only: Option<str>) -> sc.cad.Probe fails { sc.Error } {
+    let copies = sc.cad.copies_of(scene)?
+    sc.cad.probe_parts(sc.cad.views(scene, copies), at, only)?
+}
+/// Whether the parts of a mesh file are needed under their own names. The name `part` is what the whole of it is called.
+fn needs_names(only: Option<str>) -> bool { only is .Some(name) && name != "part" }
+
+priv fn probe(mut w: sc.stdio.Words) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let input: Option<str> = .None
+    let at: Option<sc.V3> = .None
+    let only: Option<str> = .None
+    let json = false
+    while w.next() is .Some(a) {
+        match a {
+            "--json" => json = true
+            "--part" => only = .Some(w.value("--part requires a part name")?)
+            "--point" => {
+                let text = w.value("--point requires x,y,z")?
+                let c = [std.num.parse_f64(n.trim()) ?? { fail sc.stdio.misuse("invalid --point '$text' (use x,y,z)") } for n in text.split(",")]
+                if c.len() != 3 { fail sc.stdio.misuse("--point requires 3 comma-separated floats") }
+                at = .Some(sc.v3(c[0], c[1], c[2]))
+            }
+            _ => take(mut input, a)?
+        }
+    }
+    let path = input ?? { fail sc.stdio.misuse("missing <file>") }
+    let point = at ?? { fail sc.stdio.misuse("missing --point <x,y,z>") }
+    let hit = done(try { probed(sc.cad.load_model(path, [], needs_names(only))?, point, only)? })?
+    if json {
+        sc.stdio.print(sc.stdio.pretty(std.json.encode(hit)))?
+        return 0
+    }
+    let near = hit.closest_point.at
+    sc.stdio.print("part=${hit.part} face=${hit.face_index} dist=${sc.fixed(hit.distance, 4)} pt=(${sc.fixed(near.x, 3)},${sc.fixed(near.y, 3)},${sc.fixed(near.z, 3)}) surface=${in_words(hit.surface)}")?
+    0
+}
+priv fn in_words(s: sc.cad.ProbedSurface) -> str {
+    match s {
+        .Plane(n) => "Plane n=(${sc.fixed(n.at.x, 2)},${sc.fixed(n.at.y, 2)},${sc.fixed(n.at.z, 2)})"
+        .Cylinder { diameter, concave_bore, .. } => "Cylinder ${if concave_bore { "bore" } else { "boss" }} O${sc.fixed(diameter, 3)}"
+        .Cone { half_angle_deg, .. } => "Cone half_angle=${sc.fixed(half_angle_deg, 2)} deg"
+        .Sphere { diameter, .. } => "Sphere O${sc.fixed(diameter, 3)}"
+        .Torus { major_diameter, minor_diameter, .. } => "Torus O${sc.fixed(major_diameter, 3)}/O${sc.fixed(minor_diameter, 3)}"
+        .Fillet { radius, .. } => "Fillet R${sc.fixed(radius, 3)}"
+        .Freeform(_) => "Freeform"
+    }
+}

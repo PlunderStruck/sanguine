@@ -1,0 +1,147 @@
+namespace sc
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+
+test "a corner snaps onto a cylinder and two planes" {
+    let cyl = sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 5.0)
+    let pz = sc.Surface.plane(sc.v3(0.0, 0.0, 2.0), sc.AXIS_Z)
+    let px = sc.Surface.plane(sc.v3(3.0, 0.0, 0.0), sc.AXIS_X)
+    let p = sc.snap_3_surfaces(cyl, pz, px, sc.v3(3.05, 3.92, 2.02), 0.5) ?? sc.ZERO
+    assert p.sub(sc.v3(3.0, 4.0, 2.0)).len() < 1e-11
+}
+
+test "projecting onto two equal crossed cylinders settles at the saddle" {
+    let c1 = sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 10.0)
+    let c2 = sc.Surface.cylinder(sc.ZERO, sc.AXIS_X, 10.0)
+    let p = sc.project_2_surfaces(c1, c2, sc.v3(0.01, 9.95, 0.01), 1.0)
+    assert p.is_finite()
+    assert std.f64.abs(c1.signed_distance(p)) < 1e-6 && std.f64.abs(c2.signed_distance(p)) < 1e-6
+}
+
+test "a cone widens along its axis" {
+    let cone = sc.Surface.cone(sc.v3(0.0, 0.0, 5.0), sc.AXIS_Z.neg(), 2.0, std.f64.atan(0.2))
+    assert std.f64.abs(cone.signed_distance(sc.v3(2.0, 0.0, 5.0))) < 1e-12
+    assert std.f64.abs(cone.signed_distance(sc.v3(4.0, 0.0, -5.0))) < 1e-12
+    assert std.f64.abs(cone.signed_distance(sc.v3(3.0, 0.0, 0.0))) < 1e-12
+    let n = cone.unit_normal(sc.v3(3.0, 0.0, 0.0))
+    assert n.x > 0.9 && n.z > 0.1
+}
+
+priv fn span(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(1_000_001).to_f64() / 1e6 }
+priv fn point(mut t: std.Tape, r: f64) -> sc.V3 { sc.v3(span(mut t, -r, r), span(mut t, -r, r), span(mut t, -r, r)) }
+priv fn direction(mut t: std.Tape) -> sc.V3 {
+    let d = point(mut t, 1.0)
+    if d.len() > 0.05 { d.normalized() } else { sc.AXIS_Z }
+}
+priv fn any_surface(mut t: std.Tape) -> sc.Surface {
+    let o = point(mut t, 20.0)
+    let a = direction(mut t)
+    match t.pick(5) {
+        0 => sc.Surface.plane(o, a)
+        1 => sc.Surface.cylinder(o, a, span(mut t, 0.5, 9.0))
+        2 => sc.Surface.cone(o, a, span(mut t, 0.0, 4.0), span(mut t, 0.1, 1.3))
+        3 => sc.Surface.sphere(o, span(mut t, 0.5, 9.0))
+        _ => sc.Surface.torus(o, a, span(mut t, 5.0, 9.0), span(mut t, 0.5, 4.0))
+    }
+}
+/// A point the nearest-point formulas are defined for: off the axis, on the open side of a cone.
+priv fn fair(s: sc.Surface, p: sc.V3) -> bool {
+    let d = p.sub(s.origin)
+    let z = d.dot(s.axis)
+    let r = d.sub(s.axis.scale(z)).len()
+    match s.shape {
+        .Plane => true
+        .Cone { base_radius, semi_angle } => {
+            // The nearest generator point must lie past the tip.
+            let foot = z + s.signed_distance(p) * std.f64.sin(semi_angle)
+            r > 0.1 && base_radius + foot * std.f64.tan(semi_angle) > 0.05
+        }
+        .Torus { major, minor: _ } => r > 0.1 && std.f64.hypot(r - major, z) > 0.05
+        _ => r > 0.1
+    }
+}
+
+test "projection lands on the surface at the stated distance" {
+    verify.property(seed: 31, trials: 2000) { mut t =>
+        let s = any_surface(mut t)
+        let p = point(mut t, 30.0)
+        let foot = s.project_point(p)
+        !fair(s, p) || (near(s.signed_distance(foot), 0.0, 1e-9) && near(foot.sub(p).len(), std.f64.abs(s.signed_distance(p)), 1e-9))
+    }
+}
+
+test "distance is unchanged by moving the surface and the point together" {
+    verify.property(seed: 32, trials: 2000) { mut t =>
+        let s = any_surface(mut t)
+        let p = point(mut t, 30.0)
+        let r = sc.M3.euler_xyz_deg(span(mut t, -180.0, 180.0), span(mut t, -180.0, 180.0), span(mut t, -180.0, 180.0))
+        let d = point(mut t, 50.0)
+        let k = span(mut t, 0.2, 5.0)
+        let pivot = point(mut t, 5.0)
+        let moved = s.rotated_mat3(r).translated(d)
+        let q = p.mul_mat3(r).add(d)
+        let sim = s.similarity_transformed(pivot, k, .Some(r), d) ?? s
+        let qs = p.sub(pivot).scale(k).mul_mat3(r).add(pivot).add(d)
+        moved.is_valid() && near(moved.signed_distance(q), s.signed_distance(p), 1e-8)
+            && near(sim.signed_distance(qs), s.signed_distance(p) * k, 1e-7)
+    }
+}
+
+test "a mirrored or stretched surface still passes through the moved points" {
+    verify.property(seed: 33, trials: 2000) { mut t =>
+        let base = any_surface(mut t)
+        let axes = [sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z]
+        let a = axes[t.pick(3)]
+        let s = if t.pick(2) == 0 { base } else { sc.Surface { axis: a, ref_dir: sc.ortho_ref_dir(a, .None), ..base } }
+        let u = span(mut t, 0.3, 3.0)
+        let v = span(mut t, 0.3, 3.0)
+        let sign: fn(u64) -> f64 = { b => if b == 0 { 1.0 } else { -1.0 } }
+        let k = match t.pick(4) {
+            0 => sc.v3(u, u, u)
+            1 => sc.v3(v, u, u)
+            2 => sc.v3(u, v, u)
+            _ => sc.v3(u, u, v)
+        }
+        let flip = sc.v3(sign(t.pick(2)), sign(t.pick(2)), sign(t.pick(2)))
+        let foot = s.project_point(point(mut t, 30.0))
+        let on = std.f64.abs(s.signed_distance(foot)) < 1e-9
+        match s.scaled(k.mul(flip)) {
+            .None => !(s.shape is .Plane)
+            .Some(m) => !on || near(m.signed_distance(foot.mul(k).mul(flip)), 0.0, 1e-7)
+        }
+    }
+}
+
+test "scaling far down keeps the direction angles are counted from" {
+    let s = sc.Surface { ref_dir: sc.v3(0.6, 0.8, 0.0), ..sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 2.0) }
+    for k in [1e-10f64, 1e-3, 1e6] {
+        let .Some(t) = s.scaled(sc.V3.splat(k)) else { fail sc.err("not scaled") }
+        assert t.ref_dir.sub(s.ref_dir).len() < 1e-12
+    }
+}
+
+test "offsetting moves every point of the surface by that distance" {
+    verify.property(seed: 34, trials: 1500) { mut t =>
+        let s = any_surface(mut t)
+        let p = point(mut t, 30.0)
+        let d = span(mut t, -0.4, 3.0)
+        match s.offset(d) {
+            .None => true
+            .Some(o) => near(o.signed_distance(p), s.signed_distance(p) - d, 1e-8)
+        }
+    }
+}
+
+test "a three by three system is solved or refused" {
+    verify.property(seed: 35, trials: 1000) { mut t =>
+        let a = [point(mut t, 5.0), point(mut t, 5.0), point(mut t, 5.0)]
+        let x = point(mut t, 5.0)
+        let det = a[0].dot(a[1].cross(a[2]))
+        let got = sc.solve_3x3([a[0].to_array(), a[1].to_array(), a[2].to_array()], [a[0].dot(x), a[1].dot(x), a[2].dot(x)])
+        match got {
+            .Some(y) => std.f64.abs(det) < 1e-3 || sc.V3.from_array(y).sub(x).len() < 1e-6
+            .None => std.f64.abs(det) < 1e-6
+        }
+    }
+    assert sc.solve_3x3([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 0.0]], [1.0, 2.0, 3.0]).is_none()
+}

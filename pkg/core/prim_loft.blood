@@ -1,0 +1,203 @@
+namespace sc.prim
+
+/// How a loft gets from one section to the next: straight, along a smooth curve that never overshoots,
+/// or along the smoothest curve.
+@derive(Copy, Eq, Show, Default) pub enum LoftInterp { @std.Default(default) Linear, Pchip, Spline }
+
+/// Read a [`LoftInterp`] by name.
+pub fn LoftInterp.parse(name: str) -> sc.prim.LoftInterp fails { sc.Error } {
+    let s = std.text.ascii_lower_str(name.trim())
+    match s {
+        "linear" | "none" => .Linear,
+        "pchip" | "hermite" | "monotone" => .Pchip,
+        "spline" | "cubic" | "natural" => .Spline,
+        _ => fail sc.err("unknown loft interp '${s}' (expected \"linear\", \"pchip\", or \"spline\")"),
+    }
+}
+
+/// One outline of a loft and its height.
+pub struct Section { pub z: f64, pub outline: Vec<sc.V2> }
+
+/// `segs` is the ring size when the outlines differ in their number of points; 0 makes that an error.
+/// `thickness` over 0 leaves an open pipe with that wall. `align` turns each ring to match the one below.
+/// `steps` rings per gap follow the curve of `interp`.
+@derive(Copy) pub struct LoftOptions {
+    pub segs: u64 = 24,
+    pub thickness: f64 = 0.0,
+    pub align: bool = true,
+    pub interp: sc.prim.LoftInterp = .Linear,
+    pub steps: u64 = 1,
+}
+
+/// A solid through outlines at different heights.
+pub fn loft(sections: [sc.prim.Section], op_id: u32, how: sc.prim.LoftOptions) -> sc.Mesh fails { sc.Error } {
+    if sections.len() < 2 { fail sc.err("loft requires at least 2 (z, profile) sections") }
+    if !std.f64.is_finite(how.thickness) || how.thickness < 0.0 { fail sc.err("loft thickness must be finite and >= 0 (got ${sc.num(how.thickness)})") }
+    if !(sections.all { s => std.f64.is_finite(s.z) }) { fail sc.err("loft section z elevation must be finite") }
+    let order = [i for i in 0..sections.len()]
+    order.sort_by { a, b => if sections[a].z < sections[b].z { .Less } else if sections[a].z > sections[b].z { .Greater } else { a.cmp(b) } }
+    let zs = [sections[i].z for i in order]
+    for i in 1..zs.len() { if zs[i] == zs[i - 1] { fail sc.err("loft requires distinct section elevations (z=${sc.num(zs[i])} is repeated)") } }
+
+    // Outlines that all end on their first point would leave a wall without area there. One alone keeps it: its
+    // doubled corner may be meant to meet two corners of its neighbour.
+    let closed = sections.all { s => s.outline.len() > 3 && s.outline[0].sub(s.outline[s.outline.len() - 1]).len() < 1e-9 }
+    let outlines = [if closed { s.outline[0..s.outline.len() - 1].to_vec() } else { s.outline.clone() } for s in sections]
+    let same = outlines[0].len()
+    let direct = same >= 3 && (outlines.all { o => o.len() == same })
+    if how.segs == 0 && !direct { fail sc.err("loft exact=true requires all cross-section profiles to have the same vertex count") }
+    let sides = if direct { same } else { std.num.clamp(how.segs, 8, 128) }
+    let rings: Vec<Vec<sc.V2>> = []
+    for i in order {
+        let ring = resampled(loft_outline(outlines[i])?, sides)
+        if how.align && rings.len() > 0 { ring = aligned(rings[rings.len() - 1], ring) }
+        rings.push(move ring)
+    }
+    let steps = std.num.clamp(how.steps, 1, 64)
+    let grid = if how.interp != .Linear && steps > 1 { smoothed(zs, rings, how.interp, steps) } else { [level(rings[i], zs[i]) for i in 0..rings.len()] }
+
+    let m = sc.Mesh.new()
+    if how.thickness > 1e-9 {
+        add_wall(mut m, grid, true, Skins { front: 0.0, back: -how.thickness, front_tag: "loft", back_tag: "inner", first_rim: "bottom", last_rim: "top" }, op_id)
+    } else {
+        add_tower_ends(mut m, add_tower(mut m, sc.curve.Rings { points: move grid, shift: 0 }, op_id, "loft"), op_id)
+    }
+    m.ensure_outward_winding()
+    sc.curve.tag_flat_walls(mut m)
+    m
+}
+priv fn level(ring: [sc.V2], z: f64) -> Vec<sc.V3> { [sc.v3(p.x, p.y, z) for p in ring] }
+
+/// Check an outline and turn it counter-clockwise, first point first.
+priv fn loft_outline(raw: [sc.V2]) -> Vec<sc.V2> fails { sc.Error } {
+    if raw.len() < 3 { fail sc.err("loft profile requires at least 3 2D points") }
+    if !(raw.all { p => sc.sketch.is_finite(p) }) { fail sc.err("loft profile contains non-finite coordinates") }
+    let around = 0.0
+    for i in 0..raw.len() { around += raw[(i + 1) % raw.len()].sub(raw[i]).len() }
+    if around < 1e-9 { fail sc.err("loft profile has zero perimeter") }
+    if sc.sketch.signed_area(raw) >= 0.0 { return raw.to_vec() }
+    [raw[(raw.len() - i) % raw.len()] for i in 0..raw.len()]
+}
+
+/// The outline with `n` points. Points are added along the longest sides, keeping every corner; an outline
+/// with too many is walked in equal steps instead.
+priv fn resampled(move pts: Vec<sc.V2>, n: u64) -> Vec<sc.V2> {
+    let m = pts.len()
+    if m == n { return pts }
+    let lens = [pts[(i + 1) % m].sub(pts[i]).len() for i in 0..m]
+    let out: Vec<sc.V2> = []
+    if m < n {
+        let counts: Vec<u64> = Vec.filled(m, 1)
+        for _ in m..n {
+            let best: u64 = 0
+            for i in 1..m { if lens[i] / counts[i].to_f64() > lens[best] / counts[best].to_f64() { best = i } }
+            counts[best] += 1
+        }
+        for i in 0..m { for k in 0..counts[i] { out.push(pts[i].lerp(pts[(i + 1) % m], k.to_f64() / counts[i].to_f64())) } }
+        return out
+    }
+    let ends: Vec<f64> = [0.0]
+    for i in 0..m { ends.push(ends[i] + lens[i]) }
+    let side: u64 = 0
+    for k in 0..n {
+        let want = ends[m] * k.to_f64() / n.to_f64()
+        while side + 1 < m && ends[side + 1] < want { side += 1 }
+        out.push(pts[side].lerp(pts[(side + 1) % m], if lens[side] > 0.0 { std.f64.min((want - ends[side]) / lens[side], 1.0) } else { 0.0 }))
+    }
+    out
+}
+
+/// `ring` turned to start where it matches `below` best, so the walls between them do not twist.
+priv fn aligned(below: [sc.V2], ring: [sc.V2]) -> Vec<sc.V2> {
+    let n = ring.len()
+    let a = centred(below)
+    let b = centred(ring)
+    let size = 0.0
+    for i in 0..n { size += a[i].dot(a[i]) + b[i].dot(b[i]) }
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for shift in 0..n {
+        let cost = 0.0
+        for i in 0..n {
+            let d = b[(i + shift) % n].sub(a[i])
+            cost += d.dot(d)
+            if cost >= least { break }
+        }
+        if cost < least - 1e-12 * size { least = cost; best = shift }
+    }
+    [ring[(i + best) % n] for i in 0..n]
+}
+priv fn centred(ring: [sc.V2]) -> Vec<sc.V2> {
+    let c = sc.v2(0.0, 0.0)
+    for p in ring { c = c.add(p) }
+    c = c.scale(1.0 / ring.len().to_f64())
+    [p.sub(c) for p in ring]
+}
+
+/// Rings along smooth curves through each corner of the sections, `steps` for every gap.
+priv fn smoothed(zs: [f64], rings: [Vec<sc.V2>], interp: sc.prim.LoftInterp, steps: u64) -> Vec<Vec<sc.V3>> {
+    let sides = rings[0].len()
+    let bx: Vec<Vec<f64>> = []
+    let by: Vec<Vec<f64>> = []
+    for j in 0..sides {
+        bx.push(bends(zs, [r[j].x for r in rings], interp))
+        by.push(bends(zs, [r[j].y for r in rings], interp))
+    }
+    let out: Vec<Vec<sc.V3>> = []
+    for s in 0..zs.len() - 1 {
+        out.push(level(rings[s], zs[s]))
+        let h = zs[s + 1] - zs[s]
+        for k in 1..steps {
+            let t = k.to_f64() / steps.to_f64()
+            let ring: Vec<sc.V2> = []
+            for j in 0..sides {
+                let a = rings[s][j]
+                let b = rings[s + 1][j]
+                ring.push(sc.v2(between(a.x, b.x, bx[j][s], bx[j][s + 1], h, t, interp), between(a.y, b.y, by[j][s], by[j][s + 1], h, t, interp)))
+            }
+            // A curve that swings too far can turn the ring inside out. Go straight there.
+            let area = sc.sketch.signed_area(ring)
+            let smallest = std.f64.min(sc.sketch.signed_area(rings[s]), sc.sketch.signed_area(rings[s + 1]))
+            if !std.f64.is_finite(area) || area <= 1e-9 * smallest { ring = [rings[s][j].lerp(rings[s + 1][j], t) for j in 0..sides] }
+            out.push(level(ring, zs[s] + t * h))
+        }
+    }
+    out.push(level(rings[rings.len() - 1], zs[zs.len() - 1]))
+    out
+}
+/// What the curve through `ys` needs at each point besides its height: a slope or a second derivative.
+priv fn bends(zs: [f64], ys: [f64], interp: sc.prim.LoftInterp) -> Vec<f64> {
+    if interp == .Pchip { sc.curve.pchip_slopes(zs, ys) } else { spline_bends(zs, ys) }
+}
+priv fn between(y0: f64, y1: f64, k0: f64, k1: f64, h: f64, t: f64, interp: sc.prim.LoftInterp) -> f64 {
+    if interp == .Pchip { sc.curve.hermite(y0, y1, k0, k1, h, t) } else { spline_at(y0, y1, k0, k1, h, t) }
+}
+/// Second derivatives of the natural cubic spline through the points.
+priv fn spline_bends(xs: [f64], ys: [f64]) -> Vec<f64> {
+    let n = xs.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    if n <= 2 { return out }
+    // Solves three terms per row, from the top down and back up.
+    let diag: Vec<f64> = Vec.filled(n, 1.0)
+    let rhs: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 1..n - 1 {
+        let a = xs[i] - xs[i - 1]
+        let b = xs[i + 1] - xs[i]
+        diag[i] = 2.0 * (a + b)
+        rhs[i] = 6.0 * ((ys[i + 1] - ys[i]) / b - (ys[i] - ys[i - 1]) / a)
+        if i > 1 {
+            let f = a / diag[i - 1]
+            diag[i] -= f * a
+            rhs[i] -= f * rhs[i - 1]
+        }
+    }
+    for k in 2..n {
+        let i = n - k
+        out[i] = (rhs[i] - (xs[i + 1] - xs[i]) * out[i + 1]) / diag[i]
+    }
+    out
+}
+priv fn spline_at(y0: f64, y1: f64, c0: f64, c1: f64, h: f64, t: f64) -> f64 {
+    let a = 1.0 - t
+    a * y0 + t * y1 + ((a * a * a - a) * c0 + (t * t * t - t) * c1) * h * h / 6.0
+}

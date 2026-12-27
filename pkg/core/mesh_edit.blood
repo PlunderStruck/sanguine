@@ -1,0 +1,281 @@
+namespace sc
+
+/// Everything about a mesh except its points and faces, for an edit that builds those anew.
+/// Smoothing runs are left out because they count faces.
+pub fn Mesh.without_geometry(m: sc.Mesh) -> sc.Mesh {
+    sc.Mesh {
+        materials: m.materials.clone(), smooth: m.smooth, pivot: m.pivot, tangent_mode: m.tangent_mode, decals: m.decals.clone()
+        surfaces: m.surfaces.clone(), placement_count: m.placement_count, intents: m.intents.clone(), next_lineage: m.next_lineage
+    }
+}
+@inline priv fn mix32(a: f32, b: f32, t: f64) -> f32 { (a.to_f64() * (1.0 - t) + b.to_f64() * t).to_f32() }
+@inline pub fn lerp_uv(a: [f32; 2], b: [f32; 2], t: f64) -> [f32; 2] { [mix32(a[0], b[0], t), mix32(a[1], b[1], t)] }
+@inline pub fn lerp_color(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    [mix32(a[0], b[0], t), mix32(a[1], b[1], t), mix32(a[2], b[2], t), mix32(a[3], b[3], t)]
+}
+/// Refuse a face whose texture coordinates or colours do not have one entry per corner.
+/// `word` says how the caller names the list, such as `UV layer`.
+pub fn Mesh.need_whole_corner_data(m: sc.Mesh, who: str, uv_word: str, color_word: str) fails { sc.Error } {
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.uvs.len() > 0 && !f.has_uvs() { fail sc.err("$who: incomplete $uv_word on face $fi") }
+        if f.colors.len() > 0 && !f.has_colors() { fail sc.err("$who: incomplete $color_word on face $fi") }
+    }
+}
+/// Does the point `p` stay on the exact surface of face `fi`? A face without one accepts any point.
+pub fn Mesh.on_face_surface(m: sc.Mesh, fi: u64, p: sc.V3, tol: f64) -> bool {
+    let .Some(r) = m.faces[fi].surface else { return true }
+    r.id.to_u64() >= m.surfaces.len() || std.f64.abs(m.surfaces[r.id.to_u64()].signed_distance(p)) <= tol
+}
+
+/// Whole bodies picked out of a mesh, with the old number of every vertex and face.
+pub struct ShellPick { pub mesh: sc.Mesh, pub source_verts: Vec<u64>, pub source_faces: Vec<u64> }
+
+/// Keep the bodies whose vertices are marked. The marks must take whole bodies, not all and not none.
+pub fn Mesh.masked_shells(m: sc.Mesh, mask: [bool]) -> sc.ShellPick fails { sc.Error } {
+    let nv = m.verts.len()
+    if mask.len() != nv { fail sc.err("masked_shells: mask length (${mask.len()}) does not match vertex count ($nv)") }
+    if nv == 0 || m.faces.is_empty() { fail sc.err("masked_shells: empty mesh") }
+    let picked = [vi for vi in 0..nv if mask[vi]]
+    if picked.is_empty() || picked.len() == nv { fail sc.err("masked_shells: mask must select a nonempty proper subset of vertices") }
+    let used = Vec.filled(nv, false)
+    let faces: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let on: u64 = 0
+        let ids = m.faces[fi].ring.view()
+        for v in ids {
+            if v >= nv { fail sc.err("masked_shells: face $fi references out-of-range vertex $v") }
+            used[v] = true
+            if mask[v] { on += 1 }
+        }
+        if on > 0 && on < ids.len() { fail sc.err("masked_shells: face $fi mixes selected and unselected vertices") }
+        if on > 0 { faces.push(fi) }
+    }
+    if faces.is_empty() || faces.len() == m.faces.len() { fail sc.err("masked_shells: mask must select a nonempty proper subset of faces") }
+    let to: Vec<u64> = Vec.filled(nv, 0)
+    let out = sc.Mesh {
+        materials: m.materials.clone(), surfaces: m.surfaces.clone(), pivot: m.pivot, tangent_mode: m.tangent_mode, next_lineage: m.next_lineage
+    }
+    for i in 0..picked.len() {
+        let v = picked[i]
+        if !used[v] { fail sc.err("masked_shells: selected vertex $v is isolated (not referenced by any face)") }
+        to[v] = i
+        out.verts.push(m.verts[v])
+    }
+    let spans: Vec<sc.SmoothSpan> = []
+    for fi in faces {
+        let f = m.faces[fi].clone()
+        for i in 0..f.ring.len() { f.ring.set(i, to[f.ring.at(i)]) }
+        out.faces.push(move f)
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+    }
+    out.smooth = spans[0].smooth
+    if spans.len() > 1 { out.smooth_spans = move spans }
+    sc.ShellPick { mesh: move out, source_verts: move picked, source_faces: move faces }
+}
+
+/// An edited mesh and where each old vertex went.
+pub struct Renumbered { pub mesh: sc.Mesh, pub to: Vec<u64> }
+
+/// Merge chosen vertices that lie within `tol` of each other onto the lowest-numbered one. Nothing
+/// else moves, and an edit that would collapse a face is refused.
+pub fn Mesh.weld_selected(m: sc.Mesh, selected: [u64], tol: f64) -> sc.Renumbered fails { sc.Error } {
+    if !std.f64.is_finite(tol) || tol < 0.0 { fail sc.err("weld_selected: tolerance must be finite and non-negative (got ${sc.num(tol)})") }
+    let nv = m.verts.len()
+    for vi in 0..nv { if !m.verts[vi].is_finite() { fail sc.err("weld_selected: vertex $vi has non-finite position") } }
+    let on = Vec.filled(nv, false)
+    for vi in selected {
+        if vi >= nv { fail sc.err("weld_selected: vertex index $vi out of range (verts=$nv)") }
+        on[vi] = true
+    }
+    let chosen = [vi for vi in 0..nv if on[vi]]
+    let w = sc.weld_points([m.verts[vi] for vi in chosen], tol)
+    let lead: Vec<u64> = Vec.filled(w.verts.len(), nv)
+    for i in 0..chosen.len() { lead[w.to[i]] = std.num.min(lead[w.to[i]], chosen[i]) }
+    let target = [vi for vi in 0..nv]
+    for i in 0..chosen.len() {
+        let v = chosen[i]
+        let rep = lead[w.to[i]]
+        if m.verts[v].sub(m.verts[rep]).len_sq() > tol * tol + 1e-24 {
+            fail sc.err("weld_selected: vertex $v exceeds tolerance ${sc.num(tol)} from cluster representative $rep")
+        }
+        target[v] = rep
+    }
+    let out = m.clone()
+    let to: Vec<u64> = Vec.filled(nv, 0)
+    out.verts = []
+    for vi in 0..nv {
+        if target[vi] == vi {
+            to[vi] = out.verts.len()
+            out.verts.push(m.verts[vi])
+        } else {
+            // The vertex it joins has a lower number, so its new place is known.
+            to[vi] = to[target[vi]]
+        }
+    }
+    for fi in 0..out.faces.len() {
+        let moved = false
+        for i in 0..out.faces[fi].ring.len() {
+            let v = m.faces[fi].ring.at(i)
+            moved = moved || m.verts[target[v]] != m.verts[v]
+            out.faces[fi].ring.set(i, to[v])
+        }
+        let ids = out.faces[fi].ring.view()
+        if ids.len() < 3 { fail sc.err("weld_selected: face $fi collapsed below 3 corners") }
+        for i in 0..ids.len() {
+            for j in i + 1..ids.len() {
+                if ids[i] == ids[j] { fail sc.err("weld_selected: face $fi collapsed with repeated vertex ${ids[i]}") }
+            }
+        }
+        if moved { out.faces[fi].surface = .None }
+    }
+    out.clear_certs()
+    sc.Renumbered { mesh: move out, to: move to }
+}
+
+/// Put a new vertex in the middle of each chosen edge. Every face stays and gains the new corners.
+/// New vertices follow the old ones in the order the edges were given.
+pub fn Mesh.bisect_edges(m: sc.Mesh, edges: [(u64, u64)]) -> sc.Mesh fails { sc.Error } {
+    if !m.is_closed_solid() { fail sc.err("bisect_edges: input must be a closed oriented solid") }
+    m.need_whole_corner_data("bisect_edges", "UV layer", "color layer")?
+    let adj = m.build_adjacency()
+    let tol = 1e-4 * m.aabb().size().len()
+    let out = m.clone()
+    let middle: Vec<Option<u64>> = Vec.filled(adj.len(), .None)
+    for pair in edges {
+        let (a, b) = pair
+        if a == b || a >= m.verts.len() || b >= m.verts.len() { fail sc.err("bisect_edges: invalid edge [$a, $b]") }
+        let .Some(e) = adj.find(a, b) else { fail sc.err("bisect_edges: [$a, $b] is not a mesh edge") }
+        if middle[e].is_some() { fail sc.err("bisect_edges: duplicate edge [$a, $b]") }
+        let p = m.verts[a].add(m.verts[b]).scale(0.5)
+        for s in adj.sides(e) {
+            if !m.on_face_surface(s.face.to_u64(), p, tol) {
+                fail sc.err("bisect_edges: midpoint of [$a, $b] leaves analytic surface on face ${s.face}")
+            }
+        }
+        middle[e] = .Some(out.add_vert(p))
+    }
+    for f in mut out.faces {
+        let ring = sc.Ring.new()
+        let uvs: Vec<[f32; 2]> = []
+        let colors: Vec<[f32; 4]> = []
+        let n = f.ring.len()
+        for i in 0..n {
+            let j = (i + 1) % n
+            let e = adj.find(f.ring.at(i), f.ring.at(j))
+            let mid: Option<u64> = if e is .Some(k) { middle[k] } else { .None }
+            ring.push(f.ring.at(i))
+            if f.uvs.len() > 0 { uvs.push(f.uvs[i]) }
+            if f.colors.len() > 0 { colors.push(f.colors[i]) }
+            if mid is .Some(v) {
+                ring.push(v)
+                if f.uvs.len() > 0 { uvs.push(sc.lerp_uv(f.uvs[i], f.uvs[j], 0.5)) }
+                if f.colors.len() > 0 { colors.push(sc.lerp_color(f.colors[i], f.colors[j], 0.5)) }
+            }
+        }
+        f.ring = move ring
+        f.uvs = move uvs
+        f.colors = move colors
+    }
+    out.clear_certs()
+    out
+}
+
+/// Is `rm` only a bend-free stop on the straight line from `keep` to its other neighbour, with that
+/// neighbour further away than `threshold`? Answers the neighbour and how far along the line `rm` sits.
+priv fn straight_stop(m: sc.Mesh, adj: sc.EdgeAdjacency, links: sc.Links, rm: u64, keep: u64, threshold: f64) -> Option<(u64, f64)> {
+    let near = links.of(rm)
+    if near.len() != 2 { return .None }
+    let other = if near[0] == keep { near[1] } else { near[0] }
+    let short = adj.find(rm, keep) ?? { return .None }
+    let long = adj.find(rm, other) ?? { return .None }
+    let pair = adj.faces(short)
+    if pair != adj.faces(long) || pair.len() != 2 || pair[0] == pair[1] { return .None }
+    let start = m.verts[keep]
+    let span = m.verts[other].sub(start)
+    let len = span.len()
+    if len <= 1e-12 { return .None }
+    let t = m.verts[rm].sub(start).dot(span) / (len * len)
+    if t <= 1e-9 || t >= 1.0 - 1e-9 { return .None }
+    if m.verts[rm].sub(start.add(span.scale(t))).len() > 1e-6 * len { return .None }
+    if m.verts[other].sub(m.verts[rm]).len() <= threshold { return .None }
+    .Some((other, t))
+}
+
+/// Remove an edge shorter than `threshold` that is one piece of a straight side cut in two, by
+/// dropping the vertex in the middle of that side.
+pub fn Mesh.dissolve_short_edge(m: sc.Mesh, edge: (u64, u64), threshold: f64) -> sc.Renumbered fails { sc.Error } {
+    if !std.f64.is_finite(threshold) || threshold <= 0.0 {
+        fail sc.err("dissolve_short_edge: threshold must be finite and positive (got ${sc.num(threshold)})")
+    }
+    let nv = m.verts.len()
+    let (u, v) = edge
+    if u == v || u >= nv || v >= nv { fail sc.err("dissolve_short_edge: invalid edge [$u, $v]") }
+    if !m.is_closed_solid() { fail sc.err("dissolve_short_edge: input must be a closed oriented solid") }
+    m.need_whole_corner_data("dissolve_short_edge", "UV layer", "color layer")?
+    let length = m.verts[u].sub(m.verts[v]).len()
+    if !std.f64.is_finite(length) || length >= threshold {
+        fail sc.err("dissolve_short_edge: edge length (${sc.num(length)}) is not below threshold (${sc.num(threshold)})")
+    }
+    let adj = m.build_adjacency()
+    let .Some(e) = adj.find(u, v) else { fail sc.err("dissolve_short_edge: edge [$u, $v] does not exist on mesh") }
+    let pair = adj.faces(e)
+    if pair.len() != 2 { fail sc.err("dissolve_short_edge: edge must have exactly 2 incident faces") }
+    if m.faces[pair[0]].ring.len() < 4 || m.faces[pair[1]].ring.len() < 4 {
+        fail sc.err("dissolve_short_edge: both incident polygons must have at least 4 corners")
+    }
+    let links = adj.links()
+    let (rm, keep, other, t) = match (straight_stop(m, adj, links, u, v, threshold), straight_stop(m, adj, links, v, u, threshold)) {
+        (.Some(a), .None) => (u, v, a.0, a.1)
+        (.None, .Some(b)) => (v, u, b.0, b.1)
+        (.Some(_), .Some(_)) => fail sc.err("dissolve_short_edge: both endpoints lie inside collinear spans (ambiguous)")
+        (.None, .None) => fail sc.err("dissolve_short_edge: neither endpoint lies strictly inside a valid collinear span above threshold")
+    }
+    for fi in pair { check_straight_corner(m, fi, rm, keep, other, t)? }
+
+    let out = m.clone()
+    out.verts = []
+    let to: Vec<u64> = Vec.filled(nv, 0)
+    for vi in 0..nv {
+        if vi == rm { continue }
+        to[vi] = out.verts.len()
+        out.verts.push(m.verts[vi])
+    }
+    to[rm] = to[keep]
+    for f in mut out.faces {
+        let ring = sc.Ring.new()
+        for i in 0..f.ring.len() { if f.ring.at(i) != rm { ring.push(to[f.ring.at(i)]) } }
+        if ring.len() < f.ring.len() {
+            let at = f.ring.view().to_vec().index_of(rm) ?? 0
+            if f.uvs.len() > 0 { let _ = f.uvs.try_remove(at) }
+            if f.colors.len() > 0 { let _ = f.colors.try_remove(at) }
+        }
+        f.ring = move ring
+    }
+    out.clear_certs()
+    sc.Renumbered { mesh: move out, to: move to }
+}
+/// Dropping corner `rm` must not change the picture or the colours along the side it sat on.
+priv fn check_straight_corner(m: sc.Mesh, fi: u64, rm: u64, keep: u64, other: u64, t: f64) fails { sc.Error } {
+    let f = m.faces[fi]
+    let ids = f.ring.view().to_vec()
+    let at = ids.index_of(rm) ?? 0
+    let i = ids.index_of(keep) ?? 0
+    let j = ids.index_of(other) ?? 0
+    if f.uvs.len() > 0 {
+        let want = sc.lerp_uv(f.uvs[i], f.uvs[j], t)
+        for k in 0..2u64 {
+            if !(std.f64.abs(f.uvs[at][k].to_f64() - want[k].to_f64()) <= 1e-4) {
+                fail sc.err("dissolve_short_edge: UV at removed corner on face $fi deviates from span interpolation")
+            }
+        }
+    }
+    if f.colors.len() > 0 {
+        let want = sc.lerp_color(f.colors[i], f.colors[j], t)
+        for k in 0..4u64 {
+            if !(std.f64.abs(f.colors[at][k].to_f64() - want[k].to_f64()) <= 1e-4) {
+                fail sc.err("dissolve_short_edge: color at removed corner on face $fi deviates from span interpolation")
+            }
+        }
+    }
+}

@@ -1,0 +1,277 @@
+namespace sc.print
+
+priv fn one(m: sc.Mesh) -> sc.print.Model { sc.print.Model { label: "part", parts: [part("part", m)] } }
+priv fn as_file(m: sc.print.Model, ext: str) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    m.to_file(ext, sc.print.printer("bambu_p1s")?, sc.print.material("PLA")?, sc.print.Save3mf {})?
+}
+priv fn as_text(m: sc.print.Model, ext: str) -> str needs { std.tasks.Tasks } fails { sc.Error } { std.text.from_utf8(as_file(m, ext)?) ?? { fail sc.err("no text") } }
+priv fn is_size(m: sc.print.Model, x: f64, y: f64, z: f64) -> bool { sc.print.bounds_of(m.parts).size().sub(sc.v3(x, y, z)).len() < 1e-4 }
+/// The model in mm, with the unit found out from the file and the size.
+priv fn settled(m: sc.print.Model) -> sc.print.Model fails { sc.Error } { m.in_mm(m.units(.Auto)?.scale_to_mm)? }
+
+/// How many dots of a picture have a color that `is` accepts, in the left and in the right half of its first view.
+priv fn dots(png: Vec<u8>, is: (i64, i64, i64) -> bool) -> (u64, u64) fails { sc.Error } {
+    let p = image.decode(png, image.Caps {}) ?? { fail sc.err("no picture") }
+    let (l, r) = (0u64, 0u64)
+    let half = p.w.to_u64() / 2
+    for y in 0..p.h.to_u64() / 2 {
+        for x in 0..half {
+            let i = 4 * (y * p.w.to_u64() + x)
+            if is(p.pixels[i].to_i64(), p.pixels[i + 1].to_i64(), p.pixels[i + 2].to_i64()) { if x < half / 2 { l += 1 } else { r += 1 } }
+        }
+    }
+    (l, r)
+}
+priv fn is_red(r: i64, g: i64, b: i64) -> bool { r > g + 40 && r > b + 40 }
+priv fn is_green(r: i64, g: i64, b: i64) -> bool { g > r + 15 && g > b + 15 }
+
+test "a picture shows where a part has trouble" {
+    provide { std.tasks.PoolTasks } {
+        let m = block(30.0, 30.0, 30.0)
+        let good = sc.print.heatmap_png(m, Vec.filled(6, sc.print.Severity.Ok), 128)?
+        let bad = sc.print.heatmap_png(m, Vec.filled(6, sc.print.Severity.Critical), 128)?
+        assert dots(good, is_green)?.0 > 100 && dots(good, is_red)? == (0, 0)
+        assert dots(bad, is_red)?.0 > 100 && dots(bad, is_green)? == (0, 0)
+
+        // The faces of a plate are numbered through all parts, so the floating one on the right is the red one.
+        let parts = [part("zeta", moved(block(20.0, 20.0, 20.0), -20.0, 0.0, 0.0)), part("alpha", moved(block(20.0, 20.0, 20.0), 20.0, 0.0, 5.0))]
+        let r = sc.print.audit_parts(parts, sc.print.printer("bambu_p1s")?, sc.print.material("PLA")?, sc.print.AuditOptions {})
+        let png = sc.print.heatmap_png(sc.print.merged(parts), [if i < 6 { sc.print.Severity.Ok } else { sc.print.Severity.Critical } for i in 0..12u64], 256)?
+        assert r.face_severities.len() == 12 && std.bytes.load_u32_be(png, 16) == 256 && std.bytes.load_u32_be(png, 20) == 256
+        assert dots(png, is_red)?.0 == 0 && dots(png, is_red)?.1 > 100 && dots(png, is_green)?.0 > 100 && dots(png, is_green)?.1 == 0
+        assert r.face_severities[..6].all({ s => s != .Critical }) && r.face_severities[6..].any({ s => s == .Critical })
+    }
+}
+
+test "a picture without a size or of nothing is refused" {
+    provide { std.tasks.PoolTasks } {
+        let all_ok = Vec.filled(6, sc.print.Severity.Ok)
+        assert refusal(try sc.print.heatmap_png(sc.Mesh.new(), [], 256)).starts_with("invalid or empty mesh:")
+        assert refusal(try sc.print.heatmap_png(box(1.0, 1.0, 1.0), all_ok, 0)) == "render error: heatmap PNG size must be > 0"
+        assert refusal(try sc.print.heatmap_png(box(1.0, 1.0, 1.0), [.Ok], 256)).starts_with("render error:")
+        let m = box(1.0, 1.0, 1.0)
+        m.verts[0].x = std.f64.NAN
+        assert refusal(try sc.print.heatmap_png(m, all_ok, 256)).starts_with("invalid or empty mesh:")
+    }
+}
+
+test "a 3MF file has a picture of the plate, unless it is not wanted" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.print.Model { label: "two", parts: [part("body", moved(block(20.0, 20.0, 20.0), -20.0, 0.0, 0.0)), part("enforcer", moved(block(15.0, 15.0, 10.0), 20.0, 0.0, 0.0))] }
+        let (printer, material) = (sc.print.printer("prusa_mk4s")?, sc.print.material("PETG")?)
+        let files = unpack(m.to_file("3mf", printer, material, sc.print.Save3mf { modifier_parts: ["enforcer"] })?)?
+        let model = text_in(files, "3D/3dmodel.model")?
+        assert model.contains("name=\"body\"") && !model.contains("name=\"enforcer\"")
+        assert text_in(files, "Metadata/Slic3r_PE_model.config")?.contains("value=\"ParameterModifier\"")
+        let png = files[files.len() - 1].data.clone()
+        assert files.len() == 8 && files[7].path == "Metadata/plate_1.png" && image.decode(png, image.Caps {})?.w == 256
+
+        let plain = unpack(m.to_file("3mf", printer, material, sc.print.Save3mf {}, false)?)?
+        assert plain.len() == 7 && !text_in(plain, "_rels/.rels")?.contains("plate_1.png")
+    }
+}
+
+test "a STEP file is in mm and holds exact shapes" {
+    provide { std.tasks.PoolTasks } {
+        let step = as_text(one(block(40.0, 30.0, 20.0)), "step")?
+        assert step.starts_with("ISO-10303-21;") && step.trim_end().ends_with("END-ISO-10303-21;")
+        for has in ["SI_UNIT(.MILLI.,.METRE.)", "CLOSED_SHELL", "MANIFOLD_SOLID_BREP", "20.000000"] { std.test.assert_eq(has, step.contains(has), true) }
+        let in_metres = sc.print.read_model(sc.io.write_mesh(sc.prim.cylinder(0.01, 0.02, 32, 1), "glb", unit: .Meter)?, "glb", "pin")?
+        let pin = as_text(settled(in_metres)?, "step")?
+        assert pin.contains("CYLINDRICAL_SURFACE") && pin.contains("CIRCLE") && pin.contains("10.0")
+
+        assert refusal(try as_file(one(sc.Mesh.new()), "step")) != "accepted"
+        let m = block(40.0, 30.0, 20.0)
+        m.verts[0].x = std.f64.NAN
+        assert refusal(try as_file(one(m), "step")) != "accepted"
+        let m = block(40.0, 30.0, 20.0)
+        let _ = m.add_face([0, 1, 999], 2, "")
+        assert refusal(try as_file(one(m), "step")) != "accepted"
+        assert refusal(try one(block(1.0, 1.0, 1.0)).in_mm(0.0)).starts_with("invalid unit or scale:")
+        let m = block(40.0, 30.0, 20.0)
+        m.verts[0].x = 1e306
+        assert refusal(try one(m).in_mm(1000.0)).starts_with("invalid or empty mesh:")
+    }
+}
+
+test "a corner that is there twice gives no edge without a length" {
+    provide { std.tasks.PoolTasks } {
+        let m = box(10.0, 10.0, 10.0)
+        let ring = m.faces[0].ring.view().to_vec()
+        let twin = m.add_vert(m.verts[ring[0]])
+        ring.insert(1, twin)?
+        m.faces[0].ring = sc.Ring.from(ring)
+        let step = as_text(one(m), "step")?
+        assert !step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))")
+        assert step.split("=EDGE_CURVE(").len() == 13 && step.split("=ADVANCED_FACE(").len() == 7
+    }
+}
+
+priv fn glb_of(json: str, bin: Vec<u8>) -> Vec<u8> {
+    let text = std.bytes.of_str(json)
+    while text.len() % 4 != 0 { text.push(32) }
+    let data = bin.clone()
+    while data.len() % 4 != 0 { data.push(0) }
+    let out = std.bytes.of_str("glTF")
+    for n in [2u64, 28 + text.len() + data.len(), text.len(), 0x4E4F_534A] { out.push_bytes(little(n)) }
+    out.push_bytes(text)
+    for n in [data.len(), 0x004E_4942] { out.push_bytes(little(n)) }
+    out.push_bytes(data)
+    out
+}
+priv fn little(n: u64) -> Vec<u8> { [((n >> (8 * i)) & 255).to_u8() for i in 0..4u64] }
+
+test "a GLB file that lies about where its numbers are is refused" {
+    provide { std.tasks.PoolTasks } {
+        let of = [
+            r#""meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","byteOffset":18446744073709551610}],"bufferViews":[{"buffer":0,"byteOffset":10,"byteLength":36}]"#
+            r#""meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":0,"componentType":5125,"count":4611686018427387904,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}]"#
+            r#""meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":7,"componentType":5126,"count":3,"type":"VEC3"}],"bufferViews":[]"#
+        ]
+        for text in of { assert refusal(try sc.print.read_model(glb_of("{\"asset\":{\"version\":\"2.0\"},$text}", Vec.filled(36, 0)), "glb", "bad")).starts_with("invalid or empty mesh:") }
+    }
+}
+
+test "a GLB file with whole numbers for corners is read" {
+    provide { std.tasks.PoolTasks } {
+        // A stride of 0 packs the 6 bytes of each corner tightly, up to the end of the file.
+        for (stride, pad) in [(8u64, 2u64), (0, 0), (4, 0)] {
+            let bin: Vec<u8> = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+            for c in [[0u64, 0, 0], [1000, 0, 0], [0, 1000, 0], [0, 0, 1000]] {
+                for v in c { bin.push((v % 256).to_u8()); bin.push((v / 256).to_u8()) }
+                for _ in 0..pad { bin.push(0) }
+            }
+            let long = bin.len() - 12
+            let step = if stride == 0 { "" } else { ",\"byteStride\":$stride" }
+            let json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_mesh_quantization\"],\"extensionsRequired\":[\"KHR_mesh_quantization\"],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"scale\":[0.001,0.001,0.001]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":1},\"indices\":0}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5121,\"count\":12,\"type\":\"SCALAR\"},{\"bufferView\":1,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":12,\"byteLength\":$long$step}],\"buffers\":[{\"byteLength\":${12 + long}}]}"
+            let got = try sc.print.read_model(glb_of(json, bin), "glb", "small")
+            // A step shorter than a corner makes no sense.
+            if stride == 4 { assert refusal(got).starts_with("invalid or empty mesh:"); continue }
+            let m = got?
+            assert m.parts[0].mesh.verts.len() == 4 && is_size(m, 1.0, 1.0, 1.0)
+        }
+    }
+}
+
+test "an OBJ file that counts back from nowhere is refused" {
+    provide { std.tasks.PoolTasks } {
+        for i in ["-9223372036854775808", "-9223372036854775809", "9223372036854775807", "18446744073709551616", "-4", "0"] {
+            assert refusal(try sc.print.read_model(std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf $i 2 3\n"), "obj", "bad")).starts_with("invalid or empty mesh:")
+        }
+    }
+}
+
+test "models come in mm from every format" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = block(40.0, 30.0, 20.0)
+        for ext in ["stl", "obj", "glb", "step"] {
+            let bytes = sc.io.write_mesh(m, ext, unit: .Millimeter)?
+            assert is_size(settled(sc.print.read_model(bytes, ext, "b")?)?, 40.0, 30.0, 20.0)
+            std.sys.Fs.write("/box.$ext", bytes)?
+            let read = sc.print.read_model_file("/box.$ext")?
+            assert read.label == "box" && is_size(settled(read)?, 40.0, 30.0, 20.0)
+        }
+        for e in sc.lang.ENDINGS { std.sys.Fs.write("/m.$e", std.bytes.of_str("b = box(0.04, 0.03, 0.02, z0=0)"))? }
+        let small = sc.print.read_model_or_text("/m.sang")?
+        assert is_size(settled(small)?, 40.0, 30.0, 20.0) && is_size(settled(sc.print.read_model_or_text("/m.sang")?)?, 40.0, 30.0, 20.0)
+        // A scale comes on top of the unit.
+        assert small.units(.Meters, .Some(2.0))?.scale_to_mm == 2000.0 && is_size(small.in_mm(2000.0)?, 80.0, 60.0, 40.0)
+        std.sys.Fs.write("/mm.sang", std.bytes.of_str("b = box(40, 30, 20, z0=0)"))?
+        let plain = sc.print.read_model_file("/mm.sang")?
+        assert plain.units(.Millimeters)?.scale_to_mm == 1.0 && is_size(plain.in_mm(1.0)?, 40.0, 30.0, 20.0)
+        // An STL does not say its unit, so a tiny one is taken to be in metres.
+        let tiny = sc.print.read_model(sc.io.write_mesh(block(0.04, 0.03, 0.02), "stl", unit: .Meter)?, "stl", "sub")?
+        assert tiny.unit.is_none() && tiny.units(.Auto)?.scale_to_mm == 1000.0
+
+        for script in ["x = box(0.02, 0.02, 0.02, z0=0)", "box(0.02, 0.02, 0.02, z0=0)", "a = box(0.02, 0.02, 0.02, z0=0)\na", "box(0.02, 0.02, 0.02, z0=0) # save as part.stl", "box(0.02, 0.02, 0.02, z0=0) | mat(\"steel\") # part.stl"] {
+            let m = sc.print.read_model_or_text(script)?
+            assert m.label == "inline" && m.parts.len() == 1
+        }
+        for missing in ["/nonexistent/part.stl", "box(1,1,1).stl", "/nonexistent/part=1.stl", "missing_dir/file", "./missing_box(1).sang", "missing"] {
+            assert refusal(try sc.print.read_model_or_text(missing)).starts_with("I/O error:")
+        }
+        assert refusal(try sc.print.read_model_or_text("-")).contains("not supported in MCP mode") && refusal(try sc.print.read_model_or_text(" ")).contains("empty input")
+    }
+}
+
+test "an enclosure from script to files" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.tasks.PoolTasks } {
+        let (printer, material) = (sc.print.printer("bambu_p1s")?, sc.print.material("PLA")?)
+        let table = settled(sc.print.read_model_or_text("part = box(0.012, 0.030, 0.030, z0=0) | add(box(0.060, 0.060, 0.008, z0=0.028))")?)?
+        let r = sc.print.audit_parts(table.parts, printer, material, sc.print.AuditOptions {})
+        assert !r.printable
+        assert image.decode(sc.print.heatmap_png(sc.print.merged(table.parts), r.face_severities, 256)?, image.Caps {})?.h == 256
+        let (parts, o) = sc.print.orient_parts(table.parts, printer, material, sc.print.AuditOptions {})?
+        assert o.rotated_from_input && o.report.printable && std.f64.abs(sc.print.bounds_of(parts).min.z) < 1e-6
+
+        let m = settled(sc.print.read_model_or_text("base = box(0.012, 0.030, 0.030, at=(-0.05, 0, 0), z0=0) | add(box(0.060, 0.060, 0.008, at=(-0.05, 0, 0.028))) | mat(\"dark\", color=(0.2,0.2,0.25))\nlid = box(0.060, 0.050, 0.006, at=(0.05, 0, 0), z0=0) | mat(\"orange\", color=(0.95,0.4,0.1))")?)?
+        let before = sc.print.audit_parts(m.parts, printer, material, sc.print.AuditOptions {})
+        let (parts, o) = sc.print.orient_parts(m.parts, printer, material, sc.print.AuditOptions {})?
+        assert parts.len() == 2 && std.f64.abs(sc.print.bounds_of(parts).min.z) < 1e-6
+        assert std.f64.abs((before.stats.min_part_clearance_mm ?? -1.0) - (o.report.stats.min_part_clearance_mm ?? -2.0)) < 0.05
+
+        let turned = sc.print.Model { label: "enclosure", parts: move parts }
+        let files = unpack(turned.to_file("3mf", printer, material, sc.print.Save3mf { modifier_parts: ["lid"] })?)?
+        assert files.len() == 8 && files.all({ f => f.method == 8 && f.crc != 0 && f.data.len() > 0 })
+        assert as_text(turned, "step")?.split("=MANIFOLD_SOLID_BREP(").len() == 3
+        assert refusal(try as_file(turned, "xyz")) == "export error: unsupported output format '.xyz' (supported: .3mf, .step, .stl, .obj, .glb)"
+        assert refusal(try as_file(turned, "")).contains("'<none>'")
+    }
+}
+
+test "a round trip through 3MF and GLB changes nothing" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.tasks.PoolTasks } {
+        for (unit, to_mm) in [("mm", 1.0f64), ("cm", 10.0), ("m", 1000.0)] {
+            for script in ["units(\"$unit\")\np = box(21.3, 7, 4)", "units(\"$unit\")\np = box(21.3, 7, 4)\nq = box(3, 3, 3, at=(40, 0, 0))"] {
+                let m = settled(sc.print.read_model_or_text(script)?)?
+                for ext in ["3mf", "glb", "step", "stl", "obj"] {
+                    let back = settled(reread(as_file(m, ext)?, ext)?)?
+                    let (a, b) = (sc.print.bounds_of(back.parts), sc.print.bounds_of(m.parts))
+                    assert a.min.sub(b.min).len() < 1e-4 * to_mm && a.max.sub(b.max).len() < 1e-4 * to_mm
+                    assert sc.check.compute(sc.print.merged(back.parts)).watertight
+                }
+            }
+        }
+    }
+}
+priv fn reread(bytes: Vec<u8>, ext: str) -> sc.print.Model needs { std.tasks.Tasks } fails { sc.Error } {
+    if ext != "3mf" { return sc.print.read_model(bytes, ext, "back")? }
+    let l = sc.io.read_parts(bytes, .ThreeMf, sc.import.Options {}, true)?
+    let u = l.unit ?? sc.units.Unit.Meter
+    sc.print.Model { label: "back", parts: [part(p.name, p.mesh) for p in l.parts], unit: .Some(sc.print.SourceUnit { symbol: u.symbol(), meters: u.meters_per_unit() }) }
+}
+
+/// Bytes with a few changed, cut, doubled or lost.
+priv fn spoilt(mut t: std.Tape, good: Vec<u8>) -> Vec<u8> {
+    let b = good.clone()
+    for _ in 0..1 + t.pick(4) {
+        if b.is_empty() { return b }
+        let at = t.pick(b.len())
+        match t.pick(4) {
+            0 => b[at] = t.pick(256).to_u8()
+            1 => b.truncate(at)
+            2 => { let _ = try b.remove(at) }
+            _ => for v in b[at..std.num.min(b.len(), at + 1 + t.pick(40))].to_vec() { b.push(v) }
+        }
+    }
+    b
+}
+test "a damaged file is refused or can be checked, turned and written" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = sc.print.Model { label: "two", parts: [part("a", block(10.0, 8.0, 6.0)), part("b", moved(cone(4.0, 3.0, 6.0, 8), 20.0, 0.0, 3.0))] }
+        for ext in ["stl", "obj", "glb", "step"] {
+            let good = as_file(m, ext)?
+            verify.property(seed: 7, trials: 60) { mut t =>
+                let bytes = spoilt(mut t, good)
+                let _ = sc.print.kind_of(bytes)
+                let done = try {
+                    let m = settled(sc.print.read_model(bytes, ext, "x")?)?
+                    let r = sc.print.audit_parts(m.parts, sc.print.printer("bambu_p1s")?, sc.print.material("PLA")?, sc.print.AuditOptions {})
+                    assert r.face_severities.len() == sc.print.merged(m.parts).faces.len()
+                    for to in ["3mf", "stl", "step"] { let _ = try as_file(m, to) }
+                }
+                done is .Ok(_) || !refusal(done).is_empty()
+            }
+        }
+    }
+}

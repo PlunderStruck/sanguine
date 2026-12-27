@@ -1,0 +1,406 @@
+namespace sc.solid
+
+/// A closed flat outline made of straight pieces and true circular arcs, with any number of loops
+/// (outer ones and holes). It is the drawing that `prism` pulls into a solid and `lathe` spins into one.
+pub struct Profile { priv segs: Vec<Seg>, priv lo: sc.V2, priv hi: sc.V2, priv flaps: Flaps }
+
+/// One piece, from `a` to `b`. `r` is 0 for a straight piece. An arc turns around `c`, leftwards when `r > 0`.
+/// Arcs are cut at the top and bottom of their circle, so each only rises or only falls, all on its circle's left or right.
+/// `sharp` says the outline has a corner at `a`. `tip` marks a spun piece that ends in a point on the axis.
+@derive(Copy) struct Seg { a: sc.V2, b: sc.V2, c: sc.V2, r: f64, prev: u32, next: u32, sharp: bool, tip: bool = false }
+
+/// A corner of an outline being drawn: go to `p`, and round or bend on the way.
+/// `bulge` is the tangent of a quarter of the arc's turning angle, as in DXF files: 0 is straight, 1 a half circle to the left.
+@derive(Copy) pub struct Pt { pub p: sc.V2, pub bulge: f64 = 0.0, pub round: f64 = 0.0 }
+
+/// An outline from corner points. Each point may be rounded by a true tangent arc of radius `round`.
+pub fn outline(pts: [sc.solid.Pt]) -> sc.solid.Profile fails { sc.Error } {
+    let p = Profile { segs: [], lo: sc.v2(0.0, 0.0), hi: sc.v2(0.0, 0.0), flaps: flaps_of([]) }
+    p.add_loop(pts)?
+    p
+}
+pub fn polygon(pts: [sc.V2]) -> sc.solid.Profile fails { sc.Error } { sc.solid.outline([sc.solid.Pt { p: q } for q in pts])? }
+
+/// Add another loop, for instance a hole. Inside and outside follow from nesting, not from the drawing direction.
+pub fn Profile.add_loop(mut p: sc.solid.Profile, pts: [sc.solid.Pt]) -> () fails { sc.Error } {
+    let from = p.segs.len()
+    try { p.push_loop(pts)? } catch { sc.Error { msg } => {
+        // A loop that does not work leaves the outline as it was.
+        p.segs.truncate(from)
+        fail sc.err(msg)
+    } }
+}
+/// The same outline with every rounded corner written out as the arc that rounds it.
+pub fn rounded_off(pts: [sc.solid.Pt]) -> Vec<sc.solid.Pt> fails { sc.Error } {
+    let n = pts.len()
+    if n < 2 { fail sc.err("an outline needs at least 2 points") }
+    for q in pts { if !std.f64.is_finite(q.p.x + q.p.y + q.bulge + q.round) { fail sc.err("an outline point is not a number") } }
+    // Rounding moves a corner's two ends back along straight sides.
+    let ends: Vec<(sc.V2, sc.V2, f64)> = []
+    for i in 0..n {
+        let q = pts[i]
+        if q.round <= 0.0 {
+            ends.push((q.p, q.p, 0.0))
+            continue
+        }
+        let back = pts[(i + n - 1) % n]
+        if back.bulge != 0.0 || q.bulge != 0.0 { fail sc.err("only a corner between two straight sides can be rounded") }
+        let u = unit(back.p.sub(q.p))
+        let v = unit(pts[(i + 1) % n].p.sub(q.p))
+        let half = 0.5 * std.f64.atan2(std.f64.abs(u.cross(v)), u.dot(v))
+        if half < 1e-9 || half > std.f64.PI * 0.5 - 1e-9 {
+            ends.push((q.p, q.p, 0.0))
+            continue
+        }
+        let cut = q.round / std.f64.tan(half)
+        let turn = std.f64.PI - 2.0 * half
+        let left = u.cross(v) < 0.0
+        ends.push((q.p.add(u.scale(cut)), q.p.add(v.scale(cut)), std.f64.tan(turn * 0.25) * (if left { 1.0 } else { -1.0 })))
+    }
+    let out: Vec<sc.solid.Pt> = []
+    for i in 0..n {
+        let e = ends[i]
+        if e.2 != 0.0 { out.push(Pt { p: e.0, bulge: e.2 }) }
+        let to = ends[(i + 1) % n].0
+        let along = pts[(i + 1) % n].p.sub(pts[i].p)
+        if pts[i].bulge == 0.0 && to.sub(e.1).dot(along) < -1e-9 * along.len_sq() {
+            fail sc.err("corner rounding does not fit on side ${(i + 1)}: the two radii need more length than it has")
+        }
+        // Two arcs may use up the side between them.
+        if to.sub(e.1).len() >= HAIR || pts[i].bulge != 0.0 { out.push(Pt { p: e.1, bulge: pts[i].bulge }) }
+    }
+    out
+}
+/// A piece shorter than this is only a rounding error.
+priv const HAIR: f64 = 1e-12
+priv fn Profile.push_loop(mut p: sc.solid.Profile, corners: [sc.solid.Pt]) -> () fails { sc.Error } {
+    let pts = sc.solid.rounded_off(corners)?
+    let from = p.segs.len()
+    for i in 0..pts.len() { p.push_piece(pts[i].p, pts[(i + 1) % pts.len()].p, pts[i].bulge) }
+    let to = p.segs.len()
+    if to - from < 2 { fail sc.err("an outline needs some area") }
+    for i in from..to {
+        p.segs[i].prev = (if i == from { to - 1 } else { i - 1 }).to_u32()
+        p.segs[i].next = (if i + 1 == to { from } else { i + 1 }).to_u32()
+    }
+    // Pieces shorter than a rounding error were left out. Close the hairline that leaves, or a level line could slip through.
+    for i in from..to { p.segs[i].a = p.segs[p.segs[i].prev.to_u64()].b }
+    for i in from..to {
+        // A joint is smooth when both pieces share a direction there.
+        let t0 = p.segs[p.segs[i].prev.to_u64()].dir_at_end()
+        let t1 = p.segs[i].dir_at_start()
+        p.segs[i].sharp = std.f64.abs(t0.cross(t1)) > 1e-6 || t0.dot(t1) < 0.0
+    }
+    if p.crossing(from) is .Some(q) { fail sc.err("the outline crosses itself near (${sc.num(q.x)}, ${sc.num(q.y)})") }
+    let bb = sc.Aabb.empty()
+    for s in p.segs {
+        bb.include(s.a.at_z(0.0))
+        if s.r != 0.0 { for q in s.extremes() { bb.include(q.at_z(0.0)) } }
+    }
+    p.lo = bb.min.xy()
+    p.hi = bb.max.xy()
+    p.flaps = flaps_of(p.segs)
+}
+fn unit(v: sc.V2) -> sc.V2 {
+    let l = v.len()
+    if l > 0.0 { v.scale(1.0 / l) } else { v }
+}
+priv fn Profile.push_piece(mut p: sc.solid.Profile, a: sc.V2, b: sc.V2, bulge: f64) {
+    let ab = b.sub(a)
+    let l = ab.len()
+    if l < HAIR { return }
+    if std.f64.abs(bulge) < 1e-9 {
+        p.segs.push(Seg { a, b, c: a, r: 0.0, prev: 0, next: 0, sharp: true })
+        return
+    }
+    if std.f64.abs(bulge) > 0.9999 {
+        // Keep every arc under half a turn: its ends then tell its middle, and it passes at most one top or bottom.
+        let m = arc_middle(a, b, bulge)
+        let half = std.f64.tan(std.f64.atan(bulge) * 0.5)
+        p.push_piece(a, m, half)
+        p.push_piece(m, b, half)
+        return
+    }
+    let r = l * (1.0 + bulge * bulge) / (4.0 * bulge)
+    let mid = a.add(b).scale(0.5)
+    let left = sc.v2(-ab.y / l, ab.x / l)
+    let c = mid.add(left.scale(r - bulge * l * 0.5))
+    let arc = Seg { a, b, c, r, prev: 0, next: 0, sharp: true }
+    for y in [std.f64.abs(r), -std.f64.abs(r)] {
+        let cut = c.add(sc.v2(0.0, y))
+        if arc.covers(cut) && cut.sub(a).len() > 1e-9 * std.f64.abs(r) && cut.sub(b).len() > 1e-9 * std.f64.abs(r) {
+            p.segs.push(Seg { b: cut, ..arc })
+            p.segs.push(Seg { a: cut, ..arc })
+            return
+        }
+    }
+    p.segs.push(arc)
+}
+priv fn arc_middle(a: sc.V2, b: sc.V2, bulge: f64) -> sc.V2 {
+    let ab = b.sub(a)
+    a.add(b).scale(0.5).add(sc.v2(ab.y, -ab.x).scale(bulge * 0.5))
+}
+fn Seg.dir_at_start(s: Seg) -> sc.V2 { if s.r == 0.0 { unit(s.b.sub(s.a)) } else { s.turn_dir(s.a) } }
+fn Seg.dir_at_end(s: Seg) -> sc.V2 { if s.r == 0.0 { unit(s.b.sub(s.a)) } else { s.turn_dir(s.b) } }
+fn Seg.turn_dir(s: Seg, p: sc.V2) -> sc.V2 {
+    let q = p.sub(s.c).scale(1.0 / s.r)
+    sc.v2(-q.y, q.x)
+}
+/// Whether the direction from the arc's middle to `p` falls inside the arc.
+@inline(always) fn Seg.covers(s: Seg, p: sc.V2) -> bool {
+    let q = p.sub(s.c)
+    let a = s.a.sub(s.c).cross(q)
+    let b = q.cross(s.b.sub(s.c))
+    if s.r > 0.0 { a >= 0.0 && b >= 0.0 } else { a <= 0.0 && b <= 0.0 }
+}
+fn Seg.extremes(s: Seg) -> Vec<sc.V2> {
+    let r = std.f64.abs(s.r)
+    [q for q in [s.c.add(sc.v2(r, 0.0)), s.c.add(sc.v2(-r, 0.0)), s.c.add(sc.v2(0.0, r)), s.c.add(sc.v2(0.0, -r))] if s.covers(q)]
+}
+
+/// The nearest point of one piece.
+@inline(always) fn Seg.nearest(s: Seg, p: sc.V2) -> sc.V2 {
+    if s.r == 0.0 {
+        let ab = s.b.sub(s.a)
+        let t = p.sub(s.a).dot(ab) / ab.len_sq()
+        return if t <= 0.0 { s.a } else if t >= 1.0 { s.b } else { s.a.add(ab.scale(t)) }
+    }
+    let q = p.sub(s.c)
+    let l = q.len()
+    if l > 0.0 && s.covers(p) { return s.c.add(q.scale(std.f64.abs(s.r) / l)) }
+    if p.sub(s.a).len_sq() <= p.sub(s.b).len_sq() { s.a } else { s.b }
+}
+
+/// Distance and direction in the drawing's plane.
+@derive(Copy) struct Flat { d: f64, g: sc.V2, seg: u32 }
+
+/// Where the piece crosses the level line at `y`, which must lie between its ends.
+@inline(always) fn Seg.x_at(s: Seg, y: f64) -> f64 {
+    if s.r == 0.0 { return s.a.x + (y - s.a.y) / (s.b.y - s.a.y) * (s.b.x - s.a.x) }
+    let dy = y - s.c.y
+    let w = std.f64.sqrt(sc.greater(s.r * s.r - dy * dy, 0.0))
+    if s.a.x + s.b.x < 2.0 * s.c.x { s.c.x - w } else { s.c.x + w }
+}
+/// Whether the level line to the right of `q` runs through the piece. Pieces are half open, so shared ends count once.
+@inline(always) fn Seg.crosses(s: Seg, q: sc.V2) -> bool { (s.a.y <= q.y) != (s.b.y <= q.y) && s.x_at(q.y) > q.x }
+/// Is `q` inside? Counts crossings of the level line to the right of `q` (a spun outline has no line on its axis).
+pub fn Profile.inside(p: sc.solid.Profile, q: sc.V2) -> bool {
+    let odd = false
+    p.each_near(q, sc.v2(std.f64.INFINITY, q.y)) { i => if p.segs[i].crosses(q) { odd = !odd } }
+    odd
+}
+
+fn Profile.at(p: sc.solid.Profile, q: sc.V2) -> Flat {
+    if p.flaps.ring > 0.0 { return p.at_ring(q) }
+    let (seg, foot, best, inside) = p.look(q)
+    let d = std.f64.sqrt(best)
+    let away = q.sub(foot)
+    let g = if d > 1e-9 * (1.0 + foot.len()) { away.scale((if inside { -1.0 } else { 1.0 }) / d) } else {
+        // On the line itself the direction comes from the piece; inside lies on one side of it.
+        let along = if p.segs[seg].r == 0.0 { unit(p.segs[seg].b.sub(p.segs[seg].a)) } else { p.segs[seg].turn_dir(foot) }
+        let out = sc.v2(along.y, -along.x)
+        let step = 1e-6 * (1.0 + foot.len())
+        if p.inside(foot.add(out.scale(step))) { out.scale(-1.0) } else { out }
+    }
+    Flat { d: if inside { -d } else { d }, g, seg: seg.to_u32() }
+}
+fn Profile.same_as(p: sc.solid.Profile, q: sc.solid.Profile) -> bool {
+    if p.segs.len() != q.segs.len() { return false }
+    for i in 0..p.segs.len() { if p.segs[i].a != q.segs[i].a || p.segs[i].c != q.segs[i].c || p.segs[i].r != q.segs[i].r || p.segs[i].next != q.segs[i].next { return false } }
+    true
+}
+/// Distance from `q` to the outline: negative inside.
+pub fn Profile.distance(p: sc.solid.Profile, q: sc.V2) -> f64 { p.at(q).d }
+pub fn Profile.low(p: sc.solid.Profile) -> sc.V2 { p.lo }
+pub fn Profile.high(p: sc.solid.Profile) -> sc.V2 { p.hi }
+pub fn Profile.size(p: sc.solid.Profile) -> sc.V2 { p.hi.sub(p.lo) }
+/// Whether it has no arcs.
+fn Profile.is_straight(p: sc.solid.Profile) -> bool { p.segs.all({ s => s.r == 0.0 }) }
+
+/// Exact area, holes taken away. Arcs count as arcs.
+pub fn Profile.area(p: sc.solid.Profile) -> f64 {
+    let sum = 0.0
+    for s in p.segs {
+        // Which side is inside decides the sign, so loops may be drawn either way round.
+        let half = if s.r == 0.0 { 0.5 * s.a.cross(s.b) } else {
+            let turn = std.f64.atan2(s.a.sub(s.c).cross(s.b.sub(s.c)), s.a.sub(s.c).dot(s.b.sub(s.c)))
+            0.5 * s.a.cross(s.b) + 0.5 * s.r * s.r * (turn - std.f64.sin(turn))
+        }
+        let m = s.middle()
+        let along = if s.r == 0.0 { unit(s.b.sub(s.a)) } else { s.turn_dir(m) }
+        let out = sc.v2(along.y, -along.x)
+        let step = 1e-7 * p.size().len()
+        sum += if p.inside(m.sub(out.scale(step))) { half } else { -half }
+    }
+    sum
+}
+priv fn Seg.middle(s: Seg) -> sc.V2 {
+    let m = s.a.add(s.b).scale(0.5)
+    if s.r == 0.0 { m } else { s.c.add(unit(m.sub(s.c)).scale(std.f64.abs(s.r))) }
+}
+
+/// For spinning: the pieces that lie on the axis are inside the solid, so they are not part of its skin.
+fn Profile.off_axis(move p: sc.solid.Profile) -> sc.solid.Profile fails { sc.Error } {
+    let eps = 1e-12 * (1.0 + p.hi.x)
+    let new_place: Vec<u32> = []
+    let kept: Vec<Seg> = []
+    for s in p.segs {
+        new_place.push(kept.len().to_u32())
+        if s.r != 0.0 || std.f64.abs(s.a.x) > eps || std.f64.abs(s.b.x) > eps { kept.push(s) }
+    }
+    if kept.is_empty() { fail sc.err("a spun outline needs some area") }
+    if kept.len() == p.segs.len() { return p }
+    // The two ends left at the axis meet their own mirror images there. A piece that arrives square to the axis runs
+    // on smoothly; any other makes a point.
+    let total = kept.len().to_u32()
+    for s in mut kept {
+        let gone_before = on_axis(p.segs[s.prev.to_u64()], eps)
+        let gone_after = on_axis(p.segs[s.next.to_u64()], eps)
+        let square = std.f64.abs(s.dir_at_start().y) < 1e-6
+        let joint = if gone_before { !square } else { s.sharp }
+        s = Seg { tip: (gone_before && !square) || (gone_after && std.f64.abs(s.dir_at_end().y) >= 1e-6), prev: new_place[s.prev.to_u64()] % total, next: new_place[s.next.to_u64()] % total, sharp: joint, ..s }
+    }
+    p.segs = kept
+    p.flaps = flaps_of(p.segs)
+    p
+}
+priv fn on_axis(s: Seg, eps: f64) -> bool { std.f64.abs(s.a.x) <= eps && std.f64.abs(s.b.x) <= eps }
+
+pub fn circle(r: f64) -> sc.solid.Profile fails { sc.Error } {
+    if !(r > 0.0) { fail sc.err("a circle needs a radius above 0") }
+    sc.solid.outline([sc.solid.Pt { p: sc.v2(-r, 0.0), bulge: 1.0 }, sc.solid.Pt { p: sc.v2(r, 0.0), bulge: 1.0 }])?
+}
+/// A `w` by `h` rectangle around the origin with corners rounded by `r`.
+pub fn rect(w: f64, h: f64, r: f64) -> sc.solid.Profile fails { sc.Error } {
+    if !(w > 0.0 && h > 0.0) || r < 0.0 || 2.0 * r > sc.lesser(w, h) * (1.0 + 1e-12) {
+        fail sc.err("a rectangle needs a size above 0 and a corner radius of at most half its short side")
+    }
+    let (x, y) = (w * 0.5, h * 0.5)
+    sc.solid.outline([sc.solid.Pt { p: q, round: r } for q in [sc.v2(-x, -y), sc.v2(x, -y), sc.v2(x, y), sc.v2(-x, y)]])?
+}
+/// Where a copy of an outline goes: scaled first, then turned, then moved.
+@derive(Copy) pub struct Place { pub by: sc.V2 = sc.V2 { x: 0.0, y: 0.0 }, pub turn_deg: f64 = 0.0, pub scale: f64 = 1.0 }
+pub fn Profile.placed(p: sc.solid.Profile, to: sc.solid.Place) -> sc.solid.Profile fails { sc.Error } {
+    let a = sc.radians(to.turn_deg)
+    let (s, c) = (std.f64.sin(a) * to.scale, std.f64.cos(a) * to.scale)
+    p.mapped(to.scale) { q => sc.v2(q.x * c - q.y * s + to.by.x, q.x * s + q.y * c + to.by.y) }?
+}
+/// Larger or smaller about the origin, piece by piece. This works for an outline without its sides along the axis too.
+fn Profile.scaled(move p: sc.solid.Profile, by: f64) -> sc.solid.Profile {
+    for s in mut p.segs { s = Seg { a: s.a.scale(by), b: s.b.scale(by), c: s.c.scale(by), r: s.r * by, ..s } }
+    p.lo = p.lo.scale(by)
+    p.hi = p.hi.scale(by)
+    p.flaps = flaps_of(p.segs)
+    p
+}
+/// Rebuild every loop through `to`, which must keep angles and multiply lengths by `scale`.
+priv fn Profile.mapped(p: sc.solid.Profile, scale: f64, to: sc.V2 -> sc.V2) -> sc.solid.Profile fails { sc.Error } {
+    if !(scale > 0.0) { fail sc.err("scale must be above 0") }
+    let out = Profile { segs: [], lo: p.lo, hi: p.hi, flaps: flaps_of([]) }
+    let i: u64 = 0
+    while i < p.segs.len() {
+        // The pieces of a loop are neighbours in the list, and the first one's `prev` is the last.
+        let end = p.segs[i].prev.to_u64()
+        out.add_loop([sc.solid.Pt { p: to(p.segs[k].a), bulge: p.segs[k].bulge() } for k in i..end + 1])?
+        i = end + 1
+    }
+    out
+}
+priv fn Seg.bulge(s: Seg) -> f64 {
+    if s.r == 0.0 { return 0.0 }
+    let u = s.a.sub(s.c)
+    let v = s.b.sub(s.c)
+    std.f64.tan(std.f64.atan2(u.cross(v), u.dot(v)) * 0.25)
+}
+
+/// What an outline can do inside a flat box: a straight-line guess and how far off it can be.
+@derive(Copy) struct FlatForm { d: f64, g: sc.V2, lo: f64, hi: f64, min: f64, max: f64, kink: bool, pieces: u32 }
+
+/// How far the piece stays from the box `q` +- (`ex`, `ey`) at least; 0 when it may touch it.
+fn Seg.gap_to_box(s: Seg, q: sc.V2, ex: f64, ey: f64) -> f64 {
+    let rd = sc.v2(ex, ey).len()
+    let gap = sc.greater(q.sub(s.nearest(q)).len() - rd, 0.0)
+    if s.r == 0.0 {
+        let n = unit(s.b.sub(s.a))
+        sc.greater(gap, std.f64.abs(n.cross(q.sub(s.a))) - std.f64.abs(n.y) * ex - std.f64.abs(n.x) * ey)
+    } else {
+        sc.greater(gap, std.f64.abs(q.sub(s.c).len() - std.f64.abs(s.r)) - rd)
+    }
+}
+
+/// The outline's distance over the box `q` +- (`ex`, `ey`).
+fn Profile.form(p: sc.solid.Profile, q: sc.V2, ex: f64, ey: f64) -> FlatForm {
+    let f = p.at(q)
+    let near = std.f64.abs(f.d)
+    let rd = sc.v2(ex, ey).len()
+    let reach = near + 2.0 * rd
+    // Only pieces this close can be the nearest one somewhere in the box.
+    let count: u32 = 0
+    let joints: u32 = 0
+    let smooth = true
+    let bend = 0.0
+    let pieces: u32 = 0
+    let touch = std.f64.INFINITY
+    p.each_near(q.sub(sc.v2(reach, reach)), q.add(sc.v2(reach, reach))) { i =>
+        let s = p.segs[i]
+        let foot = s.nearest(q)
+        let d = q.sub(foot).len()
+        if d > reach { return }
+        count += 1
+        if s.tip { smooth = false }
+        let after = p.segs[s.next.to_u64()]
+        if count_near(after, q, reach) && !(after.a.x == s.a.x && after.a.y == s.a.y) && after.a.sub(s.b).len_sq() < 1e-18 * (1.0 + s.b.len_sq()) {
+            joints += 1
+            if after.sharp { smooth = false }
+        }
+        let gap = s.gap_to_box(q, ex, ey)
+        if s.r != 0.0 {
+            // Seen from its hollow side an arc's rounding shrinks with depth, down to a crease at its middle.
+            let hollow = q.sub(foot).dot(s.c.sub(foot)) > 0.0
+            let room = if hollow { std.f64.abs(s.r) - near - 2.0 * rd } else { q.sub(s.c).len() - rd }
+            bend = sc.greater(bend, if room > 0.3 * rd { rd * rd / (2.0 * room) } else { std.f64.INFINITY })
+        }
+        if gap <= 0.0 { pieces += 1 }
+        touch = sc.lesser(touch, gap)
+    }
+    let far = near + rd
+    let sure = touch > 0.0 && touch < std.f64.INFINITY
+    let min = if f.d > 0.0 && sure { touch } else { -far }
+    let max = if f.d < 0.0 && sure { -touch } else { far }
+    if smooth && joints + 1 >= count && bend < std.f64.INFINITY {
+        return FlatForm { d: f.d, g: f.g, lo: bend, hi: bend, min, max, kink: false, pieces }
+    }
+    let loose = rd + std.f64.abs(f.g.x) * ex + std.f64.abs(f.g.y) * ey
+    FlatForm { d: f.d, g: f.g, lo: loose, hi: loose, min, max, kink: true, pieces }
+}
+priv fn count_near(s: Seg, q: sc.V2, reach: f64) -> bool { q.sub(s.nearest(q)).len() <= reach }
+
+/// The corners, counter-clockwise, of a single straight-sided loop that never turns inwards; otherwise none.
+fn Profile.bulging_corners(p: sc.solid.Profile) -> Vec<sc.V2> {
+    let n = p.segs.len()
+    if p.segs[0].prev.to_u64() != n - 1 { return [] }
+    let turn = 0.0
+    for s in p.segs {
+        if s.r != 0.0 { return [] }
+        turn += s.a.cross(s.b)
+    }
+    for s in p.segs { if unit(s.b.sub(s.a)).cross(unit(p.segs[s.next.to_u64()].b.sub(s.b))) * turn < -1e-12 { return [] } }
+    let out = [s.a for s in p.segs]
+    if turn < 0.0 { out.reverse() }
+    out
+}
+/// The straight pieces that all of the outline lies behind: a place on each, and its way out.
+fn Profile.outer_sides(p: sc.solid.Profile) -> Vec<(sc.V2, sc.V2)> {
+    let out: Vec<(sc.V2, sc.V2)> = []
+    let near = 1e-12 * (1.0 + p.lo.len() + p.hi.len())
+    for s in p.segs {
+        if s.r != 0.0 { continue }
+        let along = unit(s.b.sub(s.a))
+        for n in [sc.v2(along.y, -along.x), sc.v2(-along.y, along.x)] {
+            let by = s.a.dot(n) + near
+            let behind = p.segs.all { x => x.a.dot(n) <= by && x.b.dot(n) <= by && (x.r == 0.0 || !x.covers(x.c.add(n.scale(std.f64.abs(x.r)))) || x.c.dot(n) + std.f64.abs(x.r) <= by) }
+            if behind && !out.any({ o => o.1.dot(n) > 1.0 - 1e-12 }) { out.push((s.a, n)) }
+        }
+    }
+    out
+}

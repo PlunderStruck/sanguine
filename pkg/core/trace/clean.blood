@@ -1,0 +1,147 @@
+/// Takes the grain out of a photo. Each pixel becomes a mean of the pixels around it, and those count that look the same there but
+/// for their grain: a patch round each is compared, and the surfaces that they show. The method is that of Rousselle, Knaus and Zwicker (2012, 2013).
+namespace sc.trace
+
+/// What a pixel gathered. Its paths go to two halves in turn: each half says how to smooth the other, so no grain decides about itself.
+/// `vary` is how far the mean of one half is off, squared. `paint` and `facing` are the colour and the direction of what the paths met.
+@derive(Copy) struct Dot { one: [f32; 3], two: [f32; 3], vary: [f32; 3], paint: [f32; 3], facing: [f32; 3], paint_varies: f32, facing_varies: f32 }
+/// What a path met first. Clear glass does not count, but what lies behind it does.
+@derive(Copy) struct Seen { paint: sc.V3 = sc.ZERO, facing: sc.V3 = sc.ZERO, done: bool = false }
+
+/// The sums over the paths of a pixel.
+struct Tally { light: [sc.V3; 2] = [sc.ZERO; 2], squares: sc.V3 = sc.ZERO, paint: sc.V3 = sc.ZERO, facing: sc.V3 = sc.ZERO, paint_squares: f64 = 0.0, facing_squares: f64 = 0.0, count: u64 = 0 }
+fn Tally.add(mut t: Tally, light: sc.V3, seen: Seen) {
+    t.light[t.count & 1] = t.light[t.count & 1].add(light)
+    t.squares = t.squares.add(light.mul(light))
+    t.paint = t.paint.add(seen.paint)
+    t.facing = t.facing.add(seen.facing)
+    t.paint_squares += seen.paint.len_sq()
+    t.facing_squares += seen.facing.len_sq()
+    t.count += 1
+}
+fn Tally.dot(t: Tally) -> Dot {
+    let n = t.count.to_f64()
+    let half = sc.greater((t.count / 2).to_f64(), 1.0)
+    let one = t.light[0].scale(1.0 / ((t.count + 1) / 2).to_f64())
+    let two = if t.count < 2 { one } else { t.light[1].scale(1.0 / half) }
+    let mean = t.light[0].add(t.light[1]).scale(1.0 / n)
+    let (paint, facing) = (t.paint.scale(1.0 / n), t.facing.scale(1.0 / n))
+    let less = 1.0 / sc.greater(n - 1.0, 1.0)
+    let off = t.squares.sub(mean.mul(mean).scale(n)).scale(less / half)
+    Dot {
+        one: one.to_f32_array(), two: two.to_f32_array(), vary: sc.v3(sc.greater(off.x, 0.0), sc.greater(off.y, 0.0), sc.greater(off.z, 0.0)).to_f32_array()
+        paint: paint.to_f32_array(), facing: facing.to_f32_array()
+        paint_varies: (sc.greater(t.paint_squares - paint.len_sq() * n, 0.0) * less / n).to_f32()
+        facing_varies: (sc.greater(t.facing_squares - facing.len_sq() * n, 0.0) * less / n).to_f32()
+    }
+}
+
+/// How far to look for pixels that are alike, and how large the patches are that are compared.
+priv const REACH: i64 = 8
+priv const PATCH: u64 = 2
+/// How much grain two patches may differ by. More smooths more.
+priv const LIGHT: f32 = 0.7
+/// The same for what the pixels show, and the least difference there that counts.
+priv const SHOWN: f32 = 0.6
+priv const PAINT: f32 = 0.001
+priv const FACING: f32 = 0.01
+/// Beyond this, patches are not alike at all.
+priv const FAR: f32 = 1000.0
+
+/// The light of every pixel without its grain.
+fn cleaned(dots: [Dot], w: u64, h: u64) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    let give = in_a_row(std.tasks.par_map_dynamic([y for y in 0..h], 16) { y => [leeway(dots, w, h, x, y) for x in 0..w] })
+    in_a_row(std.tasks.par_map_dynamic(sc.shares(h, 16), 1) { b => band(dots, give, w, h, b.0, b.1) })
+}
+fn in_a_row<T: Copy>(move rows: Vec<Vec<T>>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(if rows.is_empty() { 0 } else { rows.len() * rows[0].len() })
+    for r in move rows { for x in move r { out.push(x) } }
+    out
+}
+/// By what the differences in paint and direction are multiplied at a pixel: little where they change steadily, as on a round thing.
+priv fn leeway(dots: [Dot], w: u64, h: u64, x: u64, y: u64) -> [f32; 2] {
+    let p = dots[y * w + x]
+    let (l, r) = (dots[y * w + near(x, -1, w)], dots[y * w + near(x, 1, w)])
+    let (u, d) = (dots[near(y, -1, h) * w + x], dots[near(y, 1, h) * w + x])
+    let paint = std.f32.min(apart(p.paint, l.paint), apart(p.paint, r.paint)) + std.f32.min(apart(p.paint, u.paint), apart(p.paint, d.paint))
+    let facing = std.f32.min(apart(p.facing, l.facing), apart(p.facing, r.facing)) + std.f32.min(apart(p.facing, u.facing), apart(p.facing, d.facing))
+    [
+        1.0 / (SHOWN * SHOWN * std.f32.max(PAINT, std.f32.max(p.paint_varies, paint)))
+        1.0 / (SHOWN * SHOWN * std.f32.max(FACING, std.f32.max(p.facing_varies, facing)))
+    ]
+}
+/// The rows from `top` up to `end`. For each way to step from a pixel to another, the differences of all pixels are found and
+/// then summed over the patches, so the size of a patch costs nothing.
+priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) -> Vec<[f32; 3]> {
+    let (wide, tall) = (w + 2 * PATCH, end - top + 2 * PATCH)
+    let rows = [near(top, j.to_i64() - PATCH.to_i64(), h) for j in 0..tall]
+    let cols = [near(0, i.to_i64() - PATCH.to_i64(), w) for i in 0..wide]
+    for i in PATCH..wide { cols[i] = std.num.min(i - PATCH, w - 1) }
+    let off: Vec<[f32; 2]> = Vec.filled(wide * tall, [0.0f32; 2])
+    let sums: Vec<[f32; 8]> = Vec.filled(w * (end - top), [0.0f32; 8])
+    let size = ((2 * PATCH + 1) * (2 * PATCH + 1)).to_f64().to_f32()
+    for dy in -REACH..REACH + 1 { for dx in -REACH..REACH + 1 {
+        for j in 0..tall {
+            let from = rows[j] * w
+            let to = near(rows[j], dy, h) * w
+            for i in 0..wide { off[j * wide + i] = differ(dots[from + cols[i]], dots[to + near(cols[i], dx, w)]) }
+        }
+        let down: Vec<[f32; 2]> = Vec.filled(wide, [0.0f32; 2])
+        for j in 0..2 * PATCH { for i in 0..wide { down[i] = plus(down[i], off[j * wide + i]) } }
+        for y in top..end {
+            let j = y - top
+            for i in 0..wide { down[i] = plus(down[i], off[(j + 2 * PATCH) * wide + i]) }
+            let to = y.to_i64() + dy
+            if to >= 0 && to < h.to_i64() {
+                let sum = [0.0f32; 2]
+                for i in 0..2 * PATCH { sum = plus(sum, down[i]) }
+                for x in 0..w {
+                    sum = plus(sum, down[x + 2 * PATCH])
+                    let there = x.to_i64() + dx
+                    if there >= 0 && there < w.to_i64() {
+                        let k = y * w + x
+                        let q = dots[to.to_u64() * w + there.to_u64()]
+                        let shown = unlike(dots[k], q, give[k])
+                        let (a, b) = (std.f32.max(sum[0] / size, shown), std.f32.max(sum[1] / size, shown))
+                        let (by_one, by_two) = (likeness(a), likeness(b))
+                        let s = sums[j * w + x]
+                        sums[j * w + x] = [
+                            s[0] + by_two * q.one[0], s[1] + by_two * q.one[1], s[2] + by_two * q.one[2], s[3] + by_two
+                            s[4] + by_one * q.two[0], s[5] + by_one * q.two[1], s[6] + by_one * q.two[2], s[7] + by_one
+                        ]
+                    }
+                    sum = [sum[0] - down[x][0], sum[1] - down[x][1]]
+                }
+            }
+            for i in 0..wide { down[i] = [down[i][0] - off[j * wide + i][0], down[i][1] - off[j * wide + i][1]] }
+        }
+    } }
+    [[0.5 * (s[0] / s[3] + s[4] / s[7]), 0.5 * (s[1] / s[3] + s[5] / s[7]), 0.5 * (s[2] / s[3] + s[6] / s[7])] for s in sums]
+}
+@inline priv fn plus(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] + b[0], a[1] + b[1]] }
+/// How far two pixels differ in each half, against what their grain explains.
+@inline priv fn differ(p: Dot, q: Dot) -> [f32; 2] {
+    let (one, two) = (0.0f32, 0.0f32)
+    for c in 0..3u64 {
+        let (v, u) = (p.vary[c], q.vary[c])
+        let grain = v + std.f32.min(v, u)
+        let scale = 1.0 / (1e-8 + LIGHT * LIGHT * (v + u))
+        let (a, b) = (p.one[c] - q.one[c], p.two[c] - q.two[c])
+        one += (a * a - grain) * scale
+        two += (b * b - grain) * scale
+    }
+    [std.f32.min(one / 3.0, FAR), std.f32.min(two / 3.0, FAR)]
+}
+/// How far what they show differs.
+@inline priv fn unlike(p: Dot, q: Dot, give: [f32; 2]) -> f32 {
+    let paint = (apart(p.paint, q.paint) - p.paint_varies - std.f32.min(p.paint_varies, q.paint_varies)) * give[0]
+    let facing = (apart(p.facing, q.facing) - p.facing_varies - std.f32.min(p.facing_varies, q.facing_varies)) * give[1]
+    std.f32.max(paint, facing)
+}
+@inline priv fn likeness(d: f32) -> f32 { if d <= 0.0 { 1.0 } else if d > 12.0 { 0.0 } else { std.f32.exp(-d) } }
+@inline priv fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    x * x + y * y + z * z
+}
+/// `by` steps on from `x`, but no farther than the edge of a picture `n` wide.
+@inline priv fn near(x: u64, by: i64, n: u64) -> u64 { std.num.clamp(x.to_i64() + by, 0, n.to_i64() - 1).to_u64() }

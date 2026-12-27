@@ -1,0 +1,254 @@
+namespace sc.print
+
+/// How to write a 3MF file.
+pub struct Save3mf {
+    /// The parts' coordinates times this are mm.
+    pub scale_to_mm: f64 = 1.0
+    /// The printer's own when not given.
+    pub layer_height_mm: Option<f64> = .None
+    pub nozzle_mm: Option<f64> = .None
+    /// Names of parts that are not printed, but change the settings where they overlap others.
+    pub modifier_parts: Vec<str> = []
+    /// A picture of the plate, as a PNG file.
+    pub thumbnail: Option<Vec<u8>> = .None
+    /// Where the slicer moves all parts together, such as `Pose.shift`.
+    pub shift_mm: sc.V3 = sc.ZERO
+}
+
+/// A plastic the file asks for, with its color as `#RRGGBBAA`. The slicer loads one filament for each.
+struct Swatch { name: str, color: str }
+fn Swatch.opaque(s: Swatch) -> str { s.color[0..7] }
+/// How the solids of an object lie in the file. PrusaSlicer wants one mesh, and a list of which triangles are which solid.
+/// Bambu Studio and OrcaSlicer want a mesh for each, which PrusaSlicer takes for as many objects.
+@derive(Copy, Eq) enum Layout3mf { OneMesh, MeshEach }
+fn Layout3mf.of(p: sc.print.Printer) -> Layout3mf { if p.manufacturer.starts_with("Prusa") { .OneMesh } else { .MeshEach } }
+/// A triangle by its corners, and the swatch it has.
+@derive(Copy) priv struct Tri3mf { at: [u64; 3], slot: u64 }
+/// A closed surface that is printed with one plastic, but for its painted triangles.
+priv struct Solid3mf { name: str, modifier: bool, slot: u64, points: Vec<sc.V3>, tris: Vec<Tri3mf> }
+/// A solid as the settings know it: the mesh it is in, and which triangles there are its own.
+struct Volume3mf { mesh: u64, name: str, extruder: u64, first: u64, last: u64, modifier: bool }
+/// A part as the file knows it, with the modifiers that change it.
+struct Object3mf { id: u64, name: str, box: sc.Aabb, area: f64, volumes: Vec<Volume3mf> }
+
+/// Write a plate as a 3MF file that Bambu Studio, OrcaSlicer and PrusaSlicer open with its parts and colors.
+/// Parts without faces are left out.
+pub fn to_3mf(parts: [sc.print.Part], printer: sc.print.Printer, material: sc.print.Material, options: sc.print.Save3mf) -> Vec<u8> fails { sc.Error } {
+    let k = options.scale_to_mm
+    if !(std.f64.is_finite(k) && k > 0.0) { fail sc.err("invalid unit or scale: scale_to_mm must be finite and > 0, got ${sc.num(k)}") }
+    if !options.shift_mm.is_finite() { fail sc.err("invalid unit or scale: the shift on the bed must be finite") }
+    if parts.len() == 1 && (parts[0].mesh.verts.is_empty() || parts[0].mesh.faces.is_empty()) {
+        fail sc.err("invalid or empty mesh: cannot export empty mesh '${parts[0].name}'")
+    }
+    let solid: Vec<sc.print.Part> = []
+    for p in parts {
+        if p.mesh.verts.is_empty() || p.mesh.faces.is_empty() { continue }
+        let mesh = mesh_in_mm(p.mesh, k)
+        check_solid(mesh, p.name)?
+        solid.push(sc.print.Part { name: if p.name.trim().is_empty() { "sanguine_part" } else { p.name.clone() }, mesh: move mesh })
+    }
+    if solid.is_empty() { fail sc.err("invalid or empty mesh: cannot export empty scene to 3MF") }
+
+    let swatches: Vec<Swatch> = []
+    let slots = [slots_for(p.mesh, material, mut swatches) for p in solid]
+    let xml = "$XML_HEAD<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\" xmlns:slic3rpe=\"http://schemas.slic3r.org/3mf/2017/06\"><metadata name=\"Application\">sanguine-print</metadata><resources><basematerials id=\"1\">"
+    for s in swatches { xml.push("<base name=\"${escaped(s.name)}\" displaycolor=\"${if s.color.ends_with("FF") { s.opaque() } else { s.color }}\"/>") }
+    xml.push("</basematerials><m:colorgroup id=\"2\">")
+    for s in swatches { xml.push("<m:color color=\"${s.color}\"/>") }
+    xml.push("</m:colorgroup>")
+    let objects: Vec<Object3mf> = []
+    let next: u64 = 3
+    let extruders = std.num.max(printer.multi_material_slots, 1).to_u64()
+    let is_modifier = [options.modifier_parts.contains(p.name) for p in solid]
+    let hosts = [i for i in 0..solid.len() if !is_modifier[i]]
+    if hosts.is_empty() { fail sc.err("invalid or empty mesh: every part is a modifier, so there is nothing to print") }
+    for h in hosts {
+        let own = solids_of(solid[h], slots[h], false)
+        if own.is_empty() { fail sc.err("export error: part '${solid[h].name}' produced zero triangles for 3MF export") }
+        for i in 0..solid.len() {
+            if !is_modifier[i] { continue }
+            // Slicers let a modifier change nothing but the object it belongs to. One that touches none goes to the first.
+            let box = solid[i].mesh.aabb()
+            if box.overlaps(solid[h].mesh.aabb(), 0.0) || (h == hosts[0] && !hosts.any({ k => box.overlaps(solid[k].mesh.aabb(), 0.0) })) { own.append_move(solids_of(solid[i], slots[i], true)) }
+        }
+        objects.push(put_object(mut xml, mut next, solid[h], own, extruders, Layout3mf.of(printer)))
+    }
+    xml.push("</resources><build>")
+    let d = options.shift_mm
+    let moved = std.f64.abs(d.x) + std.f64.abs(d.y) + std.f64.abs(d.z) > 1e-9
+    for o in objects { xml.push(if moved { "<item objectid=\"${o.id}\" transform=\"${placement_3mf(d)}\"/>" } else { "<item objectid=\"${o.id}\"/>" }) }
+    xml.push("</build></model>")
+
+    let sheet = sheet_for(swatches, printer, material, options)
+    let files: Vec<(str, str)> = [
+        ("[Content_Types].xml", CONTENT_TYPES)
+        ("_rels/.rels", links(options.thumbnail.is_some()))
+        ("3D/3dmodel.model", xml)
+        ("Metadata/model_settings.config", bambu_settings(objects))
+        ("Metadata/project_settings.config", project_settings(sheet, printer, material))
+        ("Metadata/plate_1.json", plate_summary(sheet, objects, printer, if moved { d } else { sc.ZERO }))
+        ("Metadata/Slic3r_PE_model.config", prusa_settings(objects))
+    ]
+    let archive = zip.Archive.new()
+    try {
+        for (path, text) in files { archive.put(path, std.bytes.of_str(text), .Deflated)? }
+        if options.thumbnail is .Some(png) { archive.put("Metadata/plate_1.png", png, .Deflated)? }
+    } catch { e => fail sc.err("export error: ${std.text.show(e)}") }
+    archive.to_bytes()
+}
+
+/// Numbers that make sense, and at least one face with an area.
+priv fn check_solid(m: sc.Mesh, name: str) fails { sc.Error } {
+    if !m.verts.all({ v => v.is_finite() }) { fail sc.err("invalid or empty mesh: mesh '$name' contains non-finite vertex coordinates") }
+    if !m.faces.all({ f => f.ring.view().all({ v => v < m.verts.len() }) }) { fail sc.err("invalid or empty mesh: mesh '$name' contains out-of-bounds vertex index") }
+    let area = 0.0
+    for f in 0..m.faces.len() { area += m.face_area(f) }
+    if !(std.f64.is_finite(area) && area > 0.0) { fail sc.err("invalid or empty mesh: mesh '$name' has no valid finite non-degenerate faces for 3MF export") }
+}
+
+/// Which swatch each material of a mesh is, adding those that are new. Materials that no face has are no swatch.
+priv fn slots_for(m: sc.Mesh, material: sc.print.Material, mut swatches: Vec<Swatch>) -> Vec<Option<u64>> {
+    let kinds = std.num.max(m.materials.len(), 1)
+    let used: Vec<bool> = Vec.filled(kinds, false)
+    for f in m.faces { used[std.num.min(f.mat_id.to_u64(), kinds - 1)] = true }
+    let known: Map<(str, str), u64> = Map.new()
+    for i in 0..swatches.len() { known.insert((swatches[i].name.clone(), swatches[i].color.clone()), i) }
+    let out: Vec<Option<u64>> = []
+    for i in 0..kinds {
+        if !used[i] {
+            out.push(.None)
+            continue
+        }
+        let look = if m.materials.is_empty() { sc.Material { name: material.id.clone() } } else { m.materials[i].clone() }
+        let key = (look.name.clone(), hex_of(look.color))
+        let slot = known.get(key) ?? swatches.len()
+        if slot == swatches.len() {
+            swatches.push(Swatch { name: key.0.clone(), color: key.1.clone() })
+            known.insert(key, slot)
+        }
+        out.push(.Some(slot))
+    }
+    out
+}
+priv fn hex_of(c: [f32; 4]) -> str {
+    let out = "#"
+    for x in c { std.text.push_hex_u64_upper(mut out, std.f32.round(std.f32.clamp(x, 0.0, 1.0) * 255.0).to_u64(), 2) }
+    out
+}
+
+/// The solids of a part. A color that is a solid by itself, such as an inlay, gets its own. The others are one solid with
+/// painted triangles: the format wants closed surfaces, and PrusaSlicer crashes on a flat one.
+priv fn solids_of(p: sc.print.Part, slots: [Option<u64>], modifier: bool) -> Vec<Solid3mf> {
+    let m = p.mesh
+    let order: Vec<(u64, u64)> = []
+    for f in 0..m.faces.len() { if slots[std.num.min(m.faces[f].mat_id.to_u64(), slots.len() - 1)] is .Some(slot) { order.push((slot, f)) } }
+    order.sort_unstable()
+    let painted: Vec<Tri3mf> = []
+    let own: Vec<Vec<Tri3mf>> = []
+    let at: u64 = 0
+    while at < order.len() {
+        let slot = order[at].0
+        let tris: Vec<Tri3mf> = []
+        let faces: Vec<u64> = []
+        while at < order.len() && order[at].0 == slot {
+            faces.push(order[at].1)
+            let ring = m.faces[order[at].1].ring
+            for c in m.triangulate_face_corners(order[at].1) {
+                let t = [ring.at(c[0]), ring.at(c[1]), ring.at(c[2])]
+                // The format does not allow a triangle that has the same corner twice.
+                if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] { tris.push(Tri3mf { at: t, slot }) }
+            }
+            at += 1
+        }
+        if tris.is_empty() { continue }
+        if sc.fmt.closes(m, faces) { own.push(tris) } else { painted.append_copy(tris) }
+    }
+    let out: Vec<Solid3mf> = []
+    if !painted.is_empty() { out.push(solid_from(p, painted, modifier)) }
+    for tris in own { out.push(solid_from(p, tris, modifier)) }
+    out
+}
+priv fn solid_from(p: sc.print.Part, tris: [Tri3mf], modifier: bool) -> Solid3mf {
+    let m = p.mesh
+    let slot = main_slot(m, tris)
+    let out = Solid3mf { name: "${p.name}_slot${slot + 1}", modifier, slot, points: [], tris: [] }
+    let number: Map<u64, u64> = Map.new()
+    for t in tris {
+        let at = t.at
+        for k in 0..3u64 {
+            at[k] = number.ensure(t.at[k], out.points.len())
+            if at[k] == out.points.len() { out.points.push(m.verts[t.at[k]]) }
+        }
+        out.tris.push(Tri3mf { at, slot: t.slot })
+    }
+    out
+}
+/// The swatch with the largest area, which the inside of a solid is printed in.
+priv fn main_slot(m: sc.Mesh, tris: [Tri3mf]) -> u64 {
+    let areas: Map<u64, f64> = Map.new()
+    let best: (u64, f64) = (tris[0].slot, 0.0)
+    for t in tris {
+        let a = m.verts[t.at[0]]
+        let area = (areas.get(t.slot) ?? 0.0) + m.verts[t.at[1]].sub(a).cross(m.verts[t.at[2]].sub(a)).len()
+        areas.insert(t.slot, area)
+        if area > best.1 { best = (t.slot, area) }
+    }
+    best.0
+}
+/// How slicers write that a whole triangle is painted with an extruder: hexadecimal digits, the last one first.
+priv fn paint_code(extruder: u64) -> str {
+    if extruder < 3 { return "${extruder * 4}" }
+    let out = ""
+    std.text.push_hex_u64_upper(mut out, extruder - 3, 1)
+    "${out}C"
+}
+
+/// Write the solids of a part, each as an object that the part is put together from, or all in one.
+priv fn put_object(mut xml: str, mut next: u64, p: sc.print.Part, solids: [Solid3mf], extruders: u64, layout: Layout3mf) -> Object3mf {
+    let volumes: Vec<Volume3mf> = []
+    let name = escaped(p.name)
+    if layout == .OneMesh { put_mesh(mut xml, mut volumes, next, " name=\"$name\"", solids, extruders, layout) } else {
+        for i in 0..solids.len() {
+            put_mesh(mut xml, mut volumes, next, "", solids[i..i + 1], extruders, layout)
+            next += 1
+        }
+        xml.push("<object id=\"$next\" type=\"model\" name=\"$name\"><components>")
+        for v in volumes { xml.push("<component objectid=\"${v.mesh}\"/>") }
+        xml.push("</components></object>")
+    }
+    let area = 0.0
+    for f in 0..p.mesh.faces.len() { area += p.mesh.face_area(f) }
+    next += 1
+    Object3mf { id: next - 1, name: p.name.clone(), box: p.mesh.aabb(), area, volumes: move volumes }
+}
+priv fn put_mesh(mut xml: str, mut volumes: Vec<Volume3mf>, id: u64, name: str, solids: [Solid3mf], extruders: u64, layout: Layout3mf) {
+    let slot = solids[0].slot
+    xml.push("<object id=\"$id\" type=\"model\"$name pid=\"1\" pindex=\"$slot\"><mesh><vertices>")
+    for s in solids { for v in s.points {
+        put_number(mut xml, "<vertex x=\"", v.x)
+        put_number(mut xml, "\" y=\"", v.y)
+        put_number(mut xml, "\" z=\"", v.z)
+        xml.push("\"/>")
+    } }
+    xml.push("</vertices><triangles>")
+    let (points, done): (u64, u64) = (0, 0)
+    for s in solids {
+        let extruder = s.slot % extruders + 1
+        for t in s.tris {
+            xml.push("<triangle v1=\"${points + t.at[0]}\" v2=\"${points + t.at[1]}\" v3=\"${points + t.at[2]}\"")
+            if t.slot != slot { xml.push(" pid=\"1\" p1=\"${t.slot}\"") }
+            let own = t.slot % extruders + 1
+            // Bambu Studio and OrcaSlicer read no other word than theirs, though the format allows none without a prefix.
+            if own != extruder { xml.push(" ${if layout == .OneMesh { "slic3rpe:mmu_segmentation" } else { "paint_color" }}=\"${paint_code(own)}\"") }
+            xml.push("/>")
+        }
+        volumes.push(Volume3mf { mesh: id, name: s.name.clone(), extruder, first: done, last: done + s.tris.len() - 1, modifier: s.modifier })
+        points += s.points.len()
+        done += s.tris.len()
+    }
+    xml.push("</triangles></mesh></object>")
+}
+priv fn put_number(mut xml: str, before: str, x: f64) {
+    xml.push(before)
+    sc.fmt.push_coord(mut xml, x)
+}

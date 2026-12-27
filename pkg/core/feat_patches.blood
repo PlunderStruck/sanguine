@@ -1,0 +1,113 @@
+namespace sc.feat
+
+/// The measures of every face that has a plane, and of the whole mesh.
+priv struct Facts {
+    /// Faces whose corners all exist.
+    ok: Vec<bool>
+    n: Vec<sc.V3>
+    area: Vec<f64>
+    mid: Vec<sc.V3>
+    bounds: sc.Aabb
+    /// Diagonal of the bounds.
+    size: f64
+    total: f64
+}
+priv fn facts(m: sc.Mesh) -> Facts {
+    let count = m.faces.len()
+    let f = Facts {
+        ok: Vec.with_capacity(count), n: Vec.with_capacity(count), area: Vec.with_capacity(count), mid: Vec.with_capacity(count)
+        bounds: sc.Aabb.empty(), size: 0.0, total: 0.0
+    }
+    for fi in 0..count {
+        let ring = m.faces[fi].ring.view()
+        let ok = sc.check.is_sound(m, fi)
+        f.ok.push(ok)
+        f.n.push(if ok { m.face_normal(fi) } else { sc.ZERO })
+        f.area.push(if ok { m.face_area(fi) } else { 0.0 })
+        f.mid.push(if ok { m.face_middle(fi) } else { sc.ZERO })
+        if ok { for v in ring { f.bounds.include(m.verts[v]) } }
+        f.total += f.area[fi]
+    }
+    if f.bounds.is_valid() { f.size = f.bounds.size().len() }
+    f
+}
+/// Whether a face is more than a sliver, so that its normal means something.
+@inline priv fn has_plane(f: Facts, fi: u64) -> bool { f.area[fi] > 1e-16 * f.size * f.size && f.n[fi].len_sq() > 0.5 }
+
+/// Neighbouring faces that lie in one plane.
+priv struct Patch { faces: Vec<u64>, n: sc.V3, mid: sc.V3, area: f64, bounds: sc.Aabb }
+priv struct Patches { list: Vec<Patch>, of_face: Vec<Option<u32>> }
+
+@inline priv fn cos_deg(deg: f64) -> f64 { std.f64.cos(deg * (std.f64.PI / 180.0)) }
+
+/// Faces of one patch turn at most this many degrees away from its first face.
+priv const FLAT_DEG: f64 = 1.5
+priv fn patches(m: sc.Mesh, f: Facts, links: sc.check.Links) -> Patches {
+    let out = Patches { list: [], of_face: Vec.filled(m.faces.len(), .None) }
+    let flat = cos_deg(FLAT_DEG)
+    let off = 1e-4 * f.size
+    for seed in 0..m.faces.len() {
+        if out.of_face[seed] is .Some(_) || !has_plane(f, seed) { continue }
+        let id: Option<u32> = .Some(out.list.len().to_u32())
+        let n0 = f.n[seed]
+        let c0 = f.mid[seed]
+        let p = Patch { faces: [seed], n: sc.ZERO, mid: sc.ZERO, area: 0.0, bounds: sc.Aabb.empty() }
+        out.of_face[seed] = id
+        let at: u64 = 0
+        while at < p.faces.len() {
+            let fi = p.faces[at]
+            at += 1
+            p.area += f.area[fi]
+            p.n = p.n.add_scaled(f.n[fi], f.area[fi])
+            p.mid = p.mid.add_scaled(f.mid[fi].sub(c0), f.area[fi])
+            for v in m.faces[fi].ring.view() { p.bounds.include(m.verts[v]) }
+            for next in links.of(fi) {
+                let nb = next.to_u64()
+                if out.of_face[nb] is .Some(_) || !has_plane(f, nb) || n0.dot(f.n[nb]) < flat { continue }
+                if std.f64.abs(f.mid[nb].sub(c0).dot(n0)) > off { continue }
+                if !(m.faces[nb].ring.view().all { v => std.f64.abs(m.verts[v].sub(c0).dot(n0)) <= 2.5 * off }) { continue }
+                out.of_face[nb] = id
+                p.faces.push(nb)
+            }
+        }
+        p.n = p.n.div(p.area).normalized()
+        p.mid = c0.add(p.mid.div(p.area))
+        out.list.push(move p)
+    }
+    out
+}
+
+/// The flat sides that no cylinder claimed, largest first.
+priv fn planes_of(m: sc.Mesh, f: Facts, p: Patches, claimed: [bool]) -> Vec<sc.feat.PlanarRegion> {
+    let out: Vec<sc.feat.PlanarRegion> = []
+    for i in 0..p.list.len() {
+        let q = p.list[i]
+        if claimed[i] || q.area < 1e-5 * f.total { continue }
+        let (n, offset) = exact_plane(m, q, 1e-4 * f.size) ?? (q.n, q.n.dot(q.mid))
+        out.push(sc.feat.PlanarRegion {
+            orientation: orient_label(n), normal: sc.check.triple(n), offset, area: q.area, centroid: sc.check.triple(q.mid)
+            bbox_min: sc.check.triple(q.bounds.min), bbox_max: sc.check.triple(q.bounds.max), span: sc.check.triple(q.bounds.size())
+            face_count: q.faces.len()
+        })
+    }
+    out.sort_by { a, b =>
+        b.area.cmp(a.area).then(a.orientation.cmp(b.orientation)).then(a.offset.cmp(b.offset))
+    }
+    out.truncate(16)
+    out
+}
+/// The normal and offset of the one exact plane all faces of a patch were made on.
+priv fn exact_plane(m: sc.Mesh, p: Patch, tol: f64) -> Option<(sc.V3, f64)> {
+    let .Some(first) = m.faces[p.faces[0]].surface else { return .None }
+    if first.id.to_u64() >= m.surfaces.len() { return .None }
+    let s = m.surfaces[first.id.to_u64()]
+    if !(s.shape is .Plane) || !s.is_valid() { return .None }
+    let n = s.oriented_normal(s.origin, first.same_sense)
+    if n.dot(p.n) < 0.999 { return .None }
+    for fi in p.faces {
+        let .Some(r) = m.faces[fi].surface else { return .None }
+        if r.id.to_u64() >= m.surfaces.len() || !s.same_oriented_plane(first.same_sense, m.surfaces[r.id.to_u64()], r.same_sense, tol) { return .None }
+        if (m.faces[fi].ring.view().any { v => std.f64.abs(m.verts[v].sub(s.origin).dot(n)) > tol }) { return .None }
+    }
+    .Some((n, n.dot(s.origin)))
+}

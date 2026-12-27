@@ -1,0 +1,494 @@
+namespace sc.bevel
+
+/// Where the strip of one selected edge ends at a vertex: its points from the `cw` face to the `ccw` face, and
+/// which of them the generators end at. Points between two generators lie where a lane meets an edge.
+priv struct End { ids: Vec<u64>, marks: Vec<u64> }
+/// A new face at an old vertex, and the old face it takes its looks from. Where it could be any of several,
+/// `among` is the number of the list of them in `Skin.touched`, else NONE.
+priv struct Patch { v: u64, ring: sc.Ring, face: u64, among: u64 }
+
+/// The new skin at every vertex a selected edge ends at.
+priv struct Skin {
+    spots: Vec<Spot>
+    /// The first corner number of each face.
+    starts: Vec<u64>
+    /// What replaces each old corner, in the order of its face. Empty where nothing changes.
+    at: Vec<Vec<u64>>
+    /// The strip ends of each selected edge at its lower and its higher vertex.
+    low: Vec<End>
+    high: Vec<End>
+    patches: Vec<Patch>
+    /// For each selected edge, the circles its strip follows at the lower and the higher vertex.
+    rounds: Vec<(Option<Round>, Option<Round>)>
+    balls: Vec<Ball>
+    /// `ring_pull` for each number of points round a ring net that came up so far.
+    pulls: Map<u64, Vec<f64>> = Map.new()
+    /// The old faces round each corner that has patches of its own.
+    touched: Vec<Vec<u64>> = []
+}
+/// Corner faces from patch `from` up to `to` that lie on a ball, or on a ring round `axis` when there is one.
+/// Places are measured from vertex `v`; `middle` is on the axis.
+@derive(Copy) priv struct Ball { v: u64, from: u64, to: u64, middle: sc.V3, radius: f64, axis: sc.V3, major: f64 }
+priv fn add_spot(mut k: Skin, m: sc.Mesh, v: u64, shift: sc.V3) -> u64 {
+    k.spots.push(Spot { v, base: m.verts[v], shift })
+    k.spots.len() - 1
+}
+priv fn corner_no(k: Skin, c: sc.Corner) -> u64 { k.starts[c.face.to_u64()] + c.pos.to_u64() }
+
+/// What stays the same while the vertices are worked out one by one.
+///
+/// `tol` is the error allowed next to the size of the bevel, `size_tol` next to the size of the part. `grid` asks for
+/// squares instead of triangles on corners of three edges.
+priv struct Work { m: sc.Mesh, picked: Picked, regions: Regions, form: Form, reach: Vec<(Reach, Reach)>, tol: f64, size_tol: f64, grid: bool }
+
+/// The faces between two spokes, grouped by region, counter-clockwise. Entries are places in the fan.
+priv struct Sector { a: u64, b: u64, groups: Vec<Vec<u64>>, gap: bool }
+
+priv fn sector_between(w: Work, fan: Fan, spokes: [Spoke], a: u64, b: u64) -> Sector {
+    let out = Sector { a, b, groups: [], gap: false }
+    let i = spokes[a].ccw
+    let last: u64 = NONE
+    loop {
+        let group = w.regions.of[fan.at[i].face.to_u64()]
+        if group == last && !out.gap { out.groups[out.groups.len() - 1].push(i) } else { out.groups.push([i]) }
+        last = group
+        if i == spokes[b].cw { break }
+        if !fan.closed && i + 1 == fan.at.len() { out.gap = true }
+        i = place_after(fan, i)
+    }
+    out
+}
+
+/// Replace the corners of a group by the points `ids`, given counter-clockwise.
+priv fn put_group(mut k: Skin, fan: Fan, group: [u64], ids: [u64]) {
+    for i in 0..group.len() {
+        // Read in the order of the faces, the last corner of the group comes first.
+        k.at[corner_no(k, fan.at[group[i]])] = if i + 1 == group.len() { turned(ids) } else { [ids[0]] }
+    }
+}
+
+/// The spokes of a vertex.
+priv fn spokes_at(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> Vec<Spoke> {
+    let out: Vec<Spoke> = []
+    let m = w.m
+    for i in 0..fan.at.len() {
+        let far = far_end(fan, m, i)
+        let .Some(e) = adj.find(fan.v, far) else { continue }
+        let edge = w.picked.at[e]
+        if edge == NONE { continue }
+        let ccw = i
+        let cw = place_before(fan, i)
+        let f_ccw = fan.at[ccw].face.to_u64()
+        let f_cw = fan.at[cw].face.to_u64()
+        let chord = m.verts[far].sub(m.verts[fan.v]).normalized()
+        let n_ccw = fan.normal[ccw]
+        let n_cw = fan.normal[cw]
+        let flat_ccw = w.regions.normal[w.regions.of[f_ccw]]
+        let flat_cw = w.regions.normal[w.regions.of[f_cw]]
+        let dir = chord
+        if is_seam(m, f_ccw, f_cw, fan.v, far, w.size_tol) {
+            n_ccw = flat_ccw
+            n_cw = flat_cw
+        } else if n_ccw != flat_ccw || n_cw != flat_cw {
+            // The edge is a chord of a curve; at the vertex the curve runs along both exact surfaces.
+            let t = n_ccw.cross(n_cw)
+            if t.len() > 1e-3 { dir = t.normalized().scale(if t.dot(chord) < 0.0 { -1.0 } else { 1.0 }) }
+        }
+        let into_ccw = n_ccw.cross(dir).normalized()
+        let into_cw = dir.cross(n_cw).normalized()
+        let (first, second) = w.reach[edge]
+        let low = fan.v < far
+        let swap = w.picked.first[edge].face.to_u64() != f_ccw || w.picked.first[edge].face == w.picked.second[edge].face
+        let reach_ccw = reach_of(if swap { second } else { first }, low)
+        let reach_cw = reach_of(if swap { first } else { second }, low)
+        if w.form.by_radius {
+            // An arc of radius r between two faces starts r * tan(half the bend) from the edge.
+            let k = std.f64.tan((std.f64.PI - std.f64.atan2(into_cw.cross(into_ccw).len(), into_cw.dot(into_ccw))) / 2.0)
+            reach_ccw *= k
+            reach_cw *= k
+        }
+        out.push(Spoke {
+            edge, dir, cw, ccw, into_cw, into_ccw, reach_cw, reach_ccw
+            convex: into_ccw.dot(n_cw) < 0.0
+            round: round_of(into_cw.scale(reach_cw), into_ccw.scale(reach_ccw), w.form)
+            pts: bend(into_cw.scale(reach_cw), into_ccw.scale(reach_ccw), w.form)
+        })
+    }
+    out
+}
+
+/// Where a line at distance `reach` beside spoke `s` meets the edge at place `i`: its direction and how far along it.
+/// None where that edge runs on in nearly the same line as the spoke, so that they meet far off or never.
+priv fn slide(m: sc.Mesh, fan: Fan, i: u64, s: Spoke, into: sc.V3, reach: f64) -> Option<(sc.V3, f64)> {
+    let along = m.verts[far_end(fan, m, i)].sub(m.verts[fan.v])
+    let u = along.normalized()
+    let k = u.dot(into)
+    if u.dot(s.dir) > 0.0 && k > 1e-9 { return .Some((u, reach / k)) }
+    if std.f64.abs(k) < 1e-3 || (k < 0.1 && k > -0.1 && reach / k < 0.0) { return .None }
+    if std.f64.abs(k) < 0.5 && reach / k > 0.45 * along.len() { return .None }
+    .Some((u, reach / k))
+}
+
+/// The one point that lies at the asked distance from both spokes, when all faces between them point the same way.
+priv fn miter(w: Work, fan: Fan, a: Spoke, b: Spoke, s: Sector) -> Option<sc.V3> {
+    if s.gap { return .None }
+    let first = fan.normal[a.ccw]
+    for g in s.groups {
+        for i in g { if fan.normal[i].cross(first).len() > 3e-5 || fan.normal[i].dot(first) < 0.0 { return .None } }
+    }
+    let c = a.into_ccw.dot(b.into_cw)
+    if c < -0.9999 { return .None }
+    let mean = (a.reach_ccw + b.reach_cw) / 2.0
+    let out = a.into_ccw.add(b.into_cw).scale(mean / (1.0 + c))
+    let odd = (a.reach_ccw - b.reach_cw) / 2.0
+    if std.f64.abs(odd) > 1e-12 * mean {
+        let gap = a.into_ccw.sub(b.into_cw)
+        if gap.len() < 1e-6 { return .None }
+        out = out.add(gap.scale(2.0 * odd / gap.len_sq()))
+    }
+    if s.groups.len() > 1 && s.groups.len() < fan.at.len() && 1.0 - c < 1e-6 {
+        // Straight on along a round wall: stay on the line up the wall, which is an edge of the model.
+        let i = s.groups[1][0]
+        if slide(w.m, fan, i, a, a.into_ccw, mean) is .Some(hit) {
+            let (u, d) = hit
+            if s.groups.len() == 2 && u.dot(first) < 1e-6 && u.dot(first) > -1e-6 { return .Some(u.scale(d)) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn put_end(mut k: Skin, w: Work, fan: Fan, s: Spoke, move ids: Vec<u64>, move marks: Vec<u64>) {
+    let e = End { ids: move ids, marks: move marks }
+    if w.picked.keys[s.edge].0 == fan.v { k.low[s.edge] = move e } else { k.high[s.edge] = move e }
+}
+priv fn turned(list: [u64]) -> Vec<u64> { [list[list.len() - 1 - i] for i in 0..list.len()] }
+priv fn every(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+/// Cut the generators of a strip with the plane through the vertex and the points `p` and `q`, its two outer points.
+priv fn cut_across(s: Spoke, p: sc.V3, q: sc.V3, normal: sc.V3) -> Vec<sc.V3> {
+    let n = s.pts.len() - 1
+    let k = s.dir.dot(normal)
+    [if i == 0 { p } else if i == n { q } else { s.pts[i].add_scaled(s.dir, p.sub(s.pts[i]).dot(normal) / k) } for i in 0..n + 1]
+}
+
+/// Give both strips at a vertex the points of a track that `a` ran down and `b` ran up.
+priv fn put_track(mut k: Skin, w: Work, fan: Fan, a: Option<u64>, b: Option<u64>, spokes: [Spoke], t: Track) -> Vec<u64> {
+    let ids = [add_spot(mut k, w.m, fan.v, p) for p in t.pts]
+    if a is .Some(ai) {
+        let part = [i for i in 0..ids.len() if i <= last_mark(t.gen_a)]
+        let down = turned([ids[i] for i in part])
+        let gens = turned([t.gen_a[i] for i in part])
+        put_end(mut k, w, fan, spokes[ai], down, marks_of(gens))
+    }
+    if b is .Some(bi) {
+        let part = [i for i in 0..ids.len() if i <= last_mark(t.gen_b)]
+        put_end(mut k, w, fan, spokes[bi], [ids[i] for i in part], marks_of([t.gen_b[i] for i in part]))
+    }
+    ids
+}
+priv fn last_mark(gens: [u64]) -> u64 {
+    let out: u64 = 0
+    for i in 0..gens.len() { if gens[i] != NONE { out = i } }
+    out
+}
+priv fn marks_of(gens: [u64]) -> Vec<u64> { [i for i in 0..gens.len() if gens[i] != NONE] }
+
+/// The walls of a sector from group `from` to group `to`, either way round.
+priv fn walls_of(w: Work, fan: Fan, s: Sector, from: u64, to: u64) -> Vec<Wall> {
+    let out: Vec<Wall> = []
+    let g = from
+    loop {
+        let normal = w.regions.normal[w.regions.of[fan.at[s.groups[g][0]].face.to_u64()]]
+        // The edge to the next group is the first edge of the later one of the two.
+        let next = if to >= from { g + 1 } else { g }
+        let edge = if g == to { sc.ZERO } else { w.m.verts[far_end(fan, w.m, s.groups[next][0])].sub(w.m.verts[fan.v]).normalized() }
+        out.push(Wall { normal, edge })
+        if g == to { break }
+        g = if to >= from { g + 1 } else { g - 1 }
+    }
+    out
+}
+
+/// Where two edges run on in almost one line but reach unequally far into the face between them, their borders would
+/// only meet far away. There both strips change over to the mean of the two.
+priv fn even_out(w: Work, fan: Fan, mut spokes: Vec<Spoke>) {
+    // First change both sides of a strip alike, which keeps a round one round. Strips that reach unequally far to
+    // begin with can still be apart on one side; that side then changes alone.
+    for alike in [true, false] {
+        for i in 0..spokes.len() {
+            let j = if i + 1 == spokes.len() { 0 } else { i + 1 }
+            let a = spokes[i]
+            let b = spokes[j]
+            let odd = std.f64.abs(a.reach_ccw - b.reach_cw)
+            let mean = (a.reach_ccw + b.reach_cw) / 2.0
+            if i == j || a.dir.dot(b.dir) > -0.9 || odd <= 1e-9 * mean { continue }
+            let room = std.f64.min(w.m.verts[far_end(fan, w.m, a.ccw)].sub(w.m.verts[fan.v]).len(), w.m.verts[far_end(fan, w.m, b.ccw)].sub(w.m.verts[fan.v]).len())
+            if odd <= 0.3 * room * a.dir.cross(b.dir).len() { continue }
+            let by_a = mean / a.reach_ccw
+            let by_b = mean / b.reach_cw
+            rescale(mut spokes[i], if alike { by_a } else { 1.0 }, by_a, w.form)
+            rescale(mut spokes[j], by_b, if alike { by_b } else { 1.0 }, w.form)
+        }
+    }
+}
+priv fn rescale(mut s: Spoke, by_cw: f64, by_ccw: f64, form: Form) {
+    s.reach_cw *= by_cw
+    s.reach_ccw *= by_ccw
+    s.round = round_of(s.into_cw.scale(s.reach_cw), s.into_ccw.scale(s.reach_ccw), form)
+    s.pts = bend(s.into_cw.scale(s.reach_cw), s.into_ccw.scale(s.reach_ccw), form)
+}
+
+/// Work out everything at one vertex, from the way `way` to join strips on. Gives the way taken.
+priv fn solve_vertex(w: Work, adj: sc.EdgeAdjacency, fan: Fan, way: u64, mut k: Skin) -> u64 fails { sc.Error } {
+    let spokes = spokes_at(w, adj, fan)
+    even_out(w, fan, mut spokes)
+    for s in spokes { if w.picked.keys[s.edge].0 == fan.v { k.rounds[s.edge].0 = s.round } else { k.rounds[s.edge].1 = s.round } }
+    join(w, fan, spokes, way, mut k)?
+}
+/// How many ways there are to join strips at a vertex: the ones that fit best, a net over the corner that always
+/// gives something, a flat step, every split into edges that go on and edges that stop short, and a net between
+/// strips cut off straight.
+priv const WAYS: u64 = 20
+/// Join the strips at a vertex in the first way that fits, from `way` on. A later way is asked for when the skin of an
+/// earlier one turned out to run through itself. Gives the way taken, `WAYS` when none is left.
+priv fn join(w: Work, fan: Fan, spokes: [Spoke], way: u64, mut k: Skin) -> u64 fails { sc.Error } {
+    let n = spokes.len()
+    if n == 1 {
+        let s = sector_between(w, fan, spokes, 0, 0)
+        if s.gap {
+            end_at_border(w, fan, spokes[0], s, mut k)?
+            return WAYS
+        }
+        if way == 0 && end_on_walls(w, fan, spokes, s, mut k) { return 0 }
+        fill_corner(w, fan, spokes, [s], [.None], way > 1, mut k)
+        return if way > 1 { WAYS } else { 1 }
+    }
+    let sectors = [sector_between(w, fan, spokes, i, if i + 1 == n { 0 } else { i + 1 }) for i in 0..n]
+    let flat = [miter(w, fan, spokes[i], spokes[if i + 1 == n { 0 } else { i + 1 }], sectors[i]) for i in 0..n]
+    if sectors.any({ s => s.gap }) {
+        if n == 2 && pass_through(w, fan, spokes, sectors, flat, mut k) { return WAYS }
+        fail sc.err("bevel: selected edges meet at an open border at ${place(w.m.verts[fan.v])}; close the model or leave one of them out")
+    }
+    let out = sharp_bends_out(w, fan, spokes)
+    for at in way..WAYS {
+        let done = match at {
+            0 => (n == 2 && pass_through(w, fan, spokes, sectors, flat, mut k)) || (n == 3 && flat.all({ f => f.is_some() }) && inner_corner(w, fan, spokes, sectors, [f ?? sc.ZERO for f in flat], mut k))
+            1 => stop_short(w, fan, spokes, [s.convex != out for s in spokes], mut k)?
+            2 => n == 2 && cross_over(w, fan, spokes, sectors, flat, mut k)
+            3 => n == 2 && over_creases(w, fan, spokes, sectors, flat, mut k)
+            4 => {
+                fill_corner(w, fan, spokes, sectors, flat, false, mut k)
+                true
+            }
+            5 => n == 2 && step_between(w, fan, spokes, sectors, mut k)
+            _ => stop_short(w, fan, spokes, [((at - 5) >> std.num.min(i, 63)) % 2 == 1 for i in 0..n], mut k)?
+        }
+        if done { return at }
+    }
+    fill_corner(w, fan, spokes, sectors, flat, true, mut k)
+    WAYS
+}
+
+/// One edge that ends where the skin is open: cut the strip straight along the border.
+priv fn end_at_border(w: Work, fan: Fan, a: Spoke, s: Sector, mut k: Skin) fails { sc.Error } {
+    let v = w.m.verts[fan.v]
+    let last = fan.at.len() - 1
+    let edge = w.m.faces[fan.at[last].face.to_u64()].ring
+    let before = ring_before(edge, fan.at[last].pos.to_u64())
+    let u = w.m.verts[before].sub(v).normalized()
+    let first = slide(w.m, fan, 0, a, a.into_cw, a.reach_cw)
+    let reach = u.dot(a.into_ccw)
+    let ok = s.groups.len() == 2 && reach > 0.1
+    if first is .Some(hit) && ok {
+        let p = hit.0.scale(hit.1)
+        let q = u.scale(a.reach_ccw / reach)
+        let normal = p.cross(q).normalized()
+        if std.f64.abs(normal.dot(a.dir)) > 0.1 {
+            let ids = [add_spot(mut k, w.m, fan.v, x) for x in cut_across(a, p, q, normal)]
+            put_end(mut k, w, fan, a, ids.clone(), every(ids.len()))
+            put_group(mut k, fan, s.groups[0], [ids[ids.len() - 1]])
+            put_group(mut k, fan, s.groups[1], [ids[0]])
+            return
+        }
+    }
+    fail sc.err("bevel: an edge ends at an open border at ${place(v)} where it cannot be cut off cleanly; close the model first")
+}
+
+/// One edge that ends at the vertex: trim its strip with the faces it runs into.
+priv fn end_on_walls(w: Work, fan: Fan, spokes: [Spoke], s: Sector, mut k: Skin) -> bool {
+    let a = spokes[0]
+    let m = s.groups.len() - 1
+    if m < 2 { return false }
+    let .Some(start) = slide(w.m, fan, s.groups[1][0], a, a.into_ccw, a.reach_ccw) else { return false }
+    let .Some(stop) = slide(w.m, fan, s.groups[m][0], a, a.into_cw, a.reach_cw) else { return false }
+    let t = Track { pts: [], gen_a: [], gen_b: [], turns: [] }
+    add_mark(mut t, start.0.scale(start.1), a.pts.len() - 1, NONE)
+    if !run_out(mut t, a, false, true, walls_of(w, fan, s, 1, m - 1), w.tol) { return false }
+    let end = t.pts.len() - 1
+    if t.pts[end].sub(stop.0.scale(stop.1)).len() > 100.0 * w.tol { return false }
+    t.pts[end] = stop.0.scale(stop.1)
+    let ids = put_track(mut k, w, fan, .Some(0), .None, spokes, t)
+    put_group(mut k, fan, s.groups[0], [ids[0]])
+    let from: u64 = 0
+    for g in 1..m {
+        let to = if g <= t.turns.len() { t.turns[g - 1] } else { end }
+        put_group(mut k, fan, s.groups[g], ids[from..to + 1])
+        from = to
+    }
+    put_group(mut k, fan, s.groups[m], [ids[end]])
+    true
+}
+
+/// Two edges that run on in one line or one smooth curve share a straight cut across both strips.
+priv fn pass_through(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], flat: [Option<sc.V3>], mut k: Skin) -> bool {
+    for i in 0..2u64 { if flat[i] is .Some(start) { if pass_beside(w, fan, spokes, sectors, flat, i, start, mut k) { return true } } }
+    false
+}
+priv fn pass_beside(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], flat: [Option<sc.V3>], i: u64, start: sc.V3, mut k: Skin) -> bool {
+    let a = spokes[i]
+    let b = spokes[1 - i]
+    if a.dir.dot(b.dir) > -0.999 || a.dir.cross(b.dir).len() > 1e-5 { return false }
+    let back = sectors[1 - i]
+    let other = flat[1 - i]
+    if other.is_none() {
+        // A round wall: the two strips meet on the line up the wall.
+        if back.groups.len() != 2 || back.gap { return false }
+        let edge = back.groups[1][0]
+        let p = slide(w.m, fan, edge, b, b.into_ccw, b.reach_ccw)
+        let q = slide(w.m, fan, edge, a, a.into_cw, a.reach_cw)
+        if p is .Some(x) && q is .Some(y) { if std.f64.abs(x.1 - y.1) <= 1e-6 * std.f64.abs(x.1) { other = .Some(x.0.scale((x.1 + y.1) / 2.0)) } }
+    }
+    let .Some(far) = other else { return false }
+    let normal = start.cross(far)
+    normal = if normal.len() < 1e-9 * start.len() * far.len() { a.dir } else { normal.normalized() }
+    if std.f64.abs(normal.dot(a.dir)) < 0.1 { return false }
+    // `a` arrives at `start` on its ccw side, `b` leaves from it on its cw side.
+    let up = cut_across(b, start, far, normal)
+    let down = cut_across(a, far, start, normal)
+    let n = up.len() - 1
+    for j in 0..n + 1 { if up[j].sub(down[n - j]).len() > 1e-5 * (start.len() + far.len()) { return false } }
+    let ids = [add_spot(mut k, w.m, fan.v, up[j].add(down[n - j]).scale(0.5)) for j in 0..n + 1]
+    put_end(mut k, w, fan, b, ids.clone(), every(n + 1))
+    put_end(mut k, w, fan, a, [ids[n - j] for j in 0..n + 1], every(n + 1))
+    for g in sectors[i].groups { put_group(mut k, fan, g, [ids[0]]) }
+    for g in back.groups { put_group(mut k, fan, g, [ids[n]]) }
+    true
+}
+
+/// Two edges whose strips run on into each other while the faces beside them bend at the vertex. The strips reach the
+/// bend at slightly different places, so both change over to the middle between them.
+priv fn over_creases(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], flat: [Option<sc.V3>], mut k: Skin) -> bool {
+    if spokes[0].convex != spokes[1].convex { return false }
+    let tips: Vec<sc.V3> = []
+    for i in 0..2u64 {
+        let a = spokes[i]
+        let b = spokes[1 - i]
+        if flat[i] is .Some(p) {
+            tips.push(p)
+            continue
+        }
+        if sectors[i].gap || sectors[i].groups.len() != 2 { return false }
+        let bend = sectors[i].groups[1][0]
+        let .Some(x) = slide(w.m, fan, bend, a, a.into_ccw, a.reach_ccw) else { return false }
+        let .Some(y) = slide(w.m, fan, bend, b, b.into_cw, b.reach_cw) else { return false }
+        if x.1 <= 0.0 || y.1 <= 0.0 || std.f64.abs(x.1 - y.1) > MOST_APART * std.f64.min(x.1, y.1) { return false }
+        tips.push(x.0.scale((x.1 + y.1) / 2.0))
+    }
+    let a = spokes[0]
+    let b = spokes[1]
+    let (start, far) = (tips[0], tips[1])
+    let normal = start.cross(far)
+    normal = if normal.len() < 1e-6 * start.len() * far.len() { a.dir.sub(b.dir).normalized() } else { normal.normalized() }
+    if std.f64.abs(normal.dot(a.dir)) < 0.1 || std.f64.abs(normal.dot(b.dir)) < 0.1 { return false }
+    let up = cut_across(b, start, far, normal)
+    let down = cut_across(a, far, start, normal)
+    let n = up.len() - 1
+    for j in 0..n + 1 { if up[j].sub(down[n - j]).len() > MOST_APART * std.f64.min(start.len(), far.len()) { return false } }
+    let ids = [add_spot(mut k, w.m, fan.v, up[j].add(down[n - j]).scale(0.5)) for j in 0..n + 1]
+    put_end(mut k, w, fan, b, ids.clone(), every(n + 1))
+    put_end(mut k, w, fan, a, [ids[n - j] for j in 0..n + 1], every(n + 1))
+    for g in sectors[0].groups { put_group(mut k, fan, g, [ids[0]]) }
+    for g in sectors[1].groups { put_group(mut k, fan, g, [ids[n]]) }
+    true
+}
+/// Strips further apart than this, as a part of their reach, do not run on into each other.
+priv const MOST_APART: f64 = 0.4
+
+/// Two creases that run on into each other, but whose strips reach the bend between them at quite different places:
+/// both end there, and a flat step closes the gap.
+priv fn step_between(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], mut k: Skin) -> bool {
+    if spokes[0].convex != spokes[1].convex { return false }
+    // For both sides of the vertex, where the first strip ends and where the second one does.
+    let tips: Vec<(sc.V3, sc.V3)> = []
+    for i in 0..2u64 {
+        let s = sectors[i]
+        if s.gap || s.groups.len() != 2 { return false }
+        let bend = s.groups[1][0]
+        let .Some(x) = slide(w.m, fan, bend, spokes[i], spokes[i].into_ccw, spokes[i].reach_ccw) else { return false }
+        let .Some(y) = slide(w.m, fan, bend, spokes[1 - i], spokes[1 - i].into_cw, spokes[1 - i].reach_cw) else { return false }
+        if x.1 <= 0.0 || y.1 <= 0.0 { return false }
+        tips.push(if i == 0 { (x.0.scale(x.1), y.0.scale(y.1)) } else { (y.0.scale(y.1), x.0.scale(x.1)) })
+    }
+    let less = tips[0].0.len() < tips[0].1.len()
+    if less != (tips[1].0.len() < tips[1].1.len()) { return false }
+    let normal = tips[0].0.cross(tips[1].0).normalized()
+    if std.f64.abs(normal.dot(spokes[0].dir)) < 0.1 || std.f64.abs(normal.dot(spokes[1].dir)) < 0.1 { return false }
+    let own = [add_spot(mut k, w.m, fan.v, p) for p in cut_across(spokes[0], tips[1].0, tips[0].0, normal)]
+    let other = [add_spot(mut k, w.m, fan.v, p) for p in cut_across(spokes[1], tips[0].1, tips[1].1, normal)]
+    let n = own.len() - 1
+    put_end(mut k, w, fan, spokes[0], own.clone(), every(n + 1))
+    put_end(mut k, w, fan, spokes[1], other.clone(), every(n + 1))
+    // The faces beside the strip that ends nearer to the vertex run on along the step.
+    let near: Vec<u64> = [own[n], other[0]]
+    let far: Vec<u64> = [other[n], own[0]]
+    put_group(mut k, fan, sectors[0].groups[0], if less { near } else { [own[n]].to_vec() })
+    put_group(mut k, fan, sectors[0].groups[1], if less { [other[0]].to_vec() } else { near })
+    put_group(mut k, fan, sectors[1].groups[0], if less { [other[n]].to_vec() } else { far })
+    put_group(mut k, fan, sectors[1].groups[1], if less { far } else { [own[0]].to_vec() })
+    let ring = own.clone()
+    ring.append_copy(other)
+    k.patches.push(Patch { v: fan.v, ring: sc.Ring.from(ring), face: fan.at[spokes[0].ccw].face.to_u64(), among: NONE })
+    true
+}
+
+/// Two edges that meet at an angle: their strips run into each other, and what is left over of one runs on
+/// over the faces behind the vertex.
+priv fn cross_over(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], flat: [Option<sc.V3>], mut k: Skin) -> bool {
+    for i in 0..2u64 { if flat[i] is .Some(start) { if cross_from(w, fan, spokes, sectors, i, start, mut k) { return true } } }
+    false
+}
+priv fn cross_from(w: Work, fan: Fan, spokes: [Spoke], sectors: [Sector], i: u64, start: sc.V3, mut k: Skin) -> bool {
+    let a = spokes[i]
+    let b = spokes[1 - i]
+    let back = sectors[1 - i]
+    if back.gap || back.groups.len() < 2 { return false }
+    let .Some(t) = seam(a, b, start, w.tol) else { return false }
+    let m = back.groups.len() - 1
+    let met = t.pts.len() - 1
+    let done_a = t.gen_a[met] == 0
+    let done_b = t.gen_b[met] == b.pts.len() - 1
+    if done_a && done_b {
+        let edge = w.m.verts[far_end(fan, w.m, back.groups[1][0])].sub(w.m.verts[fan.v]).normalized()
+        if m != 1 || t.pts[met].cross(edge).len() > 100.0 * w.tol { return false }
+        t.pts[met] = edge.scale(t.pts[met].dot(edge))
+    } else if done_a {
+        if !run_out(mut t, b, true, false, walls_of(w, fan, back, m, 1), w.tol) { return false }
+    } else if !run_out(mut t, a, false, true, walls_of(w, fan, back, 0, m - 1), w.tol) { return false }
+    let ids = put_track(mut k, w, fan, .Some(i), .Some(1 - i), spokes, t)
+    for g in sectors[i].groups { put_group(mut k, fan, g, [ids[0]]) }
+    let end = ids.len() - 1
+    if done_a && done_b {
+        put_group(mut k, fan, back.groups[0], [ids[end]])
+        put_group(mut k, fan, back.groups[1], [ids[end]])
+        return true
+    }
+    let from = met
+    for step in 0..m {
+        let to = if step < t.turns.len() { t.turns[step] } else { end }
+        // `b` runs back over the walls from `a`, so its points come clockwise.
+        if done_a { put_group(mut k, fan, back.groups[m - step], [ids[to - j] for j in 0..to + 1 - from]) } else { put_group(mut k, fan, back.groups[step], ids[from..to + 1]) }
+        from = to
+    }
+    put_group(mut k, fan, back.groups[if done_a { 0 } else { m }], [ids[end]])
+    true
+}

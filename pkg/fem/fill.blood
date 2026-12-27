@@ -1,0 +1,220 @@
+namespace sc.fem
+
+/// Below this share a cell counts as empty, and this close to one as full.
+priv const NOTHING: f64 = 1e-9
+/// What a cell holds: nothing, all of it, or a part whose weights are entry `kind - CUT`.
+priv const EMPTY: u32 = 0
+priv const FULL: u32 = 1
+priv const CUT: u32 = 2
+
+/// How the solid fills a grid. The surface is not rounded to the cells: a cell it passes through gets 125 weights that
+/// integrate any polynomial of an element over exactly the part of the cell inside the solid.
+struct Fill { grid: Grid, kind: Vec<u32>, weights: Vec<f64>, share: Vec<f64> }
+
+/// The integral of every curve through five points from -1 up to a place.
+priv struct Rising { by_power: [[f64; 6]; 5] }
+priv fn Rising.new() -> Rising {
+    let out = [[0.0f64; 6]; 5]
+    for a in 0..5 {
+        // Multiply out the product of (x - point) / (own point - point), then integrate each power.
+        let poly = [0.0f64; 5]
+        poly[0] = 1.0
+        for b in 0..5 {
+            if b == a { continue }
+            let next = [0.0f64; 5]
+            for k in 0..5 {
+                next[k] -= poly[k] * G5[b] / (G5[a] - G5[b])
+                if k < 4 { next[k + 1] += poly[k] / (G5[a] - G5[b]) }
+            }
+            poly = next
+        }
+        for k in 0..5 {
+            let part = poly[k] / (k.to_f64() + 1.0)
+            out[a][k + 1] = part
+            out[a][0] += if k % 2 == 0 { part } else { -part }
+        }
+    }
+    Rising { by_power: out }
+}
+@inline priv fn Rising.at(r: Rising, x: f64) -> [f64; 5] {
+    let out = [0.0f64; 5]
+    for a in 0..5 {
+        let c = r.by_power[a]
+        out[a] = c[0] + x * (c[1] + x * (c[2] + x * (c[3] + x * (c[4] + x * c[5]))))
+    }
+    out
+}
+
+/// Adds up the surface, triangle by triangle. By the divergence theorem the integral over the solid in a cell is one
+/// over its surface, and surface further along the first axis fills the cells before it completely.
+priv struct Filler {
+    grid: Grid
+    rising: Rising
+    rules: Vec<Vec<(f64, f64)>>
+    /// For each slab across the first axis and each column, 25 integrals over the surface in it.
+    past: Vec<f64>
+    /// Which cells have surface inside, and their 125 integrals.
+    slot: Vec<u32>
+    inside: Vec<f64>
+}
+priv fn Filler.add(mut f: Filler, t: Facet) {
+    let area = (t.p[1][1] - t.p[0][1]) * (t.p[2][2] - t.p[0][2]) - (t.p[2][1] - t.p[0][1]) * (t.p[1][2] - t.p[0][2])
+    if std.f64.abs(area) < 1e-15 { return }
+    let (j0, j1) = t.slabs(1, f.grid.n[1])
+    for j in j0..=j1 {
+        let a = t.slab(1, j)
+        if a.n < 3 { continue }
+        let (k0, k1) = a.slabs(2, f.grid.n[2])
+        for k in k0..=k1 {
+            let b = a.slab(2, k)
+            if b.n < 3 { continue }
+            let (i0, i1) = b.slabs(0, f.grid.n[0])
+            for i in i0..=i1 {
+                let c = b.slab(0, i)
+                if c.n >= 3 { f.piece(c, i, j, k) }
+            }
+        }
+    }
+}
+priv fn Filler.piece(mut f: Filler, p: Facet, i: u64, j: u64, k: u64) {
+    let column = j * f.grid.n[2] + k
+    let columns = f.grid.n[1] * f.grid.n[2]
+    let (x0, x1) = p.span(0)
+    let (y0, y1) = p.span(1)
+    let (z0, z1) = p.span(2)
+    // Surface on a side of the cell belongs to the column alone.
+    let near = x1 <= i.to_f64() + 1e-12
+    let far = x0 >= i.to_f64() + 1.0 - 1e-12
+    let at = 25 * ((if far { i + 1 } else { i }) * columns + column)
+    let slot: u64 = 0
+    if !near && !far {
+        let cell = i * columns + column
+        if f.slot[cell] == u32.MAX {
+            f.slot[cell] = (f.inside.len() / 125).to_u32()
+            for _ in 0..125 { f.inside.push(0.0) }
+        }
+        slot = f.slot[cell].to_u64() * 125
+    }
+    let wide = std.f64.max(x1 - x0, std.f64.max(y1 - y0, z1 - z0))
+    let rule = if wide < 0.01 { 0u64 } else if wide < 0.06 { 1 } else if wide < 0.15 { 2 } else if wide < 0.35 { 3 } else { 4 }
+    let (ox, oy, oz) = (2.0 * i.to_f64() + 1.0, 2.0 * j.to_f64() + 1.0, 2.0 * k.to_f64() + 1.0)
+    let a = p.p[0]
+    for m in 1..p.n - 1 {
+        let (b, c) = (p.p[m], p.p[m + 1])
+        let area = 4.0 * ((b[1] - a[1]) * (c[2] - a[2]) - (c[1] - a[1]) * (b[2] - a[2]))
+        if area == 0.0 { continue }
+        for si in 0..f.rules[rule].len() {
+            let (s, ws) = f.rules[rule][si]
+            for ti in 0..f.rules[rule].len() {
+                let (t, wt) = f.rules[rule][ti]
+                let u = s * (1.0 - t)
+                let v = s * t
+                let y = through_points(2.0 * (a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1])) - oy)
+                let z = through_points(2.0 * (a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2])) - oz)
+                let w = area * s * ws * wt
+                let over = [0.0f64; 25]
+                for q in 0..5 { for r in 0..5 { over[5 * q + r] = w * y[q] * z[r] } }
+                for q in 0..25 { f.past[at + q] += over[q] }
+                if near || far { continue }
+                let x = f.rising.at(2.0 * (a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0])) - ox)
+                for q in 0..5 { for r in 0..25 { f.inside[slot + 25 * q + r] += x[q] * over[r] } }
+            }
+        }
+    }
+}
+
+/// Fill a grid with the solid inside a closed surface, given as outlines measured in cells.
+priv fn fill(grid: Grid, facets: [Facet]) -> Fill fails { sc.Error } {
+    let columns = grid.n[1] * grid.n[2]
+    let f = Filler {
+        grid, rising: Rising.new(), rules: [unit_rule(n) for n in [3u64, 4, 5, 6, 8]]
+        past: std.Vec.filled<f64>(25 * (grid.n[0] + 1) * columns, 0.0), slot: std.Vec.filled<u32>(grid.cell_count(), u32.MAX), inside: []
+    }
+    for t in facets { f.add(t) }
+    let out = Fill { grid, kind: std.Vec.filled<u32>(grid.cell_count(), EMPTY), weights: [], share: std.Vec.filled<f64>(grid.cell_count(), 0.0) }
+    for column in 0..columns {
+        let over = [0.0f64; 25]
+        for back in 0..grid.n[0] {
+            let i = grid.n[0] - 1 - back
+            for q in 0..25 { over[q] += f.past[25 * ((i + 1) * columns + column) + q] }
+            let cell = i * columns + column
+            let own: Option<u64> = if f.slot[cell] == u32.MAX { .None } else { .Some(f.slot[cell].to_u64() * 125) }
+            let sum = 0.0
+            for q in 0..25 { sum += 2.0 * over[q] }
+            if own is .Some(at) { for q in 0..125 { sum += f.inside[at + q] } }
+            let share = sum / 8.0
+            if share < -1e-6 { fail invalid("the mesh has a body that is inside out") }
+            if share > 1.0 + 1e-6 { fail invalid("bodies of the mesh overlap, join them first") }
+            if share < NOTHING { continue }
+            if share > 1.0 - NOTHING { out.kind[cell] = FULL; out.share[cell] = 1.0; continue }
+            out.kind[cell] = CUT + (out.weights.len() / 125).to_u32()
+            out.share[cell] = share
+            for a in 0..5 { for q in 0..25 { out.weights.push(W5[a] * over[q] + (if own is .Some(at) { f.inside[at + 25 * a + q] } else { 0.0 })) } }
+        }
+    }
+    out
+}
+
+/// The same solid on a grid whose cells are twice as long along some axes. No surface is needed: a polynomial over the
+/// large cell is one over each small cell in it, so the weights just add up.
+fn Fill.coarser(f: Fill, double: [bool; 3], coarse: Grid) -> Fill {
+    let n = f.grid.n
+    let half: Vec<[[f64; 5]; 5]> = [halved(0), halved(1)]
+    let out = Fill { grid: coarse, kind: std.Vec.filled<u32>(coarse.cell_count(), EMPTY), weights: [], share: std.Vec.filled<f64>(coarse.cell_count(), 0.0) }
+    let children = [if double[0] { 2u64 } else { 1 }, if double[1] { 2u64 } else { 1 }, if double[2] { 2u64 } else { 1 }]
+    let each = 1.0 / (children[0] * children[1] * children[2]).to_f64()
+    for cell in 0..coarse.cell_count() {
+        let at = coarse.cell_at(cell)
+        let full = true
+        let share = 0.0
+        let sum = [0.0f64; 125]
+        for i in 0..children[0] { for j in 0..children[1] { for k in 0..children[2] {
+            let (x, y, z) = (at[0] * children[0] + i, at[1] * children[1] + j, at[2] * children[2] + k)
+            let kind = if x < n[0] && y < n[1] && z < n[2] { f.kind[f.grid.cell(x, y, z)] } else { EMPTY }
+            if kind != FULL { full = false }
+            if kind == EMPTY { continue }
+            share += each * f.share[f.grid.cell(x, y, z)]
+            let w = f.weights_of(kind)
+            for a in 0..125 { w[a] = w[a] * each }
+            if double[0] { w = moved(w, half[i], 25) }
+            if double[1] { w = moved(w, half[j], 5) }
+            if double[2] { w = moved(w, half[k], 1) }
+            for a in 0..125 { sum[a] += w[a] }
+        } } }
+        if share == 0.0 { continue }
+        out.share[cell] = share
+        if full { out.kind[cell] = FULL; continue }
+        out.kind[cell] = CUT + (out.weights.len() / 125).to_u32()
+        for a in 0..125 { out.weights.push(sum[a]) }
+    }
+    out
+}
+/// The 125 weights of a cell that is not empty.
+fn Fill.weights_of(f: Fill, kind: u32) -> [f64; 125] {
+    let w = [0.0f64; 125]
+    if kind >= CUT {
+        let at = (kind - CUT).to_u64() * 125
+        for a in 0..125 { w[a] = f.weights[at + a] }
+        return w
+    }
+    for a in 0..5 { for b in 0..5 { for c in 0..5 { w[25 * a + 5 * b + c] = W5[a] * W5[b] * W5[c] } } }
+    w
+}
+/// Row `a`, column `b`: curve `a` of a cell at point `b` of its first or second half.
+priv fn halved(child: u64) -> [[f64; 5]; 5] {
+    let out = [[0.0f64; 5]; 5]
+    for b in 0..5 {
+        let at = through_points(0.5 * G5[b] + (if child == 0 { -0.5 } else { 0.5 }))
+        for a in 0..5 { out[a][b] = at[a] }
+    }
+    out
+}
+priv fn moved(w: [f64; 125], by: [[f64; 5]; 5], step: u64) -> [f64; 125] {
+    let out = [0.0f64; 125]
+    for at in 0..125 {
+        let b = at / step % 5
+        let base = at - b * step
+        for a in 0..5 { out[base + a * step] += by[a][b] * w[at] }
+    }
+    out
+}

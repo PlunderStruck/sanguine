@@ -1,0 +1,90 @@
+namespace sc.import
+
+/// The formats a mesh can be loaded from.
+pub const FORMATS: [str; 17] = ["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "fbx", "vox", "dxf", "svg"]
+
+/// The format that `ext` names, when it can be read.
+pub fn readable(ext: str) -> sc.io.Format fails { sc.Error } {
+    if sc.io.Format.of(ext) is .Some(f) { if FORMATS.any({ x => x == f.extension() }) { return f } }
+    fail unsupported_extension(ext)
+}
+/// The error for an extension nothing can read.
+pub fn unsupported_extension(ext: str) -> sc.Error {
+    let key = sc.export.extension_key(ext)
+    let msg = "unsupported import extension '.$key' (supported: .${std.text.join(FORMATS.to_vec(), ", .")})"
+    if step_hint(key) is .Some(hint) { msg.push(". $hint, then use load(\"part.glb\")") }
+    sc.err(move msg)
+}
+
+/// The bytes of the file at `path`, which must hold at most `max_bytes`.
+pub fn read_file(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { sc.Error } {
+    std.sys.Fs.read_regular_bounded(path, max_bytes) catch { e =>
+        fail sc.err("read $path: ${if e.kind == .Invalid { "not a plain file of at most $max_bytes bytes" } else { why_not(e) }}")
+    }
+}
+/// What went wrong with a file, in plain words.
+pub fn why_not(e: std.sys.IoError) -> str {
+    match e.kind { .NotFound => "no such file", .Denied => "permission denied", .IsDir => "it is a folder", _ => "the file could not be read or written" }
+}
+
+/// Read a `.gltf` file as one mesh, together with the buffers and pictures in files beside it. Also
+/// gives one line naming the texture features that were dropped, if any were.
+pub fn gltf_file(path: str, options: Options) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks, std.sys.Fs } fails { sc.Error } { only(gltf_from_path(path, options, false)?) }
+/// Read the scene of a `.gltf` file, together with the files beside it, as named parts with their groups.
+pub fn gltf_parts_file(path: str, options: Options) -> Scene needs { std.tasks.Tasks, std.sys.Fs } fails { sc.Error } { gltf_from_path(path, options, true)? }
+
+/// Read a `.gltf` file with the files beside it, as named parts when `apart`, else as one part without a name.
+pub fn gltf_from_path(path: str, options: Options, apart: bool) -> Scene needs { std.tasks.Tasks, std.sys.Fs } fails { sc.Error } {
+    let bytes = read_file(path, options.max_bytes * 2)?
+    let g = read_document(bytes, options)?
+    let folder = std.path.parent(path) ?? ""
+    let beside = Beside.new()
+    let left = options.max_bytes
+    for named in g.buffer_uris {
+        let .Some(uri) = named else { continue }
+        if uri.starts_with("data:") || beside.files.contains(uri) { continue }
+        let data = read_file(std.path.join(folder, beside_path(uri)?), left)?
+        left -= data.len()
+        beside.files.insert(uri.clone(), data.into_vec())
+    }
+    // Only pictures that materials use, so the others cannot take their room. One that cannot be
+    // read is left out like one of an unknown kind.
+    let room = options.max_bytes
+    for id in g.pictures_used() {
+        let .Some(uri) = g.images[id].uri else { continue }
+        if uri.starts_with("data:") { continue }
+        if beside.files.get_view(uri) is .Some(f) {
+            beside.picture_bytes += f.len()
+            continue
+        }
+        let .Ok(data) = (try { read_file(std.path.join(folder, beside_path(uri)?), room)? }) else { continue }
+        room -= data.len()
+        beside.picture_bytes += data.len()
+        beside.files.insert(uri.clone(), data.into_vec())
+    }
+    read_gltf(g, bytes, move beside, options, apart)?
+}
+/// The images that colour or glow pictures of a material point at, which are the ones a mesh can keep.
+priv fn Gltf.pictures_used(g: Gltf) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for look in g.looks {
+        for t in [look.base, look.glow] {
+            let .Some(r) = t else { continue }
+            let id = r.texture ?? std.u64.MAX
+            if r.uv_set != 0 || id >= g.textures.len() { continue }
+            if g.textures[id].0 is .Some(i) { if i < g.images.len() { out.push(i) } }
+        }
+    }
+    out
+}
+/// The path a URI in a glTF file means, relative to the file. It may not lead out of the file's folder.
+fn beside_path(uri: str) -> str fails { sc.Error } {
+    // A name with a stray `%` was never encoded.
+    let plain: Option<str> = try { std.text.from_utf8(std.enc.percent_decode_bytes(uri)?)? }
+    let path = plain ?? uri.clone()
+    let bad = path.len() == 0 || std.path.is_abs(path) || path.contains("://") || path.contains("\0")
+    // On Windows a backslash separates too, and `C:` names a drive.
+    for step in path.split("/") { for s in step.split("\\") { bad = bad || s == ".." } }
+    if bad || path.starts_with("\\") || path.len() > 1 && path.byte(1) == ':' { fail sc.err("glTF external URI '$uri' must be a safe relative path") }
+    path
+}

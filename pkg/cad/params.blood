@@ -1,0 +1,197 @@
+namespace sc.cad
+
+/// One number at the top of a script that a person may change, read from a line such as
+/// `width = 60.0  # [20..120, step=1] mm: Outer flange width`.
+@derive(Eq, Show, std.Json) pub struct ParamSpec {
+    pub name: str
+    pub label: str
+    pub default: f64
+    pub value: f64
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub step: Option<f64>
+    @std.Json(omit_empty) pub unit: Option<str> = .None
+    @std.Json(omit_empty) pub description: Option<str> = .None
+    /// Counted from 1.
+    pub line: u64
+    /// Whether `value` differs from `default`.
+    pub drifted: bool
+}
+@derive(Eq, Show, std.Json) pub struct ParamSchema { pub params: Vec<sc.cad.ParamSpec> }
+@derive(Eq, Show, std.Json) pub struct ParamDelta { pub name: str, pub baseline: f64, pub current: f64, pub delta: f64 }
+
+struct Note { min: Option<f64> = .None, max: Option<f64> = .None, step: Option<f64> = .None, unit: Option<str> = .None, text: Option<str> = .None }
+
+priv fn number(s: str) -> Option<f64> {
+    let .Ok(v) = try std.num.parse_f64(s.trim()) else { return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// Code and comment of a line. A `#` counts first, then `//`.
+priv fn split_comment(line: str) -> (str, Option<str>) {
+    let mark: Option<(u64, u64)> = .None
+    if line.contains("#") { mark = .Some((line.find("#") ?? 0, 1)) } else if line.contains("//") { mark = .Some((line.find("//") ?? 0, 2)) }
+    if mark is .Some((at, n)) { return (line[..at].clone(), .Some(line[at + n..].trim().clone())) }
+    (line.clone(), .None)
+}
+
+/// Read `[lo..hi, step=s] unit: text`, every part of it optional.
+priv fn read_note(comment: str) -> sc.cad.Note {
+    let note = sc.cad.Note {}
+    let rest = comment.trim().clone()
+    if rest.starts_with("[") && rest.contains("]") {
+        let end = rest.find("]") ?? 0
+        let inside = rest[1..end].clone()
+        for part in inside.split(",") {
+            let p = part.trim()
+            if p.contains("..") {
+                let at = p.find("..") ?? 0
+                note.min = number(p[..at])
+                note.max = number(p[at + 2..])
+            } else if p.starts_with("step=") {
+                note.step = number(p[5..])
+            }
+        }
+        rest = rest[end + 1..].trim().clone()
+    }
+    if rest.contains(":") {
+        let at = rest.find(":") ?? 0
+        let unit = rest[..at].trim()
+        let known = ["mm", "cm", "m", "in", "deg", "rad", "%", "count", "kg", "N"]
+        if (known.any { k => k == unit }) {
+            note.unit = .Some(unit.clone())
+            rest = rest[at + 1..].trim().clone()
+        }
+    }
+    if rest.len() > 0 { note.text = .Some(move rest) }
+    note
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+/// Names that start with `_` are private to the script.
+priv fn is_public_name(s: str) -> bool {
+    if s.len() == 0 || !is_letter(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_letter(b) || is_digit(b) || b == '_') { return false }
+    }
+    true
+}
+/// `bore_d` as people read it: `Bore D`.
+priv fn spoken(name: str) -> str {
+    let out = ""
+    for w in name.split("_") {
+        if w.len() == 0 { continue }
+        if out.len() > 0 { out.push(" ") }
+        let first = w[..1].clone()
+        out.push(std.text.ascii_upper_str(first))
+        out.push(w[1..])
+    }
+    out
+}
+
+/// Limits and step for a slider when the script gives none.
+priv fn guess_range(v: f64) -> (f64, f64, f64) {
+    let whole = std.f64.abs(v - std.f64.round(v)) < 1e-9
+    if v > 0.0 {
+        if whole { return (std.f64.max(std.f64.floor(v * 0.25), 1.0), std.f64.max(std.f64.ceil(v * 3.0), v + 2.0), 1.0) }
+        // Tenths are too coarse below a tenth: both limits of 0.01 would round to nothing.
+        let grain = std.f64.min(0.1, std.f64.pow(10.0, std.f64.floor(std.f64.log10(v))))
+        let per = std.f64.round(1.0 / grain)
+        return (std.f64.round(v * 0.25 * per) / per, std.f64.round(v * 3.0 * per) / per, if v >= 10.0 { 0.5 } else { 1.0 / per })
+    }
+    if v < 0.0 {
+        let span = 3.0 * std.f64.max(-v, 1.0)
+        return (-span, span, if whole { 1.0 } else { 0.5 })
+    }
+    (-10.0, 10.0, 0.5)
+}
+
+/// List the numbers a script sets at its top level. Sums, names of other values, and names that start with `_` are left out.
+pub fn extract_params(script: str) -> sc.cad.ParamSchema {
+    let params: Vec<sc.cad.ParamSpec> = []
+    let line_no: u64 = 0
+    for raw in script.lines() {
+        line_no += 1
+        if raw.starts_with(" ") || raw.starts_with("\t") { continue }
+        let (code, comment) = split_comment(raw)
+        if !code.contains("=") { continue }
+        let at = code.find("=") ?? 0
+        let name = code[..at].trim()
+        if !is_public_name(name) { continue }
+        let value = code[at + 1..].trim().clone()
+        while value.ends_with(";") { value = value[..value.len() - 1].trim().clone() }
+        let .Some(v) = number(value) else { continue }
+        let note = read_note(comment ?? "")
+        let (lo, hi, step) = guess_range(v)
+        let limited = note.min.is_some() && note.max.is_some()
+        let label = spoken(name)
+        if note.text is .Some(t) { if t.len() <= 40 { label = t.clone() } }
+        params.push(sc.cad.ParamSpec {
+            name: name.clone()
+            label: move label
+            default: v
+            value: v
+            min: .Some(note.min ?? lo)
+            max: .Some(note.max ?? hi)
+            step: if note.step.is_some() || limited { note.step } else { .Some(step) }
+            unit: note.unit
+            description: note.text
+            line: line_no
+            drifted: false
+        })
+    }
+    sc.cad.ParamSchema { params: move params }
+}
+
+/// Change some numbers of a script and return it with the new schema. With `enforce_bounds` a value outside its limits is refused.
+pub fn apply_param_overrides(script: str, overrides: Map<str, f64>, enforce_bounds: bool) -> (sc.cad.ParamSchema, str) fails { sc.Error } {
+    let schema = extract_params(script)
+    let changed: Map<u64, u64> = Map.new()
+    let names = overrides.keys()
+    names.sort()
+    for name in names {
+        let v = overrides.get(name) ?? 0.0
+        if !std.f64.is_finite(v) { fail bad_option("parameter '$name' must be finite, got ${sc.num(v)}") }
+        let slot = schema.params.find_index { p => p.name == name }
+        let .Some(i) = slot else {
+            let known = if schema.params.is_empty() { "none" } else { std.text.join([p.name.clone() for p in schema.params], ", ") }
+            fail bad_option("unknown parameter '$name' (available: $known)")
+        }
+        let p = schema.params[i]
+        if enforce_bounds {
+            if p.min is .Some(lo) { if v < lo - 1e-9 { fail bad_option("parameter '$name' value ${sc.num(v)} is below min ${sc.num(lo)}") } }
+            if p.max is .Some(hi) { if v > hi + 1e-9 { fail bad_option("parameter '$name' value ${sc.num(v)} exceeds max ${sc.num(hi)}") } }
+        }
+        changed.insert(p.line, i)
+        schema.params[i].value = v
+        schema.params[i].drifted = v != schema.params[i].default
+    }
+    let out: Vec<str> = []
+    let line_no: u64 = 0
+    for raw in script.lines() {
+        line_no += 1
+        if changed.lookup(line_no) is .Some(i) {
+            let p = schema.params[i]
+            let (_, comment) = split_comment(raw)
+            // The shortest text that reads back as the same double, so nothing is rounded away.
+            let set = "${p.name} = ${sc.num(p.value)}"
+            out.push(if comment is .Some(c) { "$set  # $c" } else { move set })
+        } else {
+            out.push(raw.clone())
+        }
+    }
+    let text = std.text.join(out, "\n")
+    if script.ends_with("\n") { text.push("\n") }
+    (move schema, move text)
+}
+
+/// Only the parameters that a set of values changes.
+pub fn diff_params(baseline: sc.cad.ParamSchema, overrides: Map<str, f64>) -> Vec<sc.cad.ParamDelta> {
+    let out: Vec<sc.cad.ParamDelta> = []
+    for p in baseline.params {
+        let now = overrides.get(p.name) ?? p.default
+        if now != p.default { out.push(sc.cad.ParamDelta { name: p.name.clone(), baseline: p.default, current: now, delta: now - p.default }) }
+    }
+    out
+}

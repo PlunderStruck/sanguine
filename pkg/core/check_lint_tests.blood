@@ -1,0 +1,209 @@
+namespace sc.check
+
+priv fn codes(r: sc.check.LintReport) -> Vec<str> { [f.code.as_str() for f in r.findings] }
+/// Lint one part named `p`.
+priv fn lint_one(m: sc.Mesh, o: sc.check.LintOptions = sc.check.LintOptions {}) -> sc.check.LintReport needs { std.tasks.Tasks } {
+    sc.check.lint(sc.check.LintScene { parts: [sc.check.LintPart { name: "p", mesh: m }] }, o)
+}
+/// Lint two parts named `a` and `b`.
+priv fn lint_two(a: sc.Mesh, b: sc.Mesh, o: sc.check.LintOptions = sc.check.LintOptions {}) -> sc.check.LintReport needs { std.tasks.Tasks } {
+    sc.check.lint(sc.check.LintScene { parts: [sc.check.LintPart { name: "a", mesh: a }, sc.check.LintPart { name: "b", mesh: b }] }, o)
+}
+priv fn straight() -> sc.M3 { sc.M3.euler_xyz_deg(0.0, 0.0, 0.0) }
+
+test "the reference table has one row for every code, in the words the lint prints" {
+    let rows: Vec<str> = []
+    for line in sc.check.lint_code_table().split("\n") {
+        if line.starts_with("| `") {
+            rows.push(line[3..3 + (line[3..].find("`") ?? 0)].clone())
+            assert line.contains("| warn |") != line.contains("| info |") && line.ends_with(" |") && line.len() > 60
+        }
+    }
+    assert rows.len() == 14 && rows == [c.as_str() for c in sc.check.LINT_CODES]
+    for i in 0..rows.len() {
+        assert std.json.encode(sc.check.LINT_CODES[i]) == "\"${rows[i]}\""
+        for k in 0..i { assert rows[k] != rows[i] }
+    }
+}
+
+test "clean parts give no findings and no text" {
+    provide { std.tasks.PoolTasks } {
+        for m in [shape_box(4.0, 2.0, 0.5), shape_pipe(1.0, 0.6, 2.0, 24), shape_sphere(1.0, 24, 16), shape_plate(4.0, 2.0, 0.4, [Hole { x: 0.0, y: 0.0, r: 0.5 }])] {
+            let r = lint_one(m)
+            assert r.clean && r.findings.is_empty() && r.contacts.is_empty() && !r.has_warnings() && r.critique_text() == .None && r.full_text() == "OK lint: 0 findings"
+        }
+    }
+}
+test "what goes wrong with one part" {
+    provide { std.tasks.PoolTasks } {
+        let two = shape_box(1.0, 1.0, 1.0)
+        two.append(box_at(1.0, 1.0, 1.0, sc.v3(4.0, 0.0, 0.0)))
+        let r = lint_one(two)
+        assert !r.clean && r.critique_text() == .Some("lint[WARN|FLOATING_SHELL]: p: 2 disconnected shells in one part (overlap/union or split into named parts)")
+        two.placement_count = 2
+        assert lint_one(two).clean
+        // Lettering is many shells by nature.
+        two.placement_count = 1
+        for f in mut two.faces { f.tags = sc.Tags.one("text") }
+        assert lint_one(two).clean
+
+        let sheet = shape_box(10.0, 10.0, 0.02)
+        let s = lint_one(sheet)
+        assert s.full_text() == "LINT: 2 finding(s)\n- [WARN|THIN_WALL] p: paper-thin geometry (wall_proxy=0.0014 < 0.0050)\n- [WARN|EXTREME_ASPECT] p: extreme aspect ratio (500.0:1 > 200.0:1)"
+        sheet.intents = ["display"]
+        let shown = lint_one(sheet)
+        assert shown.clean && !shown.has_warnings()
+        assert shown.critique_text() == .Some("lint[INFO|THIN_WALL]: p: paper-thin geometry (wall_proxy=0.0014 < 0.0050; intended: display)\nlint[INFO|EXTREME_ASPECT]: p: extreme aspect ratio (500.0:1 > 200.0:1; intended: display)")
+        sheet.intents = ["sheet"]
+        let flat = lint_one(sheet)
+        assert !flat.clean && flat.findings[0].message.ends_with("; intended: sheet)") && flat.findings[1].severity == .Warn
+
+        assert codes(lint_one(shape_box(25.0, 0.5, 0.5))) == ["EXTREME_ASPECT"]
+        // A board is fine, a thinner card only until it is printed.
+        assert lint_one(shape_box(100.0, 80.0, 1.6)).clean && lint_one(shape_box(120.0, 80.0, 1.0)).clean
+        assert !lint_one(shape_box(120.0, 80.0, 1.0), sc.check.lint_options(.Print)).clean
+
+        let raw = lint_one(shape_box(2.0, 2.0, 2.0), sc.check.LintOptions { include_raw_box: true })
+        assert !raw.clean && !raw.has_warnings() && raw.critique_text() == .Some("lint[INFO|RAW_BOX]: p: un-beveled raw 6-face CAD box (consider bevel() or feature detail)")
+
+        let open = shape_box(1.0, 1.0, 1.0)
+        let _ = open.faces.remove(0)?
+        assert lint_one(open).findings[0].message == "non-manifold/open solid (WT=false CW=true NM=0 NMV=0 B=4)" && codes(lint_one(open)) == ["INVALID_SOLID"]
+
+        let crossed = shape_box(2.0, 2.0, 2.0)
+        crossed.append(box_at(2.0, 2.0, 2.0, sc.v3(1.0, 1.0, 1.0)))
+        let c = lint_one(crossed)
+        assert codes(c) == ["FLOATING_SHELL", "OVERLAPPING_SHELLS"] && c.findings[1].message == "overlapping multi-shell mesh (2 components overlap; boolean-union or split)"
+    }
+}
+test "faces of one shell that pass through each other" {
+    provide { std.tasks.PoolTasks } {
+        // Pull one corner of a box far out through the opposite side.
+        let m = shape_box(2.0, 2.0, 2.0).triangulated()
+        let far: u64 = 0
+        for i in 0..m.verts.len() { if m.verts[i].x + m.verts[i].y + m.verts[i].z > m.verts[far].x + m.verts[far].y + m.verts[far].z { far = i } }
+        m.verts[far] = sc.v3(-3.0, -2.5, -0.5)
+        if m.signed_volume() < 0.0 { m.flip_winding() }
+        let r = lint_one(m)
+        assert codes(r).contains("SELF_INTERSECTION") && r.full_text().contains("self-intersecting surface (faces of one shell pass through each other)")
+    }
+}
+test "sealed voids are not loose shells" {
+    provide { std.tasks.PoolTasks } {
+        let hollow = shape_box(4.0, 4.0, 4.0)
+        for x in [-1.0f64, 1.0] {
+            let hole = box_at(1.0, 1.0, 1.0, sc.v3(x, 0.0, 0.0))
+            hole.flip_winding()
+            hollow.append(hole)
+            assert lint_one(hollow).clean
+        }
+        let copies = sc.check.LintScene { copies: [sc.check.LintCopies { name: "h", mesh: hollow, copies: [sc.check.LintCopy { name: "h_0", turn: straight(), shift: sc.ZERO }] }] }
+        assert sc.check.lint(copies, sc.check.LintOptions {}).clean
+        hollow.append(box_at(1.0, 1.0, 1.0, sc.v3(6.0, 0.0, 0.0)))
+        let r = lint_one(hollow)
+        assert codes(r) == ["FLOATING_SHELL"] && r.findings[0].message.starts_with("2 disconnected shells")
+    }
+}
+
+test "how two parts meet" {
+    provide { std.tasks.PoolTasks } {
+        let a = box_at(2.0, 2.0, 1.0, sc.v3(0.0, 0.0, 0.5))
+        let on = lint_two(a, box_at(1.0, 1.0, 1.0, sc.v3(0.0, 0.0, 1.5)))
+        assert on.clean && on.full_text() == "OK lint: 0 findings\ncontacts: a<->b=CONTACT"
+        let above = box_at(2.0, 2.0, 1.0, sc.v3(0.0, 0.0, 1.5005))
+        let near = lint_two(a, above)
+        assert near.full_text() == "LINT: 1 finding(s)\n- [WARN|GRAZING_GAP] a<->b: unintended micro-gap (min_dist=0.00050); seat flush with on()/align() or widen clearance\ncontacts: a<->b=NEAR_GAP(0.0005)"
+        above.intents = ["reveal"]
+        assert lint_two(a, above).clean && lint_two(a, above).findings[0].message == "micro-gap (min_dist=0.00050; intended: reveal)"
+        let into = box_at(2.0, 2.0, 1.0, sc.v3(1.0, 0.0, 0.5))
+        let clash = lint_two(a, into)
+        assert clash.critique_text() == .Some("lint[WARN|PART_INTERSECTION]: a<->b: parts volumetrically interpenetrate (add clearance or boolean-union)")
+        into.intents = ["seated"]
+        assert lint_two(a, into).clean && lint_two(a, into).findings[0].message == "parts volumetrically interpenetrate (intended: seated)"
+        let screw = shape_cylinder(0.1, 1.0, 16)
+        screw.translate(sc.v3(0.0, 0.0, 1.0))
+        assert codes(lint_two(a, screw)) == ["PART_INTERSECTION"] && lint_two(a, screw, sc.check.lint_options(.Visual)).clean
+        assert !lint_two(a, box_at(2.0, 2.0, 1.0, sc.v3(1.0, 0.0, 0.5)), sc.check.lint_options(.Visual)).clean
+
+        // A pin in a round hole: loose, exact and too thick.
+        let block = shape_plate(3.0, 3.0, 1.0, [Hole { x: 0.0, y: 0.0, r: 0.5, n: 24 }])
+        for (r, kind) in [(0.45f64, "OK lint: 0 findings"), (0.5, "OK lint: 0 findings\ncontacts: a<->b=CONTACT")] { assert lint_two(block, shape_cylinder(r, 1.4, 24)).full_text() == kind }
+        assert codes(lint_two(block, shape_cylinder(0.6, 1.4, 24))) == ["PART_INTERSECTION"]
+    }
+}
+test "a gap in model units, and pairs that are apart" {
+    provide { std.tasks.PoolTasks } {
+        let a = box_at(10.0, 10.0, 2.0, sc.v3(0.0, 0.0, 1.0))
+        let b = box_at(10.0, 10.0, 2.0, sc.v3(0.0, 0.0, 3.05))
+        assert lint_two(a, b).contacts.is_empty()
+        let abs = lint_two(a, b, sc.check.LintOptions { contact_tolerance: .Some(0.1) })
+        assert abs.contacts.len() == 1 && abs.contacts[0].kind == .NearGap && std.f64.abs(abs.contacts[0].min_distance - 0.05) < 1e-9 && codes(abs) == ["GRAZING_GAP"]
+        assert lint_two(a, box_at(10.0, 10.0, 2.0, sc.v3(0.0, 0.0, 3.5)), sc.check.LintOptions { contact_tolerance: .Some(0.1) }).contacts.is_empty()
+        let apart = lint_two(a, b, sc.check.LintOptions { report_disjoint: true })
+        assert apart.clean && apart.contacts.len() == 1 && apart.contacts[0].kind == .Disjoint && std.f64.abs(apart.contacts[0].min_distance - 0.05) < 1e-9
+    }
+}
+test "scene notes, helpers, and nothing to check" {
+    provide { std.tasks.PoolTasks } {
+        let none = sc.check.lint(sc.check.LintScene {}, sc.check.LintOptions {})
+        assert !none.clean && none.critique_text() == .None && none.full_text() == "LINT: 1 finding(s)\n- [WARN|EMPTY_SCENE] scene: no parts or instances to check"
+        let m = shape_box(1.0, 1.0, 1.0)
+        let helped = sc.check.LintScene { parts: [sc.check.LintPart { name: "a", mesh: m }, sc.check.LintPart { name: "b", mesh: m, consumed: true }] }
+        assert sc.check.lint(helped, sc.check.LintOptions {}).clean
+        assert codes(sc.check.lint(helped, sc.check.LintOptions { include_consumed_helpers: true })) == ["PART_INTERSECTION"]
+        let noted = sc.check.lint(sc.check.LintScene { parts: [sc.check.LintPart { name: "a", mesh: m }], boolean_approximate: true, seam_warnings: ["ridge"] }, sc.check.LintOptions {})
+        assert noted.critique_text() == .Some("lint[WARN|SANGUINE_BOOLEAN_APPROXIMATE]: scene: A Boolean used a shifted tool. Its displacement does not bound the output error.\nlint[WARN|SUBSURF_SEAM_WRINKLE]: scene: ridge")
+        assert std.json.encode(noted).starts_with("{\"clean\":false,\"findings\":[{\"severity\":\"warn\",\"code\":\"SANGUINE_BOOLEAN_APPROXIMATE\",\"part\":\"scene\",\"message\":\"A Boolean")
+        assert std.json.encode(lint_two(m, m)).ends_with("\"contacts\":[{\"a\":\"a\",\"b\":\"b\",\"kind\":\"Intersecting\",\"min_distance\":0.0}]}")
+    }
+}
+test "profiles" {
+    for p in [sc.check.LintProfile.General, .Mechanical, .Print, .Visual] { assert sc.check.parse_lint_profile(" ${p.as_str().upper()} ")? == p }
+    assert sc.check.parse_lint_profile("dfm")? == .Print && sc.check.parse_lint_profile("Asset")? == .Visual && sc.check.lint_options(.Mechanical).aspect_max == 25.0
+    let said = ""
+    try { let _ = sc.check.parse_lint_profile("Loose")? } catch { sc.Error { msg } => said = msg }
+    assert said == "unknown lint profile 'loose' (valid: general, mechanical, print, visual)"
+}
+
+/// `n` unit boxes at `at(i)`, as copies named `p_0` and so on.
+priv fn copies(m: sc.Mesh, name: str, n: u64, at: (u64) -> sc.V3) -> sc.check.LintCopies {
+    sc.check.LintCopies { name: name.clone(), mesh: m, copies: [sc.check.LintCopy { name: "${name}_$i", turn: straight(), shift: at(i) } for i in 0..n] }
+}
+test "copies of parts, and scenes with very many pairs" {
+    provide { std.tasks.PoolTasks } {
+        let unit = shape_box(1.0, 1.0, 1.0)
+        let one = sc.check.lint(sc.check.LintScene { parts: [sc.check.LintPart { name: "body", mesh: unit }], copies: [copies(unit, "pin", 1) { _ => sc.v3(0.5, 0.0, 0.0) }] }, sc.check.LintOptions {})
+        assert one.contacts.len() == 1 && one.contacts[0].a == "body" && one.contacts[0].b == "pin_0" && one.contacts[0].kind == .Intersecting
+        let count: fn(sc.check.LintReport) -> str = { r =>
+            for f in r.findings { if f.code == .ContactCheckIncomplete { return f.message.clone() } }
+            ""
+        }
+        // The 50 by 20 roof of issue 458: every tile lies on the slab and touches its neighbours.
+        let slab = box_at(50.0, 20.0, 1.0, sc.v3(0.0, 0.0, -0.5))
+        let roof = sc.check.lint(sc.check.LintScene {
+            parts: [sc.check.LintPart { name: "slab", mesh: slab }]
+            copies: [copies(unit, "a", 1000) { i => sc.v3((i % 50).to_f64() - 24.5, (i / 50).to_f64() - 9.5, 0.5) }]
+        }, sc.check.LintOptions {})
+        assert roof.contacts.len() == 4096 && count(roof) == "contact check reached its pair budget (4096 of 4792 candidate pairs checked, 696 skipped)"
+        let apart = sc.check.lint(sc.check.LintScene { copies: [copies(unit, "p", 400) { i => sc.v3(3.0 * i.to_f64(), 0.0, 0.0) }] }, sc.check.LintOptions { report_disjoint: true })
+        assert count(apart) == "contact check reached its pair budget (4096 of 79800 candidate pairs checked, 75704 skipped)"
+        let dense = sc.check.lint(sc.check.LintScene { copies: [copies(unit, "p", 400) { i => sc.v3(0.0, 0.001 * i.to_f64(), 0.0) }] }, sc.check.LintOptions {})
+        assert count(dense) == "contact check reached its pair budget (4096 candidate pairs checked, at least 65537 skipped)"
+    }
+}
+test "contacts of a scene are the contacts of every two parts" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 141, trials: 150) { mut t =>
+            let n = t.pick(8) + 2
+            let boxes = [box_at(t.pick(3).to_f64() + 1.0, t.pick(3).to_f64() + 1.0, t.pick(3).to_f64() + 1.0
+                sc.v3(t.pick(12).to_f64() * 0.5, t.pick(12).to_f64() * 0.5, t.pick(12).to_f64() * 0.5 + 5e-4 * t.pick(2).to_f64())) for _ in 0..n]
+            let r = sc.check.lint(sc.check.LintScene { parts: [sc.check.LintPart { name: "p$i", mesh: boxes[i] } for i in 0..n] }, sc.check.LintOptions {})
+            let want: Vec<sc.spatial.PartContact> = []
+            for i in 0..n { for j in i + 1..n {
+                let (kind, d) = sc.spatial.classify_contact(boxes[i], boxes[j], 3e-4, .None)
+                if kind != .Disjoint { want.push(sc.spatial.PartContact { a: "p$i", b: "p$j", kind, min_distance: d }) }
+            } }
+            r.contacts == want
+        }
+    }
+}

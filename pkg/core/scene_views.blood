@@ -1,0 +1,122 @@
+namespace sc.scene
+
+/// What to show or to write.
+@derive(Eq, Show) pub enum Pick {
+    /// The part set last. In a scene of copies only, all of them.
+    Newest
+    /// One part, or one copy such as `peg_3`.
+    One { name: str }
+    All
+}
+
+/// A part or a copy in the world. `moved` says which mesh of its [`Shown`] stands in for the stored one.
+struct Placed { name: str, mesh: u64, at: sc.inst.Trs, group: str, moved: Option<u64> = .None }
+/// The parts and copies picked, with copies that are moved made real.
+struct Shown { nodes: Vec<Placed>, moved: Vec<sc.Mesh> = [] }
+fn Shown.mesh(x: Shown, s: Scene, i: u64) -> view sc.Mesh from { x, s } { if x.nodes[i].moved is .Some(k) { x.moved[k] } else { s.store.meshes[x.nodes[i].mesh].mesh } }
+fn Shown.meshes(x: Shown, s: Scene) -> Vec<view sc.Mesh> from { x, s } {
+    let out: Vec<view sc.Mesh> = []
+    for i in 0..x.nodes.len() { let v: view sc.Mesh = x.mesh(s, i); out.push(v) }
+    out
+}
+
+fn Shown.parts(x: Shown, s: Scene) -> Vec<sc.fmt.PartView> from { x, s } {
+    let out: Vec<sc.fmt.PartView> = []
+    for n in x.nodes {
+        let v: view sc.Mesh = if n.moved is .Some(k) { x.moved[k] } else { s.store.meshes[n.mesh].mesh }
+        out.push(sc.fmt.PartView { name: n.name, mesh: v, group: n.group })
+    }
+    out
+}
+
+/// All parts, then all copies, each in name order.
+fn State.placed(n: State) -> Vec<Placed> {
+    let out = [Placed { name: p.name.clone(), mesh: p.mesh, at: sc.inst.Trs {}, group: p.group.clone() } for p in n.parts]
+    for c in n.copies { for i in 0..c.places.len() { out.push(Placed { name: c.node_name(i), mesh: c.mesh, at: c.places[i], group: c.group.clone() }) } }
+    out
+}
+/// The one part or copy picked, or `.None` for all.
+priv fn Scene.name_of(s: Scene, what: Pick) -> Option<str> {
+    match what { .One(name) => .Some(name.clone()), .Newest => s.last_part_name(), .All => .None }
+}
+fn Scene.pick(s: Scene, what: Pick) -> Shown fails { Error } {
+    s.require_unperturbed_session()?
+    let out = Shown { nodes: [] }
+    let one = s.name_of(what)
+    if one is .Some(name) {
+        if s.now.part_at(name) is .Some(i) {
+            let p = s.now.parts[i]
+            out.nodes.push(Placed { name: p.name.clone(), mesh: p.mesh, at: sc.inst.Trs {}, group: p.group.clone() })
+        } else {
+            let .Some((c, k)) = s.now.copy_at(name) else { fail s.unknown_part(name) }
+            out.nodes.push(Placed { name: name.clone(), mesh: s.now.copies[c].mesh, at: s.now.copies[c].places[k], group: s.now.copies[c].group.clone() })
+        }
+    } else { out.nodes = s.now.placed() }
+    if out.nodes.is_empty() { fail .EmptyScene }
+    for i in 0..out.nodes.len() {
+        if out.nodes[i].at.is_identity() { continue }
+        out.nodes[i].moved = .Some(out.moved.len())
+        out.moved.push(out.nodes[i].at.transform_mesh(s.stored(out.nodes[i].mesh).mesh))
+    }
+    out
+}
+
+/// What is picked as one mesh where it stands in the world. To only read a part, [`Scene.get_part`] copies nothing.
+pub fn Scene.mesh(s: Scene, what: Pick) -> sc.Mesh fails { Error } {
+    let x = s.pick(what)?
+    done(try sc.io.merged(x.meshes(s)))?
+}
+/// The measures of what is picked. Those of a part are known already.
+pub fn Scene.measured(s: Scene, what: Pick) -> sc.check.Invariants fails { Error } {
+    s.require_unperturbed_session()?
+    if s.name_of(what) is .Some(name) && s.now.part_at(name) is .Some(i) { s.stored(s.now.parts[i].mesh).inv.clone() } else { sc.check.compute(s.mesh(what)?) }
+}
+
+/// Draw one view, or the four of `quad`. Sizes are labelled in the scene's unit unless the options name one. `Section` cuts
+/// everything picked through the middle first. `camera:NAME` shows what a camera of the scene sees, `camera` the newest one.
+pub fn Scene.picture(s: Scene, what: Pick, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
+    let x = s.pick(what)?
+    let o = options.clone()
+    if o.unit.is_empty() { o.unit = s.now.unit.symbol() }
+    let meshes = x.meshes(s)
+    if sc.render.camera_name(view) is .Some(name) { return done(try sc.render.camera_picture(meshes, s.camera_for(name, o)?, o))? }
+    if o.mode == .Section && sc.render.section_plane(meshes, view) is .Some((dir, offset)) {
+        let half = done(try sc.remesh.bisect(done(try sc.io.merged(meshes))?, dir, offset, 0, sc.remesh.Bisect {}))?
+        // Something flat that lies in the plane leaves no half. It is drawn whole.
+        if !half.faces.is_empty() { return done(try sc.render.picture([half], view, o))? }
+    }
+    done(try sc.render.picture(meshes, view, o))?
+}
+/// The scene's camera of this name, or its newest one for no name, taking pictures of the size in `o`.
+priv fn Scene.camera_for(s: Scene, name: str, o: sc.render.Options) -> sc.render.Camera fails { Error } {
+    let all = s.now.cameras.view_of()
+    if all.is_empty() { fail .OpFailed("the scene has no camera; add one with camera(eye, target, fov=35, name=\"front\")") }
+    let at: Option<u64> = if name.is_empty() { .Some(all.len() - 1) } else { all.find_index { c => c.name == name } }
+    let .Some(i) = at else { fail .OpFailed("no camera is called '$name' (cameras: ${std.text.join([c.name.clone() for c in all], ", ")})") }
+    let c = all[i]
+    let width = sc.render.picture_size(o.size)
+    sc.render.Camera {
+        eye: c.eye.to_array(), target: c.target.to_array(), up: c.up.to_array(), width
+        height: if o.height == 0 { width } else { sc.render.picture_size(o.height) }, fov_y_degrees: .Some(c.fov_deg)
+    }
+}
+/// The same as [`Scene.picture`], as a PNG file.
+pub fn Scene.preview(s: Scene, what: Pick, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } { s.picture(what, view, options)?.png() }
+/// Draw what a camera sees.
+pub fn Scene.camera_picture(s: Scene, what: Pick, camera: sc.render.Camera, options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
+    let x = s.pick(what)?
+    done(try sc.render.camera_picture(x.meshes(s), camera, options))?
+}
+
+/// The heading of a drawing: the part it shows, or that it shows the scene.
+priv fn Scene.title(s: Scene, what: Pick) -> str { s.name_of(what) ?? if what == .All { "sanguine_scene" } else { "sanguine_part" } }
+/// An engineering drawing as SVG. `bores` and `fits` are called out on it.
+pub fn Scene.blueprint_svg(s: Scene, what: Pick, bores: Vec<sc.render.Bore> = [], fits: Vec<sc.render.FitCallout> = []) -> str needs { std.tasks.Tasks } fails { Error } {
+    let x = s.pick(what)?
+    done(try sc.render.blueprint_svg(x.meshes(s), s.title(what), unit: s.now.unit.symbol(), bores: bores.clone(), fits: fits.clone()))?
+}
+/// An engineering drawing as PDF.
+pub fn Scene.blueprint_pdf(s: Scene, what: Pick, bores: Vec<sc.render.Bore> = [], fits: Vec<sc.render.FitCallout> = []) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let x = s.pick(what)?
+    done(try sc.render.blueprint_pdf(x.meshes(s), s.title(what), unit: s.now.unit.symbol(), bores: bores.clone(), fits: fits.clone()))?
+}

@@ -1,0 +1,220 @@
+namespace sc.spatial
+
+priv fn rod(r: f64, len: f64, n: u64, x: f64, y: f64, deg: f64) -> sc.Mesh {
+    let m = sc.check.shape_cylinder(r, len, n)
+    m.rotate_deg(0.0, 0.0, deg)
+    m.translate(sc.v3(x, y, 0.0))
+    m
+}
+priv fn plate(holes: [sc.check.Hole]) -> sc.Mesh { sc.check.shape_plate(40.0, 40.0, 10.0, holes) }
+priv fn hole(x: f64, y: f64, r: f64, n: u64) -> sc.check.Hole { sc.check.Hole { x, y, r, n } }
+priv fn same(x: Option<f64>, y: f64) -> bool { if x is .Some(v) { std.f64.abs(v - y) <= 1e-9 } else { false } }
+
+test "a tight shaft clears its bore at every angle and coarseness" {
+    provide { std.tasks.PoolTasks } {
+        for n in [16u64, 32, 64, 128] {
+            let bored = plate([hole(0.0, 0.0, 10.0, n)])
+            for step in 0..46u64 {
+                let shaft = rod(9.9965, 20.0, n, 0.0, 0.0, step.to_f64() * 0.25)
+                for r in [sc.spatial.clearance_analytic(bored, shaft), sc.spatial.clearance_analytic(shaft, bored)] {
+                    assert r.source == .Analytic && !r.intersecting && !r.flush_contact && std.f64.abs(r.min_distance - 0.0035) <= 1e-9
+                    assert same(r.radius_diff, 0.0035) && same(r.axis_offset, 0.0)
+                }
+            }
+        }
+        // The triangles alone do cross at that angle.
+        assert sc.spatial.clearance(plate([hole(0.0, 0.0, 10.0, 32)]), rod(9.9965, 20.0, 32, 0.0, 0.0, 5.625)).intersecting
+    }
+}
+test "a shaft off centre, a press fit, pipe in pipe, and no fit at all" {
+    provide { std.tasks.PoolTasks } {
+        let bored = plate([hole(0.0, 0.0, 10.0, 32)])
+        let off = sc.spatial.clearance_analytic(bored, rod(9.9965, 20.0, 32, 0.001, 0.0, 0.0))
+        assert off.source == .Analytic && !off.intersecting && same(off.radius_diff, 0.0035) && same(off.axis_offset, 0.001) && std.f64.abs(off.min_distance - 0.0025) <= 1e-9
+        assert off.closest_a.v3().sub(sc.v3(10.0, 0.0, 0.0)).len() < 1e-9 && off.closest_b.v3().sub(sc.v3(9.9975, 0.0, 0.0)).len() < 1e-9
+        let press = sc.spatial.clearance_analytic(bored, rod(10.005, 20.0, 32, 0.0, 0.0, 0.0))
+        assert press.source == .Analytic && press.intersecting && press.min_distance == 0.0 && same(press.radius_diff, 0.005)
+        assert press.summary("a", "b").starts_with("clearance(a, b) [analytic]: INTERSECTING (min_dist=0.0000 radius_diff=0.0050 axis_offset=0.0000, aabb_gap=[")
+        let slip = sc.spatial.clearance_analytic(bored, rod(10.0, 20.0, 24, 0.0, 0.0, 3.0))
+        assert slip.flush_contact && !slip.intersecting && slip.min_distance == 0.0
+        let nested = sc.spatial.clearance_analytic(sc.check.shape_pipe(24.0, 10.0, 8.0, 32), sc.check.shape_pipe(9.9965, 5.0, 20.0, 32))
+        assert nested.source == .Analytic && !nested.intersecting && std.f64.abs(nested.min_distance - 0.0035) <= 1e-9
+        let boxes = sc.spatial.clearance_analytic(bar(10.0, 10.0, 10.0, sc.ZERO), bar(10.0, 10.0, 10.0, sc.v3(12.5, 0.0, 0.0)))
+        assert boxes.source == .Mesh && boxes.radius_diff == .None && boxes.axis_offset == .None && std.f64.abs(boxes.min_distance - 2.5) <= 1e-9
+        assert boxes.summary("b1", "b2").starts_with("clearance(b1, b2) [mesh]: CLEAR min_dist=2.5000 closest_a=")
+        assert std.json.encode(boxes).starts_with("{\"source\":\"mesh\",\"min_distance\":2.5,\"intersecting\":false,\"flush_contact\":false,\"closest_a\":[")
+    }
+}
+
+test "several pins at once, each in its own hole" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 131, trials: 150) { mut t =>
+            let count = t.pick(4) + 1
+            let holes: Vec<sc.check.Hole> = []
+            let pins = sc.Mesh.new()
+            let least = std.f64.INFINITY
+            for i in 0..count {
+                let r = real(mut t, 1.0, 4.0)
+                let x = (i.to_f64() - (count - 1).to_f64() / 2.0) * 9.5
+                holes.push(hole(x, 0.0, r, t.pick(20) + 16))
+                let gap = [1e-6f64, 1e-3, 0.05, 0.9][t.pick(4)] * r
+                // Never a hair above zero, where touching and apart are both fair answers.
+                let off = real(mut t, 0.0, 1.0) * 0.99 * gap
+                let turn = real(mut t, 0.0, std.f64.TAU)
+                if t.pick(6) == 0 { off = 1.01 * gap }
+                pins.append(rod(r - gap, 20.0, t.pick(20) + 16, x + off * std.f64.cos(turn), off * std.f64.sin(turn), real(mut t, 0.0, 90.0)))
+                least = std.f64.min(least, gap - off)
+            }
+            let a = plate(holes)
+            if t.pick(2) == 0 {
+                let turn = [real(mut t, 0.0, 360.0), real(mut t, 0.0, 360.0)]
+                for v in mut a.verts { v = v.rotate_euler_xyz_deg(turn[0], turn[1], 0.0) }
+                for v in mut pins.verts { v = v.rotate_euler_xyz_deg(turn[0], turn[1], 0.0) }
+                // Surfaces turn with the parts.
+                let r = sc.M3.euler_xyz_deg(turn[0], turn[1], 0.0)
+                for s in mut a.surfaces { s = s.rotated_mat3(r) }
+                for s in mut pins.surfaces { s = s.rotated_mat3(r) }
+            }
+            let r = sc.spatial.clearance_analytic(a, pins)
+            let back = sc.spatial.clearance_analytic(pins, a)
+            r.source == .Analytic && r.intersecting == (least < 0.0) && std.f64.abs(r.min_distance - std.f64.max(least, 0.0)) < 1e-9
+                && back.intersecting == r.intersecting && std.f64.abs(back.min_distance - r.min_distance) < 1e-12
+        }
+    }
+}
+test "pipes in pipes: each wall is held by the next one out" {
+    provide { std.tasks.PoolTasks } {
+        // One part is a rod and a pipe around it, the other a pipe between them and a housing.
+        for n in [16u64, 20, 24] {
+            let a = rod(0.99, 20.0, n, 0.0, 0.0, 7.0)
+            a.append(sc.check.shape_pipe(2.995, 2.0, 20.0, n))
+            let b = sc.check.shape_pipe(1.98, 1.0, 20.0, n + 1)
+            b.append(sc.check.shape_pipe(5.0, 3.0, 20.0, n + 3))
+            let r = sc.spatial.clearance_analytic(a, b)
+            assert r.source == .Analytic && !r.intersecting && std.f64.abs(r.min_distance - 0.005) < 1e-9 && same(r.bore_radius, 3.0)
+        }
+    }
+}
+
+/// A cup with a round hole from the top at `h` down to its floor at 0.
+priv fn cup(r_out: f64, r_in: f64, h: f64, n: u64) -> sc.Mesh {
+    let m = sc.check.shape_pipe(r_out, r_in, h, n)
+    m.translate(sc.v3(0.0, 0.0, h / 2.0))
+    let base = sc.check.shape_cylinder(r_out, 1.0, n)
+    base.translate(sc.v3(0.0, 0.0, -0.5))
+    m.append(base)
+    m
+}
+test "a shaft that reaches the floor, a collar, and a wall beside the shaft" {
+    provide { std.tasks.PoolTasks } {
+        for n in [16u64, 32] {
+            let socket = cup(8.0, 5.0, 10.0, n)
+            for (end, want, sunk, touch) in [(1.0f64, 0.25f64, false, false), (0.1, 0.1, false, false), (0.0, 0.0, false, true), (-0.2, 0.0, true, false)] {
+                let shaft = rod(4.75, 20.0, n, 0.0, 0.0, 4.0)
+                shaft.translate(sc.v3(0.0, 0.0, 10.0 + end))
+                let r = sc.spatial.clearance_analytic(socket, shaft)
+                assert r.source == .Analytic && r.intersecting == sunk && r.flush_contact == touch && std.f64.abs(r.min_distance - want) < 1e-9
+            }
+            // A collar stops above the rim.
+            for (at, want) in [(10.03f64, 0.03f64), (12.0, 0.25)] {
+                let shaft = rod(4.75, 8.0, n, 0.0, 0.0, 4.0)
+                shaft.translate(sc.v3(0.0, 0.0, 9.0))
+                let collar = sc.check.shape_pipe(7.0, 4.75, 1.0, n)
+                collar.translate(sc.v3(0.0, 0.0, at + 0.5))
+                shaft.append(collar)
+                assert std.f64.abs(sc.spatial.clearance_analytic(socket, shaft).min_distance - want) < 1e-9
+            }
+            // A wall next to the shaft, above the rim. Drawing the shaft in must not hide it.
+            for (space, sunk) in [(0.02f64, false), (-0.05, true)] {
+                let walled = socket.clone()
+                walled.append(bar(1.0, 1.0, 3.0, sc.v3(4.75 + 0.5 + space, 0.0, 12.0)))
+                let shaft = rod(4.75, 14.0, n, 0.0, 0.0, 0.0)
+                shaft.translate(sc.v3(0.0, 0.0, 8.0))
+                let r = sc.spatial.clearance_analytic(walled, shaft)
+                assert r.intersecting == sunk && std.f64.abs(r.min_distance - std.f64.max(space, 0.0)) < 1e-9
+            }
+        }
+    }
+}
+
+/// A square of half width `w` with round corners of radius `r`, counter-clockwise, eight steps per corner.
+priv fn rounded(w: f64, r: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let mid: Vec<(f64, f64)> = [(1.0f64, 1.0f64), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
+    for q in 0..4u64 { for i in 0..9u64 {
+        let turn = (q.to_f64() + i.to_f64() / 8.0) * std.f64.PI / 2.0
+        out.push((mid[q].0 * (w - r) + r * std.f64.cos(turn), mid[q].1 * (w - r) + r * std.f64.sin(turn)))
+    } }
+    out
+}
+priv fn put_rounds(mut m: sc.Mesh, first: u64, w: f64, r: f64, outside: bool) {
+    let mid: Vec<(f64, f64)> = [(1.0f64, 1.0f64), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
+    for q in 0..4u64 {
+        let id = m.add_surface(sc.Surface.cylinder(sc.v3(mid[q].0 * (w - r), mid[q].1 * (w - r), 0.0), sc.AXIS_Z, r))
+        for i in 0..8u64 { m.faces[first + 9 * q + i].surface = .Some(sc.SurfaceRef { id, same_sense: outside }) }
+    }
+}
+test "rounded corners are not shafts" {
+    provide { std.tasks.PoolTasks } {
+        let block = sc.check.shape_extrusion(rounded(2.0, 1.0), 3.0)
+        put_rounds(mut block, 2, 2.0, 1.0, true)
+        // A frame around it, whose inner corners are sharper.
+        let frame = sc.check.shape_extrusion(rounded(2.1, 0.5), 3.0)
+        let n = frame.verts.len() / 2
+        put_rounds(mut frame, 2, 2.1, 0.5, false)
+        for i in 0..2 * n { frame.verts.push(sc.v3(frame.verts[i].x * 2.0, frame.verts[i].y * 2.0, frame.verts[i].z)) }
+        frame.flip_winding()
+        let _ = frame.faces.remove(0)?
+        let _ = frame.faces.remove(0)?
+        for i in 0..n {
+            let j = (i + 1) % n
+            let _ = frame.add_face([2 * n + i, 2 * n + j, 3 * n + j, 3 * n + i], 0, "")
+            let _ = frame.add_face([j, 2 * n + j, 2 * n + i, i], 0, "")
+            let _ = frame.add_face([n + i, 3 * n + i, 3 * n + j, n + j], 0, "")
+        }
+        assert sc.check.compute(frame).is_valid_solid() && sc.check.compute(block).is_valid_solid()
+        let r = sc.spatial.clearance_analytic(block, frame)
+        assert r.source == .Mesh && !r.intersecting && std.f64.abs(r.min_distance - 0.1) < 1e-9
+    }
+}
+
+test "a key beside the shaft is no part of the fit, however little it sinks in" {
+    provide { std.tasks.PoolTasks } {
+        let pin = sc.check.shape_cylinder(0.99, 6.0, 16)
+        for (x, clear) in [(0.95f64, false), (0.972, false), (0.98, false), (0.985, false), (0.995, true)] {
+            let plate = sc.check.shape_pipe(3.0, 1.0, 4.0, 16)
+            plate.append(sc.check.box_at(0.4, 0.2, 1.0, sc.v3(x + 0.2, 0.0, 0.0)))
+            for r in [sc.spatial.clearance_analytic(plate, pin), sc.spatial.clearance_analytic(pin, plate)] {
+                assert r.source == .Analytic && r.intersecting == !clear
+                if clear { assert std.f64.abs(r.min_distance - 0.005) < 1e-9 }
+            }
+        }
+    }
+}
+
+// The flat sides of both ends come closer to each other than the round parts do.
+test "a shaft that stops near the mouth or the floor of its bore is measured as round" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 136, trials: 500) { mut t =>
+            let sides: [u64; 4] = [16, 24, 32, 48]
+            let r = 0.5 + t.pick(16).to_f64() / 10.0
+            let gap = r * [0.05f64, 0.01, 0.001][t.pick(3)]
+            let off = gap * t.pick(9).to_f64() / 10.0
+            let n = sides[t.pick(4)]
+            let shaft = rod(r - gap, 3.0, sides[t.pick(4)], off, 0.0, t.pick(360).to_f64() / 4.0)
+            // The shaft ends a hair around the far mouth of the bore, or well inside it.
+            // Or it stands above the floor of a blind one, which counts when it is nearer than the wall.
+            let past = gap * (t.pick(41).to_f64() - 20.0) / 10.0
+            let (outer, up, want) = match t.pick(3) {
+                0 => (sc.check.shape_pipe(r * 1.8, r, 2.0, n), past - 0.5, gap - off)
+                1 => (sc.check.shape_pipe(r * 1.8, r, 2.0, n), past - 2.0, gap - off)
+                _ => (cup(r * 1.8, r, 2.0, n), 1.5 + std.f64.abs(past) + 0.01 * gap, std.f64.min(gap - off, std.f64.abs(past) + 0.01 * gap))
+            }
+            shaft.translate(sc.v3(0.0, 0.0, up))
+            let x = sc.spatial.clearance_analytic(outer, shaft)
+            let y = sc.spatial.clearance_analytic(shaft, outer)
+            let ok: fn(sc.spatial.AnalyticClearanceReport, f64) -> bool = { x, want => x.source == .Analytic && !x.intersecting && std.f64.abs(x.min_distance - want) < 1e-9 }
+            ok(x, want) && ok(y, want)
+        }
+    }
+}

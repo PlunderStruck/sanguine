@@ -1,0 +1,257 @@
+namespace sc.fmt.threemf
+
+/// How deep components may hold components.
+priv const MAX_DEPTH: u64 = 32
+priv const PLAIN: [f32; 4] = [0.75, 0.78, 0.82, 1.0]
+
+priv struct Swatch { name: str, color: [f32; 4] }
+/// `others` are the colours of the second and third corner when they differ from the first.
+priv struct Triangle { at: [u64; 3], group: Option<u64>, index: Option<u64>, others: Option<(u64, u64)> = .None }
+priv struct Component { object: u64, path: Option<str>, place: sc.fmt.Place }
+priv struct Object { name: Option<str>, group: Option<u64>, index: Option<u64>, points: Vec<sc.V3> = [], triangles: Vec<Triangle> = [], components: Vec<Component> = [] }
+priv fn Object.new() -> Object { Object { name: .None, group: .None, index: .None } }
+/// One thing on the print bed.
+priv struct Item { object: u64, place: sc.fmt.Place, name: Option<str> }
+priv struct Model { unit: sc.units.Unit, swatches: Map<u64, Vec<Swatch>>, objects: Map<u64, Object>, order: Vec<u64>, items: Vec<Item> }
+
+/// `#RRGGBB` or `#RRGGBBAA`.
+priv fn color_of(text: Option<str>) -> [f32; 4] {
+    let hex = (text ?? "").trim()
+    let digits: [u8] = hex
+    if (digits.len != 7 && digits.len != 9) || digits[0] != '#' { return PLAIN }
+    let out = [1.0f32; 4]
+    for i in 0..digits.len / 2 {
+        let at: u64 = 0
+        let pair = digits[1 + 2 * i..3 + 2 * i]
+        let v = std.bytes.parse_u64(pair, 16, mut at) ?? { return PLAIN }
+        if at != 2 { return PLAIN }
+        out[i] = v.to_f32() / 255.0
+    }
+    out
+}
+priv fn unit_of(name: str) -> sc.units.Unit { sc.units.parse(name) ?? .Millimeter }
+
+/// Twelve numbers, a row for each axis and one for the shift, meant for coordinates written as a row.
+priv fn place_of(text: Option<str>) -> sc.fmt.Place fails { sc.Error } {
+    if text.is_none() { return sc.fmt.Place.identity() }
+    let v = [0.0f64; 16]
+    v[15] = 1.0
+    let w = sc.fmt.Words.all(text ?? "")
+    let n: u64 = 0
+    while w.word() is .Some(x) {
+        if n == 12 { fail sc.err("3MF transform has more than 12 numbers") }
+        let value = sc.fmt.number(x, "invalid 3MF transform number '$x'")?
+        if !std.f64.is_finite(value) { fail sc.err("3MF transform contains non-finite number") }
+        v[n % 3 * 4 + n / 3] = value
+        n += 1
+    }
+    if n != 12 { fail sc.err("3MF transform expected 12 numbers, got $n") }
+    sc.fmt.Place.from_rows(v)
+}
+
+priv fn need(r: sc.fmt.xml.Reader, key: str) -> str fails { sc.Error } { r.attr(key) ?? { fail sc.err("3MF <${r.name()}> missing $key") } }
+priv fn need_whole(r: sc.fmt.xml.Reader, key: str, what: str) -> u64 fails { sc.Error } { sc.fmt.whole(need(r, key)?, "3MF $what $key")? }
+priv fn maybe_whole(r: sc.fmt.xml.Reader, key: str) -> Option<u64> { .Some(std.text.parse_u64(r.attr(key) ?? { return .None }) ?? { return .None }) }
+priv fn coordinate(r: sc.fmt.xml.Reader, key: str) -> f64 fails { sc.Error } { sc.fmt.number(need(r, key)?, "3MF vertex $key")? }
+
+priv fn corners_of(r: sc.fmt.xml.Reader) -> Option<(u64, u64)> {
+    let a = maybe_whole(r, "p1") ?? { return .None }
+    let b = maybe_whole(r, "p2") ?? { return .None }
+    let c = maybe_whole(r, "p3") ?? { return .None }
+    if a == b && b == c { .None } else { .Some((b, c)) }
+}
+
+priv fn read_model(text: str) -> Model fails { sc.Error } {
+    let r = sc.fmt.xml.Reader.over(text)
+    let m = Model { unit: .Millimeter, swatches: Map.new(), objects: Map.new(), order: [], items: [] }
+    let group: Option<u64> = .None
+    let open: Option<u64> = .None
+    let o = Object.new()
+    let points: u64 = 0
+    let triangles: u64 = 0
+    loop {
+        let event = r.next()?
+        if event is .End { return m }
+        let name = r.name()
+        if event is .Close {
+            if name == "basematerials" || name == "colorgroup" { group = .None }
+            if name == "object" { m.keep(mut open, mut o) }
+            continue
+        }
+        if event is .Text { continue }
+        match name {
+            "model" => if r.attr("unit") is .Some(u) { m.unit = unit_of(u) },
+            "basematerials" | "colorgroup" => if maybe_whole(r, "id") is .Some(id) {
+                if !m.swatches.contains(id) { m.swatches.insert(id, []) }
+                if !r.empty { group = .Some(id) }
+            },
+            "base" => if group is .Some(g) { m.swatches.push_entry(g, Swatch { name: r.attr("name") ?? "material", color: color_of(r.attr("displaycolor")) }) },
+            "color" => if group is .Some(g) {
+                let n = if m.swatches.get_view(g) is .Some(list) { list.len() } else { 0 }
+                m.swatches.push_entry(g, Swatch { name: "color_$n", color: color_of(r.attr("color")) })
+            },
+            "object" => {
+                let id = need_whole(r, "id", "<object> invalid")?
+                open = .Some(id)
+                o = Object { name: r.attr("name"), group: maybe_whole(r, "pid"), index: maybe_whole(r, "pindex") }
+                if r.empty { m.keep(mut open, mut o) }
+            },
+            "vertex" => if open.is_some() {
+                points += 1
+                if points > sc.fmt.MAX_VERTS { fail sc.err("3MF exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+                let p = sc.v3(coordinate(r, "x")?, coordinate(r, "y")?, coordinate(r, "z")?)
+                if !p.is_finite() { fail sc.err("3MF contains non-finite vertex coordinate") }
+                o.points.push(p)
+            },
+            "triangle" => if open.is_some() {
+                triangles += 1
+                if triangles > sc.fmt.MAX_FACES { fail sc.err("3MF exceeds max face budget (${sc.fmt.MAX_FACES})") }
+                o.triangles.push(Triangle { at: [need_whole(r, "v1", "triangle")?, need_whole(r, "v2", "triangle")?, need_whole(r, "v3", "triangle")?], group: maybe_whole(r, "pid"), index: maybe_whole(r, "p1"), others: corners_of(r) })
+            },
+            "component" => if open.is_some() {
+                let path: Option<str> = if r.attr("path") is .Some(p) { .Some(file_key(p)) } else { .None }
+                o.components.push(Component { object: need_whole(r, "objectid", "component")?, path, place: place_of(r.attr("transform"))? })
+            },
+            "item" => m.items.push(Item { object: need_whole(r, "objectid", "build item")?, place: place_of(r.attr("transform"))?, name: r.attr("partnumber") }),
+            _ => {},
+        }
+    }
+}
+/// Keep the object just read. Of two with the same id the last one counts.
+priv fn Model.keep(mut m: Model, mut open: Option<u64>, mut o: Object) {
+    if open.take() is .Some(id) {
+        if !m.objects.contains(id) { m.order.push(id) }
+        m.objects.insert(id, std.mem.replace(mut o, Object.new()))
+    }
+}
+
+/// File names inside the archive are compared without their first slash and in any letter case.
+priv fn file_key(name: str) -> str {
+    let at: u64 = 0
+    while at < name.len() && name.byte(at) == '/' { at += 1 }
+    name[at..].lower()
+}
+
+/// Puts objects and the components they hold into one mesh.
+priv struct Assembly { out: sc.fmt.Builder, budget: sc.fmt.Budget, slots: Map<(str, u64, u64), u16> }
+
+priv fn Assembly.add(mut a: Assembly, models: Map<str, Model>, file: str, id: u64, place: sc.fmt.Place, depth: u64) fails { sc.Error } {
+    if depth > MAX_DEPTH { fail sc.err("3MF component hierarchy exceeds maximum nesting depth") }
+    let model = models.get_view(file) ?? { fail sc.err("3MF referenced model '$file' not found in archive") }
+    let object = model.objects.get_view(id) ?? { fail sc.err("3MF object id $id not found in '$file'") }
+    a.budget.step(object.points.len() + 1)?
+    let ids = [a.out.point(place.apply(p)) for p in object.points]
+    let flip = place.mirrors()
+    // One triangle with a colour at each corner makes the whole object painted, so that a smooth run of colours does
+    // not become thousands of materials.
+    let painted = object.triangles.any { t => t.others.is_some() }
+    for t in object.triangles {
+        for v in t.at { if v >= ids.len() { fail sc.err("3MF triangle vertex index out of bounds") } }
+        let loop3 = if flip { [ids[t.at[0]], ids[t.at[2]], ids[t.at[1]]] } else { [ids[t.at[0]], ids[t.at[1]], ids[t.at[2]]] }
+        let group = if t.group.is_some() { t.group } else { object.group }
+        let index = (if t.index.is_some() { t.index } else { object.index }) ?? 0
+        let colors: Vec<[f32; 4]> = []
+        if painted && group is .Some(g) {
+            if model.swatches.get_view(g) is .Some(list) {
+                let (b, c) = t.others ?? (index, index)
+                for i in if flip { [index, c, b] } else { [index, b, c] } { if i < list.len() { colors.push(list[i].color) } }
+                if colors.len() < 3 { colors.clear() }
+            }
+        }
+        if a.out.face(mut a.budget, loop3, colors, 0, false)? {
+            let last = a.out.mesh.faces.len() - 1
+            if !colors.is_empty() { a.out.mesh.faces[last].mat_id = a.slot((file.clone(), std.u64.MAX, 0), "color", [1.0, 1.0, 1.0, 1.0])? } else if group is .Some(g) { a.out.mesh.faces[last].mat_id = a.swatch(model, file, g, index)? }
+        }
+    }
+    for c in object.components {
+        match c.path {
+            .Some(p) => a.add(models, p.clone(), c.object, place.mul(c.place), depth + 1)?,
+            .None => a.add(models, file, c.object, place.mul(c.place), depth + 1)?,
+        }
+    }
+}
+/// The material slot for a swatch, 0 when there is no such swatch.
+priv fn Assembly.swatch(mut a: Assembly, model: Model, file: str, group: u64, index: u64) -> u16 fails { sc.Error } {
+    let list = model.swatches.get_view(group) ?? { return 0 }
+    if index < list.len() { a.slot((file.clone(), group, index), list[index].name, list[index].color)? } else { 0 }
+}
+/// The slot of the material known as `key`, made at its first use. Slot 0 is the standard material.
+priv fn Assembly.slot(mut a: Assembly, move key: (str, u64, u64), name: str, color: [f32; 4]) -> u16 fails { sc.Error } {
+    if a.slots.get_cloned(key) is .Some(s) { return s }
+    if a.out.mesh.materials.is_empty() { a.out.mesh.materials.push(sc.Material.standard()) }
+    if a.out.mesh.materials.len() > 65_535 { fail sc.err("3MF object uses more than 65535 materials") }
+    let slot = a.out.mesh.materials.len().to_u16()
+    a.out.mesh.materials.push(sc.fmt.painted(name.clone(), color))
+    a.slots.insert(key, slot)
+    slot
+}
+priv fn assemble(models: Map<str, Model>, file: str, id: u64, place: sc.fmt.Place, mut budget: sc.fmt.Budget) -> Option<sc.Mesh> fails { sc.Error } {
+    let a = Assembly { out: sc.fmt.Builder.new(), budget: budget.clone(), slots: Map.new() }
+    a.add(models, file, id, place, 0)?
+    budget = a.budget.clone()
+    let mesh = a.out.finish("3MF")? ?? { return .None }
+    // Nothing uses the standard material when every face has its own.
+    if !mesh.materials.is_empty() && mesh.faces.all({ f => f.mat_id != 0 }) {
+        let _ = mesh.materials.remove(0) ?? sc.Material.standard()
+        for f in mut mesh.faces { f.mat_id -= 1 }
+    }
+    .Some(mesh)
+}
+
+/// The file that holds the print bed: the one the package names, else the usual place, else the first model.
+priv fn main_file(entries: Vec<sc.codec.Entry>) -> str fails { sc.Error } {
+    let keys = [file_key(e.name) for e in entries]
+    for i in 0..keys.len() { if keys[i] == "_rels/.rels" {
+        let named = named_model(std.text.from_utf8_lossy(entries[i].data), keys)
+        if named is .Some(k) { return k }
+    } }
+    for k in keys { if k == "3d/3dmodel.model" { return k.clone() } }
+    for k in keys { if k.ends_with(".model") { return k.clone() } }
+    fail sc.err("3MF archive does not contain a .model file")
+}
+priv fn named_model(rels: str, keys: Vec<str>) -> Option<str> {
+    let r = sc.fmt.xml.Reader.over(rels)
+    loop {
+        let event = try { r.next()? } catch { sc.Error { .. } => return .None }
+        if event is .End { return .None }
+        if !(event is .Open) || !std.text.eq_ignore_ascii_case(r.name(), "Relationship") { continue }
+        if !(r.attr("Type") ?? "").lower().ends_with("/3dmodel") { continue }
+        let key = file_key(r.attr("Target") ?? "")
+        for k in keys { if k == key { return .Some(key) } }
+    }
+}
+
+/// Read a 3MF archive: one part per thing on the print bed, or per object when the bed is empty. Points stay in the file's unit.
+pub fn read(bytes: [u8]) -> sc.fmt.Scene fails { sc.Error } {
+    sc.fmt.check_size(bytes, "3MF")?
+    let entries = sc.codec.read_zip(bytes, 2 * sc.fmt.MAX_BYTES)?
+    let main = main_file(entries)?
+    let models: Map<str, Model> = Map.new()
+    for e in entries {
+        let key = file_key(e.name)
+        if key.ends_with(".model") || key == main { models.insert(key, read_model(sc.fmt.text_of(e.data, "3MF model '${e.name}'")?)?) }
+    }
+    let model = models.get_view(main) ?? { fail sc.err("3MF primary model could not be loaded") }
+    let names = sc.fmt.Names.new()
+    let budget = sc.fmt.Budget.new("3MF")
+    let parts: Vec<sc.fmt.Part> = []
+    for i in 0..model.items.len() {
+        let item = model.items[i]
+        if assemble(models, main, item.object, item.place, mut budget)? is .Some(mesh) {
+            let own: Option<str> = if model.objects.get_view(item.object) is .Some(o) { o.name.clone() } else { .None }
+            let wanted = if item.name is .Some(n) { n.clone() } else { own ?? "" }
+            parts.push(sc.fmt.Part { name: names.unique(if wanted.trim_view().is_empty() { "object_${i + 1}" } else { wanted }), mesh })
+        }
+    }
+    if model.items.is_empty() {
+        for id in model.order {
+            if assemble(models, main, id, sc.fmt.Place.identity(), mut budget)? is .Some(mesh) {
+                let own: Option<str> = if model.objects.get_view(id) is .Some(o) { o.name.clone() } else { .None }
+                let wanted = own ?? ""
+                parts.push(sc.fmt.Part { name: names.unique(if wanted.trim_view().is_empty() { "object_$id" } else { wanted }), mesh })
+            }
+        }
+    }
+    if parts.is_empty() { fail sc.err("3MF archive contained no valid triangle meshes") }
+    sc.fmt.Scene { unit: model.unit, y_up: false, parts }
+}

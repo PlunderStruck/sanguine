@@ -1,0 +1,267 @@
+namespace sc.repair
+
+/// Faces in groups. Each member also knows whether it runs the other way than the first of its group.
+priv struct Groups { up: Vec<u32>, against: Vec<bool> }
+priv fn Groups.of(n: u64) -> Groups { Groups { up: [i.to_u32() for i in 0..n], against: Vec.filled(n, false) } }
+/// The lowest member of the group of `x`, and whether `x` runs against it.
+priv fn Groups.root(mut g: Groups, x: u32) -> (u32, bool) {
+    let top = x
+    let against = false
+    while g.up[top.to_u64()] != top {
+        against = against != g.against[top.to_u64()]
+        top = g.up[top.to_u64()]
+    }
+    // Hang everything on the way straight under the top.
+    let at = x
+    let rest = against
+    while at != top {
+        let next = g.up[at.to_u64()]
+        let own = g.against[at.to_u64()]
+        g.up[at.to_u64()] = top
+        g.against[at.to_u64()] = rest
+        rest = rest != own
+        at = next
+    }
+    (top, against)
+}
+/// Put two members in one group. False when they are in one already and it says otherwise.
+priv fn Groups.join(mut g: Groups, a: u32, b: u32, against: bool) -> bool {
+    let (x, turn_x) = g.root(a)
+    let (y, turn_y) = g.root(b)
+    let turn = (turn_x != turn_y) != against
+    if x == y { return !turn }
+    let (top, under) = if x < y { (x, y) } else { (y, x) }
+    g.up[under.to_u64()] = top
+    g.against[under.to_u64()] = turn
+    true
+}
+
+/// Turn face `fi` round.
+priv fn turn_face(mut w: Work, fi: u64) {
+    w.m.faces[fi].reverse()
+    if w.m.faces[fi].surface is .Some(r) { w.m.faces[fi].surface = .Some(r.flipped()) }
+    w.turned[fi] = !w.turned[fi]
+}
+
+/// Turn faces so that neighbours agree on which side is out, turning as little area as possible.
+/// False when some faces join into a one-sided band.
+priv fn agree(mut w: Work) -> bool {
+    let n = w.m.faces.len()
+    let g = Groups.of(n)
+    let agreed = true
+    let sides = sc.check.sorted_sides(w.m)
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = sc.check.run_end(sides, i)
+        if end == i + 2 { agreed = g.join(sides[i].face, sides[i + 1].face, sides[i].up == sides[i + 1].up) && agreed }
+        i = end
+    }
+    // How much of each group would run the other way than it came in, less how much would not.
+    let lost = Vec.filled(n, 0.0f64)
+    for fi in 0..n {
+        let (top, against) = g.root(fi.to_u32())
+        let area = w.m.face_area(fi)
+        lost[top.to_u64()] += if w.turned[fi] != against { area } else { -area }
+    }
+    for fi in 0..n {
+        let (top, against) = g.root(fi.to_u32())
+        if against != (lost[top.to_u64()] > 0.0) { turn_face(mut w, fi) }
+    }
+    agreed
+}
+
+/// Turn closed shells the right way out: outwards, or inwards for the wall of a hollow.
+/// `given` faces came with the mesh, the others close its holes.
+priv fn face_outwards(mut w: Work, given: u64) {
+    let t = sc.check.topology(w.m)
+    let shells = sc.check.shells(w.m)
+    if shells.is_empty() { return }
+    // A shell keeps its own word on whether it is a hollow only while nothing hints that it is mixed up.
+    let unsure = Vec.filled(shells.len(), false)
+    for fi in 0..given { if w.turned[fi] { unsure[t.group[fi].to_u64()] = true } }
+    let facing: Vec<i64> = [s.facing for s in shells]
+    let order = [i for i in 0..shells.len()]
+    order.sort_by_key { i => shells[i].around.len() }
+    let turn = Vec.filled(shells.len(), false)
+    // Shells that cross may each count as inside the other. Only those settled before have a say.
+    let settled = Vec.filled(shells.len(), false)
+    for i in order {
+        settled[i] = true
+        if !shells[i].sealed || facing[i] == 0 { continue }
+        let depth: i64 = 0
+        for k in shells[i].around {
+            if !settled[k.to_u64()] { continue }
+            depth += facing[k.to_u64()]
+            unsure[i] = unsure[i] || turn[k.to_u64()] || unsure[k.to_u64()]
+        }
+        let hollow = depth >= 1
+        turn[i] = if facing[i] > 0 { unsure[i] && hollow } else { !hollow }
+        if turn[i] { facing[i] = -facing[i] }
+    }
+    for fi in 0..w.m.faces.len() { if turn[t.group[fi].to_u64()] { turn_face(mut w, fi) } }
+}
+
+/// Drop fins, which hang on an edge that has its two faces already and are open elsewhere, and walls inside
+/// the body, which leave an odd number of faces on an edge. Of the sheets that meet at a wall's rim the smallest
+/// goes, as a flat wall is always smaller than the skin that shares its rim.
+priv fn drop_excess(mut w: Work) {
+    while true {
+        let sides = sc.check.sorted_sides(w.m)
+        let g = Groups.of(w.m.faces.len())
+        let i: u64 = 0
+        while i < sides.len() {
+            let end = sc.check.run_end(sides, i)
+            if end == i + 2 { let _ = g.join(sides[i].face, sides[i + 1].face, false) }
+            i = end
+        }
+        // Each sheet that sits an odd number of times on an edge with more than two faces, and whether their number is odd.
+        let on: Vec<(u32, u64, bool)> = []
+        let free = Vec.filled(w.m.faces.len(), 0.0f64)
+        let seam = Vec.filled(w.m.faces.len(), 0.0f64)
+        i = 0
+        while i < sides.len() {
+            let end = sc.check.run_end(sides, i)
+            let length = w.m.verts[sides[i].hi.to_u64()].sub(w.m.verts[sides[i].lo.to_u64()]).len()
+            let sheets = [g.root(sides[k].face).0 for k in i..end if end != i + 2]
+            sheets.sort()
+            let k: u64 = 0
+            while k < sheets.len() {
+                let same = k + 1
+                while same < sheets.len() && sheets[same] == sheets[k] { same += 1 }
+                let sheet = sheets[k].to_u64()
+                if end == i + 1 { free[sheet] += length } else if (same - k) % 2 == 1 {
+                    seam[sheet] += length
+                    on.push((sheets[k], i, (end - i) % 2 == 1))
+                }
+                k = same
+            }
+            i = end
+        }
+        let loose: Vec<bool> = [free[k] > 0.0 && free[k] >= seam[k] for k in 0..free.len()]
+        on.retain { e => e.2 || loose[e.0.to_u64()] }
+        if on.is_empty() { return }
+        let area = Vec.filled(w.m.faces.len(), 0.0f64)
+        for fi in 0..w.m.faces.len() { area[g.root(fi.to_u32()).0.to_u64()] += w.m.face_area(fi) }
+        on.sort_unstable()
+        let order: Vec<(bool, f64, u32, u64)> = []
+        for k in 0..on.len() {
+            let s = on[k].0
+            if k == 0 || on[k - 1].0 != s { order.push((!loose[s.to_u64()], area[s.to_u64()], s, k)) }
+        }
+        order.sort_unstable()
+        // One sheet per edge and round, as dropping it changes what the others are.
+        let settled = Vec.filled(sides.len(), false)
+        let gone = Vec.filled(w.m.faces.len(), false)
+        for (_, _, s, first) in order {
+            let last = first
+            while last < on.len() && on[last].0 == s { last += 1 }
+            if (on[first..last].any { e => settled[e.1] }) { continue }
+            for k in first..last { settled[on[k].1] = true }
+            gone[s.to_u64()] = true
+        }
+        w.report.pruned_non_manifold_faces += keep_faces(mut w, [!gone[g.root(fi.to_u32()).0.to_u64()] for fi in 0..w.m.faces.len()])
+    }
+}
+
+/// Which two sides belong together where many faces meet at one edge: those with the body between them.
+/// Gives positions in `sides`.
+priv fn mates(m: sc.Mesh, sides: [sc.check.Side]) -> Vec<(u64, u64)> {
+    let lo = m.verts[sides[0].lo.to_u64()]
+    let axis = m.verts[sides[0].hi.to_u64()].sub(lo).normalized()
+    // Go round the edge. The body ends at a face that runs up the edge and starts at one that runs down.
+    let zero = sc.ZERO
+    let round: Vec<(f64, bool, u64)> = []
+    for k in 0..sides.len() {
+        let n = sc.loop_normal(m.verts, m.faces[sides[k].face.to_u64()].ring.view())
+        let into = if sides[k].up { n.cross(axis) } else { axis.cross(n) }
+        if k == 0 { zero = into.normalized() }
+        let turn = std.f64.atan2(axis.dot(zero.cross(into)), zero.dot(into))
+        // Faces that lie on each other count as at one angle, where one body ends before the next starts.
+        let step = std.f64.round(turn / 1e-9)
+        round.push((if step < 0.0 { step + std.f64.round(std.f64.TAU / 1e-9) } else { step }, !sides[k].up, k))
+    }
+    round.sort_unstable()
+    let n = round.len()
+    let out: Vec<(u64, u64)> = []
+    let ups: u64 = 0
+    for s in sides { if s.up { ups += 1 } }
+    if 2 * ups != n {
+        for k in 0..n / 2 { out.push((round[2 * k].2, round[2 * k + 1].2)) }
+        return out
+    }
+    // Start after the point with the most body ends still open, so that each end meets its own start.
+    let start: u64 = 0
+    let level: i64 = 0
+    let least: i64 = 0
+    for k in 0..n {
+        level += if round[k].1 { 1 } else { -1 }
+        if level < least {
+            least = level
+            start = k + 1
+        }
+    }
+    let begun: Vec<u64> = []
+    for k in 0..n {
+        let r = round[(start + k) % n]
+        if r.1 { begun.push(r.2) } else { out.push((begun.pop() ?? 0, r.2)) }
+    }
+    out
+}
+
+/// Pull apart bodies that only touch along an edge or at a point, and doubled edges within one body, so
+/// that every edge has two faces and every vertex one fan. Nothing moves.
+priv fn separate_bodies(mut w: Work) {
+    let first: Vec<u32> = [0]
+    for f in w.m.faces { first.push(first[first.len() - 1] + f.ring.len().to_u32()) }
+    let fans = Groups.of(first[first.len() - 1].to_u64())
+    let sides = sc.check.sorted_sides(w.m)
+    let crowded: Vec<(sc.check.Side, sc.check.Side)> = []
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = sc.check.run_end(sides, i)
+        let pairs: Vec<(u64, u64)> = if end == i + 1 { [] } else if end == i + 2 { [(0u64, 1u64)] } else { mates(w.m, sides[i..end]) }
+        for (a, b) in pairs {
+            let s = sides[i + a]
+            let t = sides[i + b]
+            let _ = fans.join(corner_of(w, first, s, true), corner_of(w, first, t, true), false)
+            let _ = fans.join(corner_of(w, first, s, false), corner_of(w, first, t, false), false)
+            if end > i + 2 { crowded.push((s, t)) }
+        }
+        i = end
+    }
+    // The first fan keeps the vertex. Every other fan gets its own copy.
+    let owner: Vec<u32> = Vec.filled(w.m.verts.len(), std.u32.MAX)
+    let copy: Map<u32, u64> = Map.new()
+    for fi in 0..w.m.faces.len() {
+        for k in 0..w.m.faces[fi].ring.len() {
+            let v = w.m.faces[fi].ring.at(k)
+            let fan = fans.root(first[fi] + k.to_u32()).0
+            if owner[v] == std.u32.MAX { owner[v] = fan }
+            if owner[v] == fan { continue }
+            let own = copy.get(fan) ?? {
+                let fresh = w.m.add_vert(w.m.verts[v])
+                copy.insert(fan, fresh)
+                fresh
+            }
+            w.m.faces[fi].ring.set(k, own)
+        }
+    }
+    // Where the fans at both ends are joined elsewhere, a new vertex half way tells the doubled edges apart.
+    let halves: Vec<(u32, u32, u64)> = []
+    let taken: Set<(u64, u64)> = Set.new()
+    for (s, t) in crowded {
+        let a = w.m.faces[s.face.to_u64()].ring.at(s.at.to_u64())
+        let b = w.m.faces[s.face.to_u64()].ring.after(s.at.to_u64())
+        if taken.insert((std.num.min(a, b), std.num.max(a, b))) { continue }
+        let mid = w.m.add_vert(w.m.verts[a].lerp(w.m.verts[b], 0.5))
+        for x in [s, t] { halves.push((x.face, x.at, mid)) }
+    }
+    halves.sort_unstable()
+    halves.reverse()
+    for (face, at, mid) in halves { insert_corner(mut w.m.faces[face.to_u64()], at.to_u64(), mid, 0.5) }
+}
+/// The corner of side `s` at its lower or higher end, counted over all faces.
+priv fn corner_of(w: Work, first: [u32], s: sc.check.Side, low: bool) -> u32 {
+    let last = s.at.to_u64() + 1 == w.m.faces[s.face.to_u64()].ring.len()
+    first[s.face.to_u64()] + (if s.up == low { s.at } else if last { 0 } else { s.at + 1 })
+}

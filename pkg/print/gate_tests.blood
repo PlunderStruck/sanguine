@@ -1,0 +1,158 @@
+namespace sc.print
+
+/// A plate 6 thick with a hole of 3 in radius around `(x, 4)`, and the hole as its faces show it.
+priv fn drilled(x: f64) -> (sc.Mesh, sc.print.Bore) {
+    (moved(bored(15.0, 3.0, 48, 0.0, 6.0), x, 4.0, 0.0), sc.print.Bore { axis: sc.AXIS_Z, center: sc.v3(x, 4.0, 3.0), radius: 3.0, height: 6.0, arc_deg: 360.0 })
+}
+/// The same with a hole that ends `floor` above the bed, in a point when `tip` is given.
+priv fn sunk(floor: f64, tip: f64) -> (sc.Mesh, sc.print.Bore) {
+    let m = lathe([(0.0, 0.0), (15.0, 0.0), (15.0, 6.0), (3.0, 6.0), (3.0, floor), (0.0, floor - tip)], 48)
+    (moved(m, 5.0, 4.0, 0.0), sc.print.Bore { axis: sc.AXIS_Z.neg(), center: sc.v3(5.0, 4.0, 0.5 * (6.0 + floor)), radius: 3.0, height: 6.0 - floor, arc_deg: 360.0 })
+}
+priv fn mount(more: str) -> sc.print.Spec fails { sc.Error } {
+    sc.print.Spec.parse("{\"units\":\"mm\",\"bores\":[{\"id\":\"mount_a\",\"axis\":\"z\",\"center_mm\":[5.0,4.0],\"pos_tol_mm\":0.05,\"diameter_mm\":6.0,\"diameter_tol_mm\":0.05$more}]}")?
+}
+priv fn verify(s: sc.print.Spec, m: sc.Mesh, bores: [sc.print.Bore]) -> sc.print.SpecReport { s.verify(m, bores, sc.print.SpecContext {}) }
+
+test "a hole must be where the spec says, as wide, and go through" {
+    let through = mount(",\"kind\":\"through\",\"required\":true")?
+    let (good, hole) = drilled(5.0)
+    let r = verify(through, good, [hole])
+    assert r.passed && r.passed_count == 1 && r.failed_count == 0 && r.unchecked_count == 0 && r.detected_bore_count == 1
+
+    let (off, off_hole) = drilled(7.0)
+    let shifted = verify(through, off, [off_hole])
+    assert !shifted.passed && shifted.features[0].id == "mount_a" && shifted.features[0].status == .Fail && shifted.features[0].units == "mm"
+    let errors = shifted.features[0].errors.clone() ?? sc.print.FeatureErrors { position_error_mm: 0.0, delta_mm: [0.0], diameter_error_mm: 0.0 }
+    assert is_near(errors.delta_mm[0], 2.0) && is_near(errors.position_error_mm, 2.0)
+    assert (shifted.features[0].reason.clone() ?? "") == "center offset 2.0000 mm (delta [2.0000, 0.0000, 0.0000] mm) exceeds ±0.0500 mm"
+
+    let (pocket, pocket_hole) = sunk(2.0, 0.0)
+    let blind = verify(through, pocket, [pocket_hole])
+    assert !blind.passed && (blind.features[0].reason.clone() ?? "") == "bore is blind (depth 4.000 mm), expected through"
+    assert blind.features[0].measured is .Some(h) && !h.through
+    assert verify(mount(",\"kind\":\"blind\",\"depth_mm\":4.0,\"depth_tol_mm\":0.1")?, pocket, [pocket_hole]).passed
+    let deeper = verify(mount(",\"kind\":\"blind\",\"depth_mm\":4.5")?, pocket, [pocket_hole])
+    assert (deeper.features[0].reason.clone() ?? "") == "blind depth 4.0000 mm deviates by -0.5000 mm from 4.5000 ±0.0500 mm"
+
+    let twice = sc.print.Spec.parse(r#"{"bores":[{"id":"h1","axis":"z","center_mm":[5,4],"diameter_mm":6},{"id":"h2","axis":"z","center_mm":[5,4],"diameter_mm":6}]}"#)?
+    let shared = verify(twice, good, [hole])
+    assert !shared.passed && shared.passed_count == 1 && shared.failed_count == 1
+    assert (shared.features[1].reason.clone() ?? "") == "no unmatched bore parallel to [0.00, 0.00, 1.00] found (detected 1 total bore(s))"
+
+    let empty = verify(through, sc.Mesh.new(), [])
+    assert !empty.passed && empty.unchecked_count == 1 && empty.features[0].status == .Unchecked
+    assert empty.unchecked[0].reason == "mesh is empty; bore could not be measured"
+}
+
+test "a hole for a shaft is checked with the shop's own correction" {
+    let on = sc.print.SpecContext { printer_id: "bambu_p1s", material_id: "PLA", calibration: sc.print.FitProfile.parse(COUPONS)? }
+    let spec = sc.print.Spec.parse(r#"{"bores":[{"id":"bearing_bore","axis":"z","center_mm":[0,0],"nominal_shaft_diameter_mm":10,"radial_clearance_mm":0.15,"diameter_tol_mm":0.05}]}"#)?
+    let hole = sc.print.Bore { axis: sc.AXIS_Z, center: sc.v3(0.0, 0.0, 4.0), radius: 5.25, height: 8.0, arc_deg: 360.0 }
+    let r = spec.verify(bored(15.0, 5.25, 64, 0.0, 8.0), [hole], on)
+    assert r.passed && r.features[0].fit is .Some(fit) && is_near(fit.target_finished_bore_diameter_mm, 10.3) && is_near(fit.compensated_cutter_diameter_mm, 10.5)
+    // Without the correction the hole is 0.2 too wide.
+    assert !verify(spec, bored(15.0, 5.25, 64, 0.0, 8.0), [hole]).passed
+    // A clearance that leaves no hole at all cannot be checked.
+    let none = sc.print.Spec.parse(r#"{"bores":[{"id":"a","center_mm":[0,0],"nominal_shaft_diameter_mm":1,"radial_clearance_mm":-1}]}"#)?
+    let unclear = verify(none, bored(15.0, 5.25, 64, 0.0, 8.0), [hole])
+    assert !unclear.passed && unclear.features[0].status == .Unchecked && unclear.unchecked[0].reason == "target finished bore diameter must be positive"
+}
+
+test "a report holds only what is known" {
+    let (good, hole) = drilled(5.0)
+    let r = verify(mount("")?, good, [hole])
+    let json = std.json.encode(r)
+    assert json.starts_with("{\"passed\":true,\"units\":\"mm\",\"checked_count\":1,\"passed_count\":1,\"failed_count\":0,\"unchecked_count\":0,\"detected_bore_count\":1,\"features\":[{\"id\":\"mount_a\",\"kind\":\"bore\",\"status\":\"pass\"")
+    assert !json.contains("reason") && !json.contains("\"fit\"") && !json.contains("depth_error_mm") && json.contains("\"kind\":\"through\"")
+}
+
+test "a hole is as deep as from its mouth to its floor" {
+    let spec = mount(",\"kind\":\"blind\",\"depth_mm\":5.8,\"depth_tol_mm\":0.01")?
+    // The tip of the drill counts.
+    let (pointed, hole) = sunk(2.0, 1.8)
+    assert verify(spec, pointed, [hole]).passed
+    // A tall post beside the hole does not make it deeper.
+    assert verify(spec, both(pointed, moved(block(4.0, 4.0, 40.0), -5.0, 4.0, 5.0)), [hole]).passed
+}
+
+test "a hole through one arm of a fork is not blind because of the other arm" {
+    let (plate, hole) = drilled(5.0)
+    let fork = both(plate, moved(block(30.0, 30.0, 6.0), 5.0, 4.0, 20.0))
+    let r = verify(mount("")?, fork, [hole])
+    assert r.passed
+}
+
+test "holes on one axis are told apart by their size" {
+    // A wide hole on top of a narrow one.
+    let m = moved(lathe([(3.0, 0.0), (15.0, 0.0), (15.0, 6.0), (5.0, 6.0), (5.0, 4.0), (3.0, 4.0)], 48), 5.0, 4.0, 0.0)
+    let narrow = sc.print.Bore { axis: sc.AXIS_Z, center: sc.v3(5.0 + 1e-12, 4.0, 2.0), radius: 3.0, height: 4.0, arc_deg: 360.0 }
+    let wide = sc.print.Bore { axis: sc.AXIS_Z, center: sc.v3(5.0, 4.0, 5.0), radius: 5.0, height: 2.0, arc_deg: 360.0 }
+    let spec = sc.print.Spec.parse(r#"{"bores":[{"id":"bolt","center_mm":[5,4],"diameter_mm":6},{"id":"head","center_mm":[5,4],"diameter_mm":10}]}"#)?
+    for holes in [[narrow, wide], [wide, narrow]] { assert verify(spec, m, holes).passed }
+}
+
+test "a hole that is right for two goes to the one that has no other" {
+    let (a, at_5) = drilled(5.0)
+    let (b, at_40) = drilled(40.0)
+    // Both holes suit the loose requirement, and it is nearer to the one that the strict requirement needs.
+    let spec = sc.print.Spec.parse(r#"{"bores":[{"id":"loose","center_mm":[20,4],"diameter_mm":6,"pos_tol_mm":30},{"id":"strict","center_mm":[5,4],"diameter_mm":6}]}"#)?
+    assert verify(spec, both(a, b), [at_5, at_40]).passed
+}
+
+test "the size of the whole part" {
+    let sized = sc.print.Spec.parse(r#"{"bbox_mm":{"size_mm":[10,20,30],"tol_mm":0.1}}"#)?
+    assert verify(sized, box(10.05, 20.0, 30.0), []).passed
+    let r = verify(sized, box(10.2, 20.0, 30.0), [])
+    assert !r.passed && r.features[0].kind == "bbox"
+    assert (r.features[0].reason.clone() ?? "") == "bbox size [10.200, 20.000, 30.000] mm deviates by 0.2000 mm from [10.000, 20.000, 30.000] ±0.100 mm"
+    assert !verify(sized, sc.Mesh.new(), []).passed
+    let loose = sc.print.Spec.parse(r#"{"bbox_mm":{"size_mm":[10,20,30],"required":false}}"#)?
+    assert verify(loose, box(1.0, 1.0, 1.0), []).passed
+}
+
+test "a spec that makes no sense is refused" {
+    let refused: Vec<(str, str)> = [
+        ("{", "invalid spec JSON: ")
+        ("{}", "spec must contain at least one bore or bbox_mm requirement")
+        (r#"{"units":"in","bbox_mm":{"size_mm":[1,1,1]}}"#, "spec units must be 'mm' (got 'in')")
+        (r#"{"bbox_mm":{"size_mm":[1,0,1]}}"#, "spec bbox_mm.size_mm components must be finite and > 0")
+        (r#"{"bbox_mm":{"size_mm":[1,1,1],"tol_mm":-1}}"#, "spec bbox_mm.tol_mm must be finite and >= 0")
+        (r#"{"bores":[{"id":" ","center_mm":[0,0],"diameter_mm":1}]}"#, "spec bore[0] has empty id")
+        (r#"{"bores":[{"id":"a","center_mm":[0,0],"diameter_mm":1},{"id":"a","center_mm":[0,0],"diameter_mm":1}]}"#, "spec contains duplicate bore id 'a'")
+        (r#"{"bores":[{"id":"a","axis":"w","center_mm":[0,0],"diameter_mm":1}]}"#, "invalid bore axis 'w' (expected x, y, z, or [ax, ay, az])")
+        (r#"{"bores":[{"id":"a","axis":[0,0,0],"center_mm":[0,0],"diameter_mm":1}]}"#, "bore axis vector must be finite and non-zero")
+        (r#"{"bores":[{"id":"a","axis":[1,2],"center_mm":[0,0],"diameter_mm":1}]}"#, "invalid bore axis '[1,2]' (expected x, y, z, or [ax, ay, az])")
+        (r#"{"bores":[{"id":"a","center_mm":[0],"diameter_mm":1}]}"#, "spec bore 'a' center_mm must have 2 or 3 coordinates")
+        (r#"{"bores":[{"id":"a","center_mm":[0,0]}]}"#, "spec bore 'a' must set either diameter_mm or nominal_shaft_diameter_mm")
+        (r#"{"bores":[{"id":"a","center_mm":[0,0],"diameter_mm":0}]}"#, "spec bore 'a' diameter_mm must be > 0")
+        (r#"{"bores":[{"id":"a","center_mm":[0,0],"diameter_mm":1,"pos_tol_mm":-1}]}"#, "spec bore 'a' pos_tol_mm must be >= 0")
+        (r#"{"bores":[{"id":"a","center_mm":[0,0],"diameter_mm":1,"depth_tol_mm":-1}]}"#, "spec bore 'a' depth_tol_mm must be >= 0")
+        (r#"{"bores":[{"id":"a","center_mm":[0,0],"diameter_mm":1,"depth_mm":-1}]}"#, "spec bore 'a' depth_mm must be > 0")
+    ]
+    for (json, why) in refused {
+        let said = refusal(try sc.print.Spec.parse(json))
+        std.test.assert_eq(json, said.starts_with(why), true)
+    }
+}
+
+test "the direction of a hole counts, not how long it is" {
+    for text in ["[0,3e200,0]", "[0,1e-8,0]", "\"+Y\"", "[0,1,0]"] {
+        let spec = sc.print.Spec.parse("{\"bores\":[{\"id\":\"a\",\"axis\":$text,\"center_mm\":[0,0],\"diameter_mm\":1}]}")?
+        std.test.assert_eq(text, axis_of(spec.bores[0].axis)?, sc.AXIS_Y)
+    }
+}
+
+test "holes lying any way are measured the same" {
+    verify.property(seed: 841, trials: 200) { mut t =>
+        let down = sc.v3(real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0)).normalized()
+        if down.len_sq() < 0.5 { return true }
+        let r = turn_down(down)
+        let deep = real(mut t, 0.5, 5.5)
+        let (m, hole) = if t.pick(2) == 0 { drilled(5.0) } else { sunk(6.0 - deep, real(mut t, 0.0, 5.0 - 0.9 * deep)) }
+        let straight = measure(soup_of(m), hole)
+        for p in mut m.verts { p = p.mul_mat3(r) }
+        let turned = measure(soup_of(m), sc.print.Bore { axis: hole.axis.mul_mat3(r), center: hole.center.mul_mat3(r), ..hole })
+        turned.through == straight.through && is_near(turned.depth_mm, straight.depth_mm) && is_near(turned.diameter_mm, 6.0)
+    }
+}

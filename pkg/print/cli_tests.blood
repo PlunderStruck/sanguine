@@ -1,0 +1,295 @@
+namespace sc.print.cli
+
+/// What the program answers for some arguments: exit code, output and complaints.
+priv fn ran(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = sc.print.cli.run(args)
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+/// The words of a command line without quotes.
+priv fn words(line: str) -> Vec<str> { [w.clone() for w in line.split(" ")] }
+/// The same for a model on standard input, with the output read as JSON when there is one.
+priv fn piped(input: str, args: Vec<str>) -> (u8, std.json.Value, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    std.sys.Stdio.CaptureControl.feed_text(input)
+    let (code, out, err) = ran(args)?
+    (code, if out.starts_with("{") { std.json.Value.parse(out)? } else { std.json.Value.Null }, err)
+}
+/// The value at a path such as `parts.0.name`, or `.Null`.
+priv fn at(json: std.json.Value, path: str) -> std.json.Value {
+    let v = json.clone()
+    for key in path.split(".") {
+        let place: Option<u64> = try std.num.parse_u64(key)
+        let next = if place is .Some(i) { v.at_view(i) } else { v.get_view(key) }
+        v = if next is .Some(x) { x.to_owned() } else { .Null }
+    }
+    v
+}
+priv fn numbers(json: std.json.Value, path: str) -> Vec<f64> {
+    let v = at(json, path)
+    [if v.at_view(i) is .Some(x) { x.as_f64() ?? std.f64.NAN } else { std.f64.NAN } for i in 0..v.len()]
+}
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+priv fn is_png(bytes: Vec<u8>) -> bool { bytes.len() > 500 && bytes[..8].to_vec() == [137, 80, 78, 71, 13, 10, 26, 10] }
+priv fn files_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { sc.Error } {
+    let bytes = std.sys.Fs.read(path) ?? { fail sc.err("no $path") }
+    let z = zip.Archive.from_bytes(bytes) ?? { fail sc.err("$path is no archive") }
+    [e.path.clone() for e in z.entries()]
+}
+
+/// A table that must be turned over, and a plain box.
+priv const TABLE: str = "p = box(0.012, 0.030, 0.030, z0=0) | add(box(0.060, 0.060, 0.008, z0=0.028))"
+priv const BOX: str = "p = box(0.04, 0.03, 0.02, z0=0)"
+priv const CUBE_OBJ: str = "v -10 -10 0\nv 10 -10 0\nv 10 10 0\nv -10 10 0\nv -10 -10 20\nv 10 -10 20\nv 10 10 20\nv -10 10 20\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+
+test "help, version, lists and wrong calls" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        for word in ["--help", "-h", "help"] {
+            let (code, out, err) = ran([word.clone()])?
+            assert code == 0 && err == "" && ["check", "orient", "export", "fit", "profiles", "--mcp"].all({ w => out.contains("sanguine-print $w") })
+            assert out.contains("[--scale <number>] [--layer-height <mm>] [--nozzle <mm>]") && !out.contains("f64")
+        }
+        assert ran([])?.0 == 0 && ran(["--version"])?.1 == "sanguine-print 0.4.2\n"
+        for (args, why) in [
+            ("bogus_cmd", "unknown subcommand"), ("check --unknown-flag foo.sang", "unknown flag '--unknown-flag' for check"), ("check", "missing <input>")
+            ("orient a.stl b.stl", "unexpected positional argument 'b.stl'"), ("export a.stl", "export requires --out"), ("export a.stl --out", "--out requires a value")
+            ("check a.stl --json=1", "--json does not take a value"), ("check a.stl --detail verbose", "--detail must be"), ("profiles --tech=invalid", "unknown tech 'invalid'")
+            ("fit --shaft 5", "fit requires --clearance"), ("fit --shaft 0 --clearance 1", "must be finite and > 0"), ("--mcp --roots /a", "--root")
+        ] {
+            let (code, out, err) = ran(words(args))?
+            assert code == 2 && out == "" && err.starts_with("ERR: ") && err.contains(why)
+        }
+        for (tech, printers) in [("", 20u64), ("fdm", 16), ("sla", 3), ("msla", 3), ("sls", 1)] {
+            let args: Vec<str> = ["profiles", "--json"]
+            if tech != "" { args.push("--tech=$tech") }
+            let lists = std.json.Value.parse(ran(args)?.1)?
+            assert at(lists, "printers").len() == printers && at(lists, "heat_inserts").len() == 6 && (tech != "" || at(lists, "materials").len() == 9)
+        }
+        let (_, out, _) = ran(["profiles"])?
+        assert out.contains("  bambu_p1s              Fdm CoreXy 256.0x256.0x256.0mm nozzle=0.40mm\n") && out.contains("Heat-Set Inserts (6):\n")
+    }
+}
+
+test "check says whether a part prints, whatever it comes in" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        put("/box.sang", BOX)?
+        let (code, out, err) = ran(["check", "/box.sang", "--printer", "bambu_x1c", "--material", "PLA", "--json"])?
+        assert code == 0 && err == "" && at(std.json.Value.parse(out)?, "printable") == .Bool(true)
+        let (code, out, _) = ran(["check", "/box.sang", "--unit", "m", "--scale", "2.0", "--json"])?
+        assert code == 0 && [std.f64.round(v) for v in numbers(std.json.Value.parse(out)?, "stats.size_mm")] == [80.0, 60.0, 40.0]
+        let two_colors = "combo = (box(0.03, 0.03, 0.01, z0=0) | mat(\"r\", color=(0.9,0.1,0.1))) | add(box(0.02, 0.02, 0.01, z0=0.009) | mat(\"b\", color=(0.1,0.2,0.9)))"
+        let (code, r, _) = piped(two_colors, ["check", "-", "--printer=bambu_x1c", "--json"])?
+        assert code == 0 && (at(r, "ams_swaps").as_u64() ?? 0) > 0 && (at(r, "purge_grams").as_f64() ?? 0.0) > 0.0
+        for ext in ["stl", "obj", "glb", "step", "3mf"] { assert ran(["export", "/box.sang", "--out", "/part.$ext"])?.0 == 0 }
+        for ext in ["stl", "obj", "glb", "step"] { assert ran(["check", "/part.$ext", "--unit", "auto"])?.0 == 0 }
+
+        // What fails still gets its picture and report.
+        put("/table.sang", TABLE)?
+        let (code, out, _) = ran(["check", "/table.sang", "--heatmap", "/heat.png", "--json"])?
+        assert code == 3 && at(std.json.Value.parse(out)?, "printable") == .Bool(false) && is_png(std.sys.Fs.read("/heat.png")?)
+        let (code, out, _) = ran(["check", "/table.sang", "--heatmap", "/heat.png"])?
+        assert code == 3 && out.starts_with("FAIL printer=bambu_p1s material=PLA placement=auto size=60.0x60.0x36.0mm") && out.contains("  check bridges: fail\n") && out.ends_with("  heatmap: /heat.png\n")
+
+        for flags in ["--printer no_such", "--material no_such", "--unit km", "--scale -1.0", "--scale 0", "--scale abc", "--scale nan", "--placement up"] {
+            assert ran(words("check /box.sang $flags"))?.0 == 2
+        }
+        put("/empty.stl", "")?
+        for args in ["check /missing.stl", "check /empty.stl", "check /box.sang --heatmap /no/such/folder/heat.png", "check /part.3mf"] { assert ran(words(args))?.0 == 1 }
+    }
+}
+
+/// A round cut through a rib that just misses the corners of its top. It leaves two whiskers there, 7 mm long and 0.03 mm thick.
+priv const WHISKERS: str = "p = box(0.006, 0.024, 0.020, at=(0, -0.005, 0), z0=0.004) | add(box(0.06, 0.006, 0.030, at=(0, -0.017, 0), z0=0.004)) | cut(cyl(0.005, 0.020, axis=y, at=(0, -0.017, 0.020)))"
+
+test "a wall is as thin in the script as in the STL file made from it" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        put("/rib.sang", WHISKERS)?
+        assert ran(["export", "/rib.sang", "--out", "/rib.stl"])?.0 == 0
+        for file in ["/rib.sang", "/rib.stl"] {
+            let (code, out, _) = ran(["check", file.clone(), "--placement", "fixed", "--json"])?
+            let r = std.json.Value.parse(out)?
+            std.test.assert_eq(file, at(r, "checks.wall_thickness"), std.json.Value.Str("fail"))
+            assert code == 3 && (at(r, "stats.min_wall_measured_mm").as_f64() ?? 9.0) < 0.05
+        }
+    }
+}
+
+test "orient turns a part over, export writes every format" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        put("/table.sang", TABLE)?
+        for ext in ["stl", "glb", "3mf", "step"] {
+            let (code, out, _) = ran(["orient", "/table.sang", "--out", "/turned.$ext", "--json"])?
+            let r = std.json.Value.parse(out)?
+            assert code == 0 && at(r, "rotated_from_input") == .Bool(true) && at(r, "report.printable") == .Bool(true) && std.sys.Fs.exists("/turned.$ext")?
+        }
+        assert ran(["check", "/turned.stl", "--unit", "mm"])?.0 == 0
+
+        put("/two.sang", "base = box(0.060, 0.040, 0.015, at=(-0.04, 0, 0), z0=0) | mat(\"a\", color=(0.2,0.3,0.8))\nmodbox = box(0.020, 0.020, 0.010, at=(0.04, 0, 0), z0=0) | mat(\"b\", color=(0.9,0.2,0.2))")?
+        let (code, out, _) = ran(["export", "/two.sang", "--orient", "--modifier", "modbox", "--out", "/two.3mf", "--json"])?
+        let r = std.json.Value.parse(out)?
+        assert code == 0 && at(r, "parts").as_u64() == .Some(2) && at(r, "oriented") == .Bool(true) && files_in("/two.3mf")?.len() == 8
+        assert ran(["export", "/two.sang", "--no-thumbnail", "--out", "/plain.3mf"])?.0 == 0
+        let names = files_in("/plain.3mf")?
+        assert names.len() == 7 && !names.any({ n => n.ends_with("plate_1.png") })
+        assert ran(["export", "/two.sang", "--out", "/two.step"])?.0 == 0 && std.sys.Fs.read_text("/two.step")?.contains("SI_UNIT(.MILLI.,.METRE.)")
+        for (out, why) in [("/bad.xyz", "unsupported output format '.xyz'"), ("/bad", "unsupported output format '<none>'")] {
+            let (code, _, err) = ran(["export", "/two.sang", "--out", out.clone()])?
+            assert code == 1 && err.contains(why) && !std.sys.Fs.exists(out)?
+        }
+    }
+}
+
+test "what comes through a pipe is told by its content" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let args: Vec<str> = ["check", "-", "--unit", "mm", "--json"]
+        assert piped(CUBE_OBJ, args)?.0 == 0
+        assert piped("# Created by Blender (3.6.0)\n# units = mm | export (v2)\no box(1)\ng part=1\n$CUBE_OBJ", args)?.0 == 0
+        // An open sheet is read as what it is, and fails its check.
+        let facet = "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 20 20 0\nvertex 20 0 0\nendloop\nendfacet\n"
+        for open in ["# units = mm\no box(1)\nv 0 0 0\nv 10 0 0\nv 0 10 0\nf 1 2 3\n", "v 0 0 0 # pt (0,0,0)\nv 20 0 0 # x=20\nv 0 20 0 # y=20\nf 1 2 3\n", "solid\n${facet}endsolid\n", "SOLID cube\n${facet.replace("facet", "FACET")}ENDSOLID cube\n"] {
+            let (code, r, _) = piped(open, args)?
+            assert code == 3 && at(r, "checks.watertight") == .Str("fail")
+        }
+        for script in ["v = box(0.02, 0.02, 0.02, z0=0)\nv", "o = box(0.02, 0.02, 0.02, z0=0)\no", "# v 0 0 0\nbox(0.02, 0.02, 0.02, z0=0)", "solid = box(0.02, 0.02, 0.02, z0=0)\nfacet = box(0.02, 0.02, 0.02, at=(0.03,0,0), z0=0)"] {
+            assert piped(script, ["check", "-", "--json"])?.0 == 0
+        }
+        // The same cube as text, with nothing behind the word `solid`.
+        let text = "solid\n"
+        // Each side of the cube as two triangles: a corner of it, and two edges.
+        let (x, y, z) = (sc.v3(20.0, 0.0, 0.0), sc.v3(0.0, 20.0, 0.0), sc.v3(0.0, 0.0, 20.0))
+        for (o, a, b) in [(sc.ZERO, y, x), (z, x, y), (sc.ZERO, x, z), (y, z, x), (sc.ZERO, z, y), (x, y, z)] {
+            for (p, q) in [(a, a.add(b)), (a.add(b), b)] {
+                text.push("facet normal 0 0 0\nouter loop\n")
+                for v in [o, o.add(p), o.add(q)] { text.push("vertex ${v.x} ${v.y} ${v.z}\n") }
+                text.push("endloop\nendfacet\n")
+            }
+        }
+        let (code, r, _) = piped("${text}endsolid\n", args)?
+        assert code == 0 && at(r, "printable") == .Bool(true)
+        // Ten triangles promised, none there.
+        let short = [0u8; 84].to_vec()
+        short[80] = 10
+        std.sys.Stdio.CaptureControl.feed(short)
+        let (code, _, err) = ran(args)?
+        assert code == 1 && err.contains("invalid or empty mesh")
+        for (bad, why) in [("solid facet = box(0.02, 0.02, 0.02, z0=0)", "sanguine-lang evaluation error"), ("", "stdin input is empty"), ("glTF", "invalid or empty mesh"), ("solid a\nfacet normal", "invalid or empty mesh"), ("ISO-10303-21;", "error:")] {
+            let (code, _, err) = piped(bad, args)?
+            assert code == 1 && err.contains(why)
+        }
+    }
+}
+
+test "layers and nozzles have limits, and the limits themselves work" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        put("/table.sang", TABLE)?
+        put("/box.sang", "b = box(0.02, 0.02, 0.02, z0=0)")?
+        for flag in ["--layer-height=0.005", "--layer-height=1.2", "--nozzle=0.05", "--nozzle=5.0"] {
+            assert ran(["check", "/box.sang", flag.clone()])?.0 == 0
+            let (code, out, _) = ran(["orient", "/table.sang", flag.clone(), "--json"])?
+            assert code == 0 && at(std.json.Value.parse(out)?, "rotated_from_input") == .Bool(true)
+            assert flag.starts_with("--nozzle") || ran(["check", "/table.sang", flag.clone()])?.0 == 3
+            assert ran(["export", "/table.sang", "--orient", flag.clone(), "--out", "/t.3mf"])?.0 == 0 && files_in("/t.3mf")?.len() == 8
+        }
+        for flag in ["--layer-height=0.0049", "--layer-height=1.21", "--layer-height=1000", "--layer-height=0.0001", "--nozzle=0.049", "--nozzle=5.01", "--nozzle=1e-12", "--nozzle=100"] {
+            for command in ["check", "orient"] {
+                let (code, _, err) = ran([command.clone(), "/box.sang", flag.clone()])?
+                assert code == 2 && err.contains("must be in [")
+            }
+        }
+    }
+}
+
+test "a cone turned over and written prints without a complaint" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        put("/cone.sang", "part = cone(0.010, 0.040, 0.020, z0=0)\n")?
+        let (code, out, _) = ran(["orient", "/cone.sang", "--out", "/cone.stl", "--json"])?
+        assert code == 0 && at(std.json.Value.parse(out)?, "rotated_from_input") == .Bool(true)
+        let (code, out, _) = ran(["check", "/cone.stl", "--unit", "mm", "--printer", "bambu_x1c", "--json"])?
+        let r = std.json.Value.parse(out)?
+        assert code == 0 && at(r, "checks.wall_thickness") == .Str("pass") && at(r, "issues").len() == 0
+    }
+}
+
+test "needles, ledges and numbers past all bounds" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let args: Vec<str> = ["check", "-", "--printer", "bambu_x1c", "--material", "PLA", "--json"]
+        let (code, r, _) = piped("p = box(0.010, 0.020, 0.020, at=(0.005, 0.010, 0.010))\n  | add(box(0.010, 0.010, 0.020, at=(0.025, 0.010, 0.010)))\n  | add(box(0.040, 0.020, 0.005, at=(0.020, 0.010, 0.0225)))\n", args)?
+        assert code == 3 && at(r, "checks.bridges") == .Str("fail") && (at(r, "stats.unsupported_ceiling_count").as_u64() ?? 0) > 0
+        let (code, r, _) = piped("p = cone(0.005, 0.0001, 0.040, segs=3, z0=0)\n", args)?
+        assert code == 3 && at(r, "checks.wall_thickness") == .Str("fail")
+        let (code, r, _) = piped("p = cone(0.020, 0.005, 0.020, segs=3, z0=0)\n", args)?
+        assert code == 0 && at(r, "checks.wall_thickness") == .Str("pass")
+
+        put("/huge.obj", "v 0 0 0\nv 1e308 0 0\nv 0 1e308 0\nf 1 2 3\n")?
+        put("/line.obj", "v 0 0 0\nv 10 0 0\nv 20 0 0\nf 1 2 3\n")?
+        for args in ["check /huge.obj --unit=m", "export /huge.obj --out=/a.3mf", "export /line.obj --out=/b.3mf", "export /huge.obj --out=/c.stl"] {
+            let (code, out, err) = ran(words(args))?
+            assert code == 1 && out == "" && err.starts_with("ERR: ")
+        }
+        assert !std.sys.Fs.exists("/a.3mf")? && !std.sys.Fs.exists("/b.3mf")? && !std.sys.Fs.exists("/c.stl")?
+    }
+}
+
+/// Export a script and read the file back.
+priv fn exported(script: str, ext: str, flags: Vec<str>) -> (std.json.Value, sc.Mesh) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad, sc.Error, std.sys.IoError } {
+    let args: Vec<str> = ["export", "-", "--json", "--out", "/model.$ext"]
+    for f in flags { args.push(f.clone()) }
+    let (code, r, err) = piped(script, args)?
+    if code != 0 { fail sc.err(err) }
+    (r, if ext == "step" || ext == "3mf" { sc.Mesh.new() } else { sc.io.read_mesh(std.sys.Fs.read("/model.$ext")?, ext, sc.import.Options {})? })
+}
+
+test "copies of a part are checked, turned and written like any other" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let pins = "_pin=box(2,2,2)\ninst(_pin,at=[(20,0,0),(40,0,0)],name=\"pin\")"
+        assert numbers(piped("body=box(10,10,10)\n$pins", ["check", "-", "--unit", "mm", "--json"])?.1, "stats.size_mm") == [46.0, 10.0, 10.0]
+        for (script, count, long) in [("body=box(10,10,10)\n$pins", 3u64, 92.0f64), (pins.clone(), 2, 44.0)] {
+            let (r, m) = exported(script, "obj", ["--unit", "mm", "--scale", "2", "--orient"])?
+            let d = m.aabb().size()
+            assert at(r, "parts").as_u64() == .Some(count) && std.f64.abs(std.f64.max(std.f64.max(d.x, d.y), d.z) - long) < 1e-5
+        }
+    }
+}
+
+test "every file is in the unit its format wants" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        for (unit, width) in [("mm", 10.0f64), ("cm", 100.0), ("in", 254.0), ("ft", 3048.0), ("um", 0.01)] {
+            let (r, m) = exported("units(\"$unit\")\np=box(10,1,1)", "stl", [])?
+            assert at(r, "unit.source_unit") == .Str(unit.clone()) && at(r, "output_unit") == .Str("mm") && std.f64.abs(m.aabb().size().x - width) < 1e-4
+        }
+        let (r, _) = exported("units(\"cm\")\np=box(10,1,1)", "stl", ["--unit", "mm", "--scale", "2"])?
+        assert numbers(r, "size_mm") == [20.0, 2.0, 2.0]
+        for (script, width) in [("p=box(0.01,0.01,0.01)", 0.01f64), ("a=box(0.01,0.01,0.01)\nb=box(0.01,0.01,0.01,at=(0.03,0,0))", 0.04)] {
+            let (r, m) = exported(script, "glb", [])?
+            assert at(r, "output_unit") == .Str("m") && std.f64.abs(m.aabb().size().x - width) < 1e-7
+        }
+        std.sys.Fs.write("/long.glb", sc.io.write_mesh(sc.prim.box(3.0, 0.1, 0.1, 1), "glb", unit: .Meter)?)?
+        let r = std.json.Value.parse(ran(["check", "/long.glb", "--json"])?.1)?
+        assert numbers(r, "stats.size_mm")[0] == 3000.0 && at(r, "checks.build_volume") == .Str("fail")
+    }
+}
+
+test "a STEP file keeps hollows and separate bodies" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        for (script, plain, hollow) in [("p=box(4,4,4) | cut(box(2,2,2))", 0u64, 1u64), ("p=box(1,1,1) | array(2,(3,0,0))", 2, 0)] {
+            let _ = exported(script, "step", ["--unit", "mm"])?
+            let step = std.sys.Fs.read_text("/model.step")?
+            let count = [step.split("=$what(").len() - 1 for what in ["CLOSED_SHELL", "MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "ORIENTED_CLOSED_SHELL"]]
+            assert step.contains("SI_UNIT(.MILLI.,.METRE.)") && count == [plain + 2 * hollow, plain, hollow, hollow]
+        }
+    }
+}
+
+test "a report is as long as asked for" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        put("/ball.sang", "units(\"mm\")\ns = sphere(20, segs=64, z0=0)\n")?
+        let (code, compact, _) = ran(["check", "/ball.sang", "--json"])?
+        let r = std.json.Value.parse(compact)?
+        assert code == 3 && at(r, "face_severities").is_null() && at(r, "issues").len() > 0 && !compact.contains("affected_faces")
+        let (_, full, _) = ran(["check", "/ball.sang", "--json", "--include-faces"])?
+        assert at(std.json.Value.parse(full)?, "face_severities").len() > 100 && compact.len() * 4 < full.len()
+        let (_, summary, _) = ran(["check", "/ball.sang", "--json", "--detail", "summary"])?
+        let r = std.json.Value.parse(summary)?
+        assert at(r, "printable") == .Bool(false) && (at(r, "issue_count").as_u64() ?? 0) >= 1 && at(r, "issues").is_null() && summary.len() < compact.len()
+    }
+}

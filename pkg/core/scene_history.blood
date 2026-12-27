@@ -1,0 +1,138 @@
+namespace sc.scene
+
+/// So many steps back and checkpoints are kept.
+priv const MAX_KEPT: u64 = 64
+
+/// A checkpoint: its name and the step it brings back.
+@derive(Eq) priv struct Tag { name: str, step: u64 }
+/// An edit that may still fail as a whole.
+priv struct Open { before: u64, revision: u64, undo: Vec<u64>, tags: Vec<Tag>, notes: Vec<str>, warnings: Vec<str>, seams: Vec<str>, sections: Vec<SectionNote> }
+/// Steps are numbers in the store. Tags are in the order they were saved.
+struct History {
+    priv undo: Vec<u64> = []
+    priv tags: Vec<Tag> = []
+    priv open: Vec<Open> = []
+}
+fn History.mark(h: History, mut used: Vec<bool>) {
+    for i in h.undo { used[i] = true }
+    for t in h.tags { used[t.step] = true }
+    for o in h.open {
+        used[o.before] = true
+        for i in o.undo { used[i] = true }
+        for t in o.tags { used[t.step] = true }
+    }
+}
+
+/// An edit that has begun. It must end in [`Scene.commit_transaction`] or [`Scene.abort_transaction`].
+pub linear struct Transaction { priv depth: u64 }
+/// The number of an edit, for a caller that has nowhere to keep a value that must be handed back. It takes over the
+/// duty to end the edit, with [`Transaction.numbered`].
+pub fn Transaction.into_number(move tx: Transaction) -> u64 {
+    let Transaction { depth } = move tx
+    depth
+}
+pub fn Transaction.numbered(depth: u64) -> Transaction { Transaction { depth } }
+
+/// Begin an edit that is kept or dropped as a whole, whatever undo, rollback and checkpoints happen inside it.
+pub fn Scene.begin_transaction(mut s: Scene) -> Transaction {
+    let before = s.keep_step()
+    s.history.open.push(Open {
+        before, revision: s.revision, undo: s.history.undo.clone(), tags: s.history.tags.clone()
+        notes: s.notes.clone(), warnings: s.warnings.clone(), seams: s.seam_warnings.clone(), sections: s.sections.clone()
+    })
+    Transaction { depth: s.history.open.len() }
+}
+/// Close `tx` and all edits begun inside it that are still open.
+priv fn Scene.close(mut s: Scene, move tx: Transaction) -> Open requires tx.depth >= 1 && tx.depth <= s.history.open.len() {
+    let Transaction { depth } = move tx
+    let o = s.history.open[depth - 1].clone()
+    s.history.open.truncate(depth - 1)
+    o
+}
+/// Keep the edit. All its changes together are one step for undo; if it changed nothing there is none.
+pub fn Scene.commit_transaction(mut s: Scene, move tx: Transaction) {
+    let o = s.close(move tx)
+    // Each undo inside the edit took a step from the list and counted the revision up. Compare with the state the last
+    // of them brought back, or with the start.
+    let left = s.history.undo.len()
+    let popped = if o.undo.len() > left { o.undo.len() - left } else { 0 }
+    let base = s.store.steps[if left < o.undo.len() { o.undo[left] } else { o.before }]
+    let restyled = s.now.unit != base.unit || s.now.settings != base.settings || s.now.chord_tol != base.chord_tol
+        || s.now.cameras != base.cameras || s.now.lights != base.lights
+    let edited = s.revision - o.revision > popped || restyled || s.now.scalars != base.scalars || s.now.forms != base.forms
+    if s.revision > o.revision || restyled { s.revision = o.revision + 1 }
+    if edited {
+        s.history.undo = move o.undo
+        s.push_step(o.before)
+    }
+}
+/// Drop the edit: everything is as it was when it began.
+pub fn Scene.abort_transaction(mut s: Scene, move tx: Transaction) {
+    let o = s.close(move tx)
+    s.now = s.store.steps[o.before].clone()
+    s.revision = o.revision
+    s.history.undo = move o.undo
+    s.history.tags = move o.tags
+    s.notes = move o.notes
+    s.warnings = move o.warnings
+    s.seam_warnings = move o.seams
+    s.sections = move o.sections
+}
+/// Run `f` as one edit: kept when it succeeds, dropped when it fails.
+pub fn Scene.with_transaction<T, E>(mut s: Scene, f: (mut Scene) -> Result<T, E>) -> Result<T, E> {
+    let tx = s.begin_transaction()
+    let r = f(mut s)
+    if r is .Ok(_) { s.commit_transaction(move tx) } else { s.abort_transaction(move tx) }
+    r
+}
+
+priv fn Scene.push_step(mut s: Scene, step: u64) {
+    if s.history.undo.len() >= MAX_KEPT { drop_at(mut s.history.undo, 0) }
+    s.history.undo.push(step)
+}
+/// Keep the scene as it is now as a step for undo, before a change outside a transaction.
+pub fn Scene.push_undo(mut s: Scene) {
+    let step = s.keep_step()
+    s.push_step(step)
+}
+/// Save the scene under a name. A name used before is moved here; the oldest checkpoint goes when there are 64.
+pub fn Scene.checkpoint(mut s: Scene, name: str) {
+    let step = s.keep_step()
+    if s.history.tags.find_index({ t => t.name == name }) is .Some(i) { drop_at(mut s.history.tags, i) } else if s.history.tags.len() >= MAX_KEPT { drop_at(mut s.history.tags, 0) }
+    s.history.tags.push(Tag { name: name.clone(), step })
+}
+/// The checkpoint saved last.
+pub fn Scene.latest_checkpoint_tag(s: Scene) -> Option<str> { if s.history.tags.is_empty() { .None } else { .Some(s.history.tags[s.history.tags.len() - 1].name.clone()) } }
+/// The names of all checkpoints, in name order.
+pub fn Scene.checkpoint_tags(s: Scene) -> Vec<str> {
+    let names = [t.name.clone() for t in s.history.tags]
+    names.sort()
+    names
+}
+/// Go back to the checkpoint saved last, and say which it was.
+pub fn Scene.rollback_latest(mut s: Scene) -> str fails { Error } {
+    let .Some(name) = s.latest_checkpoint_tag() else { fail .NoCheckpoints }
+    s.rollback(name)?
+    name
+}
+/// Go back to a checkpoint. Undo can take this back.
+pub fn Scene.rollback(mut s: Scene, name: str) fails { Error } {
+    let .Some(i) = s.history.tags.find_index({ t => t.name == name }) else { fail .UnknownCheckpoint { name: name.clone(), known: std.text.join(s.checkpoint_tags(), ", ") } }
+    let step = s.history.tags[i].step
+    s.push_undo()
+    s.go_to(step)
+}
+/// Take back the last edit.
+pub fn Scene.undo(mut s: Scene) fails { Error } {
+    let .Some(step) = s.history.undo.try_pop() else { fail .NothingToUndo }
+    s.go_to(step)
+}
+/// Notes and warnings belong to what was there before, so they go.
+priv fn Scene.go_to(mut s: Scene, step: u64) {
+    s.now = s.store.steps[step].clone()
+    s.revision += 1
+    s.notes.clear()
+    s.sections.clear()
+    s.warnings.clear()
+    s.seam_warnings.clear()
+}

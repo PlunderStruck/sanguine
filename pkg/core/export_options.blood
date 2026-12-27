@@ -1,0 +1,129 @@
+namespace sc.export
+
+/// Defaults a scene exports with, for parts that did not choose for themselves.
+@derive(Copy, Eq, Show) pub struct Settings {
+    pub pivot: sc.Pivot = .Origin
+    /// Smoothing angle for parts still on the built-in one. `0` shades them flat.
+    pub smooth_deg: Option<f64> = .None
+}
+
+/// The smoothing `m` is exported with. A part nobody touched follows the scene; a part that was
+/// given an angle, or made flat, keeps its own.
+pub fn effective_smooth(m: sc.Mesh, settings: Settings) -> sc.Smooth {
+    let s = m.smooth
+    if settings.smooth_deg is .Some(a) {
+        if m.smooth_spans.is_empty() && s == (sc.Smooth {}) { s = sc.Smooth { angle_deg: .Some(a), weighted: true } }
+    }
+    if s.angle_deg is .Some(a) { if !(a > 0.0) { s.angle_deg = .None } }
+    s
+}
+/// `m` with the smoothing it is exported with, when that is not its own.
+pub fn smoothed(m: sc.Mesh, settings: Settings) -> Option<sc.Mesh> {
+    let smooth = effective_smooth(m, settings)
+    if smooth == m.smooth { return .None }
+    let out = m.clone()
+    out.smooth = smooth
+    .Some(out)
+}
+/// The point `m`'s node is put at: its own pivot, else the scene's, in model units.
+pub fn effective_pivot(m: sc.Mesh, settings: Settings) -> sc.V3 { (m.pivot ?? settings.pivot).resolve_box(m.aabb()) }
+
+/// `m` as it is written, with its pivot moved to the origin and its exported smoothing, and where
+/// its node goes so nothing moves. `.None` when it is written as it is, at the origin.
+pub fn prepared(m: sc.Mesh, settings: Settings) -> Option<(sc.Mesh, sc.V3)> {
+    let pivot = effective_pivot(m, settings)
+    let smooth = effective_smooth(m, settings)
+    let moved = std.f64.max(std.f64.max(std.f64.abs(pivot.x), std.f64.abs(pivot.y)), std.f64.abs(pivot.z)) > 1e-12
+    if !moved && smooth == m.smooth { return .None }
+    let out = m.clone()
+    out.smooth = smooth
+    if !moved { return .Some((move out, sc.ZERO)) }
+    out.translate(pivot.neg())
+    .Some((move out, pivot))
+}
+
+/// One mesh as a GLB file.
+pub fn glb(m: sc.Mesh, options: GlbOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } { glb_named(m, "sanguine_mesh", options)? }
+/// One mesh as a GLB file whose mesh and node are called `name`.
+pub fn glb_named(m: sc.Mesh, name: str, options: GlbOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let w = GlbWriter.new(options)
+    w.add_part(m, name)?
+    w.finish()?
+}
+/// Add a mesh that is the whole content of a file, with its decals and every material it lists.
+pub fn GlbWriter.add_part(mut w: GlbWriter, m: sc.Mesh, name: str) needs { std.tasks.Tasks } fails { sc.Error } {
+    let ready = prepared(m, w.options.settings)
+    w.whole_palette = true
+    w.add_decals(m, name)
+    let extras = ""
+    let at = sc.ZERO
+    let id: Option<u64> = .None
+    if ready is .Some(r) {
+        at = r.1
+        extras = decal_extras(r.0, w.space())?
+        id = w.add_mesh(r.0, name)?
+    } else {
+        extras = decal_extras(m, w.space())?
+        id = w.add_mesh(m, name)?
+    }
+    let .Some(mesh) = id else { fail sc.err("cannot export empty mesh to GLB") }
+    w.add_node(mesh, name, at: sc.inst.Trs.from_translation(at), extras: move extras)
+}
+
+/// One decal in glTF space. `part` names the part it belongs to when it is listed for the whole file.
+fn decal_json(d: sc.Decal, space: Space, part: Option<str>) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("name", d.name)
+    put_v3(mut j, "origin", space.point(d.origin))
+    put_v3(mut j, "right", space.dir(d.right()))
+    put_v3(mut j, "up", space.dir(d.up))
+    put_v3(mut j, "normal", space.dir(d.normal))
+    put_v3(mut j, "size", d.size.scale(space.metres))
+    if part is .Some(p) { j.field_str("part", p) }
+    if d.mode is .Some(m) { j.field_str("mode", m) }
+    j.end_object()
+    j.finish()
+}
+/// `m`'s decals as a node carries them, or empty when it has none.
+fn decal_extras(m: sc.Mesh, space: Space) -> str fails { sc.Error } {
+    if m.decals.is_empty() { return "" }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key("sanguine")
+    j.begin_object()
+    put_list(mut j, "decal_anchors", [decal_json(d, space, .None) for d in m.decals])?
+    j.end_object()
+    j.end_object()
+    j.finish()
+}
+
+/// What the node of a part says about it: the measures of the part, its origin and its decals. `m` is the mesh as it is
+/// written, round that origin.
+pub fn part_extras(m: sc.Mesh, inv: sc.check.Invariants, o: GlbOptions) -> str fails { sc.Error } {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key("sanguine")
+    j.begin_object()
+    j.field_bool("watertight", inv.watertight)
+    j.field_u64("non_manifold_edges", inv.non_manifold_edges)
+    j.field_u64("components", inv.components)
+    j.field_u64("tris", inv.tris)
+    put_v3(mut j, "size", inv.size.v3())
+    j.field_str("pivot", (m.pivot ?? o.settings.pivot).label())
+    let space = Space { yup: o.yup, metres: o.unit.meters_per_unit() }
+    if !m.decals.is_empty() { put_list(mut j, "decal_anchors", [decal_json(d, space, .None) for d in m.decals])? }
+    j.end_object()
+    j.end_object()
+    j.finish()
+}
+
+/// Change the JSON part of a GLB file and leave its binary part as it is.
+pub fn patch_glb_json(glb: [u8], edit: |mut std.json.Value| -> ()) -> Vec<u8> fails { sc.Error } {
+    if glb.len < 20 || !std.bytes.starts_with(glb, "glTF") || !std.bytes.eq(glb[16..20], "JSON") { fail sc.err("not a binary glTF file") }
+    let end = 20 + std.bytes.load_u32_le(glb, 12).to_u64()
+    if end > glb.len { fail sc.err("truncated glTF JSON chunk") }
+    let root = std.json.Value.parse_bytes(glb[20..end]) catch { e => fail sc.err("glTF JSON: ${e.format()}") }
+    edit(mut root)
+    join_chunks(root.encode(), glb[end..end], glb[end..])?
+}

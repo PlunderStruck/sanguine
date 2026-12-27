@@ -1,0 +1,348 @@
+namespace sc.lang
+
+/// Runs the expression `id`.
+priv fn eval(table: sc.lang.Table, mut env: sc.lang.Env, id: u64) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    env.spend(1)?
+    let n = env.code.nodes[id]
+    if env.base + n.depth > MAX_DEPTH { fail bad(too_deep(n.line)) }
+    match n.kind {
+        .Num(v) => .Num(v)
+        .Text(w) => .Str(env.code.words[w].clone())
+        .Bool(b) => .Bool(b)
+        .Pi => .Num(std.f64.PI)
+        .Name { word, arg } => eval_name(mut env, word, n, arg)?
+        .Neg(inner) => {
+            let v = eval(table, mut env, inner)?
+            if v is .Str(s) | .Axis(s) && (s == "x" || s == "y" || s == "z") { return .Str("-$s") }
+            .Num(-v.num("line ${n.line}: unary '-'")?)
+        }
+        .Power { base, exp } => {
+            let b = eval(table, mut env, base)?
+            let e = eval(table, mut env, exp)?
+            let ctx = "line ${n.line}: '**'"
+            let x = b.num(ctx)?
+            .Num(finite(std.f64.pow(x, e.num(ctx)?), ctx)?)
+        }
+        .Arith { first, rest } => eval_arith(table, mut env, first, rest)?
+        .Compare { first, rest } => {
+            let mark = env.held
+            let left = eval(table, mut env, first)?
+            let all = true
+            for i in rest.start..rest.start + rest.len {
+                let l = env.code.links[i]
+                let _ = env.hold(left)?
+                let right = eval(table, mut env, l.node)?
+                if !compare(l.op, left, right, "line ${l.line}: comparison")? { all = false }
+                left = move right
+                env.held = mark
+            }
+            .Bool(all)
+        }
+        .Logic { any, first, rest } => {
+            let v = eval(table, mut env, first)?.truthy()
+            for i in rest.start..rest.start + rest.len {
+                if v == any { break }
+                let node = env.code.links[i].node
+                v = eval(table, mut env, node)?.truthy()
+            }
+            .Bool(v)
+        }
+        .Not { node, times } => {
+            let v = eval(table, mut env, node)?.truthy()
+            .Bool(if times % 2 == 1 { !v } else { v })
+        }
+        .If { cond, then, other } => {
+            let yes = eval(table, mut env, cond)?.truthy()
+            eval(table, mut env, if yes { then } else { other })?
+        }
+        .List { items } => {
+            let mark = env.held
+            let out: Vec<sc.lang.Val> = []
+            for i in items.start..items.start + items.len {
+                let node = env.code.args[i].node
+                let v = eval(table, mut env, node)?
+                let _ = env.hold(v)?
+                out.push(move v)
+            }
+            env.held = mark
+            .List(move out)
+        }
+        .Comp { body, clauses } => eval_comp(table, mut env, body, clauses, n)?
+        .Index { .. } | .Slice { .. } => eval_index(table, mut env, id)?
+        .Call { word, args } => {
+            let name = env.code.words[word].clone()
+            let mark = env.held
+            let joins = is_joining(name)
+            if joins { env.joining += 1 }
+            let got = eval_args(table, mut env, args)?
+            if joins { env.joining -= 1 }
+            if is_refining(name) && got.pos.len() > 0 { if got.pos[0].ident is .Some(part) && sc.lang.Host.has_part(part) { env.now.refined.push(part.clone()) } }
+            let v = call_function(table, mut env, name, move got, n.line, n.depth)?
+            env.held = mark
+            v
+        }
+        .Pipe { head, ident, stages } => eval_pipe(table, mut env, head, ident, stages, n.depth)?
+        .Lambda { params, body } => .Lambda { params, body }
+        .Bad(w) => {
+            let msg = env.code.words[w].clone()
+            fail bad(if msg.len() == 0 { too_deep(n.line) } else { msg })
+        }
+        .Stray { node, msg, late } => {
+            let v = eval(table, mut env, node)?
+            if !late { fail bad(env.code.words[msg].clone()) }
+            env.now.late = msg
+            v
+        }
+    }
+}
+
+/// Words that name edges, faces, axes or sides, and read as text where nothing else has the name.
+priv const SELECTOR_WORDS: str = "vertical horizontal top_rim bottom_rim outer_rim rim sharp seam imprint cut_rim boundary all top bottom front back left right sides side x y z min center mid max"
+priv fn is_selector_word(s: str) -> bool { words(SELECTOR_WORDS).contains(s) }
+
+/// A name: a macro parameter or loop variable, a variable, a part, a macro as a function, an axis or a
+/// selector word, in this order.
+priv fn eval_name(mut env: sc.lang.Env, word: u64, n: sc.lang.Node, arg: bool) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let name = env.code.words[word].clone()
+    if env.local(name) is .Some(i) {
+        env.spend(env.locals[i].size)?
+        return env.locals[i].value.clone()
+    }
+    // A name on its own as an argument takes the levels of an expression unless it is a local.
+    if arg && env.base + n.depth + 1 > MAX_DEPTH { fail bad(too_deep(n.line)) }
+    if env.vars.get_view(name) is .Some(slot) {
+        let v = slot.value.clone()
+        env.spend(slot.size)?
+        if env.joining > 0 && sc.lang.Host.has_part(name) { env.now.consumed.push(name) }
+        return v
+    }
+    if sc.lang.Host.has_part(name) {
+        let mesh = sc.lang.Host.part(name)?
+        if env.joining > 0 { env.now.consumed.push(name) }
+        return .Mesh(mesh)
+    }
+    if env.macros.lookup(name) is .Some(m) { return macro_value(env.code, m) }
+    if name == "x" || name == "y" || name == "z" { return .Axis(name) }
+    if is_selector_word(name) { return .Str(name) }
+    fail bad("line ${n.line}: unknown identifier '$name'${unknown_identifier_hint(env, name)}")
+}
+
+priv fn unknown_identifier_hint(env: sc.lang.Env, name: str) -> str needs { sc.lang.Host } {
+    let known = sc.lang.Host.part_names()
+    for v in env.vars.keys_view() { known.push(v.clone()) }
+    for l in env.locals { known.push(env.code.words[l.word].clone()) }
+    if closest_in_any_case(name, known) is .Some(k) { return " (did you mean '$k'?)" }
+    if name.starts_with("_") { return " (`_`-prefixed names are local to a single eval and are not saved to the scene)" }
+    ""
+}
+
+priv fn eval_arith(table: sc.lang.Table, mut env: sc.lang.Env, first: u64, rest: sc.lang.Span,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let mark = env.held
+    let left = eval(table, mut env, first)?
+    for i in rest.start..rest.start + rest.len {
+        let l = env.code.links[i]
+        env.held = mark
+        let _ = env.hold(left)?
+        let right = eval(table, mut env, l.node)?
+        if left is .Num(a) && right is .Num(b) && arith(l.op, a, b) is .Some(v) && std.f64.is_finite(v) {
+            left = .Num(v)
+            continue
+        }
+        left = combine(mut env, l.op, move left, move right, "line ${l.line}: arithmetic")?
+    }
+    env.held = mark
+    left
+}
+
+/// Two values that are not both plain numbers with a finite result: joins texts and lists, or fails.
+priv fn combine(
+    mut env: sc.lang.Env, op: sc.lang.BinOp, move a: sc.lang.Val, move b: sc.lang.Val, ctx: str,
+) -> sc.lang.Val fails { sc.lang.Error } {
+    if op is .Add {
+        if a is .Str(_) || b is .Str(_) {
+            let text = joinable_text(a, ctx)?
+            let end = joinable_text(b, ctx)?
+            env.joined_bytes += text.len() + end.len()
+            if env.joined_bytes > MAX_JOIN_BYTES { fail bad("$ctx: string joins exceed $MAX_JOIN_BYTES bytes per evaluation") }
+            text.push(end)
+            return .Str(text)
+        }
+        if a is .List(_) || b is .List(_) {
+            if a is .List(xs) && b is .List(ys) {
+                let n = xs.len() + ys.len()
+                if n > MAX_BATCH {
+                    fail bad("$ctx: concatenated list length ($n) exceeds limit ($MAX_BATCH). Keep combined lists at $MAX_BATCH items or fewer, or split into separate statements")
+                }
+                let out = xs.clone()
+                for y in ys { out.push(y.clone()) }
+                return .List(move out)
+            }
+            fail bad("$ctx: '+' requires two numbers or two lists")
+        }
+    }
+    let x = a.num(ctx)?
+    let y = b.num(ctx)?
+    let .Some(v) = arith(op, x, y) else { fail bad("$ctx: '${op.symbol()}' by zero") }
+    .Num(finite(v, ctx)?)
+}
+
+priv fn joinable_text(v: sc.lang.Val, ctx: str) -> str fails { sc.lang.Error } {
+    if v is .Str(s) { return s.clone() }
+    if v is .Num(n) && std.f64.is_finite(n) { return number_text(no_negative_zero(n)) }
+    fail bad("$ctx: expected number")
+}
+
+/// `base[i][a:b]..`. The base of a chain is found first, so a long chain needs no recursion, and an item
+/// of a named list is read without copying the list.
+priv fn eval_index(table: sc.lang.Table, mut env: sc.lang.Env, id: u64) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let chain: Vec<u64> = []
+    let at = id
+    while true {
+        match env.code.nodes[at].kind {
+            .Index { base, .. } | .Slice { base, .. } => {
+                chain.push(at)
+                at = base
+            }
+            _ => break
+        }
+    }
+    let v: Option<sc.lang.Val> = .None
+    if env.code.nodes[at].kind is .Name { word, .. } && is_stored(env, env.code.words[word]) {
+        let name = env.code.words[word].clone()
+        let last = chain[chain.len() - 1]
+        if env.code.nodes[last].kind is .Index { at: part, bad: word, .. } {
+            let _ = chain.try_pop()
+            let line = env.code.nodes[last].line
+            let i = index_part(table, mut env, part, line)?
+            if word != NONE { fail bad(env.code.words[word].clone()) }
+            let .Some(i) = i else { fail bad("line $line: missing list index") }
+            if env.local(name) is .Some(l) { v = .Some(indexed(env.locals[l].value, i, line)?) }
+            else if env.vars.get_view(name) is .Some(slot) { v = .Some(indexed(slot.value, i, line)?) }
+        }
+    }
+    let cur = if v is .Some(item) { item.clone() } else { eval(table, mut env, at)? }
+    let mark = env.held
+    while chain.try_pop() is .Some(link) {
+        env.held = mark
+        let _ = env.hold(cur)?
+        cur = index_once(table, mut env, cur, link)?
+    }
+    env.held = mark
+    cur
+}
+
+/// Whether `name` is a local or a variable whose reading leaves no trace.
+priv fn is_stored(env: sc.lang.Env, name: str) -> bool needs { sc.lang.Host } {
+    env.local(name) is .Some(_) || (env.vars.contains(name) && !(env.joining > 0 && sc.lang.Host.has_part(name)))
+}
+
+priv fn index_once(table: sc.lang.Table, mut env: sc.lang.Env, v: sc.lang.Val, link: u64,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    let n = env.code.nodes[link]
+    match n.kind {
+        .Index { at, bad: word, .. } => {
+            let i = index_part(table, mut env, at, n.line)?
+            if word != NONE { fail bad(env.code.words[word].clone()) }
+            let .Some(i) = i else { fail bad("line ${n.line}: missing list index") }
+            indexed(v, i, n.line)?
+        }
+        .Slice { start, stop, step, bad: word, .. } => {
+            let from = index_part(table, mut env, start, n.line)?
+            let to = index_part(table, mut env, stop, n.line)?
+            let by = index_part(table, mut env, step, n.line)? ?? 1
+            if word != NONE { fail bad(env.code.words[word].clone()) }
+            if by == 0 { fail bad("line ${n.line}: slice step cannot be zero") }
+            sliced(v, from, to, by, n.line)?
+        }
+        _ => fail bad("internal: not an index")
+    }
+}
+
+/// One number between the brackets, or nothing where it is left out.
+priv fn index_part(table: sc.lang.Table, mut env: sc.lang.Env, node: u64, line: u64,
+) -> Option<i64> needs { sc.lang.Host } fails { sc.lang.Error } {
+    if node == NONE { return .None }
+    let v = eval(table, mut env, node)?.num("line $line: list index")?
+    if !std.f64.is_finite(v) || std.f64.fract(v) != 0.0 || std.f64.abs(v) > 1e12 {
+        fail bad("line $line: list index must be an integer, got ${number_text(v)}")
+    }
+    .Some(v.to_i64())
+}
+
+priv fn eval_comp(table: sc.lang.Table, mut env: sc.lang.Env, body: u64, clauses: sc.lang.Span, n: sc.lang.Node,
+) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+    for k in 0..clauses.len {
+        if env.base + n.depth + k + 1 > MAX_DEPTH { fail bad(too_deep(env.code.clauses[clauses.start + k].line)) }
+    }
+    let mark = env.held
+    let out: Vec<sc.lang.Val> = []
+    run_clauses(table, mut env, body, clauses, "line ${n.line}: list comprehension", mut out)?
+    env.held = mark
+    .List(move out)
+}
+
+/// Runs the first of `clauses` and, for each of its items, the others; `body` when none is left.
+priv fn run_clauses(table: sc.lang.Table, mut env: sc.lang.Env, body: u64, clauses: sc.lang.Span, ctx: str, mut out: Vec<sc.lang.Val>,
+) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    if clauses.len == 0 {
+        env.comp_steps += 1
+        if env.comp_steps > MAX_COMP_STEPS {
+            fail bad("$ctx: total list comprehension iterations exceed limit ($MAX_COMP_STEPS). Reduce nested comprehension size, use array()/radial()/inst(), or split across eval calls")
+        }
+        let v = eval(table, mut env, body)?
+        let _ = env.hold(v)?
+        out.push(move v)
+        return
+    }
+    let c = env.code.clauses[clauses.start]
+    let inner: sc.lang.Span = .{ start: clauses.start + 1, len: clauses.len - 1 }
+    let before = env.held
+    let items = clause_items(table, mut env, c, ctx)?
+    let size = env.held - before
+    let count = items.len()
+    let mark = env.locals.len()
+    let i: u64 = 0
+    for it in move items {
+        env.spend(1)?
+        env.pop_locals(mark)
+        if c.unpack { unpack_item(mut env, c.names, it, i, count, ctx)? } else { env.push_local(c.names.start, it.clone())? }
+        i += 1
+        let keep = for f in c.filters.start..c.filters.start + c.filters.len {
+            let node = env.code.args[f].node
+            if !eval(table, mut env, node)?.truthy() { break false }
+        } else { true }
+        if keep { run_clauses(table, mut env, body, inner, ctx, mut out)? }
+    }
+    env.pop_locals(mark)
+    env.held -= size
+}
+
+priv fn clause_items(table: sc.lang.Table, mut env: sc.lang.Env, c: sc.lang.Clause, ctx: str,
+) -> Vec<sc.lang.Val> needs { sc.lang.Host } fails { sc.lang.Error } {
+    if c.ranged {
+        let got = eval_args(table, mut env, c.source)?
+        if got.keys.len() > 0 { fail bad("$ctx: range() accepts positional arguments only") }
+        return range_values([g.value.clone() for g in got.pos], ctx)?
+    }
+    let node = env.code.args[c.source.start].node
+    let v = eval(table, mut env, node)?
+    let _ = env.hold(v)?
+    let .List(items) = v else { fail bad("$ctx: expected 'range(...)' or list after 'in', got ${kind_text(v)}") }
+    let n = items.len()
+    if n > MAX_COMP_ITEMS {
+        fail bad("$ctx: list length ($n) exceeds limit ($MAX_COMP_ITEMS). Split the list into chunks of $MAX_COMP_ITEMS or fewer")
+    }
+    items.clone()
+}
+
+/// `for (a, b) in xs`: the values of one item under the names.
+priv fn unpack_item(mut env: sc.lang.Env, names: sc.lang.Span, item: sc.lang.Val, i: u64, count: u64, ctx: str) -> () fails { sc.lang.Error } {
+    let at = "$ctx: element ${i + 1} of $count"
+    let want = names.len
+    let .List(values) = item else {
+        fail bad("$at is ${kind_text(item)}, expected $want ${if want == 1 { "value" } else { "values" }}")
+    }
+    if values.len() != want { fail bad("$at has ${values.len()} values, expected $want") }
+    for k in 0..want { env.push_local(names.start + k, values[k].clone())? }
+}

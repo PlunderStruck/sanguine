@@ -1,0 +1,247 @@
+namespace sc.fem
+
+priv fn said<T>(r: std.Result<T, sc.Error>) -> str { match r { .Ok(_) => "fine", .Err(e) => e.msg.clone() } }
+priv fn made(modulus: f64, poisson: f64) -> sc.fem.Material { made_of("x", "X", modulus, poisson, 100.0, 1000.0) }
+priv fn run(m: sc.Mesh, material: sc.fem.Material, o: sc.fem.Options) -> sc.fem.Report needs { std.tasks.Tasks } fails { sc.Error } {
+    let r = sc.fem.solve_static_with(m, material, o)?
+    move r.report
+}
+/// A bar along X with this outline across it.
+priv fn bar(outlines: [Vec<sc.V2>], length: f64) -> sc.Mesh fails { sc.Error } {
+    let m = sc.sketch.extrude_region(outlines, 0.0, length, 1)?
+    m.rotate_deg(0.0, 90.0, 0.0)
+    m
+}
+priv fn area_of(m: sc.Mesh, length: f64) -> f64 { m.signed_volume() / length }
+
+test "a bar of any outline in tension is exact when it does not get thinner" {
+    // The patch test: with a Poisson ratio of 0 the stress is the same everywhere, so any grid must give it exactly.
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 21, trials: 12) { mut t =>
+            let r = real(mut t, 4.0, 9.0)
+            let outline = sc.sketch.regpoly(3 + t.pick(9), r, sc.v2(0.0, 0.0), real(mut t, 0.0, 90.0))?
+            let outlines: Vec<Vec<sc.V2>> = if t.pick(2) == 0 { [move outline] } else { [move outline, sc.sketch.circle(0.4 * r, sc.v2(0.0, 0.0), 12)?] }
+            let length = real(mut t, 10.0, 60.0)
+            let m = bar(outlines, length)?
+            let area = area_of(m, length)
+            let force = real(mut t, 10.0, 5000.0)
+            let o = how(5 + t.pick(12))
+            o.force_n = pull([if t.pick(2) == 0 { force } else { -force }, 0.0, 0.0])
+            let a = run(m, made(70_000.0, 0.0), o)?
+            assert near(a.max_displacement_mm / (force * length / (70_000.0 * area)), 1.0, 1e-6)
+            assert near(a.max_von_mises_mpa / (force / area), 1.0, 1e-5)
+            true
+        }
+    }
+}
+
+test "beams of any size and place bend as the formula says" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 22, trials: 12) { mut t =>
+            let (b, h) = (real(mut t, 5.0, 15.0), real(mut t, 5.0, 15.0))
+            let length = real(mut t, 7.0, 14.0) * std.f64.max(b, h)
+            let e = real(mut t, 1000.0, 200_000.0)
+            let nu = real(mut t, 0.0, 0.4)
+            let force = real(mut t, 1.0, 500.0)
+            // Any axis along the beam, either end held, pushed along either side.
+            let (along, side) = (t.pick(3), t.pick(2))
+            let up = (along + 1 + side) % 3
+            let size = [b; 3]
+            size[along] = length
+            size[up] = h
+            let m = sc.prim.box(size[0], size[1], size[2], 1)
+            m.translate(sc.v3(real(mut t, -100.0, 100.0), 3.0, 55.0))
+            let push = [0.0f64; 3]
+            push[up] = if t.pick(2) == 0 { force } else { -force }
+            let ends: [(sc.fem.BoundaryPlane, sc.fem.BoundaryPlane); 3] = [(.MinX, .MaxX), (.MinY, .MaxY), (.MinZ, .MaxZ)]
+            let (first, second) = ends[along]
+            let flip = t.pick(2) == 0
+            let o = how(20)
+            o.force_n = pull(push)
+            o.fixed = if flip { second } else { first }
+            o.load_face = if flip { first } else { second }
+            let r = run(m, made(e, nu), o)?
+            let inertia = b * h * h * h / 12.0
+            // Bending, and the little a beam gives by sliding (Timoshenko, with the usual 5/6 for a rectangle).
+            let bent = force * length * length * length / (3.0 * e * inertia) + force * length * 2.0 * (1.0 + nu) * 1.2 / (e * b * h)
+            assert near(r.max_displacement_mm / bent, 1.0, 0.02)
+            assert near(r.max_von_mises_mpa / (force * length * h / (2.0 * inertia)), 1.0, 0.08)
+            let way = [r.max_displacement_xyz_mm.x, r.max_displacement_xyz_mm.y, r.max_displacement_xyz_mm.z]
+            assert way[up] * push[up] > 0.0
+            true
+        }
+    }
+}
+
+test "a round beam bends as the formula says" {
+    provide { std.tasks.PoolTasks } {
+        let m = bar([sc.sketch.circle(5.0, sc.v2(0.0, 0.0), 96)?], 100.0)?
+        let o = how(20)
+        o.min_grid_cells = 4
+        o.force_n = pull([0.0, 0.0, 200.0])
+        let r = run(m, made(200_000.0, 0.3), o)?
+        let inertia = std.f64.PI * 625.0 / 4.0
+        assert near(r.max_displacement_mm / (200.0 * 1e6 / (3.0 * 200_000.0 * inertia)), 1.0, 0.02)
+        assert near(r.max_von_mises_mpa / (200.0 * 100.0 * 5.0 / inertia), 1.0, 0.05)
+    }
+}
+
+test "the stress beside a hole in a plate is about three times that of the plate" {
+    // Peterson: 200 x 100 with a hole of 20, pulled lengthwise, has 3.14 times the stress of the whole width.
+    provide { std.tasks.PoolTasks } {
+        let hole = sc.sketch.circle(10.0, sc.v2(0.7, 0.3), 96)?
+        let m = sc.sketch.extrude_region([sc.sketch.rect(200.0, 100.0)?, move hole], 0.0, 4.0, 1)?
+        for cells in [24u64, 40] {
+            let o = how(cells)
+            o.force_n = pull([40_000.0, 0.0, 0.0])
+            let r = run(m, made(205_000.0, 0.29), o)?
+            assert near(r.max_von_mises_mpa / 100.0, 3.14, 0.16)
+        }
+    }
+}
+
+test "more cells come nearer to one answer" {
+    provide { std.tasks.PoolTasks } {
+        // An angle with a rounded inner corner, so that the stress has a limit.
+        let inner: Vec<sc.V2> = [sc.v2(16.0 - 8.0 * std.f64.cos(a), 16.0 - 8.0 * std.f64.sin(a)) for a in [std.f64.PI * i.to_f64() / 48.0 for i in 0..25u64]]
+        let outline: Vec<sc.V2> = [sc.v2(0.0, 0.0), sc.v2(40.0, 0.0), sc.v2(40.0, 8.0)]
+        for i in 0..inner.len() { outline.push(inner[inner.len() - 1 - i]) }
+        outline.push(sc.v2(8.0, 40.0))
+        outline.push(sc.v2(0.0, 40.0))
+        let m = sc.sketch.extrude_region([move outline], 0.0, 12.0, 1)?
+        let found: Vec<sc.fem.Report> = []
+        for cells in [8u64, 16, 32] {
+            found.push(sc.fem.solve_static(m, sc.fem.Options { material: "steel1018", fixed: .MaxY, load_face: .MaxX, force_n: pull([0.0, -500.0, 0.0]), max_grid_cells: cells })?)
+        }
+        let off = [std.f64.abs(r.max_displacement_mm / found[2].max_displacement_mm - 1.0) for r in found]
+        assert off[0] < 0.01 && off[1] < 0.002
+        let stress = [std.f64.abs(r.max_von_mises_mpa / found[2].max_von_mises_mpa - 1.0) for r in found]
+        assert stress[0] < 0.1 && stress[1] < 0.08
+    }
+}
+
+test "force and bending agree: the work done is the energy stored, and the hold pushes back" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 23, trials: 8) { mut t =>
+            let m = sc.prim.cone(real(mut t, 5.0, 9.0), real(mut t, 3.0, 9.0), real(mut t, 10.0, 40.0), 12 + t.pick(12), 1)
+            let o = how(6 + t.pick(8))
+            o.fixed = .MinZ
+            o.load_face = .MaxZ
+            let way = sc.v3(real(mut t, -1.0, 1.0), real(mut t, -1.0, 1.0), real(mut t, 0.1, 1.0)).normalized()
+            o.force_n = sc.check.triple(way)
+            let s = Setup.new(m, 0.3, o)?
+            let a = s.solver.solve(s.force, 1e-11)?
+            let top = s.solver.top()
+            let work = dot(a.u, s.force)
+            assert near(dot(a.u, force_of(top, a.u)) / work, 1.0, 1e-9)
+
+            // Without the hold the same shape shows the forces of the hold as well. All together they cancel.
+            let g = s.frame.grid
+            let (b, c) = across(s.frame.held_axis)
+            let loose = Level.new(top.fill.clone(), std.Vec.filled<bool>(g.n[b] * g.n[c], false), s.frame.held_axis, top.stiffness)
+            let all = force_of(loose, a.u)
+            let sum = [0.0f64; 3]
+            let held = [0.0f64; 3]
+            for p in 0..top.free.len() { for d in 0..3 { sum[d] += all[4 * p + d]; if !top.free[p] { held[d] += all[4 * p + d] } } }
+            let force = s.frame.inward(way.to_array())
+            for d in 0..3 {
+                assert near(sum[d], 0.0, 1e-8)
+                assert near(held[d], -force[d], 1e-8)
+            }
+            true
+        }
+    }
+}
+
+test "answers scale with force, stiffness and unit" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.prim.cylinder(6.0, 30.0, 20, 1)
+        let o = sc.fem.Options { material: "", fixed: .MinZ, load_face: .MaxZ, force_n: pull([300.0, 0.0, 100.0]), max_grid_cells: 12 }
+        let a = run(m, made(100_000.0, 0.3), o)?
+        o.force_n = pull([-900.0, 0.0, -300.0])
+        let b = run(m, made(50_000.0, 0.3), o)?
+        assert near(b.max_displacement_mm / a.max_displacement_mm, 6.0, 1e-6)
+        assert near(b.max_von_mises_mpa / a.max_von_mises_mpa, 3.0, 1e-6)
+        assert near(b.max_displacement_xyz_mm.x / a.max_displacement_xyz_mm.x, -6.0, 1e-5)
+        // The same part drawn in metres.
+        m.scale(sc.v3(0.001, 0.001, 0.001))
+        o.scale_to_mm = 1000.0
+        let c = run(m, made(50_000.0, 0.3), o)?
+        assert near(c.max_displacement_mm / b.max_displacement_mm, 1.0, 1e-6)
+        assert near(c.max_von_mises_mpa / b.max_von_mises_mpa, 1.0, 1e-6)
+        assert c.grid_dims == a.grid_dims
+    }
+}
+
+test "the answer does not depend on the number of threads" {
+    let m = sc.prim.cylinder(6.0, 40.0, 20, 1)
+    let o = sc.fem.Options { material: "abs", fixed: .MinZ, load_face: .MaxZ, force_n: pull([30.0, 0.0, 10.0]), max_grid_cells: 16 }
+    let many: sc.fem.Report = provide { std.tasks.PoolTasks } { sc.fem.solve_static(m, o)? }
+    let one: sc.fem.Report = provide { std.tasks.Tasks.Deterministic } { sc.fem.solve_static(m, o)? }
+    assert many == one
+}
+
+test "thin walls and hollow parts are solved" {
+    provide { std.tasks.PoolTasks } {
+        // A round tube of 40 with walls of 1, a tenth of a cell.
+        let m = bar([sc.sketch.circle(20.0, sc.v2(0.0, 0.0), 96)?, sc.sketch.circle(19.0, sc.v2(0.0, 0.0), 96)?], 200.0)?
+        let o = how(20)
+        o.force_n = pull([0.0, 0.0, -500.0])
+        let r = run(m, made(70_000.0, 0.3), o)?
+        let inertia = std.f64.PI * (160_000.0 - 130_321.0) / 4.0
+        let slide = 2.0 * 500.0 * 200.0 * 2.6 / (70_000.0 * std.f64.PI * 39.0)
+        assert near(r.max_displacement_mm / (500.0 * 8e6 / (3.0 * 70_000.0 * inertia) + slide), 1.0, 0.02)
+    }
+}
+
+test "a ball is held and pushed where it touches" {
+    provide { std.tasks.PoolTasks } {
+        let r = sc.fem.solve_static_with(sc.prim.sphere(10.0, 24, 12, 1), made(1000.0, 0.3), sc.fem.Options { material: "", fixed: .MinZ, load_face: .MaxZ, force_n: pull([0.0, 0.0, -100.0]), max_grid_cells: 10 })?
+        assert r.notes.len() == 2
+        assert r.notes[0] == "nothing of the part lies flat on its held side min_z, so the first layer of cells there is held"
+        // More than a column as wide as the ball, and less than one as wide as what is held.
+        assert r.report.max_displacement_mm > 100.0 * 20.0 / (1000.0 * 314.0) && r.report.max_displacement_mm < 100.0 * 20.0 / (1000.0 * 16.0)
+    }
+}
+
+test "what cannot be solved is refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        let cube = sc.prim.box(10.0, 10.0, 10.0, 1)
+        let o = how(6)
+        let bad: sc.Mesh = cube.clone()
+        let _ = bad.faces.pop()?
+        assert said(try sc.fem.solve_static(sc.Mesh.new(), o)) == "invalid FEM parameter: mesh has no faces"
+        assert said(try sc.fem.solve_static(bad, o)) == "invalid FEM parameter: the mesh is not a closed solid, 4 of its edges are open"
+
+        let two = cube.clone()
+        let far = cube.clone()
+        far.translate(sc.v3(25.0, 0.0, 0.0))
+        two.append(far)
+        assert said(try sc.fem.solve_static(two, o)) == "solver error: a part of the mesh is not connected to the held side min_x, nothing would keep it in place"
+        let close = cube.clone()
+        far.translate(sc.v3(-20.0, 0.0, 0.0))
+        close.append(far)
+        assert said(try sc.fem.solve_static(close, o)) == "invalid FEM parameter: bodies of the mesh overlap, join them first"
+
+        // Inside out as a whole is only a matter of taste.
+        let turned = cube.clone()
+        turned.flip_winding()
+        assert near(sc.fem.solve_static(turned, o)?.max_displacement_mm, sc.fem.solve_static(cube, o)?.max_displacement_mm, 1e-9)
+
+        o.load_face = .MinX
+        assert said(try sc.fem.solve_static(cube, o)) == "invalid FEM parameter: fixed support face and load face must be different"
+        o.load_face = .MaxX
+        o.force_n = pull([0.0, 0.0, 0.0])
+        assert said(try sc.fem.solve_static(cube, o)) == "invalid FEM parameter: applied force cannot be zero"
+        o.force_n = pull([std.f64.NAN, 0.0, 0.0])
+        assert said(try sc.fem.solve_static(cube, o)) == "invalid FEM parameter: force_n must be finite"
+        o.force_n = pull([1.0, 0.0, 0.0])
+        o.scale_to_mm = 0.0
+        assert said(try sc.fem.solve_static(cube, o)) == "invalid FEM parameter: scale_to_mm must be > 0"
+        o.scale_to_mm = 1.0
+        o.material = "wood"
+        assert said(try sc.fem.solve_static(cube, o)) == "unknown material 'wood'"
+        assert said(try sc.fem.solve_static_with(cube, made(-1.0, 0.3), o)) == "invalid FEM parameter: youngs_modulus_mpa must be > 0"
+        assert said(try sc.fem.solve_static_with(cube, made(1.0, 0.5), o)) == "invalid FEM parameter: poissons_ratio must be in [0, 0.49]"
+    }
+}

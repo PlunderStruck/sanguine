@@ -1,0 +1,170 @@
+namespace sc.bevel
+
+// How large a bevel can get before something runs into something else. All points move in straight lines, so the
+// moment two corners of a flat face meet, or a corner reaches the border across, can be worked out.
+
+/// `vanish` is the part of the asked size at which the first edge shrinks to nothing, `strike` the one at which a
+/// corner of a face hits another part of its border. A bevel may fill all the room up to `vanish`, never up to `strike`.
+@derive(Copy) priv struct Room { vanish: f64, strike: f64 }
+
+/// The points of the new skin: old vertices first, then the new spots.
+priv fn node_spot(m: sc.Mesh, k: Skin, id: u64) -> Spot { if id < m.verts.len() { Spot { v: id, base: m.verts[id], shift: sc.ZERO } } else { k.spots[id - m.verts.len()] } }
+
+/// The border loops of a region in points of the new skin, each in the order of its faces.
+priv fn loops_of(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, regions: Regions, id: u64, k: Skin) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let done: Map<(u64, u64), bool> = Map.new()
+    for f0 in regions.faces[id] {
+        for i0 in 0..m.faces[f0].ring.len() {
+            if done.contains((f0, i0)) || across(m, adj, picked, regions, f0, i0).is_some() { continue }
+            let ring: Vec<u64> = []
+            let f = f0
+            let i = i0
+            loop {
+                // Corner `i` of face `f` is passed; its edge is part of the border.
+                done.insert((f, i), true)
+                i = if i + 1 == m.faces[f].ring.len() { 0 } else { i + 1 }
+                loop {
+                    let at = k.at[k.starts[f] + i]
+                    if at.is_empty() { add_new(mut ring, m.faces[f].ring.at(i)) }
+                    for s in at { add_new(mut ring, m.verts.len() + s) }
+                    let .Some(other) = across(m, adj, picked, regions, f, i) else { break }
+                    f = other.0
+                    i = if other.1 + 1 == m.faces[f].ring.len() { 0 } else { other.1 + 1 }
+                }
+                if f == f0 && i == i0 { break }
+            }
+            while ring.len() > 1 && ring[0] == ring[ring.len() - 1] { let _ = ring.try_pop() }
+            out.push(move ring)
+        }
+    }
+    out
+}
+priv fn add_new(mut ring: Vec<u64>, id: u64) { if ring.is_empty() || ring[ring.len() - 1] != id { ring.push(id) } }
+
+/// The face of the same region across edge `i` of face `f`, and the number of the edge in it.
+priv fn across(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, regions: Regions, f: u64, i: u64) -> Option<(u64, u64)> {
+    let ring = m.faces[f].ring
+    let .Some(e) = adj.find(ring.at(i), ring.after(i)) else { return .None }
+    let sides = adj.sides(e)
+    if picked.at[e] != NONE || sides.len() != 2 || sides[0].forward == sides[1].forward { return .None }
+    let s = if sides[0].face.to_u64() == f && sides[0].pos.to_u64() == i { sides[1] } else { sides[0] }
+    if regions.of[s.face.to_u64()] != regions.of[f] { return .None }
+    .Some((s.face.to_u64(), s.pos.to_u64()))
+}
+
+/// A corner of a flat loop: where it starts, how it moves, and the old vertex it belongs to.
+@derive(Copy) priv struct Runner { v: u64, p: sc.V2, d: sc.V2 }
+
+priv fn room_in(loops: [Vec<Runner>], tol: f64) -> Room {
+    let out = Room { vanish: std.f64.INFINITY, strike: std.f64.INFINITY }
+    let sides: Vec<(Runner, Runner)> = []
+    for r in loops { for i in 0..r.len() { sides.push((r[i], r[if i + 1 == r.len() { 0 } else { i + 1 }])) } }
+    for s in sides { if s.0.v != s.1.v { out.vanish = std.f64.min(out.vanish, vanishes(s.0, s.1)) } }
+    let boxes = [sc.Aabb.of([flat3(s.0, 0.0), flat3(s.0, 1.0), flat3(s.1, 0.0), flat3(s.1, 1.0)]) for s in sides]
+    let still = sc.v2(0.0, 0.0)
+    let tree: Option<sc.bvh.Tree> = if sides.len() > 64 { .Some(sc.bvh.build(boxes.clone())) } else { .None }
+    for i in 0..sides.len() {
+        let p = sides[i].0
+        let way = sc.Aabb.of([flat3(p, 0.0), flat3(p, 1.0)])
+        let near = if tree is .Some(t) { t.near_box(way, tol) } else { [j for j in 0..sides.len() if boxes[j].overlaps(way, tol)] }
+        for j in near {
+            let (a, b) = sides[j]
+            if a.v == b.v || p.v == a.v || p.v == b.v || (p.d == still && a.d == still && b.d == still) { continue }
+            out.strike = std.f64.min(out.strike, strikes(p, a, b, tol))
+        }
+    }
+    out
+}
+priv fn flat3(r: Runner, t: f64) -> sc.V3 { sc.v3(r.p.x + r.d.x * t, r.p.y + r.d.y * t, 0.0) }
+
+/// When the side from `a` to `b` has shrunk to a point.
+priv fn vanishes(a: Runner, b: Runner) -> f64 {
+    let e = b.p.sub(a.p)
+    let d = b.d.sub(a.d)
+    let k = d.dot(e)
+    if k >= 0.0 || std.f64.abs(d.cross(e)) > 1e-6 * d.len() * e.len() { return std.f64.INFINITY }
+    -e.dot(e) / k
+}
+/// When corner `p` first touches the side from `a` to `b`.
+priv fn strikes(p: Runner, a: Runner, b: Runner, tol: f64) -> f64 {
+    let e = b.p.sub(a.p)
+    let de = b.d.sub(a.d)
+    let r = p.p.sub(a.p)
+    let dr = p.d.sub(a.d)
+    let noise = 1e-12 * (e.len() + de.len()) * (r.len() + dr.len())
+    let c0 = e.cross(r)
+    // Corners in line with a side stay in line when both move the same way; that is no meeting.
+    if std.f64.abs(c0) <= tol * e.len() { c0 = 0.0 }
+    let c1 = e.cross(dr) + de.cross(r)
+    let c2 = de.cross(dr)
+    if std.f64.abs(c1) <= noise { c1 = 0.0 }
+    if std.f64.abs(c2) <= noise { c2 = 0.0 }
+    let roots: Vec<f64> = []
+    if c2 == 0.0 {
+        if c1 != 0.0 { roots.push(-c0 / c1) }
+    } else {
+        let disc = c1 * c1 - 4.0 * c0 * c2
+        if disc < 0.0 { return std.f64.INFINITY }
+        let q = -0.5 * (c1 + (if c1 < 0.0 { -std.f64.sqrt(disc) } else { std.f64.sqrt(disc) }))
+        roots.push(q / c2)
+        if q != 0.0 { roots.push(c0 / q) }
+    }
+    let best = std.f64.INFINITY
+    for t in roots {
+        if !(t > 1e-9 && t < best && t <= 2.0) { continue }
+        let side = e.add(de.scale(t))
+        let at = r.add(dr.scale(t))
+        let len = side.len()
+        if at.len() <= 10.0 * tol || at.sub(side).len() <= 10.0 * tol { best = t; continue }
+        if len <= tol { continue }
+        let s = at.dot(side) / (len * len)
+        if s >= 0.0 && s <= 1.0 { best = t }
+    }
+    best
+}
+
+/// The room for the whole plan, over every region that changes and along every strip.
+priv fn room_for(m: sc.Mesh, k: Skin, regions: Regions, loops: [Vec<Vec<u64>>], picked: Picked, tol: f64) -> Room needs { std.tasks.Tasks } {
+    let out = Room { vanish: std.f64.INFINITY, strike: std.f64.INFINITY }
+    let rooms = std.tasks.par_map_dynamic([id for id in 0..loops.len], REGIONS) { id =>
+        let n = regions.normal[id]
+        let x = sc.ortho_ref_dir(n, .None)
+        let y = n.cross(x)
+        let origin = if loops[id].is_empty() || loops[id][0].is_empty() { sc.ZERO } else { node_spot(m, k, loops[id][0][0]).base }
+        room_in([[runner(node_spot(m, k, i), origin, x, y) for i in r] for r in loops[id]], tol)
+    }
+    for r in rooms {
+        out.vanish = std.f64.min(out.vanish, r.vanish)
+        out.strike = std.f64.min(out.strike, r.strike)
+    }
+    for e in 0..picked.keys.len() {
+        let u = m.verts[picked.keys[e].0]
+        let along = m.verts[picked.keys[e].1].sub(u)
+        let lanes = k.low[e].marks.len()
+        for i in 0..lanes {
+            let p = k.spots[k.low[e].ids[k.low[e].marks[i]]].shift
+            let q = k.spots[k.high[e].ids[k.high[e].marks[lanes - 1 - i]]].shift
+            let short = p.sub(q).dot(along)
+            if short > 0.0 { out.vanish = std.f64.min(out.vanish, along.len_sq() / short) }
+        }
+        // Where the two ends of a strip run out over the faces beyond, the points in between may come closer.
+        for i in 0..lanes - 1 {
+            let j = lanes - 2 - i
+            if k.low[e].marks[i + 1] == k.low[e].marks[i] + 1 && k.high[e].marks[j + 1] == k.high[e].marks[j] + 1 { continue }
+            let short = furthest(k, k.low[e], i, along) + furthest(k, k.high[e], j, along.neg())
+            if short > 0.0 { out.strike = std.f64.min(out.strike, along.len_sq() / short) }
+        }
+    }
+    out
+}
+/// How far lane `i` starts from the end of its edge along `way`, at most.
+priv fn furthest(k: Skin, e: End, i: u64, way: sc.V3) -> f64 {
+    let out = -std.f64.INFINITY
+    for id in e.ids[e.marks[i]..e.marks[i + 1] + 1] { out = std.f64.max(out, k.spots[id].shift.dot(way)) }
+    out
+}
+priv fn runner(s: Spot, origin: sc.V3, x: sc.V3, y: sc.V3) -> Runner {
+    let b = s.base.sub(origin)
+    Runner { v: s.v, p: sc.v2(b.dot(x), b.dot(y)), d: sc.v2(s.shift.dot(x), s.shift.dot(y)) }
+}

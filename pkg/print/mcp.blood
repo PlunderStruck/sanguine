@@ -1,0 +1,191 @@
+namespace sc.print.cli
+
+priv const TOOLS: str = """
+[
+ {"name": "print_check", "description": "Audit 3D printability (9 DFM checks) on .sang/.stl/.obj/.glb/.step or Sanguine-Pipe script; optional heatmap PNG.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string"}, "printer": {"type": "string"}, "material": {"type": "string"}, "unit": {"type": "string", "enum": ["auto", "m", "mm"]}, "scale": {"type": "number"}, "nozzle": {"type": "number"}, "placement": {"type": "string", "enum": ["auto", "fixed"]}, "spec": {}, "calibration": {}, "heatmap_out": {"type": "string"}}, "required": ["input"]}},
+ {"name": "print_prep", "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string"}, "printer": {"type": "string"}, "material": {"type": "string"}, "unit": {"type": "string", "enum": ["auto", "m", "mm"]}, "scale": {"type": "number"}, "out": {"type": "string"}, "heatmap_out": {"type": "string"}}, "required": ["input"]}},
+ {"name": "print_export", "description": "Export mm-scaled Deflate .3mf (slicer configs + thumbnail), .step, .stl, .obj, or .glb.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string"}, "out": {"type": "string"}, "printer": {"type": "string"}, "material": {"type": "string"}, "unit": {"type": "string", "enum": ["auto", "m", "mm"]}, "scale": {"type": "number"}, "nozzle": {"type": "number"}, "placement": {"type": "string", "enum": ["fixed", "auto"]}, "orient": {"type": "boolean"}}, "required": ["input", "out"]}},
+ {"name": "print_profiles", "description": "List built-in FDM/MSLA/SLS printers, materials, and M2-M5 heat-set inserts (compact summary by default; pass printer/material or detail='full' for all fields).", "inputSchema": {"type": "object", "properties": {"tech": {"type": "string", "enum": ["fdm", "sla", "msla", "sls"]}, "printer": {"type": "string"}, "material": {"type": "string"}, "nozzle": {"type": "number"}, "calibration": {}, "fit": {"type": "object"}, "detail": {"type": "string", "enum": ["summary", "full"]}}}}
+]
+"""
+
+/// Answer requests until the input ends. `args` are the words after `--mcp`.
+fn serve(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let (log, rest) = sc.stdio.take_log(args, std.sys.Env.var("SANGUINE_MCP_LOG")) catch { e => fail sc.stdio.misuse(e.msg) }
+    let roots = sc.roots.parse_mcp_root_args(rest, std.sys.Env.var(sc.roots.ROOT_ENV)) catch { e => fail sc.stdio.misuse(e.msg) }
+    let about = sc.stdio.About { name: "sanguine-print-mcp", version: VERSION, tools: TOOLS, manner: .Plain, journal_name: "sanguine-print" }
+    let s = sc.stdio.Session.new(move about, log)
+    answer_all(mut s, roots) catch {
+        std.sys.IoError { kind, .. } => sc.stdio.hung_up(kind, "I/O error")?
+        _ => fail sc.stdio.stop("I/O error: a request is longer than ${sc.stdio.MAX_LINE} bytes")
+    }
+}
+priv fn answer_all(mut s: sc.stdio.Session, roots: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.io.TooLong } {
+    while s.next()? is .Some(call) { s.answer(call, try use_tool(call, roots))? }
+}
+
+priv fn use_tool(call: sc.stdio.Request, roots: Vec<str>) -> sc.stdio.Reply needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    if !(call.args.is_object() || call.args.is_null()) { fail sc.err("'arguments' must be an object") }
+    match call.name {
+        "print_check" => check_tool(call, roots)?
+        "print_prep" => prep_tool(call, roots)?
+        "print_export" => sc.stdio.Reply { text: export_tool(call, roots)? }
+        "print_profiles" => sc.stdio.Reply { text: profiles_tool(call, roots)? }
+        _ => fail sc.err("unknown tool '${call.name}'")
+    }
+}
+
+/// A number that must be more than zero.
+priv fn positive(call: sc.stdio.Request, name: str) -> Option<f64> fails { sc.Error } {
+    let .Some((_, v)) = call.arg([name.clone()]) else { return .None }
+    let x = v.as_f64() ?? { fail sc.err("'$name' must be a positive finite number") }
+    if !std.f64.is_finite(x) || x <= 0.0 { fail sc.err("'$name' must be finite and > 0, got ${sc.num(x)}") }
+    .Some(x)
+}
+/// A name that must not be blank. `what` is what errors call it.
+priv fn filled(call: sc.stdio.Request, names: [str], what: str) -> Option<str> fails { sc.Error } {
+    let text = call.text(names)?
+    if text is .Some(t) { if t.trim().is_empty() { fail sc.err("'$what' must not be empty") } }
+    text
+}
+/// Where to write, refused before any work when it is not allowed.
+priv fn out_path(call: sc.stdio.Request, names: [str], what: str, roots: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { sc.Error } {
+    let path = filled(call, names, what)?
+    if path is .Some(p) { sc.roots.check_inside_roots(roots, p, "output path")? }
+    path
+}
+/// The JSON of an argument that is an object, a text of one, or the name of a file with one.
+priv fn document(call: sc.stdio.Request, name: str, roots: Vec<str>) -> Option<(bool, str)> needs { std.sys.Fs } fails { sc.Error } {
+    let .Some((_, v)) = call.arg([name.clone()]) else { return .None }
+    if v.is_object() { return .Some((false, v.encode())) }
+    let text = (v.as_str() ?? { fail sc.err("'$name' must be a JSON object or file path string") }).trim().clone()
+    if text.starts_with("{") { return .Some((false, text)) }
+    sc.roots.check_inside_roots(roots, text, "$name path")?
+    .Some((true, text))
+}
+priv fn calibration_of(call: sc.stdio.Request, roots: Vec<str>) -> Option<sc.print.FitProfile> needs { std.sys.Fs } fails { sc.Error } {
+    let .Some((is_file, text)) = document(call, "calibration", roots)? else { return .None }
+    .Some(if is_file { sc.print.FitProfile.load(text)? } else { sc.print.FitProfile.parse(text)? })
+}
+priv fn spec_of(call: sc.stdio.Request, roots: Vec<str>) -> Option<sc.print.Spec> needs { std.sys.Fs } fails { sc.Error } {
+    let .Some((is_file, text)) = document(call, "spec", roots)? else { return .None }
+    .Some(if is_file { sc.print.Spec.load(text)? } else { sc.print.Spec.parse(text)? })
+}
+priv fn placement_of(call: sc.stdio.Request, otherwise: sc.print.Placement) -> sc.print.Placement fails { sc.Error } {
+    if call.text(["placement"])? is .Some(p) { sc.print.Placement.parse(p)? } else { otherwise }
+}
+
+/// The model a call is about, in mm, and what it is printed on.
+priv struct Job { model: sc.print.Model, unit: sc.print.UnitScale, printer: sc.print.Printer, material: sc.print.Material }
+priv fn job_of(call: sc.stdio.Request, roots: Vec<str>) -> Job needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let input = call.text(["input", "path", "file", "code", "script"])? ?? { fail sc.err("missing 'input' string") }
+    let (printer, material) = setup_of(call.text(["printer", "printer_id", "profile"])? ?? sc.print.DEFAULT_PRINTER, call.text(["material", "material_id", "filament"])?)?
+    let mode = if call.text(["unit", "units"])? is .Some(u) { sc.print.UnitMode.parse(u)? } else { sc.print.UnitMode.Auto }
+    let scale = positive(call, "scale")?
+    let (model, unit) = in_mm(sc.print.read_model_or_text(input, roots)?, mode, scale)?
+    Job { model: move model, unit: move unit, printer: move printer, material: move material }
+}
+priv fn save(path: str, bytes: [u8], what: str) needs { std.sys.Fs } fails { sc.Error } {
+    sc.io.write_file(path, bytes) catch { e => fail sc.err("failed writing $what'$path': ${sc.stdio.io_text(e.kind)}") }
+}
+priv fn save_heatmap(path: Option<str>, parts: [sc.print.Part], r: sc.print.Report) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let .Some(p) = path else { return [] }
+    let png = sc.print.heatmap_png(sc.print.merged(parts), r.face_severities, HEATMAP)?
+    save(p, png, "heatmap ")?
+    png
+}
+priv fn check_json(j: Job, r: sc.print.Report, spec: Option<sc.print.SpecReport>, heatmap: Option<str>) -> str {
+    let ok = r.printable && if spec is .Some(s) { s.passed } else { true }
+    let c = r.compact()
+    object([
+        ("printable", "$ok"), ("printer_id", std.json.encode(r.printer_id)), ("material_id", std.json.encode(r.material_id)), ("part_count", "${j.model.parts.len()}")
+        ("checked_pose", std.json.encode(r.checked_pose)), ("unit_scale", std.json.encode(j.unit)), ("checks", std.json.encode(r.checks))
+        ("issues", std.json.encode(c.issues)), ("stats", std.json.encode(r.stats)), ("ams_swaps", "${r.stats.ams_swap_count}")
+        ("purge_grams", std.json.encode(r.stats.purge_mass_g)), ("spec_report", maybe(spec)), ("heatmap_out", maybe(heatmap))
+    ])
+}
+
+priv fn check_tool(call: sc.stdio.Request, roots: Vec<str>) -> sc.stdio.Reply needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let heatmap = out_path(call, ["heatmap_out"], "heatmap_out", roots)?
+    let options = sc.print.AuditOptions { placement: placement_of(call, .Auto)?, nozzle_mm: positive(call, "nozzle")? }
+    let spec = spec_of(call, roots)?
+    let calibration = calibration_of(call, roots)?
+    let j = job_of(call, roots)?
+    let r = sc.print.audit_parts(j.model.parts, j.printer, j.material, options)
+    let s: Option<sc.print.SpecReport> = if spec is .Some(want) { .Some(spec_report(j.model, want, options, (j.printer.clone(), j.material.clone()), calibration)) } else { .None }
+    let png = save_heatmap(heatmap, j.model.parts, r)?
+    sc.stdio.Reply { text: check_json(j, r, s, heatmap), png: move png }
+}
+priv fn prep_tool(call: sc.stdio.Request, roots: Vec<str>) -> sc.stdio.Reply needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let out = out_path(call, ["out", "output", "out_path"], "out", roots)?
+    let heatmap = out_path(call, ["heatmap_out"], "heatmap_out", roots)?
+    let j = job_of(call, roots)?
+    let (parts, o) = sc.print.orient_parts(j.model.parts, j.printer, j.material, sc.print.AuditOptions {})?
+    j.model.parts = move parts
+    if out is .Some(p) { save(p, j.model.to_file(std.path.extension(p) ?? "", j.printer, j.material, sc.print.Save3mf {})?, "")? }
+    let png = save_heatmap(heatmap, j.model.parts, o.report)?
+    let others = [c.clone() for c in o.candidates if c.index != o.best.index]
+    others.truncate(3)
+    let text = object([
+        ("rotated_from_input", "${o.rotated_from_input}"), ("candidates_evaluated", "${o.candidates.len()}"), ("best", std.json.encode(o.best))
+        ("top_candidates", std.json.encode(others)), ("report", check_json(j, o.report, .None, heatmap)), ("out", maybe(out)), ("heatmap_out", maybe(heatmap))
+    ])
+    sc.stdio.Reply { text: move text, png: move png }
+}
+priv fn export_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let out = out_path(call, ["out", "output", "out_path"], "out", roots)? ?? { fail sc.err("missing 'out' path") }
+    let orient = call.flag("orient", false)?
+    let options = sc.print.AuditOptions { placement: placement_of(call, .Fixed)?, nozzle_mm: positive(call, "nozzle")? }
+    let j = job_of(call, roots)?
+    let w = written(j.model, out, (j.printer.clone(), j.material.clone()), options, orient)?
+    save(out, w.bytes, "")?
+    w.json(out, j.unit, "unit_scale")
+}
+
+/// A number in the object `fit`, under either name.
+priv fn fit_number(fit: std.json.Value, names: [str; 2]) -> f64 fails { sc.Error } {
+    let v = fit.get(names[0]) ?? fit.get(names[1]) ?? std.json.Value.Null
+    v.as_f64() ?? { fail sc.err("'fit.${names[0]}' (or '${names[1]}') is required") }
+}
+priv fn profiles_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Fs } fails { sc.Error } {
+    if call.arg(["fit"]) is .Some((_, fit)) {
+        if !fit.is_object() { fail sc.err("'fit' must be an object") }
+        let (printer, material) = setup_of(call.text(["printer", "printer_id"])? ?? sc.print.DEFAULT_PRINTER, call.text(["material", "material_id"])?)?
+        let nozzle_mm = positive(call, "nozzle")? ?? printer.default_nozzle_mm
+        let shaft_mm = fit_number(fit, ["nominal_shaft_diameter_mm", "shaft_mm"])?
+        let radial_clearance_mm = fit_number(fit, ["radial_clearance_mm", "clearance_mm"])?
+        let way = fit.get("orientation") ?? std.json.Value.Null
+        let orientation = sc.print.BoreOrientation.parse(way.as_str() ?? "vertical")?
+        let shop = calibration_of(call, roots)? ?? sc.print.FitProfile {}
+        return std.json.encode(shop.resolve(sc.print.FitQuery { printer: printer.id.clone(), nozzle_mm, material: material.id.clone(), orientation, shaft_mm, radial_clearance_mm })?)
+    }
+    let tech: Option<sc.print.Tech> = if call.text(["tech", "technology"])? is .Some(t) { .Some(sc.print.Tech.parse(t)?) } else { .None }
+    let printer = filled(call, ["printer", "printer_id"], "printer")?
+    let material = filled(call, ["material", "material_id"], "material")?
+    let detail = std.text.ascii_lower_str((call.text(["detail"])? ?? "summary").trim())
+    if detail != "summary" && detail != "full" { fail sc.err("'detail' must be 'summary' or 'full', got '$detail'") }
+    if printer.is_some() || material.is_some() {
+        let p: Option<sc.print.Printer> = if printer is .Some(name) { .Some(sc.print.printer(name)?) } else { .None }
+        let m: Option<sc.print.Material> = if material is .Some(name) { .Some(sc.print.material(name)?) } else { .None }
+        return sc.stdio.sorted(object([("printer", maybe(p)), ("material", maybe(m))]))
+    }
+    let all = lists(tech)
+    sc.stdio.sorted(if detail == "full" { lists_json(all) } else { short_lists(all) })
+}
+/// Only what is needed to choose from the lists.
+priv fn short_lists(l: (Vec<sc.print.Printer>, Vec<sc.print.Material>, Vec<sc.print.HeatInsert>)) -> str {
+    let printers = [object([
+        ("id", std.json.encode(p.id)), ("name", std.json.encode(p.name)), ("tech", std.json.encode(p.tech)), ("build_volume_mm", std.json.encode(p.build_volume_mm))
+        ("default_nozzle_mm", std.json.encode(p.default_nozzle_mm)), ("min_wall_mm", std.json.encode(p.min_wall_mm))
+    ]) for p in l.0]
+    let materials = [object([
+        ("id", std.json.encode(m.id)), ("name", std.json.encode(m.name)), ("tech", std.json.encode(m.tech)), ("min_wall_mm", std.json.encode(m.min_wall_mm))
+        ("max_overhang_deg", std.json.encode(m.max_overhang_deg))
+    ]) for m in l.1]
+    let inserts = [object([
+        ("id", std.json.encode(h.id)), ("pilot_hole_mm", std.json.encode(h.pilot_hole_mm)), ("blind_depth_mm", std.json.encode(h.blind_depth_mm))
+        ("min_boss_od_mm", std.json.encode(h.min_boss_od_mm))
+    ]) for h in l.2]
+    object([("printers", listed(printers)), ("materials", listed(materials)), ("heat_inserts", listed(inserts))])
+}
+priv fn listed(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }

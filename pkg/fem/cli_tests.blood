@@ -1,0 +1,282 @@
+namespace sc.fem.cli
+
+/// What the program answers for some arguments: exit code, output and complaints.
+priv fn ran(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = sc.fem.cli.run(args)
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+/// What the server answers when asked for a check with these arguments.
+priv fn asked(args: str, words: Vec<str> = ["mcp"]) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.feed_text("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"fem_check\",\"arguments\":{$args}}}\n")
+    ran(words)?.1
+}
+/// A steel bar of 50 by 10 by 10 mm in a file whose unit is `mm` millimetres.
+priv fn bar(mm: f64) -> sc.Mesh { sc.prim.box(50.0 / mm, 10.0 / mm, 10.0 / mm, 1) }
+priv fn bar_file(path: str) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let ext = sc.stdio.extension(path, "")
+    let mm = match ext { "usda" => 10.0, "usdz" => 1000.0, "dae" => 304.8, "amf" => 0.001, _ => 1.0 }
+    let mesh = bar(mm)
+    let part: Vec<sc.fmt.PartView> = [sc.fmt.PartView { name: "bar", mesh, group: "" }]
+    match ext {
+        "glb" => sc.export.glb(bar(1000.0), .{})?
+        "gltf" => sc.fmt.gltf.from_glb(sc.export.glb(bar(1000.0), .{})?)?
+        "3mf" => sc.export.threemf(bar(25.4), .Inch)?
+        "usda" => sc.fmt.usd.write_usda(part, .Centimeter, true)?
+        "usdz" => sc.fmt.usd.write_usdz(part, .Meter, false)?
+        "dae" => sc.fmt.dae.write(part, .Foot, true)?
+        "amf" => sc.fmt.amf.write(part, .Micrometer)?
+        "ply" => sc.fmt.ply.write(mesh)?
+        "off" => sc.fmt.off.write(mesh)?
+        "x3d" => sc.fmt.x3d.write(part, .Millimeter)?
+        "wrl" => sc.fmt.wrl.write(part)?
+        "obj" => sc.export.obj(mesh, false)?
+        _ => sc.export.stl(mesh)?
+    }
+}
+priv const PULL: [str; 6] = ["steel1018", "min_x", "max_x", "10000", "0", "0"]
+priv fn check_args(path: str) -> Vec<str> { let a: Vec<str> = ["check", path.clone()]; for w in PULL { a.push(w.clone()) }; a }
+@derive(std.Json) priv struct Said { grid_dims: Vec<u64>, max_displacement_mm: f64, max_von_mises_mpa: f64, pass: bool }
+
+test "the program lists materials and says how it is used" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        let (code, out, err) = ran(["materials"])?
+        assert code == 0 && err == ""
+        assert out.starts_with("[\n  {\n    \"id\": \"alu6061\",\n    \"name\": \"Aluminum 6061-T6\",\n    \"youngs_modulus_mpa\": 68900.0,\n    \"poissons_ratio\": 0.33,\n    \"yield_strength_mpa\": 276.0,\n    \"density_kg_m3\": 2700.0\n  },\n")
+        for args in [["help"].to_vec(), [], ["--help"].to_vec(), ["-h", "x"].to_vec()] {
+            let (code, out, err) = ran(args)?
+            assert code == 0 && err == "" && out.starts_with("sanguine-fem 0.1.0 ") && ["materials", "check <mesh", "min_x", "newtons"].all { w => out.contains(w) }
+        }
+        for word in ["version", "--version", "-V"] { assert ran([word.clone()])? == (0, "sanguine-fem 0.1.0\n", "") }
+        // A slip of the pen must not pass for a part that holds.
+        assert ran(["paint", "it"])? == (2, "", "unknown command 'paint' (run `sanguine-fem --help`)\n")
+    }
+}
+
+test "a file in any format and unit gives the same answer in millimetres" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        for path in ["/b.stl", "/b", "/b.GLB", "/b.gltf", "/b.obj", "/b.3mf", "/b.usda", "/b.usdz", "/b.dae", "/b.amf", "/b.ply", "/b.off", "/b.x3d", "/b.wrl"] {
+            std.sys.Fs.write(path, bar_file(path)?)?
+            let (code, out, err) = ran(check_args(path))?
+            assert (path.clone(), code, err) == (path.clone(), 0, "")
+            let r = std.json.decode<Said>(out)?
+            // F L / E A is 0.02439 mm. The clamp keeps the held end from getting thinner, which makes it a little less.
+            assert (path.clone(), std.f64.abs(r.max_displacement_mm - 0.02427) < 0.0001) == (path.clone(), true)
+            assert std.f64.abs(r.max_von_mises_mpa - 104.5) < 1.0 && r.pass
+            assert r.grid_dims == [20, 4, 4]
+        }
+    }
+}
+
+test "a device is no model file" {
+    // One like /dev/zero never ends.
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert ran(check_args("/dev/null"))? == (1, "", "failed to read /dev/null: '/dev/null' is not a plain file\n")
+    }
+}
+
+test "the program says what is wrong with a check and with which exit code" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/b.stl", bar_file("/b.stl")?)?
+        std.sys.Fs.write("/b.xyz", [1])?
+        std.sys.Fs.write("/open.off", std.bytes.of_str("OFF\n4 3 0\n0 0 0\n9 0 0\n0 9 0\n0 0 9\n3 0 2 1\n3 0 1 3\n3 1 2 3\n"))?
+        let with: fn(str, u64, str) -> Vec<str> = { path, at, word => let a = check_args(path); a[at] = word.clone(); a }
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["check", "/b.stl", "pla", "min_x", "max_x", "5"], 2, "usage: sanguine-fem check <mesh.stl|glb|obj> <material> <fixed_plane> <load_plane> <fx> <fy> <fz>")
+            (check_args("/none.stl"), 1, "failed to read /none.stl: No such file or directory (os error 2)")
+            (check_args("/b.xyz"), 1, "failed to import /b.xyz: unsupported import extension '.xyz' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)")
+            (with("/b.stl", 3, "Q"), 2, "invalid FEM parameter: unknown boundary plane 'q' (use min_x, max_x, min_y, max_y, min_z, max_z)")
+            (with("/b.stl", 4, ""), 2, "invalid FEM parameter: unknown boundary plane '' (use min_x, max_x, min_y, max_y, min_z, max_z)")
+            (with("/b.stl", 4, "left"), 1, "FEM error: invalid FEM parameter: fixed support face and load face must be different")
+            (with("/b.stl", 2, "gold"), 1, "FEM error: unknown material 'gold'")
+            (with("/b.stl", 5, "0"), 1, "FEM error: invalid FEM parameter: applied force cannot be zero")
+            // A force that cannot be read is not 0.
+            (with("/b.stl", 7, "10N"), 1, "error: fz must be a number (got '10N')")
+            (check_args("/open.off"), 1, "FEM error: invalid FEM parameter: the mesh is not a closed solid, 3 of its edges are open")
+        ]
+        for (args, code, say) in cases { assert ran(args.clone())? == (code, "", "$say\n") }
+        // The force along Z may be left out.
+        let (code, _, _) = ran(check_args("/b.stl")[0..7].to_vec())?
+        assert code == 0
+    }
+}
+
+test "a part without a flat side is checked with a note" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        let egg = sc.prim.sphere(10.0, 24, 12, 1)
+        for v in mut egg.verts { v = sc.v3(v.x * 3.0, v.y, v.z) }
+        std.sys.Fs.write("/egg.stl", sc.export.stl(egg)?)?
+        let (code, out, err) = ran(["check", "/egg.stl", "pla", "left", "right", "-10", "0", "0"])?
+        assert code == 0 && out.starts_with("{\n  \"material\": \"pla\",\n  \"grid_dims\": [\n")
+        assert err.starts_with("note: ") && err.contains("min_x") && err.contains("max_x")
+    }
+}
+
+test "the program serves its tools" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/b.glb", bar_file("/b.glb")?)?
+        std.sys.Stdio.CaptureControl.feed_text("{\"id\":1,\"method\":\"tools/list\"}\n{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fem_materials\"}}\n{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fem_paint\"}}\n")
+        let (code, out, err) = ran(["mcp"])?
+        assert code == 0 && err == ""
+        let lines: Vec<str> = [l.clone() for l in out.trim_end().split("\n")]
+        assert lines.len() == 3
+        assert lines[0].contains("\"name\":\"fem_materials\"") && lines[0].contains("\"name\":\"fem_check\"")
+        assert lines[1].contains("[{\\\"density_kg_m3\\\":2700.0,\\\"id\\\":\\\"alu6061\\\",\\\"name\\\":\\\"Aluminum 6061-T6\\\",\\\"poissons_ratio\\\":0.33,")
+        assert lines[2].contains("unknown tool 'fem_paint'")
+
+        let rest = "\"material\":\"steel1018\",\"fixed\":\"min_x\",\"load_face\":\"max_x\",\"force_n\":[10000,0,0],\"max_grid_cells\":10"
+        let metres = asked("\"path\":\"/b.glb\",$rest")?
+        assert metres.contains("\\\"grid_dims\\\":[10,2,2],") && metres.contains("max disp=0.0243 mm") && metres.ends_with("\"isError\":false}}\n")
+        // A scale in the request wins over the unit of the file. Twice as large a part stretches half as far.
+        assert asked("\"path\":\"/b.glb\",\"scale_to_mm\":2000,$rest")?.contains("max disp=0.0121 mm")
+        for (args, why) in [
+            (rest.clone(), "missing path")
+            ("\"path\":\"/none.glb\",$rest", "No such file or directory (os error 2)")
+            ("\"path\":\"/b.glb\"", "missing field `material`")
+            ("\"path\":\"/b.glb\",${rest.replace("min_x", "low")}", "field `fixed`: expected one of min_x, max_x, min_y, max_y, min_z, max_z, found text")
+            ("\"path\":\"/b.glb\",${rest.replace(",0,0]", "]")}", "field `force_n`: expected three numbers, found a list")
+        ] {
+            let said = asked(args)?
+            assert said.contains(why)
+            assert said.ends_with("\"isError\":true}}\n")
+        }
+    }
+}
+
+test "a server with roots reads nothing outside them" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.tasks.PoolTasks } {
+        for folder in ["/root", "/outside"] {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write("$folder/b.stl", bar_file("b.stl")?)?
+        }
+        std.sys.Fs.symlink("/outside/b.stl", "/root/link.stl")?
+        let rest = "\"material\":\"steel1018\",\"fixed\":\"min_x\",\"load_face\":\"max_x\",\"force_n\":[10000,0,0],\"max_grid_cells\":10"
+        let ways: Vec<Vec<str>> = [["mcp", "--root", "/root"], ["mcp", "--root=/root"]]
+        for args in ways {
+            for path in ["/outside/b.stl", "/root/../outside/b.stl", "/root/link.stl", "/outside/none.stl"] {
+                let said = asked("\"path\":\"$path\",$rest", args)?
+                assert said.contains("input path '$path' is outside the allowed --root folder(s): /root") && said.ends_with("\"isError\":true}}\n")
+            }
+            assert asked("\"path\":\"/root/b.stl\",$rest", args)?.ends_with("\"isError\":false}}\n")
+        }
+        // Without a root there is no limit, and a slip does not start such a server.
+        assert asked("\"path\":\"/outside/b.stl\",$rest")?.ends_with("\"isError\":false}}\n")
+        let slips: Vec<(Vec<str>, str)> = [
+            (["mcp", "--roots", "/root"], "mcp only accepts --root DIR (got '--roots')"), (["mcp", "/root"], "mcp only accepts --root DIR (got '/root')")
+            (["mcp", "--root"], "--root needs a folder"), (["mcp", "--root", "/none"], "--root '/none' is not a folder")
+        ]
+        for (args, why) in slips {
+            let (code, out, err) = ran(args)?
+            assert code == 2 && out == "" && err.contains(why)
+        }
+        std.sys.Env.TestControl.set(sc.roots.ROOT_ENV, "/root")
+        assert asked("\"path\":\"/outside/b.stl\",$rest")?.contains("outside the allowed --root folder(s): /root")
+    }
+}
+
+/// Damage some bytes: change, drop or repeat a few.
+priv fn damaged(move b: Vec<u8>, mut t: std.Tape) -> Vec<u8> {
+    for _ in 0..t.pick(5) {
+        if b.is_empty() { break }
+        let at = t.pick(b.len())
+        match t.pick(4) {
+            0 => b[at] = t.pick(256).to_u8()
+            1 => b[at] = b[at] ^ (1u8 << t.pick(8).to_u8())
+            2 => b = b[0..at].to_vec()
+            _ => { let to = std.num.min(b.len(), at + t.pick(60)); let rest = b[at..].to_vec(); b.truncate(to); b.append_move(move rest) }
+        }
+    }
+    b
+}
+/// An answer is a full report without holes, or an error with a reason.
+priv fn sound(answer: str) -> bool {
+    if answer.ends_with("\"isError\":true}}\n") { return answer.contains("{\\\"error\\\":\\\"") && !answer.contains("{\\\"error\\\":\\\"\\\"}") }
+    answer.contains("\\\"max_von_mises_mpa\\\":") && !answer.contains("null") && !answer.contains("NaN")
+}
+
+priv const KINDS: [str; 17] = ["stl", "glb", "gltf", "obj", "3mf", "usda", "usdz", "dae", "amf", "ply", "off", "x3d", "wrl", "dxf", "svg", "vox", "fbx"]
+/// A damaged file, now and then under the name of another kind.
+priv fn any_file(mut t: std.Tape) -> (str, Vec<u8>) needs { std.tasks.Tasks } fails { sc.Error } {
+    let kind = KINDS[t.pick(KINDS.len())]
+    let bytes = damaged(bar_file("b.$kind")?, mut t)
+    (if t.pick(8) == 0 { KINDS[t.pick(KINDS.len())].clone() } else { kind.clone() }, move bytes)
+}
+/// The arguments of a request where some values are wild and some are missing.
+priv fn any_request(mut t: std.Tape) -> str {
+    let wild: Vec<str> = ["0", "-1", "1e308", "-1e-308", "1e999", "5", "4", "8", "null", "\"\"", "\"max_y\"", "\"PLA\"", "[1,2,3]", "[0,0,0]", "[1e200,1e200,1]", "[1e-300,0,0]", "{}", "true", "1.5", "2"]
+    let args = "\"path\":\"/b.stl\""
+    for (name, usual) in [("material", "\"pla\""), ("fixed", "\"min_x\""), ("load_face", "\"max_x\""), ("force_n", "[0,1,2]"), ("max_grid_cells", "4"), ("min_grid_cells", "2"), ("target_safety_factor", "2"), ("scale_to_mm", "1")] {
+        let v = if t.pick(8) == 0 { wild[t.pick(wild.len())].clone() } else { usual.clone() }
+        if t.pick(20) > 0 { args.push(",\"$name\":$v") }
+    }
+    args
+}
+
+test "any file at all is read or refused with a reason" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (ext, bytes) = any_file(mut t)?
+        match try sc.fem.load(bytes, ext) {
+            .Ok(l) => { assert l.scale_to_mm > 0.0 && l.mesh.verts.all { v => v.is_finite() } }
+            .Err(e) => { assert e.msg.len() > 5 }
+        }
+    }
+}
+test "any options at all are read or refused with a reason" (seed: u64, mut t: std.Tape) {
+    let text = damaged(std.bytes.of_str("{${any_request(mut t)}}"), mut t)
+    let src = std.text.from_utf8(text) ?? ""
+    match try std.json.decode<sc.fem.Options>(src) {
+        // What was read is written and read back as the same.
+        .Ok(o) => { assert std.json.decode<sc.fem.Options>(std.json.encode(o))? == o }
+        .Err(e) => { assert sc.stdio.json_text(e, src).len() > 5 }
+    }
+}
+test "any side name at all is understood or refused with a reason" (seed: u64, mut t: std.Tape) {
+    let text: str = ["min_x", " +Y", "Top", "-z", "é"][t.pick(5)].clone()
+    let bytes = damaged(std.bytes.of_str(text), mut t)
+    match try sc.fem.BoundaryPlane.parse(std.text.from_utf8_lossy(bytes)) {
+        .Ok(side) => { assert sc.fem.BoundaryPlane.parse(side.label())? == side }
+        .Err(e) => { assert e.msg.contains("unknown boundary plane") }
+    }
+}
+
+// These run the solver, which is too much for the engine that hunts for failures by itself.
+test "any file at all is checked or refused with a reason" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        verify.property(seed: 41, trials: 120) { mut t =>
+            let done: Result<bool, sc.Error> = try {
+                let (ext, bytes) = any_file(mut t)?
+                std.sys.Fs.write("/b.$ext", bytes) catch { e => { t.show("disk", sc.stdio.io_text(e.kind)); return false } }
+                let side = ["min_y", "max_z"][t.pick(2)]
+                let answer = asked("\"path\":\"/b.$ext\",\"material\":\"pla\",\"fixed\":\"min_x\",\"load_face\":\"$side\",\"force_n\":[1,-2,3],\"max_grid_cells\":4") catch { std.Malformed { at, .. } => { t.show("not text at", at); return false } }
+                t.show("answer", answer)
+                sound(answer)
+            }
+            match done { .Ok(ok) => ok, .Err(e) => { t.show("test file", e.msg); false } }
+        }
+    }
+}
+test "any request at all is checked or refused with a reason" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/b.stl", bar_file("/b.stl")?)?
+        verify.property(seed: 42, trials: 120) { mut t =>
+            let answer = asked(any_request(mut t)) catch { std.Malformed { at, .. } => { t.show("not text at", at); return false } }
+            t.show("answer", answer)
+            sound(answer)
+        }
+    }
+}
+test "any words at all are understood or refused with a reason" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/b.off", bar_file("/b.off")?)?
+        verify.property(seed: 43, trials: 60) { mut t =>
+            let words: Vec<str> = ["check", "/b.off", "pla", "left", "top", "+x", "0", "-3.5", "1e400", "nan", "-0", "MIN_Z ", "é", "", "/", "/b.off/x", "."]
+            let args: Vec<str> = [w.clone() for w in ["check", "/b.off", "pla", "left", "right", "0", "1", "2"]]
+            for _ in 0..t.pick(3) { args[t.pick(args.len())] = words[t.pick(words.len())].clone() }
+            let n = args.len() - (if t.pick(4) == 0 { t.pick(args.len()) } else { 0 })
+            let (code, out, err) = ran(args[0..n].to_vec()) catch { std.Malformed { at, .. } => { t.show("not text at", at); return false } }
+            t.show("said", "$code $out $err")
+            if code == 0 { out != "" } else { code <= 2 && out == "" && err.len() > 10 }
+        }
+    }
+}

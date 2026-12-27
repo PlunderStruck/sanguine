@@ -1,0 +1,243 @@
+namespace sc.cad.nurbs
+
+/// A rational surface made of polynomial patches. Control points and weights run through V first:
+/// the point in row `i` of U and column `j` of V is `points[i * nv + j]`.
+@derive(Eq) pub struct Surface {
+    pub degree_u: u64
+    pub degree_v: u64
+    pub knots_u: Vec<f64>
+    pub knots_v: Vec<f64>
+    pub nu: u64
+    pub nv: u64
+    pub points: Vec<sc.V3>
+    pub weights: Vec<f64>
+}
+
+/// A point of a surface with the two directions it moves in as `u` and `v` grow.
+@derive(Copy, Eq, Show) pub struct Tangents { pub point: sc.V3, pub du: sc.V3, pub dv: sc.V3 }
+
+/// How finely [`Surface.tessellate`] cuts a patch. The counts are kept between 2 and 256.
+@derive(Copy, Eq) pub struct TessOptions { pub u_segs: u64 = 24, pub v_segs: u64 = 24, pub op_id: u32 = 1 }
+
+/// The size of a control net, given as rows of V.
+priv fn net_size(rows: Vec<Vec<sc.V3>>) -> (u64, u64) fails { sc.Error } {
+    if rows.len() < 2 { fail bad("NURBS surface requires at least 2 control rows in U") }
+    let nv = rows[0].len()
+    if nv < 2 || (rows.any { r => r.len() != nv }) {
+        fail bad("NURBS control net must be rectangular with at least 2 columns in V")
+    }
+    (rows.len(), nv)
+}
+priv fn check_degrees(du: u64, dv: u64, nu: u64, nv: u64) fails { sc.Error } {
+    if du == 0 || du >= nu || du > MAX_DEGREE || dv == 0 || dv >= nv || dv > MAX_DEGREE {
+        fail bad("invalid NURBS degrees ($du, $dv) for control net $nu×$nv (max degree $MAX_DEGREE)")
+    }
+}
+priv fn flat<T: std.Clone>(rows: Vec<Vec<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    for r in rows { for x in r { out.push(x.clone()) } }
+    out
+}
+fn check_weights(w: [f64]) fails { sc.Error } {
+    for x in w { if !(std.f64.is_finite(x) && x > 0.0) { fail bad("NURBS weights must be finite and strictly positive") } }
+}
+
+/// Build a surface from rows of control points. Without weights every point counts the same.
+pub fn Surface.new(
+    degree_u: u64, degree_v: u64, move knots_u: Vec<f64>, move knots_v: Vec<f64>, rows: Vec<Vec<sc.V3>>, weights: Option<Vec<Vec<f64>>>,
+) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    let (nu, nv) = net_size(rows)?
+    check_degrees(degree_u, degree_v, nu, nv)?
+    check_knots(knots_u, degree_u, nu, "u")?
+    check_knots(knots_v, degree_v, nv, "v")?
+    let w = Vec.filled(nu * nv, 1.0)
+    if weights is .Some(given) {
+        if given.len() != nu || (given.any { r => r.len() != nv }) { fail bad("NURBS weight grid dimensions must match control net") }
+        w = flat(given)
+        check_weights(w)?
+    }
+    sc.cad.nurbs.Surface { degree_u, degree_v, knots_u: move knots_u, knots_v: move knots_v, nu, nv, points: flat(rows), weights: move w }
+}
+
+/// Build a surface from knots stored as distinct values and repeat counts, as a STEP file has them.
+pub fn Surface.from_step_knots(
+    degree_u: u64, degree_v: u64, mults_u: [u64], unique_u: [f64], mults_v: [u64], unique_v: [f64], rows: Vec<Vec<sc.V3>>, weights: Option<Vec<Vec<f64>>>,
+) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    let (nu, nv) = net_size(rows)?
+    check_degrees(degree_u, degree_v, nu, nv)?
+    let ku = expand_knots(mults_u, unique_u, nu + degree_u + 1)?
+    let kv = expand_knots(mults_v, unique_v, nv + degree_v + 1)?
+    sc.cad.nurbs.Surface.new(degree_u, degree_v, move ku, move kv, rows, weights)?
+}
+
+/// Build a surface with even knots that touches the four corner points of its net.
+/// A degree too high for the net is lowered to fit.
+pub fn Surface.clamped_uniform(degree_u: u64, degree_v: u64, rows: Vec<Vec<sc.V3>>, weights: Option<Vec<Vec<f64>>>) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    let nu = rows.len()
+    let nv = if nu > 0 { rows[0].len() } else { 0 }
+    if nu < 2 || nv < 2 { fail bad("control net must be at least 2×2") }
+    let du = std.num.clamp(degree_u, 1, nu - 1)
+    let dv = std.num.clamp(degree_v, 1, nv - 1)
+    check_degrees(du, dv, nu, nv)?
+    sc.cad.nurbs.Surface.new(du, dv, clamped_knots(nu, du), clamped_knots(nv, dv), rows, weights)?
+}
+
+/// The ruled patch through four corners.
+pub fn Surface.bilinear_patch(p00: sc.V3, p10: sc.V3, p01: sc.V3, p11: sc.V3) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    sc.cad.nurbs.Surface.clamped_uniform(1, 1, [[p00, p01], [p10, p11]], .None)?
+}
+
+/// Fill in a patch between four borders given as control points: `u0` and `u1` run along V where U starts
+/// and ends, `v0` and `v1` run along U. Neighbouring borders must share their corners.
+pub fn Surface.coons_patch(u0: [sc.V3], u1: [sc.V3], v0: [sc.V3], v1: [sc.V3]) -> sc.cad.nurbs.Surface fails { sc.Error } {
+    let nv = u0.len()
+    let nu = v0.len()
+    if nv < 2 || u1.len() != nv || nu < 2 || v1.len() != nu {
+        fail bad("Coons patch opposing boundary curves must have matching lengths >= 2")
+    }
+    let rows: Vec<Vec<sc.V3>> = []
+    for i in 0..nu {
+        let u = i.to_f64() / (nu - 1).to_f64()
+        let row: Vec<sc.V3> = []
+        for j in 0..nv {
+            let v = j.to_f64() / (nv - 1).to_f64()
+            let along_u = u0[j].lerp(u1[j], u)
+            let along_v = v0[i].lerp(v1[i], v)
+            let corners = u0[0].lerp(u1[0], u).lerp(u0[nv - 1].lerp(u1[nv - 1], u), v)
+            row.push(along_u.add(along_v).sub(corners))
+        }
+        rows.push(move row)
+    }
+    sc.cad.nurbs.Surface.clamped_uniform(std.num.min(nu - 1, 3), std.num.min(nv - 1, 3), rows, .None)?
+}
+
+/// Where the surface is defined: `((u0, u1), (v0, v1))`.
+pub fn Surface.domain(s: sc.cad.nurbs.Surface) -> ((f64, f64), (f64, f64)) {
+    ((s.knots_u[s.degree_u], s.knots_u[s.nu]), (s.knots_v[s.degree_v], s.knots_v[s.nv]))
+}
+
+/// The point at `(u, v)` and both slopes there. Outside the range the nearest border counts. At a knot the
+/// slopes are those just after it, or just before it at the end of the range.
+pub fn Surface.eval_with_partials(s: sc.cad.nurbs.Surface, u: f64, v: f64) -> sc.cad.nurbs.Tangents {
+    let ((u0, u1), (v0, v1)) = s.domain()
+    let bu = basis_at(s.knots_u, s.degree_u, s.nu, std.f64.clamp(u, u0, u1), .After)
+    let bv = basis_at(s.knots_v, s.degree_v, s.nv, std.f64.clamp(v, v0, v1), .After)
+    // Measured from the control point that counts most: a corner of a clamped patch then comes out
+    // exactly, and a patch far from the origin loses no digits.
+    let top = -1.0
+    let near = sc.ZERO
+    for i in 0..s.degree_u + 1 {
+        for j in 0..s.degree_v + 1 {
+            let at = (bu.first + i) * s.nv + bv.first + j
+            let b = bu.value[i] * bv.value[j] * s.weights[at]
+            if b > top {
+                top = b
+                near = s.points[at]
+            }
+        }
+    }
+    let a = sc.ZERO
+    let au = sc.ZERO
+    let av = sc.ZERO
+    let w = 0.0
+    let wu = 0.0
+    let wv = 0.0
+    for i in 0..s.degree_u + 1 {
+        for j in 0..s.degree_v + 1 {
+            let at = (bu.first + i) * s.nv + bv.first + j
+            let p = s.points[at].sub(near)
+            let b = bu.value[i] * bv.value[j] * s.weights[at]
+            let b_u = bu.slope[i] * bv.value[j] * s.weights[at]
+            let b_v = bu.value[i] * bv.slope[j] * s.weights[at]
+            a = a.add_scaled(p, b)
+            au = au.add_scaled(p, b_u)
+            av = av.add_scaled(p, b_v)
+            w += b
+            wu += b_u
+            wv += b_v
+        }
+    }
+    let q = a.div(w)
+    sc.cad.nurbs.Tangents { point: near.add(q), du: au.sub(q.scale(wu)).div(w), dv: av.sub(q.scale(wv)).div(w) }
+}
+pub fn Surface.eval(s: sc.cad.nurbs.Surface, u: f64, v: f64) -> sc.V3 { s.eval_with_partials(u, v).point }
+
+/// The curve on the surface where one parameter stays at `at`: V when `along_u`, else U.
+pub fn Surface.line(s: sc.cad.nurbs.Surface, at: f64, along_u: bool) -> sc.cad.nurbs.Curve {
+    let ((u0, u1), (v0, v1)) = s.domain()
+    let b = if along_u { basis_at(s.knots_v, s.degree_v, s.nv, std.f64.clamp(at, v0, v1), .After) } else { basis_at(s.knots_u, s.degree_u, s.nu, std.f64.clamp(at, u0, u1), .After) }
+    let across = if along_u { s.degree_v } else { s.degree_u }
+    let points: Vec<sc.V3> = []
+    let weights: Vec<f64> = []
+    for i in 0..(if along_u { s.nu } else { s.nv }) {
+        let sum = sc.ZERO
+        let w = 0.0
+        for j in 0..across + 1 {
+            let k = if along_u { i * s.nv + b.first + j } else { (b.first + j) * s.nv + i }
+            let x = b.value[j] * s.weights[k]
+            sum = sum.add_scaled(s.points[k], x)
+            w += x
+        }
+        points.push(sum.div(w))
+        weights.push(w)
+    }
+    let (degree, knots) = if along_u { (s.degree_u, s.knots_u.clone()) } else { (s.degree_v, s.knots_v.clone()) }
+    sc.cad.nurbs.Curve { degree, knots: move knots, points: move points, weights: move weights }
+}
+/// The same surface with U and V swapped. Its normal points the other way.
+pub fn Surface.transposed(s: sc.cad.nurbs.Surface) -> sc.cad.nurbs.Surface {
+    let order: Vec<u64> = []
+    for j in 0..s.nv { for i in 0..s.nu { order.push(i * s.nv + j) } }
+    sc.cad.nurbs.Surface {
+        degree_u: s.degree_v, degree_v: s.degree_u, knots_u: s.knots_v.clone(), knots_v: s.knots_u.clone(), nu: s.nv, nv: s.nu
+        points: [s.points[k] for k in order], weights: [s.weights[k] for k in order]
+    }
+}
+
+/// The point and the unit normal there. Where the patch shrinks to a point and has no normal, this is Z.
+pub fn Surface.eval_with_normal(s: sc.cad.nurbs.Surface, u: f64, v: f64) -> (sc.V3, sc.V3) {
+    let t = s.eval_with_partials(u, v)
+    let n = t.du.cross(t.dv)
+    let size = t.du.len() * t.dv.len()
+    (t.point, if n.len() > 1e-12 * size { n.div(n.len()) } else { sc.AXIS_Z })
+}
+
+/// Even steps through a range, with the nearest step moved onto each knot where the surface may have a crease.
+priv fn steps(knots: [f64], degree: u64, lo: f64, hi: f64, segs: u64) -> Vec<f64> {
+    let n = segs.to_f64()
+    let out = [if i == segs { hi } else { lo + (hi - lo) * (i.to_f64() / n) } for i in 0..segs + 1]
+    let used: u64 = 0
+    for k in inner_knots(knots, lo, hi, degree) {
+        let i = std.num.clamp(((k - lo) / (hi - lo) * n + 0.5).to_u64(), 1, segs - 1)
+        if i > used {
+            out[i] = k
+            used = i
+        }
+    }
+    out
+}
+
+/// Turn the patch into an open sheet of quads tagged `nurbs`.
+pub fn Surface.tessellate(s: sc.cad.nurbs.Surface, opts: sc.cad.nurbs.TessOptions) -> sc.Mesh fails { sc.Error } {
+    let nu = std.num.clamp(opts.u_segs, 2, 256)
+    let nv = std.num.clamp(opts.v_segs, 2, 256)
+    let ((u0, u1), (v0, v1)) = s.domain()
+    let us = steps(s.knots_u, s.degree_u, u0, u1, nu)
+    let vs = steps(s.knots_v, s.degree_v, v0, v1, nv)
+    let m = sc.Mesh.new()
+    for u in us {
+        for v in vs {
+            let p = s.eval(u, v)
+            if !p.is_finite() { fail bad("non-finite point encountered during NURBS tessellation") }
+            m.verts.push(p)
+        }
+    }
+    let row = nv + 1
+    for i in 0..nu {
+        for j in 0..nv {
+            let a = i * row + j
+            let _ = m.add_face([a, a + row, a + row + 1, a + 1], opts.op_id, "nurbs")
+        }
+    }
+    m
+}

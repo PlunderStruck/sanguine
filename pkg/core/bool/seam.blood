@@ -1,0 +1,202 @@
+namespace sc.bool
+
+/// A line that a patch has to be cut along, between two of its points.
+@derive(Copy, Eq, Ord) priv struct Seam { piece: u64, u: u64, v: u64 }
+
+/// Work out where the patches of the two solids run into each other, from the points they share.
+priv fn find_seams(w: Parts, c: Contacts) -> Vec<Seam> needs { std.tasks.Tasks } {
+    // For every patch of A, the patches of B it shares points with.
+    let shared: Vec<(u64, u64)> = []
+    let mine: Vec<u64> = []
+    let theirs: Vec<u64> = []
+    for v in 0..w.pts.len() {
+        if items_of(c.edges_at, v).len() + items_of(c.within, v).len() < 2 { continue }
+        mine.clear()
+        theirs.clear()
+        for e in items_of(c.edges_at, v) {
+            if w.edges[e].inner { continue }
+            for p in items_of(w.uses, e) { if w.pieces[p].tool { theirs.push(p) } else { mine.push(p) } }
+        }
+        for p in items_of(c.within, v) { if w.pieces[p].tool { theirs.push(p) } else { mine.push(p) } }
+        if mine.is_empty() || theirs.is_empty() { continue }
+        tidy_set(mut mine)
+        tidy_set(mut theirs)
+        for p in mine { for q in theirs { shared.push((p, pack(q, v))) } }
+    }
+    let by_piece = collect(w.pieces.len(), shared)
+    let busy = [p for p in 0..w.pieces.len() if items_of(by_piece, p).len() > 1]
+    // Rows pay off for a patch that is asked about often.
+    let asked = Vec.filled(w.pieces.len(), 0u64)
+    for x in shared {
+        asked[x.0] += 1
+        asked[high(x.1)] += 1
+    }
+    let rows = [if asked[p] > OFTEN { rows_of(w, p) } else { no_rows() } for p in 0..w.pieces.len()]
+    let found = std.tasks.par_map_dynamic(busy, 32) { p =>
+        let out: Vec<Seam> = []
+        let row = items_of(by_piece, p).to_vec()
+        row.sort_unstable()
+        let from: u64 = 0
+        while from < row.len() {
+            let q = high(row[from])
+            let to = from
+            let spots: Vec<u64> = []
+            while to < row.len() && high(row[to]) == q {
+                spots.push(low(row[to]))
+                to += 1
+            }
+            if spots.len() > 1 { join_pair(w, c, rows, p, q, spots, mut out) }
+            from = to
+        }
+        out
+    }
+    let all: Vec<Seam> = []
+    for part in move found { all.append_copy(part) }
+    all
+}
+
+/// Cut patches `p` and `q` along the line through the points they share.
+priv fn join_pair(w: Parts, c: Contacts, rows: [Rows], p: u64, q: u64, spots: [u64], mut out: Vec<Seam>) {
+    along_rim(w, c, rows, p, q, spots, mut out)
+    along_rim(w, c, rows, q, p, spots, mut out)
+    let line = in_a_row(w, p, q, spots)
+    for i in 1..line.len() {
+        let u = line[i - 1]
+        let v = line[i]
+        if share_rim(w, c, u, v, p) || share_rim(w, c, u, v, q) { continue }
+        let mid = w.pts[u].lerp(w.pts[v], 0.5)
+        if holds(w, rows, p, mid) && holds(w, rows, q, mid) {
+            out.push(Seam { piece: p, u, v })
+            out.push(Seam { piece: q, u, v })
+        }
+    }
+}
+/// The facets of a patch by the rows they reach into, seen flat: a point is asked of its own row only. Patches of few
+/// facets go without, and have no rows.
+priv struct Rows { low: f64, per_unit: f64, facets: Lists }
+priv const MANY_FACETS: u64 = 12
+priv const OFTEN: u64 = 48
+/// Long facets are in many rows, so more rows cost more than they save.
+priv const MOST_ROWS: u64 = 256
+priv fn no_rows() -> Rows { Rows { low: 0.0, per_unit: 0.0, facets: Lists { first: [], items: [] } } }
+priv fn rows_of(w: Parts, piece: u64) -> Rows {
+    let facets = items_of(w.members, piece)
+    let out = no_rows()
+    if w.pieces[piece].convex || facets.len() < MANY_FACETS { return out }
+    let reach: Vec<(f64, f64)> = Vec.with_capacity(facets.len())
+    let low = std.f64.INFINITY
+    let top = -std.f64.INFINITY
+    for g in facets {
+        let (lo, hi) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for v in loop_of(w, w.facets[g]) {
+            let y = flat(w.pts[v], w.pieces[piece]).y
+            lo = lesser(lo, y)
+            hi = larger(hi, y)
+        }
+        reach.push((lo, hi))
+        low = lesser(low, lo)
+        top = larger(top, hi)
+    }
+    let n = std.num.min(facets.len(), MOST_ROWS)
+    out.low = low
+    out.per_unit = if top > low { n.to_f64() / (top - low) } else { 0.0 }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..facets.len() { for r in row_at(out, n, reach[i].0)..row_at(out, n, reach[i].1) + 1 { pairs.push((r, facets[i])) } }
+    out.facets = collect(n, pairs)
+    out
+}
+@inline priv fn row_at(r: Rows, n: u64, y: f64) -> u64 {
+    let k = (y - r.low) * r.per_unit
+    if k > 0.0 { lesser(k, (n - 1).to_f64()).to_u64() } else { 0 }
+}
+/// A point between two points of a patch: always inside when the patch has no dents.
+priv fn holds(w: Parts, rows: [Rows], piece: u64, at: sc.V3) -> bool {
+    if w.pieces[piece].convex { return true }
+    let q = flat(at, w.pieces[piece])
+    let r = rows[piece]
+    let n: i64 = 0
+    let near = if r.facets.first.is_empty() { items_of(w.members, piece) } else { items_of(r.facets, row_at(r, r.facets.first.len() - 1, q.y)) }
+    // Facets that share an inner edge agree about a point on it exactly.
+    for g in near { n += loop_winding(w.pts, w.pieces[piece], loop_of(w, w.facets[g]), q) }
+    n != 0
+}
+/// Do both points lie on one and the same edge of `piece`?
+priv fn share_rim(w: Parts, c: Contacts, u: u64, v: u64, piece: u64) -> bool {
+    for e in items_of(c.edges_at, u) {
+        if !on_rim(w, e, piece) { continue }
+        for g in items_of(c.edges_at, v) { if g == e { return true } }
+    }
+    false
+}
+/// Cut `other` along the stretches of `piece`'s edges that lie in it.
+priv fn along_rim(w: Parts, c: Contacts, rows: [Rows], piece: u64, other: u64, spots: [u64], mut out: Vec<Seam>) {
+    // Where each shared point sits: its edge, and its place along that edge.
+    let places: Vec<(u64, u64)> = []
+    for v in spots {
+        for e in items_of(c.edges_at, v) {
+            if !on_rim(w, e, piece) { continue }
+            let on = items_of(c.on, e)
+            let at: u64 = if v == w.edges[e].a { 0 } else { on.len() + 1 }
+            for i in 0..on.len() { if on[i] == v { at = i + 1 } }
+            places.push((e, at))
+        }
+    }
+    places.sort_unstable()
+    for i in 1..places.len() {
+        let e = places[i].0
+        if places[i - 1].0 != e { continue }
+        let u = point_on(w, c, e, places[i - 1].1)
+        let v = point_on(w, c, e, places[i].1)
+        if u == v || share_rim(w, c, u, v, other) || !holds(w, rows, other, w.pts[u].lerp(w.pts[v], 0.5)) { continue }
+        for k in places[i - 1].1..places[i].1 { out.push(Seam { piece: other, u: point_on(w, c, e, k), v: point_on(w, c, e, k + 1) }) }
+    }
+}
+/// The points of an edge counted from its first end.
+@inline priv fn point_on(w: Parts, c: Contacts, e: u64, k: u64) -> u64 {
+    let on = items_of(c.on, e)
+    if k == 0 { w.edges[e].a } else if k <= on.len() { on[k - 1] } else { w.edges[e].b }
+}
+/// The shared points in order along the line where two planes cross, or nothing when the patches lie in one plane.
+priv fn in_a_row(w: Parts, p: u64, q: u64, spots: [u64]) -> Vec<u64> {
+    let far: fn(Parts, [u64], u64) -> u64 = { w, spots, from =>
+        let best = from
+        for v in spots { if w.pts[v].sub(w.pts[from]).len_sq() > w.pts[best].sub(w.pts[from]).len_sq() { best = v } }
+        best
+    }
+    let from = far(w, spots, spots[0])
+    let to = far(w, spots, from)
+    if from == to { return [] }
+    let dir = w.pts[to].sub(w.pts[from]).normalized()
+    if spots.len() > 2 {
+        let stray = 0.0
+        for v in spots {
+            let r = w.pts[v].sub(w.pts[from])
+            stray = std.f64.max(stray, r.sub(dir.scale(r.dot(dir))).len())
+        }
+        if stray > 4.0 * w.eps {
+            // Planes that meet at a small angle stay within reach of each other over a wide strip.
+            let cross = w.pieces[p].normal.cross(w.pieces[q].normal)
+            if stray * cross.len() > 4.0 * w.eps { return [] }
+            if cross.len() < 1e-6 {
+                if !straddles(w, p, w.pieces[q]) || !straddles(w, q, w.pieces[p]) { return [] }
+                dir = cross.normalized()
+            }
+        }
+    }
+    let row = [(w.pts[v].sub(w.pts[from]).dot(dir), v) for v in spots]
+    row.sort_unstable_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { x.1.cmp(y.1) } }
+    [r.1 for r in row]
+}
+/// Does patch `p` reach through the plane of `q` to both sides?
+priv fn straddles(w: Parts, p: u64, q: Piece) -> bool {
+    let above = false
+    let below = false
+    for fi in items_of(w.members, p) {
+        for v in loop_of(w, w.facets[fi]) {
+            let h = height(w.pts[v], q)
+            above = above || h > w.eps
+            below = below || h < -w.eps
+        }
+    }
+    above && below
+}

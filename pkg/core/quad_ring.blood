@@ -1,0 +1,138 @@
+namespace sc.ops
+
+/// A mesh with cuts round a ring of quads.
+pub struct QuadRingCut {
+    pub mesh: sc.Mesh
+    /// Which old face each face came from.
+    pub source_faces: Vec<u64>
+    /// The new edges, one cut after the other, each cut once round the ring.
+    pub edges: Vec<(u64, u64)>
+}
+
+priv const MAX_NEW_VERTS: u64 = 1_000_000
+
+/// Four corners, dent-free and flat to within `tol`.
+priv fn is_flat_convex_quad(m: sc.Mesh, fi: u64, tol: f64) -> bool {
+    let ids = m.faces[fi].ring.view()
+    if ids.len() != 4 { return false }
+    let n = m.face_normal(fi)
+    if !(n.len() > 1e-12) { return false }
+    let p = [m.verts[v] for v in ids]
+    let c = p[0].add(p[1]).add(p[2]).add(p[3]).scale(0.25)
+    for i in 0..4u64 {
+        if std.f64.abs(p[i].sub(c).dot(n)) > tol { return false }
+        let e = p[(i + 1) % 4].sub(p[i])
+        let next = p[(i + 2) % 4].sub(p[(i + 1) % 4])
+        if e.cross(next).dot(n) <= 1e-9 * e.len() * next.len() { return false }
+    }
+    true
+}
+
+/// Cut a closed ring of four-cornered faces all the way round. The ring crosses the edge
+/// `edge.0 -> edge.1`, and `fractions` say how far along that edge each cut lies.
+pub fn cut_quad_ring(m: sc.Mesh, edge: (u64, u64), fractions: [f64], op_id: u32) -> sc.ops.QuadRingCut fails { sc.Error } {
+    if fractions.len() == 0 { fail sc.err("cut_quad_ring: fractions must not be empty") }
+    let last = 0.0
+    for t in fractions {
+        if !(t > last && t < 1.0) {
+            fail sc.err("cut_quad_ring: fractions must be finite, strictly in (0, 1), and strictly increasing (bad value ${sc.num(t)})")
+        }
+        last = t
+    }
+    let (a, b) = edge
+    if a == b || a >= m.verts.len() || b >= m.verts.len() { fail sc.err("cut_quad_ring: invalid seed edge [$a, $b]") }
+    if !m.is_closed_solid() { fail sc.err("cut_quad_ring: input mesh must be a closed oriented solid") }
+    m.need_whole_corner_data("cut_quad_ring", "UV array", "color array")?
+    let adj = m.build_adjacency()
+    if adj.find(a, b).is_none() { fail sc.err("cut_quad_ring: [$a, $b] is not a mesh edge") }
+    let size = m.aabb().size().len()
+    let ring = walk_ring(m, adj, edge, 1e-5 * size)?
+    let n = ring.len()
+    let k = fractions.len()
+    if n * k > MAX_NEW_VERTS { fail sc.err("cut_quad_ring: generated vertex count (${n * k}) exceeds limit ($MAX_NEW_VERTS)") }
+
+    let out = m.without_geometry()
+    out.verts = m.verts.clone()
+    let first_new = m.verts.len()
+    // New vertex `j` on the ring's edge `i` is `first_new + i * k + j`.
+    for i in 0..n {
+        let at = m.faces[ring[i].face.to_u64()].ring
+        let p = m.verts[at.at(ring[i].pos.to_u64())]
+        let q = m.verts[at.after(ring[i].pos.to_u64())]
+        for t in fractions {
+            let x = p.lerp(q, t)
+            for side in [ring[i], ring[(i + n - 1) % n]] {
+                if !m.on_face_surface(side.face.to_u64(), x, 1e-4 * size) {
+                    fail sc.err("cut_quad_ring: sample on face ${side.face} departs from analytic surface")
+                }
+            }
+            out.verts.push(x)
+        }
+    }
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..n { place.insert(ring[i].face.to_u64(), i) }
+    let source: Vec<u64> = Vec.with_capacity(m.faces.len() + n * k)
+    let spans: Vec<sc.SmoothSpan> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if place.lookup(fi) is .Some(i) {
+            // Corners in the order a, b, c, d: the cuts run between edge a-b and edge d-c.
+            let pos = ring[i].pos.to_u64()
+            for band in 0..k + 1 {
+                let t0 = if band == 0 { 0.0 } else { fractions[band - 1] }
+                let t1 = if band == k { 1.0 } else { fractions[band] }
+                let near = first_new + i * k + band
+                let far = first_new + (i + 1) % n * k + band
+                let piece = f.with_ring(sc.Ring.quad(
+                    if band == 0 { f.ring.at(pos) } else { near - 1 },
+                    if band == k { f.ring.at((pos + 1) % 4) } else { near },
+                    if band == k { f.ring.at((pos + 2) % 4) } else { far },
+                    if band == 0 { f.ring.at((pos + 3) % 4) } else { far - 1 },
+                ))
+                piece.op_id = op_id
+                if f.has_uvs() {
+                    let c = [f.uvs[(pos + x) % 4] for x in 0..4u64]
+                    piece.uvs = [sc.lerp_uv(c[0], c[1], t0), sc.lerp_uv(c[0], c[1], t1), sc.lerp_uv(c[3], c[2], t1), sc.lerp_uv(c[3], c[2], t0)]
+                }
+                if f.has_colors() {
+                    let c = [f.colors[(pos + x) % 4] for x in 0..4u64]
+                    piece.colors = [sc.lerp_color(c[0], c[1], t0), sc.lerp_color(c[0], c[1], t1), sc.lerp_color(c[3], c[2], t1), sc.lerp_color(c[3], c[2], t0)]
+                }
+                out.faces.push(move piece)
+                source.push(fi)
+            }
+        } else {
+            out.faces.push(f.clone())
+            source.push(fi)
+        }
+        sc.push_span(mut spans, out.faces.len(), m.face_smooth(fi))
+    }
+    if spans.len() > 1 { out.smooth_spans = move spans }
+    let edges: Vec<(u64, u64)> = Vec.with_capacity(n * k)
+    for j in 0..k { for i in 0..n { edges.push((first_new + i * k + j, first_new + (i + 1) % n * k + j)) } }
+    sc.ops.QuadRingCut { mesh: move out, source_faces: move source, edges: move edges }
+}
+
+/// The faces a cut across `seed` passes, each with the corner where it enters: the side leaving that
+/// corner is the one the cut crosses first, in the direction of `seed`.
+priv fn walk_ring(m: sc.Mesh, adj: sc.EdgeAdjacency, seed: (u64, u64), tol: f64) -> Vec<sc.Side> fails { sc.Error } {
+    let ring: Vec<sc.Side> = []
+    let seen: Set<u64> = Set.new()
+    let ends: Set<u64> = Set.new()
+    let (a, b) = seed
+    while true {
+        let .Some(side) = adj.side(a, b) else { fail sc.err("cut_quad_ring: broken half-edge adjacency") }
+        let fi = side.face.to_u64()
+        if !seen.insert(fi) { fail sc.err("cut_quad_ring: quad ring self-intersects") }
+        if !is_flat_convex_quad(m, fi, tol) { fail sc.err("cut_quad_ring: face $fi is not a convex planar quad") }
+        ring.push(side)
+        if !ends.insert(a) || !ends.insert(b) { fail sc.err("cut_quad_ring: ring edges share a repeated endpoint") }
+        // The far side runs the other way round the face, so its start is on the `b` side.
+        let next = (m.faces[fi].ring.at((side.pos.to_u64() + 3) % 4), m.faces[fi].ring.at((side.pos.to_u64() + 2) % 4))
+        if next == seed { break }
+        if next == (seed.1, seed.0) { fail sc.err("cut_quad_ring: Mobius/reversed orientation around quad ring") }
+        a = next.0
+        b = next.1
+    }
+    ring
+}

@@ -1,0 +1,125 @@
+namespace sc.cad.step
+
+/// Damage a file as a broken export, a cut-off copy or a hostile sender might.
+fn damaged(mut t: std.Tape, text: str) -> Vec<u8> {
+    let b = std.bytes.of_str(text)
+    for _ in 0..1 + t.pick(4) {
+        if b.len() < 8 { break }
+        let at = t.pick(b.len())
+        let long = 1 + t.pick([4u64, 60, 2000][t.pick(3)])
+        let end = std.num.min(at + long, b.len())
+        match t.pick(12) {
+            0 => b.truncate(at)
+            1 => { for i in at..std.num.min(at + 3, b.len()) { b[i] = t.draw<u8>() } }
+            2 => b = spliced(b, at, end, b"")
+            3 => b = spliced(b, at, at, b[at..end].to_vec())
+            4 | 5 | 6 | 7 => {
+                // Another number in place of the next one.
+                let (from, to) = token(b, at, false)
+                b = spliced(b, from, to, std.bytes.of_str(NUMBERS[t.pick(NUMBERS.len())]))
+            }
+            8 | 9 => {
+                // The next link leads somewhere else, perhaps back to where it is.
+                let (from, to) = token(b, at, true)
+                let (from2, to2) = token(b, t.pick(b.len()), true)
+                b = spliced(b, from, to, b[from2..to2].to_vec())
+            }
+            10 => b = spliced(b, at, std.num.min(at + 1, b.len()), std.bytes.of_str(MARKS[t.pick(MARKS.len())]))
+            _ => {
+                let word = KINDS[t.pick(KINDS.len())]
+                let from = at
+                while from < b.len() && b[from] != '=' { from += 1 }
+                let to = from
+                while to < b.len() && b[to] != '(' { to += 1 }
+                b = spliced(b, std.num.min(from + 1, to), to, std.bytes.of_str(word))
+            }
+        }
+    }
+    b
+}
+const NUMBERS: [str; 18] = ["0", "-1", "1", "2", "3", "0.", "-0.0", "1.E-300", "1.E300", "-1.E300", "1.E17", "1.E-9", "6.283185307179586", "0.5", "4294967296", "18446744073709551615", "NAN", "1.E999"]
+const MARKS: [str; 11] = ["(", ")", "$$", "*", "'", ",", ";", "=", "/*", ".T.", ".F."]
+const KINDS: [str; 24] = ["PLANE", "CYLINDRICAL_SURFACE", "CONICAL_SURFACE", "SPHERICAL_SURFACE", "TOROIDAL_SURFACE", "CIRCLE", "ELLIPSE", "LINE", "PARABOLA", "HYPERBOLA", "SURFACE_CURVE", "TRIMMED_CURVE", "COMPOSITE_CURVE", "OFFSET_CURVE_3D", "RECTANGULAR_TRIMMED_SURFACE", "SURFACE_OF_REVOLUTION", "SURFACE_OF_LINEAR_EXTRUSION", "B_SPLINE_SURFACE_WITH_KNOTS", "B_SPLINE_CURVE_WITH_KNOTS", "POLY_LOOP", "VERTEX_LOOP", "MAPPED_ITEM", "BREP_WITH_VOIDS", "FACETED_BREP"]
+
+priv fn spliced(b: [u8], from: u64, to: u64, more: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in [b[..from], more, b[to..]] { for x in part { out.push(x) } }
+    out
+}
+/// Where the next number starts and ends, or the next link with its `#`.
+priv fn token(b: [u8], at: u64, link: bool) -> (u64, u64) {
+    let from = at
+    while from < b.len() && (if link { b[from] != '#' } else { b[from] < '0' || b[from] > '9' }) { from += 1 }
+    let to = std.num.min(from + 1, b.len())
+    while to < b.len() && ((b[to] >= '0' && b[to] <= '9') || (!link && (b[to] == '.' || b[to] == 'E' || b[to] == '-'))) { to += 1 }
+    (from, to)
+}
+
+/// Whether every mesh can be used without checks, and is closed when it is not among the open ones.
+fn stands(i: sc.cad.step.Import) -> bool {
+    for p in i.parts {
+        for v in p.mesh.verts { if !std.f64.is_finite(v.x + v.y + v.z) { return false } }
+        let sides: Map<(u64, u64), u64> = Map.new()
+        for f in p.mesh.faces {
+            if f.ring.len() < 3 || (f.mat_id.to_u64() >= std.num.max(p.mesh.materials.len(), 1)) { return false }
+            if f.surface is .Some(s) { if s.id.to_u64() >= p.mesh.surfaces.len() || !p.mesh.surfaces[s.id.to_u64()].is_valid() { return false } }
+            for k in 0..f.ring.len() {
+                if f.ring.at(k) >= p.mesh.verts.len() { return false }
+                let side = (f.ring.at(k), f.ring.after(k))
+                sides.insert(side, (sides.get(side) ?? 0) + 1)
+            }
+        }
+        if i.open_parts.contains(p.name) { continue }
+        for ((a, c), n) in sides.entries() { if n != 1 || !sides.contains((c, a)) { return false } }
+        if !(p.mesh.signed_volume() > 0.0) { return false }
+    }
+    true
+}
+
+fn good_files() -> Vec<str> {
+    [made_box(), made_hollow_box(), made_windowed_cylinder(), made_colored_pair(), made_torus(), made_turned_cone(), made_turned_pipe(), occt_cylinder(37.0), occt_plate(), occt_cone(), occt_cap(), windowed_cylinder(), crossed_cylinder(), dome_patch(), extruded_bezier(), box_with_complex_edge()]
+}
+
+test "a damaged file is refused or gives meshes that are what they claim to be" {
+    let files = good_files()
+    verify.property(seed: 41, trials: 1500) { mut t =>
+        let bytes = damaged(mut t, files[t.pick(files.len())])
+        let sound = match try load(bytes) {
+            .Ok(i) => stands(i)
+            .Err(e) => e.msg.starts_with("STEP parse error: ")
+        }
+        if !sound { let _ = dbg(std.text.from_utf8_lossy(bytes)) }
+        sound
+    }
+}
+
+// Loops that shrink to nothing on a bent surface once kept the triangulator swapping the same sides for ever.
+test "a surface that does not go through its edges does not keep the reader busy" {
+    for (major, minor, to) in [(10.0f64, 2.5f64, "(1,0,0)"), (7.0, 3.5, "(0,0,0)"), (7.0, 3.5, "(10.5,1,0)"), (32.0, 1.0, "(1,0,0)")] {
+        let p = Pen.new()
+        let f = sc.cad.Frame { origin: sc.ZERO, x: sc.AXIS_X, y: sc.AXIS_Y, z: sc.AXIS_Z }
+        let surface = p.round_surface(f, major, minor, .Spline)
+        let faces = p.round_faces(f, major, minor, sc.cad.step.Cuts { us: [36.0, 156.0, 276.0], vs: [0.0], seamless: true }, surface, false)
+        p.solid("ring", faces)
+        let was = "(${sc.num(major + minor)},0,0)"
+        let text = step_file(p.text)
+        let at = text.find(was)?
+        assert stands(load(std.bytes.of_str("${text[..at]}$to${text[at + was.len()..]}"))?)
+    }
+}
+
+test "any bytes at all are read or refused" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bytes = if t.pick(3) == 0 { t.bytes(400) } else {
+        let body = "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=AXIS2_PLACEMENT_3D('',#1,#2,$$);#4=PLANE('',#3);#5=POLY_LOOP('',(#1,#6,#7));#6=CARTESIAN_POINT('',(1.,0.,0.));#7=CARTESIAN_POINT('',(0.,1.,0.));#8=FACE_OUTER_BOUND('',#5,.T.);#9=FACE_SURFACE('',(#8),#4,.T.);#10=CLOSED_SHELL('',(#9));#11=FACETED_BREP('b',#10);"
+        damaged(mut t, "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;DATA;${body}ENDSEC;END-ISO-10303-21;")
+    }
+    match try load(bytes) {
+        .Ok(i) => assert stands(i)
+        .Err(e) => assert e.msg.starts_with("STEP parse error: ")
+    }
+    match try inspect(bytes) {
+        .Ok(s) => assert s.total_surfaces.len() <= bytes.len()
+        .Err(e) => assert e.msg.starts_with("STEP parse error: ")
+    }
+}

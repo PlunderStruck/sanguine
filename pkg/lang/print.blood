@@ -1,0 +1,226 @@
+namespace sc.lang
+
+/// How tightly an expression holds together, from a conditional (0) to a single value (10). A child that
+/// is looser than its place needs brackets.
+priv fn binding(kind: sc.lang.Kind) -> u64 {
+    match kind {
+        .If { .. } | .Lambda { .. } => 0
+        .Logic { any, .. } => if any { 1 } else { 2 }
+        .Not { .. } => 3
+        .Compare { .. } => 4
+        .Pipe { .. } => 5
+        .Arith { .. } => 6
+        .Neg(_) => 8
+        .Power { .. } => 9
+        _ => 10
+    }
+}
+
+/// An `Arith` node is a sum (6) or a product (7), which its first operator tells.
+priv fn Code.level(c: sc.lang.Code, id: u64) -> u64 {
+    if c.nodes[id].kind is .Arith { rest, .. } { return if c.links[rest.start].op is .Add | .Sub { 6 } else { 7 } }
+    binding(c.nodes[id].kind)
+}
+
+priv fn Code.put(c: sc.lang.Code, mut out: str, id: u64, needs: u64) {
+    let wrap = c.level(id) < needs
+    if wrap { out.push("(") }
+    c.put_node(mut out, id)
+    if wrap { out.push(")") }
+}
+
+priv fn Code.put_chain(c: sc.lang.Code, mut out: str, first: u64, rest: sc.lang.Span, needs: u64) {
+    c.put(mut out, first, needs)
+    for i in rest.start..rest.start + rest.len {
+        let link = c.links[i]
+        out.push(" ${link.op.symbol()} ")
+        c.put(mut out, link.node, needs)
+    }
+}
+
+priv fn Code.put_args(c: sc.lang.Code, mut out: str, args: sc.lang.Span) {
+    for i in args.start..args.start + args.len {
+        if i > args.start { out.push(", ") }
+        if c.args[i].name != NONE { out.push("${c.words[c.args[i].name]}=") }
+        c.put(mut out, c.args[i].node, 0)
+    }
+}
+
+priv fn Code.put_names(c: sc.lang.Code, mut out: str, names: sc.lang.Span, unpack: bool) {
+    if unpack { out.push("(") }
+    for i in names.start..names.start + names.len {
+        if i > names.start { out.push(", ") }
+        out.push(c.words[i])
+    }
+    if unpack { out.push(if names.len == 1 { ",)" } else { ")" }) }
+}
+
+/// A part of a slice. A lambda in it needs brackets, or its body would run into the next `:`.
+priv fn Code.put_part(c: sc.lang.Code, mut out: str, id: u64) { if id != NONE { c.put(mut out, id, 1) } }
+
+priv fn Code.put_node(c: sc.lang.Code, mut out: str, id: u64) {
+    match c.nodes[id].kind {
+        .Num(v) => out.push(sc.num(v))
+        .Text(w) => {
+            let quote = if c.words[w].contains("\"") { "'" } else { "\"" }
+            out.push(quote)
+            out.push(c.words[w])
+            out.push(quote)
+        }
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Pi => out.push("pi")
+        .Name { word, .. } => out.push(c.words[word])
+        .Neg(inner) => {
+            out.push("-")
+            c.put(mut out, inner, 8)
+        }
+        .Power { base, exp } => {
+            c.put(mut out, base, 10)
+            out.push(" ** ")
+            c.put(mut out, exp, 8)
+        }
+        .Arith { first, rest } => c.put_chain(mut out, first, rest, c.level(id) + 1)
+        .Compare { first, rest } => c.put_chain(mut out, first, rest, 5)
+        .Logic { any, first, rest } => c.put_chain(mut out, first, rest, if any { 2 } else { 3 })
+        .Not { node, times } => {
+            for _ in 0..times { out.push("not ") }
+            c.put(mut out, node, 4)
+        }
+        .If { cond, then, other } => {
+            c.put(mut out, then, 1)
+            out.push(" if ")
+            c.put(mut out, cond, 1)
+            out.push(" else ")
+            c.put(mut out, other, 0)
+        }
+        .List { items } => {
+            out.push("[")
+            c.put_args(mut out, items)
+            out.push("]")
+        }
+        .Comp { body, clauses } => c.put_comp(mut out, body, clauses)
+        .Index { .. } | .Slice { .. } => c.put_indexed(mut out, id)
+        .Call { word, args } => c.put_call(mut out, word, args)
+        .Pipe { head, stages, .. } => {
+            c.put(mut out, head, 6)
+            for i in stages.start..stages.start + stages.len {
+                out.push(" | ")
+                c.put_call(mut out, c.stages[i].word, c.stages[i].args)
+            }
+        }
+        .Lambda { params, body } => {
+            out.push("(")
+            c.put_names(mut out, params, false)
+            out.push(") -> ")
+            // The body stops at a comma or pipe, so anything that could hold one goes in brackets.
+            c.put(mut out, body, 6)
+        }
+        .Bad(_) => out.push("<error>")
+        .Stray { node, .. } => {
+            c.put(mut out, node, 0)
+            out.push(" <error>")
+        }
+    }
+}
+
+/// `base[i][a:b]..`, however long, without recursion.
+priv fn Code.put_indexed(c: sc.lang.Code, mut out: str, id: u64) {
+    let chain: Vec<u64> = []
+    let at = id
+    while c.nodes[at].kind is .Index { base, .. } | .Slice { base, .. } {
+        chain.push(at)
+        at = base
+    }
+    c.put(mut out, at, 10)
+    while chain.try_pop() is .Some(link) {
+        out.push("[")
+        match c.nodes[link].kind {
+            .Index { at: i, .. } => if i != NONE { c.put(mut out, i, 0) }
+            .Slice { start, stop, step, .. } => {
+                c.put_part(mut out, start)
+                out.push(":")
+                c.put_part(mut out, stop)
+                if step != NONE { out.push(":") }
+                c.put_part(mut out, step)
+            }
+            _ => {}
+        }
+        out.push("]")
+    }
+}
+
+priv fn Code.put_call(c: sc.lang.Code, mut out: str, word: u64, args: sc.lang.Span) {
+    if word != NONE { out.push(c.words[word]) }
+    out.push("(")
+    c.put_args(mut out, args)
+    out.push(")")
+}
+
+priv fn Code.put_comp(c: sc.lang.Code, mut out: str, body: u64, clauses: sc.lang.Span) {
+    out.push("[")
+    // A lambda as the body needs brackets, or its own body would run into `for`.
+    c.put(mut out, body, 1)
+    for i in clauses.start..clauses.start + clauses.len {
+        let cl = c.clauses[i]
+        out.push(" for ")
+        c.put_names(mut out, cl.names, cl.unpack)
+        out.push(" in ")
+        if cl.ranged {
+            out.push("range(")
+            c.put_args(mut out, cl.source)
+            out.push(")")
+        } else { c.put(mut out, c.args[cl.source.start].node, 1) }
+        for f in cl.filters.start..cl.filters.start + cl.filters.len {
+            out.push(" if ")
+            c.put(mut out, c.args[f].node, 1)
+        }
+    }
+    out.push("]")
+}
+
+/// An expression as script text, with only the brackets it needs.
+pub fn Code.show(c: sc.lang.Code, id: u64) -> str {
+    let out = ""
+    c.put(mut out, id, 0)
+    out
+}
+
+/// A statement as one line of script text.
+pub fn Code.show_statement(c: sc.lang.Code, s: sc.lang.Statement) -> str {
+    let out = ""
+    match s.action {
+        .Assign { word, value, .. } => {
+            out.push("${c.words[word]} = ")
+            c.put(mut out, value, 0)
+        }
+        .Run { value, .. } => c.put(mut out, value, 0)
+        .Assert { lhs, op, rhs, msg } => {
+            out.push("assert ")
+            c.put(mut out, lhs, if rhs == NONE { 0 } else { 5 })
+            if rhs != NONE {
+                out.push(" ${op.symbol()} ")
+                c.put(mut out, rhs, 5)
+            }
+            if msg != NONE {
+                out.push(", ")
+                c.put(mut out, msg, 0)
+            }
+        }
+        .Def { word, params, body } => {
+            out.push("def ${c.words[word]}(")
+            for i in params.start..params.start + params.len {
+                if i > params.start { out.push(", ") }
+                out.push(c.words[c.params[i].word])
+                if c.params[i].default != NONE {
+                    out.push("=")
+                    c.put(mut out, c.params[i].default, 0)
+                }
+            }
+            out.push(") = ")
+            c.put(mut out, body, 0)
+        }
+        .Bad(_) => out.push("<error>")
+    }
+    if s.tail != NONE { out.push(" <error>") }
+    out
+}

@@ -1,0 +1,270 @@
+namespace sc.remesh
+
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// Vertices closer to the plane than this share of the part's size count as lying on it.
+priv const ON_PLANE: f64 = 1e-9
+
+/// A plane with two directions in it. `right`, `up` and `dir` turn like X, Y and Z.
+struct Plane { dir: sc.V3, at: f64, right: sc.V3, up: sc.V3 }
+priv fn plane_at(dir: sc.V3, at: f64) -> Plane {
+    let right = (if std.f64.abs(dir.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_X }).cross(dir).normalized()
+    Plane { dir, at, right, up: dir.cross(right).normalized() }
+}
+fn Plane.height(p: Plane, v: sc.V3) -> f64 { v.dot(p.dir) - p.at }
+fn Plane.settle(p: Plane, v: sc.V3) -> sc.V3 { v.sub(p.dir.scale(p.height(v))) }
+fn Plane.flat(p: Plane, v: sc.V3) -> sc.V2 { sc.v2(v.dot(p.right), v.dot(p.up)) }
+
+/// A corner of a cut face: vertex `id`, at share `t` of the way from old corner `i` to old corner `j`.
+@derive(Copy) struct Spot { id: u64, i: u64, j: u64, t: f64 }
+
+/// A mesh being cut. The vertices of the old mesh keep their numbers; new ones follow.
+struct Cut {
+    out: sc.Mesh
+    /// For each old vertex: -1 on the side that stays, 0 on the plane, 1 on the side that goes.
+    side: Vec<i64>
+    /// How far each old vertex is from the plane.
+    height: Vec<f64>
+    /// The new vertex on each cut edge.
+    made: Map<(u64, u64), u64>
+    /// The old face behind each new one, or `NONE` for a cap.
+    source: Vec<u64>
+    /// Vertices to be joined at the end.
+    joined: Vec<(u64, u64)>
+    /// How many old vertices there are. Later ones all lie on the plane.
+    old: u64
+}
+
+fn Cut.is_on(c: Cut, v: u64) -> bool { v >= c.old || c.side[v] == 0 }
+
+/// The vertex where the plane crosses the edge from `a` to `b`, and how far along it lies.
+fn Cut.cross(mut c: Cut, m: sc.Mesh, p: Plane, a: u64, b: u64) -> (u64, f64) {
+    let (lo, hi) = sc.edge_key(a, b)
+    let t = c.height[lo] / (c.height[lo] - c.height[hi])
+    let id = c.made.get((lo, hi)) ?? NONE
+    if id == NONE {
+        id = c.out.add_vert(p.settle(m.verts[lo].lerp(m.verts[hi], t)))
+        c.made.insert((lo, hi), id)
+    }
+    (id, if a == lo { t } else { 1.0 - t })
+}
+
+/// Add the part of face `fi` that stays, going round the given corners. They must cross the plane once at most.
+priv fn Cut.add_part(mut c: Cut, m: sc.Mesh, p: Plane, fi: u64, corners: [u64]) {
+    let f = m.faces[fi]
+    let spots: Vec<Spot> = []
+    for k in 0..corners.len() {
+        let i = corners[k]
+        let j = corners[if k + 1 < corners.len() { k + 1 } else { 0 }]
+        let a = f.ring.at(i)
+        let b = f.ring.at(j)
+        if c.side[a] <= 0 { spots.push(Spot { id: a, i, j: i, t: 0.0 }) }
+        if c.side[a] * c.side[b] < 0 {
+            let (id, t) = c.cross(m, p, a, b)
+            spots.push(Spot { id, i, j, t })
+        }
+    }
+    if spots.len() < 3 { return }
+    let g = f.with_ring(sc.Ring.from([s.id for s in spots]))
+    if f.has_uvs() { g.uvs = [sc.lerp_uv(f.uvs[s.i], f.uvs[s.j], s.t) for s in spots] }
+    if f.has_colors() { g.colors = [sc.lerp_color(f.colors[s.i], f.colors[s.j], s.t) for s in spots] }
+    c.out.faces.push(move g)
+    c.source.push(fi)
+}
+/// Keep what lies below the plane of face `fi`. `flat_too` tells whether a face lying in the plane stays
+/// whichever way it looks; otherwise only one that looks out of the kept side does.
+priv fn Cut.add_face(mut c: Cut, m: sc.Mesh, p: Plane, fi: u64, flat_too: bool, size: f64) {
+    let f = m.faces[fi]
+    let ring = f.ring.view()
+    let below = ring.any { v => c.side[v] < 0 }
+    let above = ring.any { v => c.side[v] > 0 }
+    if !above {
+        if below || flat_too || sc.loop_normal(m.verts, ring).dot(p.dir) > 0.0 {
+            c.out.faces.push(f.clone())
+            c.source.push(fi)
+        }
+        return
+    }
+    if !below { return }
+    if c.cuts_once(ring) && is_flat(m, ring, size) {
+        c.add_part(m, p, fi, [k for k in 0..ring.len()])
+        return
+    }
+    for t in m.triangulate_face_corners(fi) {
+        let tri = [ring[t[0]], ring[t[1]], ring[t[2]]]
+        let stays = tri.any { v => c.side[v] < 0 }
+        let lies = tri.all { v => c.side[v] == 0 }
+        if stays || (lies && (flat_too || sc.loop_normal(m.verts, tri).dot(p.dir) > 0.0)) { c.add_part(m, p, fi, t) }
+    }
+}
+/// Whether the loop crosses the plane exactly twice and touches it nowhere else.
+priv fn Cut.cuts_once(c: Cut, ring: [u64]) -> bool {
+    let n = ring.len()
+    let turns: u64 = 0
+    for k in 0..n {
+        let here = c.side[ring[k]]
+        let next = c.side[ring[(k + 1) % n]]
+        if here == 0 {
+            if c.side[ring[(k + n - 1) % n]] * next >= 0 { return false }
+            turns += 1
+        } else if here * next < 0 {
+            turns += 1
+        }
+    }
+    turns == 2
+}
+priv fn is_flat(m: sc.Mesh, ring: [u64], size: f64) -> bool {
+    if ring.len() == 3 { return true }
+    let n = sc.loop_normal(m.verts, ring).normalized()
+    let o = m.verts[ring[0]]
+    ring.all { v => std.f64.abs(m.verts[v].sub(o).dot(n)) <= ON_PLANE * size }
+}
+
+/// Bodies of the mesh: which one each face belongs to, and for each body whether a cut through it is closed
+/// off, and the number of the solid it belongs to. A hollow belongs to the solid round it.
+struct Bodies { of: Vec<u32>, capped: Vec<bool>, solid: Vec<u32> }
+
+priv fn bodies(m: sc.Mesh, side: [i64], fill_open: bool) -> Bodies {
+    let t = sc.check.topology(m)
+    let b = Bodies { of: t.group.clone(), capped: Vec.filled(t.components, true), solid: [i.to_u32() for i in 0..t.components] }
+    if t.boundary > 0 && !fill_open {
+        let adj = m.build_adjacency()
+        for e in 0..adj.len() {
+            let s = adj.sides(e)
+            let (u, v) = adj.key(e)
+            // An opening that survives the cut, even just as a line in the plane.
+            if s.len() == 1 && (side[u] < 0 || side[v] < 0 || (side[u] == 0 && side[v] == 0)) { b.capped[b.of[s[0].face.to_u64()].to_u64()] = false }
+        }
+    }
+    if t.components < 2 { return b }
+    let shells = sc.check.shells(m)
+    for i in 0..shells.len() {
+        if shells[i].facing != -1 { continue }
+        let deepest = NONE
+        for a in shells[i].around {
+            let k = a.to_u64()
+            if shells[k].facing == 1 && (deepest == NONE || shells[k].around.len() > shells[deepest].around.len()) { deepest = k }
+        }
+        if deepest != NONE { b.solid[i] = deepest.to_u32() }
+    }
+    b
+}
+
+/// How to treat what a cut leaves open.
+@derive(Copy, Eq, Show) pub struct Bisect {
+    /// Keep the side the normal points to instead of the side behind the plane.
+    pub clear_inner: bool = false
+    /// Also close the cut of a part that is open somewhere else.
+    pub fill_open: bool = false
+}
+
+/// Cut a part along the plane `normal . p = offset`, with `normal` taken at length 1, and keep the side behind it.
+///
+/// The cut is closed with flat faces tagged `bisect_cap`, holes and hollows included. A part with an opening
+/// that survives the cut stays open there and at the cut. Faces that the plane does not touch stay whole, and
+/// a face lying in the plane stays when the kept side is behind it. Nothing left gives an empty mesh.
+pub fn bisect(m: sc.Mesh, normal: sc.V3, offset: f64, op_id: u32, o: sc.remesh.Bisect) -> sc.Mesh fails { sc.Error } {
+    let r = sc.remesh.bisect_tracked(m, normal, offset, op_id, o)?
+    move r.mesh
+}
+/// A part after a cut, and the new number of every old vertex that is still there.
+pub struct Bisected { pub mesh: sc.Mesh, pub vertices: Vec<Option<u64>> }
+/// Like `bisect`, and tells where the old vertices went.
+pub fn bisect_tracked(m: sc.Mesh, normal: sc.V3, offset: f64, op_id: u32, o: sc.remesh.Bisect) -> sc.remesh.Bisected fails { sc.Error } {
+    let n = normal.normalized()
+    if !(n.len_sq() > 0.5) { fail sc.err("bisect plane normal cannot be zero") }
+    if !offset.is_finite() { fail sc.err("bisect offset must be finite (got ${sc.num(offset)})") }
+    let p = if o.clear_inner { plane_at(n.neg(), -offset) } else { plane_at(n, offset) }
+    let size = m.aabb().size().len()
+    let height = [p.height(v) for v in m.verts]
+    let side: Vec<i64> = [if h > ON_PLANE * size { 1 } else if h < -ON_PLANE * size { -1 } else { 0 } for h in height]
+    if (side.all { s => s <= 0 }) { return sc.remesh.Bisected { mesh: m.clone(), vertices: [.Some(v) for v in 0..m.verts.len()] } }
+    if (side.all { s => s >= 0 }) { return sc.remesh.Bisected { mesh: sc.Mesh.new(), vertices: Vec.filled(m.verts.len(), Option.None) } }
+
+    let bodies = bodies(m, side, o.fill_open)
+    let c = Cut { out: m.without_geometry(), side: move side, height: move height, made: Map.new(), source: [], joined: [], old: m.verts.len() }
+    c.out.verts = [if c.side[v] == 0 { p.settle(m.verts[v]) } else { m.verts[v] } for v in 0..m.verts.len()]
+    for fi in 0..m.faces.len() { c.add_face(m, p, fi, !bodies.capped[bodies.of[fi].to_u64()], size) }
+    c.cap(m, p, bodies, op_id)?
+    c.finish(m)
+}
+
+/// Join vertices that must be one, drop what that flattens, and forget unused vertices.
+priv fn Cut.finish(move c: Cut, m: sc.Mesh) -> sc.remesh.Bisected {
+    let out = sc.Mesh.new()
+    std.mem.swap(mut out, mut c.out)
+    let sets = sc.Groups.new(if c.joined.is_empty() { 0 } else { out.verts.len() })
+    for (a, b) in c.joined { sets.join(a, b) }
+    let kept: Vec<sc.Face> = []
+    let faces = std.mem.take(mut out.faces)
+    let k: u64 = 0
+    for f in move faces {
+        let from = c.source[k]
+        k += 1
+        if !c.joined.is_empty() && !join_corners(mut f, mut sets) { continue }
+        kept.push(move f)
+        if m.smooth_spans.len() > 0 { sc.push_span(mut out.smooth_spans, kept.len(), if from == NONE { m.smooth } else { m.face_smooth(from) }) }
+    }
+    out.faces = move kept
+    c.part_touching(mut out)
+    let used = Vec.filled(out.verts.len(), false)
+    for f in out.faces { for v in f.ring.view() { used[v] = true } }
+    let n: u64 = 0
+    let vertices: Vec<Option<u64>> = []
+    for v in 0..used.len() {
+        if v < c.old { vertices.push(if used[v] { .Some(n) } else { .None }) }
+        if used[v] { n += 1 }
+    }
+    out.compact_unused_verts()
+    sc.remesh.Bisected { mesh: move out, vertices: move vertices }
+}
+/// Pieces that only touch in a point of the plane each get a vertex of their own there.
+fn Cut.part_touching(c: Cut, mut m: sc.Mesh) {
+    let corners: Vec<(u64, u64)> = []
+    let across: Map<(u64, u64), u64> = Map.new()
+    let links: Vec<(u64, u64)> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        for k in 0..ring.len() {
+            let v = ring[k]
+            if !c.is_on(v) { continue }
+            for w in [ring[(k + 1) % ring.len()], ring[(k + ring.len() - 1) % ring.len()]] {
+                let other = across.get((v, w)) ?? NONE
+                if other == NONE { across.insert((v, w), corners.len()) } else { links.push((other, corners.len())) }
+            }
+            corners.push((fi, k))
+        }
+    }
+    let fans = sc.Groups.new(corners.len())
+    for (a, b) in links { fans.join(a, b) }
+    // The first fan keeps the vertex.
+    let owner: Map<u64, u64> = Map.new()
+    let copy: Map<u64, u64> = Map.new()
+    for i in 0..corners.len() {
+        let (fi, k) = corners[i]
+        let v = m.faces[fi].ring.at(k)
+        let fan = fans.find(i)
+        let first = owner.get(v) ?? NONE
+        if first == NONE { owner.insert(v, fan) } else if first != fan {
+            let id = copy.get(fan) ?? NONE
+            if id == NONE {
+                id = m.add_vert(m.verts[v])
+                copy.insert(fan, id)
+            }
+            m.faces[fi].ring.set(k, id)
+        }
+    }
+}
+/// Give the corners their joined names and leave out repeated ones. False when nothing is left of the face.
+priv fn join_corners(mut f: sc.Face, mut sets: sc.Groups) -> bool {
+    let ids = [sets.find(v) for v in f.ring.view()]
+    let n = ids.len()
+    let keep: Vec<u64> = []
+    for k in 0..n { if ids[k] != ids[(k + 1) % n] { keep.push(k) } }
+    if keep.len() < 3 { return false }
+    if keep.len() < n {
+        if f.has_uvs() { f.uvs = [f.uvs[k] for k in keep] }
+        if f.has_colors() { f.colors = [f.colors[k] for k in keep] }
+    }
+    f.ring = sc.Ring.from([ids[k] for k in keep])
+    true
+}

@@ -1,0 +1,237 @@
+namespace sc.remesh
+
+priv fn between(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(100_001).to_f64() / 1e5 }
+priv fn cap_area(m: sc.Mesh) -> f64 {
+    let sum = 0.0
+    for i in 0..m.faces.len() { if m.faces[i].tags.has("bisect_cap") { sum += m.face_area(i) } }
+    sum
+}
+priv fn area_of(m: sc.Mesh) -> f64 {
+    let sum = 0.0
+    for i in 0..m.faces.len() { sum += m.face_area(i) }
+    sum
+}
+/// The edges of a mesh that have a face on one side only.
+priv fn rim_edges(m: sc.Mesh) -> Vec<(sc.V3, sc.V3)> {
+    let adj = m.build_adjacency()
+    let out: Vec<(sc.V3, sc.V3)> = []
+    for e in 0..adj.len() { if adj.sides(e).len() == 1 {
+        let (a, b) = adj.key(e)
+        out.push((m.verts[a], m.verts[b]))
+    } }
+    out
+}
+/// Both halves of a part. They must be sound or empty, lie on their own sides of the plane with flat caps on it,
+/// have equal caps, and add up to the whole.
+priv fn halves_fit(m: sc.Mesh, n: sc.V3, at: f64) -> bool needs { std.tasks.Tasks } {
+    let lo = sc.remesh.bisect(m, n, at, 9, .{}) ?? { return false }
+    let hi = sc.remesh.bisect(m, n, at, 9, clear_inner: true) ?? { return false }
+    let whole = m.signed_volume()
+    let size = m.aabb().size().len()
+    let reach = size + std.f64.max(m.aabb().min.largest(), m.aabb().max.largest())
+    let dir = n.normalized()
+    let ok = sc.deform.is_near(lo.signed_volume() + hi.signed_volume(), whole, 1e-12 * reach * size * size)
+    ok = ok && sc.deform.is_near(cap_area(lo), cap_area(hi), 1e-9 * size * size)
+    for (half, way) in [(lo, 1.0f64), (hi, -1.0f64)] {
+        ok = ok && (half.faces.is_empty() || sc.deform.is_sound(half))
+        ok = ok && (half.verts.all { v => way * (v.dot(dir) - at) <= 1e-9 * size + 1e-15 * reach })
+        for i in 0..half.faces.len() {
+            let f = half.faces[i]
+            if f.tags.has("bisect_cap") {
+                let facing = half.face_normal(i).dot(dir) * way
+                ok = ok && f.op_id == 9 && facing > 0.999999 && (f.ring.view().all { v => std.f64.abs(half.verts[v].dot(dir) - at) <= 4e-15 * reach })
+            } else { ok = ok && f.op_id != 9 && (m.faces.any { g => g.lineage == f.lineage && g.tags == f.tags && g.mat_id == f.mat_id }) }
+        }
+    }
+    ok
+}
+
+test "two halves of any part add up to the whole, with flat and equal caps" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 921, trials: 400) { mut t =>
+            let m = sc.deform.any_part(mut t)
+            let _ = sc.deform.anywhere(mut t, mut m)
+            let bb = m.aabb()
+            // Straight and slanted planes, through the middle, a corner, a face, or anywhere.
+            let n = match t.pick(4) {
+                0 => sc.AXIS_X
+                1 => sc.AXIS_Y.neg()
+                2 => sc.v3(between(mut t, -1.0, 1.0), between(mut t, -1.0, 1.0), between(mut t, 0.01, 1.0))
+                _ => m.face_normal(t.pick(m.faces.len()))
+            }
+            let through = match t.pick(3) {
+                0 => m.verts[t.pick(m.verts.len())]
+                1 => bb.center()
+                _ => sc.v3(between(mut t, bb.min.x, bb.max.x), between(mut t, bb.min.y, bb.max.y), between(mut t, bb.min.z, bb.max.z))
+            }
+            halves_fit(m, n, through.dot(n.normalized()))
+        }
+    }
+}
+
+test "cuts along the steps of a staircase are exact" {
+    provide { std.tasks.PoolTasks } {
+        // A row of columns with whole heights: many faces and edges lie in the plane of the cut.
+        verify.property(seed: 922, trials: 300) { mut t =>
+            let heights = [t.pick(4) + 1 for _ in 0..t.pick(6) + 1]
+            let outline: Vec<sc.V2> = [sc.v2(0.0, 0.0), sc.v2(heights.len().to_f64(), 0.0)]
+            for k in 0..heights.len() {
+                let i = heights.len() - 1 - k
+                for p in [sc.v2(i.to_f64() + 1.0, heights[i].to_f64()), sc.v2(i.to_f64(), heights[i].to_f64())] { if outline[outline.len() - 1] != p { outline.push(p) } }
+            }
+            let m = sc.prim.extrude_2d(outline, 0.0, 2.0, 1) ?? { return false }
+            if t.pick(2) == 0 { m = m.triangulated() }
+            let whole = 0.0
+            for h in heights { whole += 2.0 * h.to_f64() }
+            if !sc.deform.is_near(m.signed_volume(), whole, 1e-12) { return false }
+            // Level with the steps, then along the side of a column.
+            let z = t.pick(5).to_f64() + (if t.pick(3) == 0 { 0.5 } else { 0.0 })
+            let below = 0.0
+            for h in heights { below += 2.0 * std.f64.min(h.to_f64(), z) }
+            let x = t.pick(heights.len() + 1)
+            let left = 0.0
+            for i in 0..x { left += 2.0 * heights[i].to_f64() }
+            let low = sc.remesh.bisect(m, sc.AXIS_Y, z, 9, .{}) ?? { return false }
+            let near = sc.remesh.bisect(m, sc.AXIS_X, x.to_f64(), 9, .{}) ?? { return false }
+            sc.deform.is_near(low.signed_volume(), below, 1e-12) && sc.deform.is_near(near.signed_volume(), left, 1e-12) && halves_fit(m, sc.AXIS_Y, z) && halves_fit(m, sc.AXIS_X, x.to_f64())
+        }
+    }
+}
+
+test "holes and hollows leave holes in the cap" {
+    provide { std.tasks.PoolTasks } {
+        let pipe = sc.prim.pipe(2.0, 1.0, 4.0, 48, 1)?
+        let ring = 0.5 * 48.0 * std.f64.sin(2.0 * std.f64.PI / 48.0) * 3.0
+        let low = sc.remesh.bisect(pipe, sc.AXIS_Z, 0.5, 2, .{})?
+        assert sc.deform.is_sound(low) && sc.deform.is_near(cap_area(low), ring, 1e-12) && sc.deform.is_near(low.signed_volume(), 2.5 * ring, 1e-12)
+
+        // A box in the hollow of a box, off to one side, both turned.
+        let m = sc.prim.box(4.0, 4.0, 4.0, 1)
+        let hollow = sc.prim.box(3.0, 3.0, 3.0, 1)
+        hollow.flip_winding()
+        let core = sc.prim.box(1.0, 1.0, 1.0, 1)
+        core.translate(sc.v3(0.7, -0.6, 0.2))
+        m.append(hollow)
+        m.append(core)
+        let cut = sc.remesh.bisect(m, sc.AXIS_Z, 0.25, 2, .{})?
+        assert sc.deform.is_near(cap_area(cut), 16.0 - 9.0 + 1.0, 1e-12) && sc.deform.is_near(cut.signed_volume(), 2.25 * 16.0 - 1.75 * 9.0 + 0.55, 1e-12)
+        assert sc.check.compute(cut).watertight && !sc.check.has_self_intersections(cut)
+        m.rotate_deg(20.0, 30.0, 40.0)
+        assert halves_fit(m, sc.v3(0.3, 0.2, 1.0), 0.1) && halves_fit(m, sc.AXIS_X, -0.4)
+    }
+}
+
+test "a part with a missing face stays open there" {
+    provide { std.tasks.PoolTasks } {
+        let solid = sc.prim.box(2.0, 2.0, 2.0, 1)
+        solid.certify(false, true)
+        let open = solid.clone()
+        open.faces = [f.clone() for f in solid.faces if !f.tags.has("top")]
+        assert sc.check.compute(open).boundary_edges == 4 && !open.certified().1
+
+        for other_side in [false, true] {
+            let cut = sc.remesh.bisect(open, sc.AXIS_X, 0.0, 2, clear_inner: other_side)?
+            let inv = sc.check.compute(cut)
+            assert inv.boundary_edges > 0 && !inv.watertight && inv.non_manifold_edges == 0 && inv.consistent_winding
+            assert sc.deform.is_near(inv.surface_area, 10.0, 1e-9) && cap_area(cut) == 0.0
+            assert (if other_side { cut.aabb().min.x } else { cut.aabb().max.x }) == 0.0
+
+            let capped = sc.remesh.bisect(solid, sc.AXIS_X, 0.0, 2, clear_inner: other_side)?
+            let whole = sc.check.compute(capped)
+            assert whole.watertight && whole.boundary_edges == 0 && sc.deform.is_near(whole.volume, 4.0, 1e-9)
+            assert (capped.faces.any { f => f.tags.has("bisect_cap") })
+            for f in capped.faces { if f.tags.has("bisect_cap") { assert (f.ring.view().all { v => capped.verts[v].x == 0.0 }) } }
+        }
+        // The upper half keeps the whole rim, so neither end closes.
+        let upper = sc.remesh.bisect(open, sc.AXIS_Z, 0.0, 2, clear_inner: true)?
+        assert !upper.is_closed_solid() && sc.deform.is_near(area_of(upper), 8.0, 1e-9) && cap_area(upper) == 0.0
+        // When asked to, it closes at the cut. The opening is not in the lower half, so that one closes by itself.
+        let filled = sc.remesh.bisect(open, sc.AXIS_Z, 0.0, 2, clear_inner: true, fill_open: true)?
+        assert sc.deform.is_near(cap_area(filled), 4.0, 1e-12) && rim_edges(filled).len() == 4
+        let lower = sc.remesh.bisect(open, sc.AXIS_Z, 0.0, 2, .{})?
+        assert sc.deform.is_sound(lower) && sc.deform.is_near(lower.signed_volume(), 4.0, 1e-9)
+    }
+}
+
+test "cutting an open part opens it nowhere else" {
+    verify.property(seed: 923, trials: 300) { mut t =>
+        let m = sc.deform.any_part(mut t)
+        let k = sc.deform.anywhere(mut t, mut m)
+        m.faces = [f.clone() for f in m.faces if t.pick(6) != 0]
+        if m.faces.is_empty() { return true }
+        let n = if t.pick(2) == 0 { sc.AXIS_Z } else { sc.v3(between(mut t, -1.0, 1.0), between(mut t, -1.0, 1.0), 0.5).normalized() }
+        let at = m.verts[t.pick(m.verts.len())].dot(n) + (if t.pick(2) == 0 { 0.0 } else { between(mut t, -0.2, 0.2) * k })
+        let lo = sc.remesh.bisect(m, n, at, 9, .{}) ?? { return false }
+        let hi = sc.remesh.bisect(m, n, at, 9, clear_inner: true) ?? { return false }
+        let near = 1e-7 * k + 1e-13 * m.aabb().center().len()
+        // Nothing is lost: the skins without caps have the area of the whole. Faces in the plane may stay on both sides.
+        let level = 0.0
+        for i in 0..m.faces.len() { if (m.faces[i].ring.view().all { v => std.f64.abs(m.verts[v].dot(n) - at) <= near }) { level += m.face_area(i) } }
+        let more = area_of(lo) - cap_area(lo) + area_of(hi) - cap_area(hi) - area_of(m)
+        let slack = 1e-9 * area_of(m) + near * k
+        let ok = more >= -slack && more <= level + slack
+        let old = rim_edges(m)
+        for half in [lo, hi] { for (a, b) in rim_edges(half) {
+            let in_plane = std.f64.abs(a.dot(n) - at) <= near && std.f64.abs(b.dot(n) - at) <= near
+            let middle = a.add(b).scale(0.5)
+            ok = ok && (in_plane || (old.any { e => sc.closest_on_segment(middle, e.0, e.1).sub(middle).len() <= near }))
+        } }
+        ok
+    }
+}
+
+test "a cut does not depend on the scale" {
+    verify.property(seed: 924, trials: 100) { mut t =>
+        let m = sc.deform.any_part(mut t)
+        let n = sc.v3(between(mut t, -1.0, 1.0), between(mut t, -1.0, 1.0), 0.5)
+        let at = between(mut t, -0.3, 0.3)
+        let k = [1e-6f64, 1e6][t.pick(2)]
+        let big = m.clone()
+        big.scale(sc.V3.splat(k))
+        let a = sc.remesh.bisect(m, n, at, 9, .{}) ?? { return false }
+        let b = sc.remesh.bisect(big, n, at * k, 9, .{}) ?? { return false }
+        a.faces.len() == b.faces.len() && a.verts.len() == b.verts.len() && sc.deform.is_near(a.signed_volume(), b.signed_volume() / (k * k * k), 1e-12)
+    }
+}
+
+test "faces next to the cut keep what is painted on them" {
+    let m = sc.prim.box(2.0, 2.0, 2.0, 1)
+    for f in mut m.faces {
+        f.uvs = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        f.colors = [[0.0f32, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]
+    }
+    let cut = sc.remesh.bisect(m, sc.AXIS_Z, 0.5, 2, .{})?
+    for f in cut.faces {
+        if f.tags.has("bisect_cap") { continue }
+        assert f.has_uvs() && f.has_colors()
+        // Corners cut from a side lie three quarters of the way up.
+        for k in 0..f.ring.len() { if cut.verts[f.ring.at(k)].z == 0.5 {
+            let (u, v) = (f.uvs[k][0], f.uvs[k][1])
+            assert u == 0.75 || u == 0.25 || v == 0.75 || v == 0.25
+            assert f.colors[k][0] == u && f.colors[k][1] == v
+        } }
+    }
+}
+
+test "a plane beside the part keeps all of it or nothing" {
+    let m = sc.prim.box(1.0, 1.0, 1.0, 1)
+    for at in [0.5f64, 0.7, 1e9] {
+        let all = sc.remesh.bisect(m, sc.AXIS_Z, at, 2, .{})?
+        assert all.verts == m.verts && all.faces.len() == 6 && sc.remesh.bisect(m, sc.AXIS_Z, at, 2, clear_inner: true)?.faces.is_empty()
+    }
+    let r = sc.remesh.bisect_tracked(m, sc.AXIS_Z, 0.0, 2, .{})?
+    assert r.vertices.len() == 8
+    for v in 0..8 { if r.vertices[v] is .Some(at) { assert m.verts[v].z < 0.0 && r.mesh.verts[at] == m.verts[v] } else { assert m.verts[v].z > 0.0 } }
+    let said: fn(sc.V3, f64) -> str = { n, at => try { let _ = sc.remesh.bisect(sc.prim.box(1.0, 1.0, 1.0, 1), n, at, 2, .{})?; "" } catch { sc.Error { msg } => msg } }
+    assert said(sc.ZERO, 0.0) == "bisect plane normal cannot be zero" && said(sc.v3(std.f64.NAN, 0.0, 1.0), 0.0) == "bisect plane normal cannot be zero"
+    assert said(sc.AXIS_Z, std.f64.NAN) == "bisect offset must be finite (got NaN)"
+}
+
+test "parts that run through themselves still get closed caps" {
+    let m = sc.prim.box(2.0, 2.0, 2.0, 1)
+    let other = sc.prim.box(2.0, 2.0, 2.0, 2)
+    other.translate(sc.v3(0.7, 0.4, 0.3))
+    m.append(other)
+    let cut = sc.remesh.bisect(m, sc.AXIS_X, 0.5, 9, .{})?
+    assert sc.check.compute(cut).watertight && sc.deform.is_near(cut.signed_volume(), 1.5 * 4.0 + 0.8 * 4.0, 1e-9)
+}

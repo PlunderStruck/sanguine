@@ -1,0 +1,220 @@
+namespace sc.inst
+
+/// One named thing in a scene: which mesh of a list it shows, and where. `group` is a path such as `car/wheels`, or empty.
+/// `extras` is JSON kept with it in glTF files, or empty.
+@derive(Eq, Show) pub struct Node { pub name: str, pub mesh: u64, pub trs: sc.inst.Trs = sc.inst.Trs {}, pub group: str = "", pub extras: str = "" }
+
+/// A node of the input, now showing a prototype.
+@derive(Copy, Eq, Show) pub struct Instance { pub node: u64, pub proto: u64, pub trs: sc.inst.Trs }
+
+/// How often each kind of repeat was found: the very same mesh, a moved copy, a turned or scaled copy.
+@derive(Copy, Eq, Show) pub struct Repeats { pub same: u64 = 0, pub moved: u64 = 0, pub turned: u64 = 0 }
+
+/// A scene in which equal shapes are kept once. `prototypes` are numbers in the list of meshes.
+pub struct SharedScene { pub prototypes: Vec<u64>, pub instances: Vec<sc.inst.Instance>, pub repeats: sc.inst.Repeats }
+
+/// How far a copy may stray from the shape it is replaced by, in box diagonals.
+priv const COPY_TOL: f64 = 1e-4
+
+/// Find parts that are moved, turned or scaled copies of each other, so each shape is stored once.
+/// Nodes with an empty mesh are left out.
+pub fn deduplicate_scene_nodes(meshes: [view sc.Mesh], nodes: [sc.inst.Node]) -> sc.inst.SharedScene {
+    let out = sc.inst.SharedScene { prototypes: [], instances: Vec.with_capacity(nodes.len()), repeats: sc.inst.Repeats {} }
+    // Once a mesh was seen: its prototype, and where the prototype must stand to look like it.
+    let known: Vec<Option<(u64, sc.inst.Trs)>> = Vec.filled(meshes.len(), .None)
+    let frames: Vec<Option<Frame>> = []
+    let alike: Map<(u64, u64), Vec<u64>> = Map.new()
+    for ni in 0..nodes.len() {
+        let mi = nodes[ni].mesh
+        if meshes[mi].faces.is_empty() || meshes[mi].verts.is_empty() { continue }
+        let world = nodes[ni].trs
+        if known[mi] is .Some(k) {
+            if world.compose(k.1) is .Some(trs) {
+                out.repeats.same += 1
+                out.instances.push(sc.inst.Instance { node: ni, proto: k.0, trs })
+                continue
+            }
+        }
+        let key = outline(meshes[mi])
+        let found: Option<(u64, sc.inst.Trs, sc.inst.Trs)> = .None
+        for p in alike.get(key) ?? [] {
+            let proto = meshes[out.prototypes[p]]
+            if !same_look(proto, meshes[mi]) { continue }
+            let .Some(fit) = placement_between(proto, frames[p], meshes[mi]) else { continue }
+            if !same_shading(proto, fit, meshes[mi]) { continue }
+            let .Some(trs) = world.compose(fit) else { continue }
+            found = .Some((p, fit, trs))
+            break
+        }
+        if found is .Some(f) {
+            if f.1.has_rotation() || f.1.has_scale() { out.repeats.turned += 1 } else { out.repeats.moved += 1 }
+            known[mi] = .Some((f.0, f.1))
+            out.instances.push(sc.inst.Instance { node: ni, proto: f.0, trs: f.2 })
+        } else {
+            let p = out.prototypes.len()
+            out.prototypes.push(mi)
+            frames.push(frame_of(meshes[mi]))
+            alike.push_entry(key, p)
+            known[mi] = .Some((p, sc.inst.Trs {}))
+            out.instances.push(sc.inst.Instance { node: ni, proto: p, trs: world })
+        }
+    }
+    out
+}
+
+/// A number that copies of one mesh share: how its faces join and which materials they use.
+priv fn outline(m: sc.Mesh) -> (u64, u64) {
+    let k = sc.KeyBuilder.new()
+    k.word(m.verts.len())
+    for f in m.faces {
+        k.word(f.ring.len() << 16 | f.mat_id.to_u64())
+        for v in f.ring.view() { k.word(v) }
+    }
+    let p = k.print()
+    (p.hi, p.lo)
+}
+priv fn is_bevel(f: sc.Face) -> bool { f.tags.has("bevel") || f.tags.has("bevel_corner") }
+/// Apart from where the vertices are, would the two meshes be drawn the same?
+priv fn same_look(a: sc.Mesh, b: sc.Mesh) -> bool {
+    if a.verts.len() != b.verts.len() || a.faces.len() != b.faces.len() || a.materials != b.materials { return false }
+    if a.tangent_mode.is_none() != b.tangent_mode.is_none() { return false }
+    for fi in 0..a.faces.len() {
+        let f = a.faces[fi]
+        let g = b.faces[fi]
+        if f.ring != g.ring || f.mat_id != g.mat_id || f.uvs.len() != g.uvs.len() || f.colors.len() != g.colors.len() { return false }
+        if !a.face_smooth(fi).same(b.face_smooth(fi)) || is_bevel(f) != is_bevel(g) { return false }
+        for i in 0..f.uvs.len() { for k in 0..2u64 { if !(std.f32.abs(f.uvs[i][k] - g.uvs[i][k]) <= 1e-4) { return false } } }
+        for i in 0..f.colors.len() { for k in 0..4u64 { if !(std.f32.abs(f.colors[i][k] - g.colors[i][k]) <= 1e-4) { return false } } }
+    }
+    true
+}
+
+/// Four vertices of a mesh that span space well, and the matrix that undoes the first three sides.
+@derive(Copy) priv struct Frame { ids: [u64; 4], undo: sc.M3 }
+/// The vertex that scores highest. Near ties go to the lowest number, so rounding cannot swap them.
+priv fn best_vertex(m: sc.Mesh, score: (sc.V3) -> f64) -> (u64, f64) {
+    let at: u64 = 0
+    let top = 0.0
+    for i in 0..m.verts.len() {
+        let s = score(m.verts[i])
+        if s > top * 1.01 {
+            top = s
+            at = i
+        }
+    }
+    (at, top)
+}
+priv fn frame_of(m: sc.Mesh) -> Option<Frame> {
+    let size = m.aabb().size().len()
+    let p = m.verts[0]
+    let (i, far) = best_vertex(m) { v => v.sub(p).len_sq() }
+    let x = m.verts[i].sub(p)
+    let (j, wide) = best_vertex(m) { v => x.cross(v.sub(p)).len_sq() }
+    let y = m.verts[j].sub(p)
+    let n = x.cross(y)
+    let (k, deep) = best_vertex(m) { v => std.f64.abs(n.dot(v.sub(p))) }
+    if !(far > 0.0 && wide > 1e-18 * size * size * size * size && deep > 1e-12 * size * size * size) { return .None }
+    let undo = sc.M3.from_columns(x, y, m.verts[k].sub(p)).inverse() ?? { return .None }
+    .Some(Frame { ids: [0, i, j, k], undo })
+}
+
+/// A file takes corners closer together than about a micrometre as one. A tiny shape loses corners by that, or everything,
+/// and a copy many times larger would lose them too.
+priv const MOST_ENLARGED: f64 = 10.0
+
+/// How `proto` must stand to cover `m` vertex for vertex and be shaded like it.
+priv fn placement_between(proto: sc.Mesh, frame: Option<Frame>, m: sc.Mesh) -> Option<sc.inst.Trs> {
+    let size = std.f64.max(proto.aabb().size().len(), m.aabb().size().len())
+    let tol = COPY_TOL * size
+    let shift = m.verts[0].sub(proto.verts[0])
+    let only_moved = true
+    for i in 0..m.verts.len() { only_moved = only_moved && proto.verts[i].add(shift).sub(m.verts[i]).len() <= tol }
+    if only_moved {
+        let trs = sc.inst.Trs.from_translation(shift)
+        return if same_tangents(proto, trs, m, tol) { .Some(trs) } else { .None }
+    }
+    let .Some(f) = frame else { return .None }
+    let q = m.verts[f.ids[0]]
+    let l = sc.M3.from_columns(m.verts[f.ids[1]].sub(q), m.verts[f.ids[2]].sub(q), m.verts[f.ids[3]].sub(q)).mul(f.undo)
+    let .Some(trs) = sc.inst.Trs.from_mat3_translation(l, q.sub(proto.verts[f.ids[0]].mul_mat3(l))) else { return .None }
+    if trs.scale.largest() > MOST_ENLARGED { return .None }
+    let clean = trs.linear_mat3()
+    for i in 0..m.verts.len() { if !(proto.verts[i].mul_mat3(clean).add(trs.translation).sub(m.verts[i]).len() <= tol) { return .None } }
+    if !same_tangents(proto, trs, m, tol) { return .None }
+    // A part turned on the spot has not moved: what is left there is rounding.
+    let still: fn(f64, f64) -> f64 = { x, size => if std.f64.abs(x) <= 1e-13 * size { 0.0 } else { x } }
+    trs.translation = sc.v3(still(trs.translation.x, size), still(trs.translation.y, size), still(trs.translation.z, size))
+    .Some(trs)
+}
+priv fn same_tangents(proto: sc.Mesh, trs: sc.inst.Trs, m: sc.Mesh, tol: f64) -> bool {
+    let .Some(a) = proto.tangent_mode else { return m.tangent_mode.is_none() }
+    let .Some(b) = m.tangent_mode else { return false }
+    match (a, b) {
+        (.Mikk, .Mikk) => true
+        (.Radial { origin: o, axis: x }, .Radial { origin: p, axis: y }) =>
+            trs.apply_point(o).sub(p).len() <= tol && x.mul(trs.scale).mul_mat3(trs.rotation.to_mat3()).normalized().sub(y.normalized()).len() <= COPY_TOL
+        _ => false
+    }
+}
+/// Whether the pattern's directions, turned along with it, are those of the mesh. Moving a part turns the worked out ones along.
+/// Stretching it does not: sharp edges can become rounded ones, a mean of directions is another one, and faces that are not
+/// flat are cut along their other diagonal.
+priv fn same_shading(proto: sc.Mesh, trs: sc.inst.Trs, m: sc.Mesh) -> bool {
+    let (stored, stretched) = (proto.has_exact_normals(), trs.is_nonuniform_scale())
+    if stored != m.has_exact_normals() { return false }
+    if !stored && !stretched { return true }
+    if stretched { for f in 0..m.faces.len() { if !sc.fmt.is_flat(m, f) && proto.triangulate_face(f) != m.triangulate_face(f) { return false } } }
+    let (a, b) = (proto.corner_normals().normals, m.corner_normals().normals)
+    let back = sc.v3(trs.scale.y * trs.scale.z, trs.scale.z * trs.scale.x, trs.scale.x * trs.scale.y)
+    let (even, turn) = (back.div(back.largest()), trs.rotation.to_mat3())
+    for i in 0..a.len() { if !(a[i].mul(even).mul_mat3(turn).normalized().sub(b[i]).len() <= COPY_TOL) { return false } }
+    true
+}
+
+/// How the copies of one shape are written into a glTF file.
+@derive(Copy, Eq, Show) pub enum ScenePackStrategy {
+    /// A plain node of its own.
+    Standalone
+    /// One named node per copy, all showing one mesh. Every program reads this.
+    DataInstance
+    /// One node that lists all copies (`EXT_mesh_gpu_instancing`).
+    GpuInstance
+    /// The same, cut into up to eight regions so a viewer can skip those out of sight.
+    GpuInstanceSpatialCells
+}
+/// What decides how a group of copies is written.
+@derive(Copy, Eq, Show) pub struct ClusterPackFeatures {
+    pub instance_count: u64
+    pub faces_per_instance: u64
+    /// How far the copies are spread out, in sizes of one copy.
+    pub spatial_spread_ratio: f64
+    /// Share of the copies that lie in the commonest group.
+    pub same_group_fraction: f64
+    pub allow_gpu_instancing: bool
+    pub preserve_node_names: bool
+}
+pub fn choose_scene_pack_strategy(c: sc.inst.ClusterPackFeatures) -> sc.inst.ScenePackStrategy {
+    let n = c.instance_count
+    if n <= 1 { return .Standalone }
+    if !c.allow_gpu_instancing || c.preserve_node_names || n < 4 { return .DataInstance }
+    let wide = std.f64.is_finite(c.spatial_spread_ratio) && c.spatial_spread_ratio >= 8.0
+    if !wide { return .GpuInstance }
+    if n >= 16 { return .GpuInstanceSpatialCells }
+    // A few detailed copies far apart: single nodes can be skipped when out of sight, one batch cannot.
+    if n < 14 && c.faces_per_instance >= 8 && c.same_group_fraction >= 0.46875 { return .DataInstance }
+    .GpuInstance
+}
+/// Sort the chosen positions into the eight corners of the box around them. Empty corners are left out.
+pub fn partition_spatial_cells(positions: [sc.V3], indices: [u64]) -> Vec<Vec<u64>> {
+    if indices.len() < 8 { return [indices.to_vec()] }
+    let bb = sc.Aabb.of([positions[i] for i in indices])
+    let mid = bb.min.add(bb.max).scale(0.5)
+    let cells: Vec<Vec<u64>> = Vec.filled(8, [])
+    for i in indices {
+        let p = positions[i]
+        let corner: u64 = (if p.x >= mid.x { 1 } else { 0 }) + (if p.y >= mid.y { 2 } else { 0 }) + (if p.z >= mid.z { 4 } else { 0 })
+        cells[corner].push(i)
+    }
+    cells.retain { c => !c.is_empty() }
+    cells
+}

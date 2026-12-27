@@ -1,0 +1,127 @@
+namespace sc.fmt.threemf
+
+/// An archive with one model file in the usual place.
+pub fn packed(model: str) -> Vec<u8> fails { sc.Error } { sc.codec.write_zip_stored([sc.codec.Entry { name: "3D/3dmodel.model", data: std.bytes.of_str(model) }], 1)? }
+priv fn refusal(model: str) -> str { try { "${read(packed(model)?)?.parts.len()} parts" } catch { sc.Error { msg } => msg } }
+priv const TET: str = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/><vertex x=\"0\" y=\"0\" z=\"1\"/></vertices><triangles><triangle v1=\"0\" v2=\"2\" v3=\"1\"/><triangle v1=\"0\" v2=\"1\" v3=\"3\"/><triangle v1=\"1\" v2=\"2\" v3=\"3\"/><triangle v1=\"0\" v2=\"3\" v3=\"2\"/></triangles></mesh>"
+priv fn pair() -> str { "<?xml version=\"1.0\"?><model unit=\"inch\"><resources><basematerials id=\"10\"><base name=\"brass\" displaycolor=\"#D4AF37\"/></basematerials><object id=\"1\" name=\"tet\" pid=\"10\" pindex=\"0\" type=\"model\">$TET</object><object id=\"2\" name=\"mirrored_pair\" type=\"model\"><components><component objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/><component objectid=\"1\" transform=\"-1 0 0 0 1 0 0 0 1 5 0 0\"/></components></object></resources><build><item objectid=\"2\"/></build></model>" }
+/// Objects that each hold the one before, `wide` times, up to id `deep`.
+priv fn nested(deep: u64, wide: u64) -> str {
+    let out = "<model unit=\"millimeter\"><resources><object id=\"1\">$TET</object>"
+    for id in 2..deep + 1 {
+        out.push("<object id=\"$id\"><components>")
+        for _ in 0..wide { out.push("<component objectid=\"${id - 1}\" transform=\"1 0 0 0 1 0 0 0 1 1 0 0\"/>") }
+        out.push("</components></object>")
+    }
+    out.push("</resources><build><item objectid=\"$deep\"/></build></model>")
+    out
+}
+
+test "components, placements, materials and a mirrored part" {
+    let s = read(packed(pair())?)?
+    assert s.unit == .Inch && !s.y_up && s.parts.len() == 1
+    let part = s.parts[0]
+    assert part.name == "mirrored_pair" && part.mesh.is_closed()
+    assert std.f64.abs(part.mesh.signed_volume() - 2.0 / 6.0) < 1e-5
+    assert part.mesh.materials.len() == 1 && part.mesh.materials[0].name == "brass"
+    assert part.mesh.materials[0].color == [212.0f32 / 255.0, 175.0 / 255.0, 55.0 / 255.0, 1.0]
+}
+
+test "components inside components, up to a limit" {
+    let s = read(packed(nested(20, 1))?)?
+    assert s.parts.len() == 1 && std.f64.abs(s.parts[0].mesh.aabb().min.x - 19.0) < 1e-6
+    assert refusal(nested(33, 1)) == "1 parts"
+    assert refusal(nested(34, 1)) == "3MF component hierarchy exceeds maximum nesting depth"
+    assert refusal(nested(40, 1)) == "3MF component hierarchy exceeds maximum nesting depth"
+}
+
+test "a small file that repeats itself a billion times is refused" {
+    assert refusal(nested(30, 2)) == "3MF exceeds max face budget (200000)"
+    // Without faces, only the visits add up.
+    assert refusal(nested(30, 2).replace("v3=\"1\"", "v3=\"0\"").replace("v3=\"3\"", "v3=\"1\"").replace("v3=\"2\"", "v3=\"0\"").replace("v2=\"2\" v3=\"1\"", "v2=\"2\" v3=\"2\"")).starts_with("3MF ")
+}
+
+priv fn flat(resources: str, build: str) -> str { "<model><resources>$resources</resources><build>$build</build></model>" }
+
+test "names, colours per triangle, and a bed that is left out" {
+    let two = "<m:colorgroup id=\"4\"><m:color color=\"#FF0000\"/><m:color color=\"#00ff0080\"/><m:color color=\"red\"/></m:colorgroup><object id=\"1\" name=\" a \">$TET</object><object id=\"2\" name=\"a\" pid=\"4\">${TET.replace("v3=\"1\"/>", "v3=\"1\" p1=\"1\"/>").replace("v2=\"3\" v3=\"2\"/>", "v2=\"3\" v3=\"2\" p1=\"9\"/>")}</object><object id=\"7\">$TET</object>"
+    let s = read(packed(flat(two, ""))?)?
+    assert s.unit == .Millimeter && sc.fmt.part_names(s.parts) == ["a", "a_2", "object_7"]
+    assert s.parts[0].mesh.materials.is_empty()
+    let m = s.parts[1].mesh
+    // The last triangle names a colour that is not there, so the standard material stays.
+    assert [x.name.clone() for x in m.materials] == [sc.Material.standard().name, "color_1", "color_0"]
+    assert [f.mat_id.to_u64() for f in m.faces] == [1, 2, 2, 0]
+    assert m.materials[1].color == [0.0f32, 1.0, 0.0, 128.0 / 255.0]
+    let bed = read(packed(flat(two, "<item objectid=\"7\" partnumber=\"lid\" transform=\"2 0 0 0 2 0 0 0 2 0 0 5\"/><item objectid=\"1\"/><item objectid=\"7\"/>"))?)?
+    assert sc.fmt.part_names(bed.parts) == ["lid", "a", "object_3"]
+    assert bed.parts[0].mesh.aabb().max == sc.v3(2.0, 2.0, 7.0)
+}
+
+test "an object listed twice is read once" {
+    let s = read(packed(flat("<object id=\"1\" name=\"old\"/><object id=\"1\" name=\"new\">$TET</object>", ""))?)?
+    assert sc.fmt.part_names(s.parts) == ["new"]
+}
+
+test "parts in other files, and a package that names its main file" {
+    let link = "<Relationships><Relationship Type=\"http://x/3dmodel\" Target=\"/3D/Main.model\"/></Relationships>"
+    let main = flat("<object id=\"1\"><components><component p:path=\"/3D/Objects/A.model\" objectid=\"5\"/></components></object>", "<item objectid=\"1\"/>")
+    let entries: Vec<sc.codec.Entry> = [
+        sc.codec.Entry { name: "3D/3dmodel.model", data: std.bytes.of_str("<model/>") },
+        sc.codec.Entry { name: "_rels/.rels", data: std.bytes.of_str(link) },
+        sc.codec.Entry { name: "/3D/main.model", data: std.bytes.of_str(main) },
+        sc.codec.Entry { name: "3D/Objects/a.model", data: std.bytes.of_str(flat("<object id=\"5\">$TET</object>", "")) },
+    ]
+    assert read(sc.codec.write_zip_stored(entries, 1)?)?.parts[0].mesh.is_closed()
+}
+
+test "wrong 3MF files are refused with a reason" {
+    assert refusal("<model/>") == "3MF archive contained no valid triangle meshes"
+    assert refusal(flat("", "<item objectid=\"3\"/>")) == "3MF object id 3 not found in '3d/3dmodel.model'"
+    assert refusal(flat("<object/>", "")) == "3MF <object> missing id"
+    assert refusal(flat("<object id=\"x\"/>", "")) == "3MF <object> invalid id: invalid digit found in string"
+    assert refusal(flat("<object id=\"1\"><vertex x=\"1\" y=\"z\"/></object>", "")) == "3MF vertex y: invalid float literal"
+    assert refusal(flat("<object id=\"1\"><vertex x=\"1\" y=\"inf\" z=\"0\"/></object>", "")) == "3MF contains non-finite vertex coordinate"
+    assert refusal(flat("<object id=\"1\"><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></object>", "")) == "3MF triangle vertex index out of bounds"
+    assert refusal(flat("<object id=\"1\"/>", "<item objectid=\"1\" transform=\"1 2\"/>")) == "3MF transform expected 12 numbers, got 2"
+    assert refusal(flat("<object id=\"1\"/>", "<item objectid=\"1\" transform=\"1 2 3 4 5 6 7 8 9 10 11 12 13\"/>")) == "3MF transform has more than 12 numbers"
+    assert refusal(flat("<object id=\"1\">$TET</object>", "<item objectid=\"1\" transform=\"1e200 0 0 0 1 0 0 0 1 0 0 0\"/><item objectid=\"1\" transform=\"1e308 1e308 0 1e308 1 0 0 0 1 1e308 1e308 0\"/>")) == "3MF contains non-finite vertex coordinate"
+    let none = try { "${read(sc.codec.write_zip_stored([sc.codec.Entry { name: "a.txt", data: [] }], 1)?)?.parts.len()}" } catch { sc.Error { msg } => msg }
+    assert none == "3MF archive does not contain a .model file"
+}
+
+test "a colour that is not plain text is only a missing colour" {
+    for odd in ["#é345", "#12345é", "#+1+1+1", "", "#123", "#GG0000"] {
+        let s = read(packed(flat("<basematerials id=\"1\"><base displaycolor=\"$odd\"/></basematerials><object id=\"1\" pid=\"1\">$TET</object>", ""))?)?
+        assert s.parts[0].mesh.materials[0].color == PLAIN && s.parts[0].mesh.materials[0].name == "material"
+    }
+}
+
+/// Many colours, one for each triangle.
+test "more colours than a mesh can number are refused" {
+    let out = "<m:colorgroup id=\"1\">"
+    for _ in 0..66_000 { out.push("<m:color color=\"#010203\"/>") }
+    out.push("</m:colorgroup><object id=\"1\" pid=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles>")
+    for i in 0..66_000 { out.push("<triangle v1=\"0\" v2=\"1\" v3=\"2\" p1=\"$i\"/>") }
+    out.push("</triangles></mesh></object>")
+    assert refusal(flat(out, "")) == "3MF object uses more than 65535 materials"
+}
+
+test "any bytes given to the 3MF reader give parts or an error" (seed: u64, mut t: std.Tape) {
+    let model = sc.fmt.damaged(std.bytes.of_str(pair()), mut t)
+    let bytes = if t.pick(4) == 0 { sc.fmt.damaged(packed(pair())?, mut t) } else { sc.codec.write_zip_stored([sc.codec.Entry { name: "3D/3dmodel.model", data: model }], 1)? }
+    let parts = try { read(bytes)?.parts } catch { sc.Error { .. } => [] }
+    for p in parts { sc.fmt.assert_sound(p.mesh) }
+}
+
+test "3MF files written by the exporter give parts, names, colours and unit back" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 72, trials: 200) { mut t =>
+            let parts = sc.fmt.any_parts(mut t)
+            for p in mut parts { if t.pick(3) == 0 { sc.fmt.tint(mut p.mesh, mut t) } }
+            let unit = sc.fmt.UNITS[t.pick(6)]
+            let s = read(sc.export.scene_3mf(sc.fmt.views(parts), unit)?)?
+            s.unit == unit && !s.y_up && sc.fmt.same_parts(parts, s.parts, 3)?
+        }
+    }
+}

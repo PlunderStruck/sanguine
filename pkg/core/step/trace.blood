@@ -1,0 +1,242 @@
+namespace sc.step
+
+/// A point of the curve where two surfaces cross, with the curve's direction and bending there.
+@derive(Copy) priv struct Node { p: sc.V3, dir: sc.V3, bow: sc.V3 }
+
+/// How strongly a surface bends along the unit direction `t` at `p`: positive where it curves
+/// away from its outward normal, as every round shape does.
+priv fn bending(s: sc.Surface, p: sc.V3, t: sc.V3) -> f64 {
+    let d = p.sub(s.origin)
+    let z = d.dot(s.axis)
+    let radial = d.add_scaled(s.axis, -z)
+    let rho = radial.len()
+    let round = if rho > 0.0 { t.dot(s.axis.cross(radial)) / rho } else { 0.0 }
+    match s.shape {
+        .Plane => 0.0
+        .Cylinder(r) => round * round / r
+        .Cone { semi_angle, .. } => std.f64.cos(semi_angle) * round * round / rho
+        .Sphere(r) => 1.0 / r
+        .Torus { major, minor } => {
+            let out = (rho - major) / minor
+            out * round * round / rho + (1.0 - round * round) / minor
+        }
+        .Rolled { radius, .. } => {
+            let .Some(m) = s.middle_near(p) else { return 1.0 / radius }
+            let along = t.dot(m.dir)
+            let turn = m.bow.dot(p.sub(m.at).normalized())
+            (1.0 - along * along) / radius - along * along * turn / (1.0 - radius * turn)
+        }
+    }
+}
+/// `way` is 1 or -1: the curve runs along the cross product of the normals or against it. It
+/// cannot change along a curve, since the surfaces touch where the product passes through zero.
+priv fn node_at(a: sc.Surface, b: sc.Surface, p: sc.V3, way: f64) -> Node {
+    let na = a.unit_normal(p)
+    let nb = b.unit_normal(p)
+    let across = na.cross(nb)
+    let dir = across.normalized().scale(way)
+    let c = na.dot(nb)
+    let ka = bending(a, p, dir)
+    let kb = bending(b, p, dir)
+    let bow = na.scale(c * kb - ka).add_scaled(nb, c * ka - kb).div(across.len_sq())
+    Node { p, dir, bow }
+}
+
+/// Where a curve ends with both surfaces touching, as where two rounded edges run out side by side on a flat top. Which
+/// way it comes in follows from how the surfaces bend: along the curve they bend alike. `inward` points back along it.
+/// None where the surfaces only touch and no curve arrives.
+priv fn node_at_touch(a: sc.Surface, b: sc.Surface, p: sc.V3, inward: sc.V3, reach: f64, size: f64) -> Option<Node> {
+    let n = a.unit_normal(p)
+    let x = sc.ortho_ref_dir(n, .Some(inward))
+    let y = n.cross(x)
+    let side = if n.dot(b.unit_normal(p)) < 0.0 { -1.0 } else { 1.0 }
+    // The difference in bending over all directions is c + u cos 2t + v sin 2t.
+    let off = [bending(a, p, d) - side * bending(b, p, d) for d in [x, x.add(y).normalized(), y]]
+    let c = 0.5 * (off[0] + off[2])
+    let (u, v) = (0.5 * (off[0] - off[2]), off[1] - c)
+    let wide = std.f64.hypot(u, v)
+    if !(wide > 1e-6 / size) || std.f64.abs(c) > 0.99 * wide { return .None }
+    let middle = std.f64.atan2(v, u)
+    let open = std.f64.acos(-c / wide)
+    let back = x
+    let best = -1.0
+    for t in [0.5 * (middle + open), 0.5 * (middle - open)] {
+        let d = x.scale(std.f64.cos(t)).add_scaled(y, std.f64.sin(t))
+        let along = d.dot(x)
+        if std.f64.abs(along) <= best { continue }
+        best = std.f64.abs(along)
+        back = if along < 0.0 { d.neg() } else { d }
+    }
+    if best < 0.5 { return .None }
+    // How the curve bends there shows in where it passes a little further in, at one to four steps.
+    let step = std.f64.min(0.02 / wide, 0.05 * reach)
+    let seen: Vec<sc.V3> = []
+    for i in 1..5u64 {
+        let h = step * i.to_f64()
+        let (q, miss) = settle_point(p.add_scaled(back, h), [], [a, b, sc.Surface.plane(p.add_scaled(back, h), back)], size)
+        if miss > 1e-12 * size { return .None }
+        seen.push(q.sub(p).add_scaled(back, -h).scale(2.0 / (h * h)))
+    }
+    let bow = seen[0].scale(4.0).add_scaled(seen[1], -6.0).add_scaled(seen[2], 4.0).add_scaled(seen[3], -1.0)
+    .Some(Node { p, dir: back.neg(), bow })
+}
+
+/// The degree-five curve from `m` to `n` that takes `h` to pass at unit speed, at the share `u` of the way.
+priv fn blend(m: Node, n: Node, h: f64, u: f64) -> sc.V3 {
+    let q = bezier(m, n, h)
+    for r in 1..6u64 { for i in 0..6 - r { q[i] = q[i].lerp(q[i + 1], u) } }
+    q[0]
+}
+priv fn bezier(m: Node, n: Node, h: f64) -> [sc.V3; 6] {
+    [
+        m.p
+        m.p.add_scaled(m.dir, h / 5.0)
+        m.p.add_scaled(m.dir, 0.4 * h).add_scaled(m.bow, h * h / 20.0)
+        n.p.add_scaled(n.dir, -0.4 * h).add_scaled(n.bow, h * h / 20.0)
+        n.p.add_scaled(n.dir, -h / 5.0)
+        n.p
+    ]
+}
+/// Where to sample a stretch of length one, and what each sample weighs.
+priv const GAUSS: [(f64, f64); 4] = [
+    (0.0694318442029737, 0.1739274225687269), (0.3300094782075719, 0.3260725774312731)
+    (0.6699905217924281, 0.3260725774312731), (0.9305681557970263, 0.1739274225687269)
+]
+/// Length of the curve between two nodes, which is also the time it should take.
+priv fn length_between(m: Node, n: Node) -> f64 {
+    let h = n.p.sub(m.p).len()
+    for _ in 0..4 {
+        let q = bezier(m, n, h)
+        for i in 0..5u64 { q[i] = q[i + 1].sub(q[i]).scale(5.0) }
+        let sum = 0.0
+        for (x, w) in GAUSS {
+            let d = [q[0], q[1], q[2], q[3], q[4]]
+            for r in 1..5u64 { for i in 0..5 - r { d[i] = d[i].lerp(d[i + 1], x) } }
+            sum += w * d[0].len()
+        }
+        h = sum
+    }
+    h
+}
+
+/// Trace where two surfaces cross, from the start of a rough path to its end, which are already
+/// exact. The rest of the path only says which way to go, since its points can lie out of order or,
+/// where two strands of the curve come close, on the wrong one. The surfaces may touch at an end. `.None` where they do
+/// anywhere else.
+fn trace(a: sc.Surface, b: sc.Surface, path: [sc.V3], closed: bool, size: f64) -> Option<sc.step.Spline> {
+    let n = path.len()
+    let points: Vec<sc.V3> = []
+    for i in 0..n {
+        let end = !closed && (i == 0 || i + 1 == n)
+        points.push(if end { path[i] } else { settle_point(path[i], [], [a, b], size).0 })
+    }
+    if closed { points.push(points[0]) }
+    if !crosses(a, b, points, closed, 1e-4, size) { return .None }
+    // Single steps can point back, because the ends have moved to their exact places.
+    let last = points.len() - 1
+    let sum = 0.0
+    let room = 0.0
+    for i in 0..last {
+        let step = points[i + 1].sub(points[i])
+        sum += step.dot(a.unit_normal(points[i]).cross(b.unit_normal(points[i])))
+        sum += step.dot(a.unit_normal(points[i + 1]).cross(b.unit_normal(points[i + 1])))
+        room += step.len()
+    }
+    let way = if sum < 0.0 { -1.0 } else { 1.0 }
+    let end = node_at(a, b, points[last], way)
+    let m = node_at(a, b, points[0], way)
+    if !closed && touching(a, b, points[last]) {
+        let .Some(k) = node_at_touch(a, b, points[last], points[last - 1].sub(points[last]), room, size) else { return .None }
+        end = k
+    }
+    if !closed && touching(a, b, points[0]) {
+        let .Some(k) = node_at_touch(a, b, points[0], points[1].sub(points[0]), room, size) else { return .None }
+        m = Node { dir: k.dir.neg(), ..k }
+    }
+    let slack = 0.02 * FINE * size
+    let done: Vec<Node> = [m]
+    let steps: Vec<f64> = []
+    let on = room / 8.0
+    // Much longer than the mesh's own path means the walk went the wrong way round.
+    room *= 2.0
+    while true {
+        on = std.f64.min(on, 0.4 / std.f64.max(m.bow.len(), 1e-9 / size))
+        if room < 0.0 || on < 1e-7 * size || done.len() > 4000 { return .None }
+        let left = end.p.sub(m.p)
+        // Going for the end a little early leaves no tiny last piece.
+        let ends = left.len() <= 1.3 * on && left.dot(m.dir) > 0.0 && m.dir.dot(end.dir) > 0.5
+        let e = end
+        if !ends {
+            let (p, off) = settle_point(m.p.add_scaled(m.dir, on).add_scaled(m.bow, 0.5 * on * on), [], [a, b], size)
+            if touching(a, b, p) { return .None }
+            e = node_at(a, b, p, way)
+            if off > slack || p.sub(m.p).dot(m.dir) <= 0.0 || m.dir.dot(e.dir) <= 0.5 {
+                on *= 0.5
+                continue
+            }
+        }
+        let h = length_between(m, e)
+        let miss = 0.0
+        for u in [0.2f64, 0.35, 0.5, 0.65, 0.8] {
+            let p = blend(m, e, h, u)
+            miss = std.f64.max(miss, std.f64.max(std.f64.abs(a.signed_distance(p)), std.f64.abs(b.signed_distance(p))))
+        }
+        // The miss grows with the sixth power of the step.
+        let next = std.f64.clamp(std.f64.pow(0.3 * slack / std.f64.max(miss, 1e-6 * slack), 1.0 / 6.0), 0.3, 2.0)
+        if miss > slack {
+            on *= next
+            continue
+        }
+        done.push(e)
+        steps.push(h)
+        if ends { break }
+        room -= h
+        m = e
+        on *= next
+    }
+    if follows(done, points) { .Some(knotted(done, steps)) } else { .None }
+}
+priv fn touching(a: sc.Surface, b: sc.Surface, p: sc.V3) -> bool { a.unit_normal(p).cross(b.unit_normal(p)).len() < 1e-4 }
+/// Whether two surfaces cross at a clear angle all along a path. They may touch at its ends.
+fn crosses(a: sc.Surface, b: sc.Surface, path: [sc.V3], closed: bool, least: f64, size: f64) -> bool {
+    let parts = [a.unit_normal(p).cross(b.unit_normal(p)).len() > least for p in path]
+    let last = path.len() - 1
+    let ends = [e for e in [0u64, last] if !closed && !parts[e]]
+    [i for i in 0..path.len()].all { i => parts[i] || ends.any({ e => path[i].sub(path[e]).len() <= 2e-3 * size }) }
+}
+
+/// Whether a traced curve passes near every point of the rough path. Where the exact curve closes
+/// into two rings and the mesh has one, a walk goes round the first and never sees the second.
+priv fn follows(curve: [Node], path: [sc.V3]) -> bool {
+    let reach = 0.0
+    for i in 1..path.len() { reach = std.f64.max(reach, path[i].sub(path[i - 1]).len()) }
+    // A share of the points shows it as well.
+    let some = path.len() / 64 + 1
+    for i in 0..path.len() / some {
+        let p = path[i * some]
+        let is_near = false
+        for j in 1..curve.len() {
+            let way = curve[j].p.sub(curve[j - 1].p)
+            let t = std.f64.clamp(p.sub(curve[j - 1].p).dot(way) / way.len_sq(), 0.0, 1.0)
+            if curve[j - 1].p.add_scaled(way, t).sub(p).len() <= 1.01 * reach { is_near = true }
+        }
+        if !is_near { return false }
+    }
+    true
+}
+
+/// Join the pieces into one curve. Each node gives three control points: how far each one reaches
+/// towards the neighbouring nodes follows from the curve's direction and bending at the node.
+priv fn knotted(nodes: [Node], steps: [f64]) -> sc.step.Spline {
+    let out = sc.step.Spline { points: [], knots: [0.0] }
+    for h in steps { out.knots.push(out.knots[out.knots.len() - 1] + h) }
+    for i in 0..nodes.len() {
+        let k = nodes[i]
+        let prev = if i > 0 { -steps[i - 1] } else { 0.0 }
+        let next = if i < steps.len() { steps[i] } else { 0.0 }
+        for (d, e) in [(prev, prev), (prev, next), (next, next)] {
+            out.points.push(k.p.add_scaled(k.dir, (d + e) / 5.0).add_scaled(k.bow, d * e / 20.0))
+        }
+    }
+    out
+}

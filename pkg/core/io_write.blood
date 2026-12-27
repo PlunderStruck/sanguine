@@ -1,0 +1,157 @@
+namespace sc.io
+
+/// How a file is written. Each format takes from this what it can hold.
+pub struct WriteOptions {
+    /// The unit of the model. Formats that name a unit keep the numbers, glTF turns them into metres.
+    pub unit: sc.units.Unit = .Meter
+    /// Whether the file's Y axis points up. `.None` does what programs expect of the format.
+    pub yup: Option<bool> = .None
+    pub settings: sc.export.Settings = sc.export.Settings {}
+    /// Write STL and PLY as text.
+    pub ascii: bool = false
+    /// Cells along the longest side of a VOX model.
+    pub voxel_res: u64 = 32
+    /// Write a DXF or SVG file as the outline of the cut at this height.
+    pub section_z: Option<f64> = .None
+    /// What the model is called where a file holds only one, in the formats that have names. When empty, the format's
+    /// usual name.
+    pub name: str = ""
+    /// Width, height and view of a PNG or JPEG picture.
+    pub size: u64 = 512
+    pub view: str = "quad"
+}
+fn WriteOptions.glb(o: sc.io.WriteOptions) -> sc.export.GlbOptions { sc.export.GlbOptions { yup: o.yup ?? true, unit: o.unit, settings: o.settings } }
+
+/// Formats one mesh can be written in without Blender.
+priv fn mesh_formats() -> Vec<str> { [f.clone() for f in sc.export.MESH_FORMATS if f != "blend"] }
+
+/// One mesh in the format `ext` names.
+pub fn write_mesh(m: sc.Mesh, ext: str, o: sc.io.WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let formats = mesh_formats()
+    if !formats.contains(sc.export.extension_key(ext)) { fail sc.export.unsupported_extension("export", ext, formats) }
+    let .Some(format) = sc.io.Format.of(ext) else { fail sc.export.unsupported_extension("export", ext, formats) }
+    if has_loose_points(m) { return write_mesh(without_loose_points(m), ext, o)? }
+    let y_up = o.yup ?? format.y_up()
+    if !o.name.is_empty() {
+        match format {
+            .Glb => return sc.export.glb_named(m, o.name, o.glb())?
+            .Gltf => return sc.fmt.gltf.from_glb(sc.export.glb_named(m, o.name, o.glb())?)?
+            .Pdf => return sc.render.blueprint_pdf([m], o.name, unit: o.unit.symbol())?
+            _ => return write_parts([sc.fmt.PartView { name: o.name, mesh: m, group: "" }], format, o)?
+        }
+    }
+    match format {
+        .Glb => sc.export.glb(m, o.glb())?
+        .Gltf => sc.fmt.gltf.from_glb(sc.export.glb(m, o.glb())?)?
+        .Obj => if sc.export.smoothed(m, o.settings) is .Some(s) { sc.export.obj(s, y_up)? } else { sc.export.obj(m, y_up)? }
+        .ThreeMf => if y_up { sc.export.threemf(laid(m), o.unit)? } else { sc.export.threemf(m, o.unit)? }
+        .Step => {
+            let s = sc.step.Options { meters_per_unit: o.unit.meters_per_unit() }
+            if y_up { sc.step.write_bytes(laid(m), s)? } else { sc.step.write_bytes(m, s)? }
+        }
+        .Pdf => sc.render.blueprint_pdf([m], "sanguine_part", unit: o.unit.symbol())?
+        _ => write_parts([sc.fmt.PartView { name: "mesh", mesh: m, group: "" }], format, o)?
+    }
+}
+/// Write one mesh to a file, choosing the format by its extension. A `.blend` file is made by Blender.
+pub fn write_mesh_file(m: sc.Mesh, path: str, o: sc.io.WriteOptions, blender: sc.export.Blender) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let ext = std.path.extension(path) ?? ""
+    if sc.io.Format.of(ext) == .Some(.Blend) { return sc.export.write_blend(sc.export.glb(m, o.glb())?, path, blender)? }
+    sc.export.check_path(path, false)?
+    sc.render.save(path, write_mesh(m, ext, o)?)?
+}
+
+/// Points that no face uses would be written too, and programs count them in the size of a part.
+priv fn has_loose_points(m: sc.Mesh) -> bool {
+    let used = Vec.filled(m.verts.len(), false)
+    for f in m.faces { for v in f.ring.view() { if v < used.len() { used[v] = true } } }
+    used.contains(false)
+}
+priv fn without_loose_points(m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    out.compact_unused_verts()
+    out
+}
+
+/// Many parts in one file. Formats that can only hold one mesh get all parts as one. BLEND and FBX files are made
+/// by Blender from a GLB file, see `sc.export.write_blend`.
+pub fn write_parts(parts: Vec<sc.fmt.PartView>, format: sc.io.Format, o: sc.io.WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if parts.any({ p => has_loose_points(p.mesh) }) {
+        let tidy = [without_loose_points(p.mesh) for p in parts]
+        let views: Vec<sc.fmt.PartView> = []
+        for i in 0..parts.len() { views.push(sc.fmt.PartView { name: parts[i].name, mesh: tidy[i], group: parts[i].group }) }
+        return write_parts(views, format, o)?
+    }
+    let y_up = o.yup ?? format.y_up()
+    match format {
+        .Glb | .Gltf => {
+            let nodes = [sc.inst.Node { name: parts[i].name.to_owned(), mesh: i, group: parts[i].group.to_owned() } for i in 0..parts.len()]
+            let meshes = meshes_of(parts)
+            let glb = sc.export.scene_glb(meshes, nodes, o.glb())?
+            if format == .Glb { glb } else { sc.fmt.gltf.from_glb(glb)? }
+        }
+        .Obj => {
+            let shaded = [sc.export.smoothed(p.mesh, o.settings) for p in parts]
+            let views: Vec<sc.fmt.PartView> = []
+            for i in 0..parts.len() { views.push(sc.fmt.PartView { name: parts[i].name, mesh: if shaded[i] is .Some(m) { m } else { parts[i].mesh }, group: parts[i].group }) }
+            sc.export.scene_obj(views, y_up)?
+        }
+        // These writers turn the model themselves, because the file says which axis points up.
+        .Usda => sc.fmt.usd.write_usda(parts, o.unit, y_up)?
+        .Usdz => sc.fmt.usd.write_usdz(parts, o.unit, y_up)?
+        .Dae => sc.fmt.dae.write(parts, o.unit, y_up)?
+        .X3d => sc.fmt.x3d.write(parts, o.unit, y_up)?
+        .Wrl => sc.fmt.wrl.write(parts, y_up)?
+        // A cut is made at a height of the model.
+        .Dxf | .Svg if o.section_z.is_some() => write_upright(parts, format, o)?
+        _ => {
+            if !y_up { return write_upright(parts, format, o)? }
+            let turned = [laid(p.mesh) for p in parts]
+            let views: Vec<sc.fmt.PartView> = []
+            for i in 0..parts.len() { views.push(sc.fmt.PartView { name: parts[i].name, mesh: turned[i], group: parts[i].group }) }
+            write_upright(views, format, o)?
+        }
+    }
+}
+/// The formats that cannot say which axis points up.
+priv fn write_upright(parts: Vec<sc.fmt.PartView>, format: sc.io.Format, o: sc.io.WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let meshes = meshes_of(parts)
+    match format {
+        .ThreeMf => sc.export.scene_3mf(parts, o.unit)?
+        .Amf => sc.fmt.amf.write(parts, o.unit)?
+        .Step => sc.step.scene_bytes([sc.step.Part { name: p.name, mesh: p.mesh, group: p.group.to_owned() } for p in parts], meters_per_unit: o.unit.meters_per_unit())?
+        .Dxf => if o.section_z is .Some(z) { sc.fmt.dxf.write_section(merged(meshes)?, z, o.unit)? } else { sc.fmt.dxf.write(parts, o.unit)? }
+        .Svg => if o.section_z is .Some(z) { sc.fmt.svg.write_section(merged(meshes)?, z, o.unit)? } else { std.bytes.of_str(sc.render.blueprint_svg(meshes, "sanguine_scene", unit: o.unit.symbol())?) }
+        .Pdf => sc.render.blueprint_pdf(meshes, "sanguine_scene", unit: o.unit.symbol())?
+        .Png => sc.render.png(meshes, o.view, size: o.size)?
+        .Jpeg => sc.render.picture(meshes, o.view, size: o.size)?.encode(.Jpeg)?
+        .Stl => if o.ascii { sc.fmt.stl.write_ascii(merged(meshes)?, if o.name.is_empty() { "sanguine" } else { o.name })? } else { sc.export.stl_of(meshes)? }
+        .Ply => if o.ascii { sc.fmt.ply.write_ascii(merged(meshes)?)? } else { sc.fmt.ply.write(merged(meshes)?)? }
+        .Off => sc.fmt.off.write(merged(meshes)?)?
+        .Vox => sc.fmt.vox.write(merged(meshes)?, o.voxel_res)?
+        _ => fail sc.err("a .${format.extension()} file can only be written to a path, through Blender")
+    }
+}
+priv fn meshes_of(parts: Vec<sc.fmt.PartView>) -> Vec<view sc.Mesh> from { parts } {
+    let out: Vec<view sc.Mesh> = []
+    for p in parts { let v: view sc.Mesh = p.mesh; out.push(v) }
+    out
+}
+/// All meshes as one.
+pub fn merged(meshes: [view sc.Mesh]) -> sc.Mesh fails { sc.Error } {
+    if meshes.len == 0 { fail sc.err("scene has no parts to export") }
+    let all = sc.Mesh.new()
+    let first = true
+    for m in meshes {
+        // What is left of an emptied part would still count in the size.
+        if m.faces.is_empty() { continue }
+        if first { all = m.to_owned() } else { all.append(m) }
+        first = false
+    }
+    if has_loose_points(all) { without_loose_points(all) } else { all }
+}
+priv fn laid(m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    lay_down(mut out)
+    out
+}

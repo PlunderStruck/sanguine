@@ -1,0 +1,182 @@
+namespace sc.convert
+
+/// What survives a format: names, the unit, the up direction, and a colour per part.
+priv struct Keeps { names: bool = true, unit: bool = true, up: bool = true, paint: bool = true }
+priv fn keeps(f: sc.io.Format) -> Keeps {
+    match f {
+        .Glb | .Gltf | .Usda | .Usdz | .Dae => Keeps {}
+        .Amf => Keeps { up: false }
+        .ThreeMf => Keeps { up: false, paint: false }
+        .X3d | .Wrl => Keeps { up: false, unit: false }
+        .Obj => Keeps { unit: false, paint: false }
+        _ => Keeps { names: false, unit: false, up: false, paint: false }
+    }
+}
+/// Up to three parts of boxes and loose triangles, each in one colour or none. The reader of glTF joins points closer
+/// than a hundred thousandth of the model, so the smallest detail is well above that.
+priv fn any_model(mut t: std.Tape) -> Vec<sc.fmt.Part> {
+    let names = sc.fmt.Names.new()
+    let out: Vec<sc.fmt.Part> = []
+    let side: fn(mut std.Tape) -> f64 = { mut t: std.Tape => (1 + t.pick(200)).to_f64() / 64.0 }
+    for _ in 0..1 + t.pick(3) {
+        let m = sc.Mesh.new()
+        for _ in 0..1 + t.pick(3) {
+            let at = sc.v3(sc.fmt.grid(mut t, 640), sc.fmt.grid(mut t, 640), sc.fmt.grid(mut t, 640))
+            if t.pick(4) > 0 {
+                m.append(sc.test_box(at, at.add(sc.v3(side(mut t), side(mut t), side(mut t)))).triangulated())
+                continue
+            }
+            let ids = [m.add_vert(at), m.add_vert(at.add(sc.v3(side(mut t), 0.0, 0.0))), m.add_vert(at.add(sc.v3(0.0, side(mut t), side(mut t))))]
+            let _ = m.add_face(ids, 0, "loose")
+        }
+        if t.bool() {
+            let shade: fn(mut std.Tape) -> f32 = { mut t: std.Tape => (t.pick(256).to_f64() / 255.0).to_f32() }
+            m.materials.push(sc.Material { name: ["red", "a <b> & \"c\"", "été"][t.pick(3)].clone(), color: [shade(mut t), shade(mut t), shade(mut t), shade(mut t)], ..sc.Material.standard() })
+        }
+        out.push(sc.fmt.Part { name: names.unique(["lid", "plate & <bolt>", "naïve 'pin'", "cover \"top\"", "x_2", "x"][t.pick(6)]), mesh: move m })
+    }
+    out
+}
+/// What a list of parts looks like, one line per part: its name, its colour and its triangles on a grid.
+priv fn told(parts: Vec<sc.fmt.Part>, names: bool, paint: bool, scale: f64) -> Vec<str> {
+    let out = ["${if names { p.name.clone() } else { "" }} ${if paint { "${[std.f64.round(c.to_f64() * 255.0).to_u64() for c in sc.fmt.representative_color(p.mesh)]}" } else { "" }} ${sc.io.shape_of(p.mesh, scale)}" for p in parts]
+    out.sort()
+    out
+}
+
+/// The parts after they were written as `f`: formats without names hold one mesh, OBJ ends a name at a blank, and a
+/// VRML name is one plain word.
+priv fn stored_as(move parts: Vec<sc.fmt.Part>, f: sc.io.Format) -> Vec<sc.fmt.Part> {
+    if !keeps(f).names { return [sc.fmt.Part { name: "mesh", mesh: sc.fmt.merge(parts) }] }
+    for p in mut parts { if f == .Obj { p.name = p.name.replace(" ", "_") } else if f == .Wrl { p.name = sc.fmt.ident(p.name) } }
+    parts
+}
+/// The parts after `f` was read as one mesh, which has a name of its own only where one is there to take.
+priv fn read_whole(move parts: Vec<sc.fmt.Part>, f: sc.io.Format) -> Vec<sc.fmt.Part> {
+    [sc.fmt.Part { name: if parts.len() == 1 && f != .Glb && f != .Gltf && f != .Obj || f is .ThreeMf | .Usda | .Usdz | .Dae | .Amf | .X3d | .Wrl { parts[0].name.clone() } else { "mesh" }, mesh: sc.fmt.merge(parts) }]
+}
+priv fn piece(text: str, from: u64) -> str {
+    let all = std.bytes.of_str(text)
+    std.text.from_utf8_lossy(all[from..std.num.min(all.len(), from + 120)].to_vec())
+}
+/// Where two lists of parts first differ, or nothing.
+priv fn first_gap(a: Vec<str>, b: Vec<str>) -> str {
+    if a.len() != b.len() { return "${a.len()} parts became ${b.len()}" }
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        let at: u64 = 0
+        while at < std.num.min(a[i].len(), b[i].len()) && a[i].byte(at) == b[i].byte(at) { at += 1 }
+        let from = if at > 40 { at - 40 } else { 0 }
+        return "part $i of ${a[i].len()} and ${b[i].len()} letters: ${piece(a[i], from)} became ${piece(b[i], from)}"
+    }
+    ""
+}
+priv fn wrong(what: str) -> Error { .Export { why: what.clone() } }
+
+test "a model goes through any chain of formats unharmed" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 5, trials: 200) { mut t =>
+            let want = any_model(mut t)
+            let f = EXACT[t.pick(EXACT.len())]
+            // Text formats write lengths in billionths, too coarse for a model of micrometres told in metres.
+            let start = sc.fmt.UNITS[t.pick(6)]
+            let unit = start
+            let up = f.y_up()
+            let paint = true
+            let trail = f.extension()
+            let done: Result<bool, Error> = try {
+                let bytes = imported(try sc.io.write_parts(sc.fmt.views(want), f, .{ unit }))?
+                want = stored_as(move want, f)
+                for _ in 0..3u64 {
+                    paint = paint && keeps(f).paint
+                    let next = EXACT[t.pick(EXACT.len())]
+                    let o = Options { merge: t.pick(4) == 0, read: .{ quads: false }, write: .{ yup: .Some(t.bool()), ascii: t.bool() } }
+                    if !keeps(f).unit { o.from_unit = .Some(unit) }
+                    if !keeps(f).up { o.read.yup = .Some(up) }
+                    if start != .Micrometer { unit = sc.fmt.UNITS[1 + t.pick(5)] }
+                    o.to_unit = .Some(unit)
+                    o.write.settings = .{ pivot: [sc.Pivot.Origin, .Center, .Base][t.pick(3)], smooth_deg: [Option.Some(0.0f64), .Some(45.0), .None][t.pick(3)] }
+                    trail.push(" -> ${next.extension()} in ${unit.symbol()}${if o.merge { " merged" } else { "" }}${if o.write.yup == .Some(true) { " y" } else { " z" }}")
+                    t.show("trail", trail)
+                    let (out, r) = convert(bytes, f, next, o)?
+                    if out != convert(bytes, f, next, o)?.0 { fail wrong("two runs differ") }
+                    if o.merge { want = read_whole(move want, f) }
+                    want.sort_by_key({ p => p.name.clone() })
+                    if r.part_names != sc.fmt.part_names(want) { fail wrong("${r.part_names} for ${sc.fmt.part_names(want)}") }
+                    want = stored_as(move want, next)
+                    bytes = move out
+                    f = next
+                    up = o.write.yup ?? false
+                }
+                paint = paint && keeps(f).paint
+                let back = imported(try sc.io.read_parts(bytes, f, .{ quads: false, yup: .Some(up) }))?
+                let from = if f == .Glb || f == .Gltf { sc.units.Unit.Meter } else if f == .Amf { sc.units.Unit.Millimeter } else { unit }
+                let k = 64.0 * from.meters_per_unit() / start.meters_per_unit()
+                let names = keeps(f).names
+                let gap = first_gap(told(want, names, false, 64.0), told(back.parts, names, false, k))
+                if !gap.is_empty() { fail wrong(gap) }
+                // Joined parts may have several colours, which some formats have no place for.
+                if paint && want.all({ p => p.mesh.materials.len() <= 1 }) {
+                    let gap = first_gap(told(want, names, true, 64.0), told(back.parts, names, true, k))
+                    if !gap.is_empty() { fail wrong("colour of $gap") }
+                }
+                if keeps(f).unit && back.unit != .Some(from) { fail wrong("unit") }
+                true
+            }
+            match done { .Ok(ok) => ok, .Err(e) => { t.show("wrong", e.text()); false } }
+        }
+    }
+}
+
+/// A small file of each format that can be read, in the order of [`READABLE`].
+priv fn good_file(f: sc.io.Format) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if f == .Fbx { return sc.fmt.bytes_of(sc.fmt.fbx.text_tetra()) }
+    if f == .Svg { return sc.fmt.bytes_of("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"0\" y=\"0\" width=\"4\" height=\"4\"/></svg>") }
+    let m = sc.prim.box(2.0, 3.0, 4.0, 1)
+    m.materials.push(sc.Material { name: "paint", color: [0.8, 0.25, 0.15, 1.0], ..sc.Material.standard() })
+    let o = sc.io.WriteOptions { unit: .Millimeter, voxel_res: 4 }
+    imported(try sc.io.write_mesh(m, f.extension(), o))?
+}
+priv const READABLE: [sc.io.Format; 17] = [.Glb, .Gltf, .Obj, .Stl, .ThreeMf, .Ply, .Off, .Usda, .Usdz, .Dae, .Amf, .X3d, .Wrl, .Vox, .Dxf, .Svg, .Fbx]
+priv const WRITABLE: [sc.io.Format; 18] = [.Glb, .Gltf, .Obj, .Stl, .ThreeMf, .Ply, .Off, .Usda, .Usdz, .Dae, .Amf, .X3d, .Wrl, .Vox, .Dxf, .Svg, .Png, .Step]
+
+/// Whether every number in a mesh is one, and points at something.
+priv fn holds(m: sc.Mesh) -> bool {
+    m.verts.all({ p => p.is_finite() }) && m.faces.all { f =>
+        f.ring.len() >= 3 && f.ring.view().all({ v => v < m.verts.len() }) && (m.materials.is_empty() || f.mat_id.to_u64() < m.materials.len()) && (f.colors.is_empty() || f.colors.len() == f.ring.len())
+    }
+}
+/// Convert a damaged file. It is refused with a reason, or gives a sound model in a file that can be read again.
+priv fn try_damaged(mut t: std.Tape) -> str needs { std.tasks.Tasks } {
+    let f = READABLE[t.pick(17)]
+    let to = WRITABLE[t.pick(18)]
+    let done: Result<str, Error> = try {
+        let bytes = good_file(f)?
+        if t.pick(6) == 0 {
+            // The head of one file and the tail of another.
+            let other = good_file(READABLE[t.pick(17)])?
+            bytes.truncate(t.pick(bytes.len()))
+            bytes.push_bytes(other[t.pick(other.len())..].to_vec())
+        } else { bytes = sc.fmt.damaged(bytes, mut t) }
+        let o = Options { merge: t.pick(3) == 0, repair: t.pick(4) == 0, read: .{ max_faces: 4000 }, write: .{ voxel_res: 4, size: 24, view: "front", ascii: t.pick(4) == 0 } }
+        if t.pick(4) == 0 { o.to_unit = .Some(sc.fmt.UNITS[t.pick(6)]) }
+        let l = load(bytes, f, o)?
+        for name in l.scene.part_names() { if !holds(l.scene.get_part(name) catch { e => fail wrong(e.text()) }) { return "part $name does not hold" } }
+        let (out, r) = l.write(to, o)?
+        if out.is_empty() || r.parts != l.scene.part_names().len() { return "an empty file" }
+        if to == .Glb && !sc.export.broken_rule(out).is_empty() { return sc.export.broken_rule(out) }
+        if EXACT.any({ e => e == to }) { let _ = load(out, to, o)? }
+        ""
+    }
+    match done { .Ok(text) => text, .Err(e) => if e.text().len() > 15 { "" } else { "no reason" } }
+}
+test "a damaged file is refused or converted soundly" (seed: u64, mut t: std.Tape) { provide { std.tasks.Tasks.Deterministic } { std.test.assert_eq("wrong", try_damaged(mut t), "") } }
+test "thousands of damaged files are refused or converted soundly" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 77, trials: 4000) { mut t =>
+            let why = try_damaged(mut t)
+            t.show("wrong", why)
+            why.is_empty()
+        }
+    }
+}

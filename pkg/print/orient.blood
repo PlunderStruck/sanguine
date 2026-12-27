@@ -1,0 +1,315 @@
+namespace sc.print
+
+/// One way to put the part down, and how well it would print. The lowest score is the best.
+@derive(Eq, Show, std.Json) pub struct OrientCandidate {
+    pub index: u64
+    /// `current`, one of the five other straight ways, a side of the hull, or a lean. Then how it was turned on the bed.
+    pub source: str
+    /// The way in the part's own coordinates that ends up pointing at the bed.
+    pub down_direction: Vec<f64>
+    pub z_yaw_deg: f64
+    /// The whole turn as angles about x, then y, then z.
+    pub rotation_deg: Vec<f64>
+    /// The same turn, row by row.
+    pub rotation_matrix: Vec<Vec<f64>>
+    pub score: f64
+    /// Nothing critical, walls aside: no turn makes a wall thicker.
+    pub printable_fast: bool
+    pub build_volume_ok: bool
+    pub bed_adhesion_ok: bool
+    pub critical_count: u64
+    pub warning_count: u64
+    pub floating_island_count: u64
+    pub unsupported_ceiling_count: u64
+    pub overhang_area_mm2: f64
+    pub support_volume_proxy_mm3: f64
+    pub bed_contact_area_mm2: f64
+    pub height_to_width_ratio: f64
+    pub z_height_mm: f64
+    pub ams_swap_count: u64
+    pub purge_mass_g: f64
+}
+
+/// The part put down in the best way found, its full audit, and everything that was tried.
+pub struct Oriented {
+    pub mesh: sc.Mesh
+    pub report: sc.print.Report
+    pub best: sc.print.OrientCandidate
+    pub rotated_from_input: bool
+    pub candidates: Vec<sc.print.OrientCandidate>
+}
+
+/// What makes a pose bad.
+struct Burden {
+    bed_fails: bool = false
+    criticals: u64 = 0
+    islands: u64 = 0
+    ceilings: u64 = 0
+    overhang: f64 = 0.0
+    support: f64 = 0.0
+    slenderness: f64 = 0.0
+    contact: f64 = 0.0
+    height: f64 = 0.0
+    swaps: u64 = 0
+    purge: f64 = 0.0
+}
+priv const NO_FIT: f64 = 1e6
+/// What fails outright counts most, then what needs support, then what is merely less good.
+fn Burden.score(b: Burden, rules: Rules) -> f64 {
+    let score = if b.bed_fails { 5e5 } else { 0.0 }
+    score += 1e5 * b.criticals.to_f64() + 5e4 * b.islands.to_f64() + 2e4 * b.ceilings.to_f64() + 10.0 * b.overhang + 0.2 * b.support
+    if rules.tech == .Fdm { score += 500.0 * std.f64.max(b.slenderness - rules.max_slenderness, 0.0) + 2.0 * std.f64.max(100.0 - b.contact, 0.0) }
+    score - 0.05 * std.f64.min(b.contact, 10_000.0) + 0.5 * b.height + 2.0 * b.swaps.to_f64() + 5.0 * b.purge
+}
+
+/// A search for the best pose of one part.
+priv struct Search {
+    /// Only what the checks look at.
+    m: sc.Mesh
+    skin: Skin
+    /// The middle of every face. A prop under a leaning face is as high as that on average.
+    middles: Vec<sc.V3>
+    printer: sc.print.Printer
+    material: sc.print.Material
+    options: sc.print.AuditOptions
+    rules: Rules
+    /// Critical findings that no turn can change.
+    always: u64
+}
+priv struct Idea { source: str, down: sc.V3 }
+
+/// Turn a part given in mm so that it prints best, and put it on the bed.
+///
+/// A part comes to rest on a flat side of its hull, so those are the ways to try. Resin and powder hold a part
+/// that leans, so there it may also lean. The pose it came in wins a tie.
+pub fn auto_orient(m: sc.Mesh, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> sc.print.Oriented needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("invalid or empty mesh: cannot auto-orient empty mesh") }
+    check_numbers(m)?
+    let w = search_for(m, printer, material, options)
+    let ideas = ideas_for(m)
+    if printer.tech != .Fdm { for i in 0..LEANS { ideas.push(Idea { source: "lean_$i", down: lean(i) }) } }
+    let done = std.num.min(ideas.len(), 18)
+    let found: Vec<sc.print.OrientCandidate> = []
+    try_ideas(w, ideas[0..done], mut found)
+
+    // The other sides in order of what they cost at least, until none can beat the best one.
+    let left = std.num.min(ideas.len() - done, std.num.max(200, 40_000_000 / m.faces.len()))
+    let least = std.tasks.par_map_dynamic(ideas[done..done + left], 8) { i => least_score(w, i.down) }
+    let order = [i for i in 0..left]
+    order.sort_by { a, b => by_size(least[a], least[b]) }
+    let budget = std.num.max(64, 4_000_000 / m.faces.len())
+    let at: u64 = 0
+    while at < std.num.min(left, budget) {
+        let to_beat = found[best_of(found)].score
+        // The size of a batch must not depend on the machine, or the answer would.
+        let batch: Vec<Idea> = [ideas[done + i].clone() for i in order[at..std.num.min(at + 16, left)] if least[i] < to_beat]
+        if batch.is_empty() { break }
+        try_ideas(w, batch, mut found)
+        at += 16
+    }
+
+    let best = found[best_of(found)].clone()
+    let out = turned(m, best)
+    out.translate(seat(out.aabb(), m.aabb(), printer, options))
+    let report = sc.print.audit(out, printer, material, options)
+    sc.print.Oriented { mesh: move out, report: move report, rotated_from_input: best.source != "current", best: move best, candidates: move found }
+}
+
+/// Turn all parts of a plate together, so that they print best and keep their places to each other.
+/// Gives the parts as they then lie, and the search for the plate as a whole.
+pub fn orient_parts(parts: [sc.print.Part], printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> (Vec<sc.print.Part>, sc.print.Oriented) needs { std.tasks.Tasks } fails { sc.Error } {
+    for p in parts { check_numbers(p.mesh)? }
+    let all = merged(parts)
+    let found = auto_orient(all, printer, material, options)?
+    let shift = seat(turned(all, found.best).aabb(), all.aabb(), printer, options)
+    let out: Vec<sc.print.Part> = []
+    for p in parts {
+        let mesh = turned(p.mesh, found.best)
+        mesh.translate(shift)
+        out.push(sc.print.Part { name: p.name.clone(), mesh: move mesh })
+    }
+    if out.len() > 1 { found.report = audit_parts(out, printer, material, options) }
+    (out, found)
+}
+
+/// The mesh turned the way that was found, with everything that hangs on it.
+priv fn turned(m: sc.Mesh, how: sc.print.OrientCandidate) -> sc.Mesh {
+    let out = m.clone()
+    if how.source == "current" { return out }
+    let (_, manifold) = m.certified()
+    out.rotate_deg(how.rotation_deg[0], how.rotation_deg[1], how.rotation_deg[2])
+    // The angles have lost a digit or two.
+    let r = turn_of(how)
+    for i in 0..out.verts.len() { out.verts[i] = m.verts[i].mul_mat3(r) }
+    out.certify(false, manifold)
+    out
+}
+priv fn turn_of(c: sc.print.OrientCandidate) -> sc.M3 { yawed(turn_down(sc.v3(c.down_direction[0], c.down_direction[1], c.down_direction[2])), c.z_yaw_deg) }
+/// The first one that no other beats by more than rounding.
+priv fn best_of(found: [sc.print.OrientCandidate]) -> u64 {
+    let best: u64 = 0
+    for i in 1..found.len() { if found[i].score < found[best].score - 1e-6 { best = i } }
+    best
+}
+
+priv fn search_for(m: sc.Mesh, printer: sc.print.Printer, material: sc.print.Material, options: sc.print.AuditOptions) -> Search {
+    let skin = skin_of(m)
+    let rules = rules_for(printer, material, options)
+    let r = start_report(skin, printer, material, options)
+    check_skin(skin, mut r)
+    check_material(m, skin, printer, material, options, rules, mut r)
+    Search {
+        m: sc.Mesh { verts: m.verts.clone(), faces: m.faces.clone() }, skin: move skin, middles: [m.face_middle(f) for f in 0..m.faces.len()]
+        printer: printer.clone(), material: material.clone()
+        options: sc.print.AuditOptions { skip_wall_thickness: true, ..options.clone() }, rules, always: r.issues.count { i => i.severity == .Critical }
+    }
+}
+
+/// As it is, the five other straight ways, then the sides of the hull, largest first.
+priv fn ideas_for(m: sc.Mesh) -> Vec<Idea> {
+    let out: Vec<Idea> = [
+        Idea { source: "current", down: sc.AXIS_Z.neg() }, Idea { source: "canon_pos_z", down: sc.AXIS_Z }
+        Idea { source: "canon_neg_x", down: sc.AXIS_X.neg() }, Idea { source: "canon_pos_x", down: sc.AXIS_X }
+        Idea { source: "canon_neg_y", down: sc.AXIS_Y.neg() }, Idea { source: "canon_pos_y", down: sc.AXIS_Y }
+    ]
+    let flats = flats_of(m.verts)
+    for i in 0..flats.len() {
+        if !out[0..6].any({ o => o.down.sub(flats[i].normal).len_sq() < 1e-24 }) { out.push(Idea { source: "hull_facet_$i", down: flats[i].normal }) }
+    }
+    out
+}
+
+priv const LEANS: u64 = 200
+/// Directions spread evenly around a ball.
+priv fn lean(i: u64) -> sc.V3 {
+    let z = 1.0 - (2.0 * i.to_f64() + 1.0) / LEANS.to_f64()
+    let r = std.f64.sqrt(1.0 - z * z)
+    // The golden angle, so that no two rows line up.
+    let a = i.to_f64() * 2.399963229728653
+    sc.v3(r * std.f64.cos(a), r * std.f64.sin(a), z)
+}
+
+/// Judge each idea and add what comes of it, in the order of the ideas.
+priv fn try_ideas(w: Search, ideas: [Idea], mut found: Vec<sc.print.OrientCandidate>) needs { std.tasks.Tasks } {
+    for group in std.tasks.par_map_dynamic(ideas, 1, { i => judge(w, i) }) {
+        for c in group {
+            let next = c.clone()
+            next.index = found.len()
+            found.push(move next)
+        }
+    }
+}
+
+/// Audit the part resting this way. Where it does not fit, also turned on the bed.
+priv fn judge(w: Search, idea: Idea) -> Vec<sc.print.OrientCandidate> needs { std.tasks.Tasks } {
+    let turn = turn_down(idea.down)
+    let (m, s) = stood(w, turn)
+    let (r, props) = audit_skin(m, s, w.printer, w.material, w.options)
+    let b = Burden {
+        bed_fails: r.checks.bed_adhesion == .Fail, islands: r.stats.floating_island_count, ceilings: r.stats.unsupported_ceiling_count
+        criticals: r.issues.count { i => i.severity == .Critical && i.check != "build_volume" && i.check != "bed_adhesion" }
+        overhang: r.stats.overhang_area_mm2, support: props, slenderness: r.stats.height_to_width_ratio
+        contact: r.stats.bed_contact_area_mm2, height: r.stats.size_mm[2], swaps: r.stats.ams_swap_count, purge: r.stats.purge_mass_g
+    }
+    let score = b.score(w.rules)
+    let criticals = r.issues.count { i => i.severity == .Critical && i.check != "build_volume" }
+    let misfits = r.issues.len() - r.issues.count { i => i.check != "build_volume" }
+    let first = sc.print.OrientCandidate {
+        index: 0, source: idea.source.clone(), down_direction: numbers(idea.down.add(sc.ZERO)), z_yaw_deg: 0.0, rotation_deg: [], rotation_matrix: [], score, printable_fast: false
+        build_volume_ok: false, bed_adhesion_ok: !b.bed_fails, critical_count: criticals, warning_count: r.issues.count { i => i.severity == .Warning }
+        floating_island_count: b.islands, unsupported_ceiling_count: b.ceilings, overhang_area_mm2: b.overhang, support_volume_proxy_mm3: b.support
+        bed_contact_area_mm2: b.contact, height_to_width_ratio: b.slenderness, z_height_mm: b.height, ams_swap_count: b.swaps, purge_mass_g: b.purge
+    }
+    let out: Vec<sc.print.OrientCandidate> = [facing(first, idea.source, turn, 0.0, misfits)]
+    if misfits == 0 || b.height > w.printer.build_volume_mm[2] + FIT_SLACK { return out }
+
+    let (least, roomy) = yaws_of(hull_of([p.xy() for p in m.verts]), w.printer.build_volume_mm[0], w.printer.build_volume_mm[1])
+    let tried: Vec<f64> = [0.0]
+    let yaws: Vec<(str, f64)> = [("yaw", 90.0), ("yaw", 180.0), ("yaw", 270.0)]
+    for q in [0.0f64, 90.0, 180.0, 270.0] { yaws.push(("mbr", yaw_deg(least + q))) }
+    for q in [0.0f64, 180.0] { yaws.push(("fit", yaw_deg(roomy + q))) }
+    for (kind, yaw) in yaws {
+        if tried.any({ t => std.f64.abs(t - yaw) < 1e-9 }) { continue }
+        tried.push(yaw)
+        // Turning a part on the bed changes nothing but whether it fits.
+        let (m, s) = stood(w, yawed(turn, yaw))
+        let r = start_report(s, w.printer, w.material, w.options)
+        check_volume(m, s, w.printer, mut r)
+        out.push(facing(first, "${idea.source}_$kind", turn, yaw, r.issues.len()))
+    }
+    out
+}
+/// Fill in what depends on how the part is turned on the bed.
+priv fn facing(c: sc.print.OrientCandidate, source: str, turn: sc.M3, yaw: f64, misfits: u64) -> sc.print.OrientCandidate {
+    let r = yawed(turn, yaw)
+    let out = c.clone()
+    out.source = source.clone()
+    out.z_yaw_deg = yaw
+    out.rotation_deg = numbers(angles_of(r))
+    out.rotation_matrix = [row.to_vec() for row in r.m]
+    out.build_volume_ok = misfits == 0
+    out.critical_count += misfits
+    out.printable_fast = out.critical_count == 0
+    if misfits > 0 { out.score += NO_FIT }
+    out
+}
+
+/// The part turned and put on the bed.
+priv fn stood(w: Search, r: sc.M3) -> (sc.Mesh, Skin) {
+    let verts = [p.mul_mat3(r) for p in w.m.verts]
+    let d = seat(sc.Aabb.of(verts), w.skin.bounds, w.printer, w.options)
+    for p in mut verts { p = p.add(d) }
+    let m = sc.Mesh { verts: move verts, faces: w.m.faces.clone() }
+    let s = Skin { normals: [n.mul_mat3(r) for n in w.skin.normals], boxes: sc.bvh.face_boxes(m), bounds: m.aabb(), ..w.skin.clone() }
+    (move m, move s)
+}
+/// The move that puts a turned part on the bed: in the middle of the plate, or around where it was.
+priv fn seat(bb: sc.Aabb, was: sc.Aabb, printer: sc.print.Printer, options: sc.print.AuditOptions) -> sc.V3 {
+    let to = if options.plate_center_xy { middle_of(printer) } else { was.center().xy() }
+    let d = to.sub(bb.center().xy())
+    if !options.plate_center_xy {
+        if was.min.x >= 0.0 && bb.min.x + d.x < 0.0 { d.x = -bb.min.x }
+        if was.min.y >= 0.0 && bb.min.y + d.y < 0.0 { d.y = -bb.min.y }
+    }
+    d.at_z(-bb.min.z)
+}
+
+/// A score that the part resting this way cannot beat, without looking at what is hard to work out:
+/// ceilings, floating islands, tipping and color changes.
+priv fn least_score(w: Search, down: sc.V3) -> f64 {
+    let rules = w.rules
+    let depth = [p.dot(down) for p in w.m.verts]
+    let floor = -std.f64.INFINITY
+    let top = std.f64.INFINITY
+    for d in depth {
+        floor = std.f64.max(floor, d)
+        top = std.f64.min(top, d)
+    }
+    let reach = bed_reach(rules.layer_mm)
+    let steepest = if rules.needs_props() { rules.steepest() } else { 2.0 }
+    let b = Burden { criticals: w.always, height: floor - top }
+    let severe = 0.0
+    for f in 0..w.m.faces.len() {
+        let n = w.skin.normals[f].dot(down)
+        if n <= std.f64.min(steepest, 0.95) { continue }
+        let low = std.f64.INFINITY
+        let high = 0.0
+        for v in w.m.faces[f].ring.view() {
+            low = std.f64.min(low, floor - depth[v])
+            high = std.f64.max(high, floor - depth[v])
+        }
+        if n > 0.95 && high <= reach {
+            b.contact += w.skin.areas[f]
+        } else if n > steepest && (n <= 0.98 || low <= reach) {
+            b.overhang += w.skin.areas[f]
+            if n > rules.hopeless() { severe += w.skin.areas[f] }
+            b.support += w.skin.areas[f] * n * (floor - w.middles[f].dot(down))
+        }
+    }
+    b.bed_fails = rules.tech == .Fdm && b.contact < 4.0
+    if severe >= 4.0 { b.criticals += 1 }
+    if b.overhang < rules.crumb() { b.support = 0.0 }
+    let score = b.score(rules) + if b.height > w.printer.build_volume_mm[2] + FIT_SLACK { NO_FIT } else { 0.0 }
+    // Rounding must not hide a side that is just as good.
+    score - 1e-9 * std.f64.abs(score) - 1e-6
+}

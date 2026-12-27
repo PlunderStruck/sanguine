@@ -1,0 +1,191 @@
+namespace sc.scene
+
+priv fn small(x: f64, y: f64, z: f64) -> sc.Mesh { sc.prim.box(x, y, z, 0) }
+priv fn doc(glb: [u8]) -> std.json.Value {
+    let v: Option<std.json.Value> = try sc.export.doc_of(glb)
+    v ?? .Null
+}
+priv fn rows(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let list = sc.export.find(v, path)
+    [sc.export.find(list, "$i") for i in 0..if list.is_array() { list.len() } else { 0 }]
+}
+
+test "a scene file says where parts, groups, cameras and lights are" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        s.now.unit = .Centimeter
+        let lid = small(2.0, 2.0, 1.0)
+        lid.translate(sc.v3(0.0, 0.0, 10.0))
+        let _ = s.set_part("lid", move lid)?
+        let _ = s.set_part("cup", small(2.0, 2.0, 2.0))?
+        s.set_part_group("lid", "pot/top")?
+        s.set_group_pivot("pot", .Point(sc.v3(0.0, 0.0, 9.0)))?
+        let _ = s.add_instances("nut", small(1.0, 1.0, 1.0), [sc.inst.Trs.from_translation(sc.v3(5.0 * i.to_f64(), 0.0, 0.0)) for i in 1..3], "nuts")?
+        s.now.settings.pivot = .Base
+        s.now.cameras.push(sc.export.Camera { name: "eye", eye: sc.v3(0.0, -100.0, 0.0), target: sc.ZERO, fov_deg: 45.0, znear: 1.0, zfar: .Some(500.0) })
+        s.now.lights.push(sc.export.Light { name: "sun", kind: .Directional, color: [1.0, 0.9, 0.8], intensity: 3.0, pos: sc.v3(0.0, 0.0, 50.0), target: sc.ZERO })
+        s.now.lights.push(sc.export.Light { name: "lamp", kind: .Spot, color: [1.0, 1.0, 1.0], intensity: 9.0, pos: sc.v3(10.0, 0.0, 0.0), target: sc.ZERO, inner_cone_deg: 10.0, outer_cone_deg: 90.0 })
+        s.now.boolean_approximate = true
+        let glb = s.glb()?
+        std.test.assert_eq("rules", sc.export.broken_rule(glb), "")
+        let v = doc(glb)
+        let names = [sc.export.text_at(n, "name") for n in rows(v, "nodes")]
+        assert names == ["cup", "pot", "top", "lid", "nuts", "nut_0", "nut_1", "eye", "sun", "lamp"]
+        // The top group stands nowhere of its own, so it is put back at the origin of the world.
+        for (i, at) in [(0u64, sc.v3(0.0, -0.01, 0.0)), (1, sc.v3(0.0, 0.09, 0.0)), (2, sc.v3(0.0, -0.09, 0.0)), (3, sc.v3(0.0, 0.095, 0.0)), (5, sc.v3(0.05, 0.0, 0.0)), (7, sc.v3(0.0, 0.0, 1.0)), (9, sc.v3(0.1, 0.0, 0.0))] {
+            let row = [x.as_f64() ?? 9.0 for x in rows(v, "nodes.$i.translation")]
+            assert row.len() == 3 && sc.v3(row[0], row[1], row[2]).sub(at).len() < 1e-7
+        }
+        let lid_says = sc.export.find(v, "nodes.3.extras.sanguine")
+        assert std.json.encode(lid_says) == "{\"watertight\":true,\"non_manifold_edges\":0,\"components\":1,\"tris\":12,\"size\":[2.0,2.0,1.0],\"pivot\":\"base\"}"
+        assert sc.export.yes_at(v, "asset.extras.boolean_approximate") && std.json.encode(sc.export.find(v, "extensionsUsed")).contains("KHR_lights_punctual")
+        assert std.json.encode(sc.export.find(v, "cameras.0")) == "{\"name\":\"eye\",\"type\":\"perspective\",\"perspective\":{\"yfov\":0.7853981633974483,\"znear\":0.01,\"zfar\":5.0}}"
+        assert std.json.encode(sc.export.find(v, "extensions.KHR_lights_punctual.lights.1.spot")) == "{\"innerConeAngle\":0.17453292519943295,\"outerConeAngle\":1.5707963267948966}"
+        assert sc.export.whole_at(v, "nodes.8.extensions.KHR_lights_punctual.light") == 0 && sc.export.whole_at(v, "nodes.7.camera") == 0
+        // A file of one part takes the views along, one of a scene without any has no word of them.
+        assert sc.export.has(doc(s.export_part(.Some("cup"), "glb")?), "cameras")
+        s.now.cameras.clear()
+        s.now.lights.clear()
+        assert !std.json.encode(doc(s.glb()?)).contains("lights") && !sc.export.has(doc(s.glb()?), "cameras")
+        std.test.assert_eq("nothing to write", why(try Scene.new().glb()), "scene has no parts to export")
+        assert why(try Scene.new().export_scene("obj")) == "scene has no parts to export" && why(try Scene.new().export_part(.None, "obj")) == "scene has no parts to export"
+    }
+}
+
+test "a part too small for a file takes no other part with it" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        let _ = s.set_part("dust", small(1e-8, 1e-8, 1e-8))?
+        let _ = s.set_part("block", small(1.0, 1.0, 1.0))?
+        let _ = s.set_part("post", small(1.0, 1.0, 5.0))?
+        let v = doc(s.glb()?)
+        assert [sc.export.text_at(n, "name") for n in rows(v, "nodes")].contains("block")
+        assert [sc.export.text_at(n, "name") for n in rows(v, "nodes")].contains("post")
+    }
+}
+
+test "a camera looks where it is told in both ways up" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 31, trials: 200) { mut t =>
+            let any: fn(mut std.Tape) -> sc.V3 = { mut t: std.Tape => sc.v3(t.pick(41).to_f64() - 20.0, t.pick(41).to_f64() - 20.0, t.pick(41).to_f64() - 20.0) }
+            let s = Scene.new()
+            let _ = (try s.set_part("a", small(1.0, 1.0, 1.0)))
+            let eye = any(mut t)
+            let target = any(mut t)
+            s.now.cameras.push(sc.export.Camera { name: "c", eye, target, up: any(mut t), fov_deg: 40.0, znear: 0.1 })
+            let yup = t.pick(2) == 0
+            let .Ok(glb) = (try s.glb(yup: yup)) else { return false }
+            let v = doc(glb)
+            let q = [x.as_f64() ?? 0.0 for x in rows(v, "nodes.1.rotation")]
+            let turn = if q.len() == 4 { sc.inst.Quat { x: q[0], y: q[1], z: q[2], w: q[3] } } else { sc.inst.Quat {} }
+            let to_file: fn(sc.V3, bool) -> sc.V3 = { p, yup => if yup { sc.v3(p.x, p.z, -p.y) } else { p } }
+            let way = to_file(target.sub(eye), yup)
+            if way.len() < 1e-9 { return true }
+            // A glTF camera looks along its own -Z.
+            turn.turn(sc.v3(0.0, 0.0, -1.0)).sub(way.normalized()).len() < 1e-6
+        }
+    }
+}
+
+priv const KINDS: [str; 21] = ["glb", "GLB", ".gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "step", "stp", "png", "svg", "pdf"]
+priv fn assembly() -> Scene needs { std.tasks.Tasks } fails { Error } {
+    let s = Scene.new()
+    s.now.unit = .Inch
+    let a = sc.prim.cylinder(1.0, 2.0, 24, 1)
+    a.materials = [sc.Material { name: "red", color: [1.0, 0.0, 0.0, 1.0] }]
+    let _ = s.set_part("pin", move a)?
+    let _ = s.add_box("base plate", 4.0, 4.0, 0.5, sc.v3(0.0, 0.0, -1.25))?
+    let _ = s.add_instances("nut", sc.prim.torus(0.5, 0.2, 16, 8, 2), [sc.inst.Trs.from_translation(sc.v3(6.0, 2.0 * i.to_f64(), 0.0)) for i in 0..3], "nuts")?
+    s.set_part_group("pin", "tools")?
+    s
+}
+test "every format of a scene is the same on every run and any number of threads" {
+    let first = provide { std.tasks.PoolTasks } { [assembly()?.export_scene(k)? for k in KINDS] }
+    let alone = provide { std.tasks.Tasks.Deterministic } { [assembly()?.export_scene(k)? for k in KINDS] }
+    for i in 0..first.len() { assert first[i].len() > 80 && first[i] == alone[i] }
+    let one = provide { std.tasks.PoolTasks } { [assembly()?.export_part(.Some("nut_1"), k)? for k in KINDS[..18]] }
+    let same = provide { std.tasks.Tasks.Deterministic } { [assembly()?.export_part(.Some("nut_1"), k)? for k in KINDS[..18]] }
+    for i in 0..one.len() { assert one[i].len() > 80 && one[i] == same[i] && one[i] != first[i] }
+}
+
+/// The same solid, whatever its faces were cut into.
+priv fn alike(a: sc.check.Invariants, b: sc.check.Invariants) -> bool {
+    let near: fn(f64, f64) -> bool = { x, y => std.f64.abs(x - y) < 1e-5 * std.f64.max(std.f64.abs(y), 1.0) }
+    a.watertight == b.watertight && a.components == b.components && near(a.signed_volume, b.signed_volume) && near(a.surface_area, b.surface_area)
+        && a.bbox_min.v3().sub(b.bbox_min.v3()).len() < 1e-5 && a.bbox_max.v3().sub(b.bbox_max.v3()).len() < 1e-5
+}
+test "a scene written to any format comes back as it was" {
+    provide { std.tasks.PoolTasks } {
+        let s = assembly()?
+        let want = sc.check.compute(s.mesh(.All)?)
+        for k in ["glb", "gltf", "obj", "3mf", "usda", "usdz", "dae", "amf", "x3d", "wrl", "ply", "off", "stl"] {
+            let back = Scene.new()
+            back.now.unit = .Inch
+            back.insert_asset("a.$k", s.export_scene(k)?)
+            let (names, note) = provide { std.sys.MemFs } { back.import_scene("a.$k", .None, false)? }
+            assert note is .None && alike(sc.check.compute(back.mesh(.All)?), want)
+            if k == "ply" || k == "off" || k == "stl" { assert names == ["a"]; continue }
+            let blank = if k == "obj" { "base_plate" } else if k == "wrl" { names[0].clone() } else { "base plate" }
+            std.test.assert_eq(k, back.part_names(), [blank, "nut_0", "nut_1", "nut_2", "pin"])
+        }
+        assert why(try s.export_scene("fbx")).starts_with("operation failed: unsupported scene export extension '.fbx'") && why(try s.export_scene("fbx")).contains("Closest supported format is .glb")
+        assert why(try s.export_scene("blend")).starts_with("operation failed: unsupported scene export extension '.blend'")
+        assert why(try s.export_part(.None, "png")).starts_with("operation failed: unsupported export extension '.png'")
+    }
+}
+
+test "scenes and parts are written to files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let s = assembly()?
+        let nobody = sc.export.Blender { programs: ["no-such-blender"] }
+        std.sys.Fs.make_dir_all("/out")?
+        for k in ["glb", "step", "png", "PDF"] {
+            assert s.export_scene_file("/out/a.$k")? == std.sys.Fs.read("/out/a.$k")?.len()
+            assert std.sys.Fs.read("/out/a.$k")? == s.export_scene(k)?
+        }
+        assert s.export_part_file(.Some("pin"), "/out/pin.stl", ascii: true)? > 0
+        assert std.sys.Fs.read_text("/out/pin.stl")?.starts_with("solid pin\n") && why(try s.export_part_file(.Some("pin"), "/out/pin.png")).contains("unsupported export extension '.png'")
+        assert why(try s.export_scene_file("/out/a.fbx")).contains("supported: .glb, .gltf, .blend") && why(try s.export_scene_file("/out/a")).contains("unsupported scene export extension")
+        assert why(try s.export_scene_file("/out/a.blend", .{}, nobody)).contains("lender") && why(try s.export_part_file(.None, "/out/a.blend", .{}, nobody)).contains("lender")
+    }
+}
+
+priv fn Scene.build(mut s: Scene, x: f64) needs { std.tasks.Tasks } fails { Error } {
+    let _ = s.set_part("a", small(2.0, 3.0, 4.0))?
+    let b = small(x, 3.0, 4.0)
+    b.translate(sc.v3(5.0, 0.0, 0.0))
+    let _ = s.set_part("b", move b)?
+}
+test "a file depends on what the scene shows and not on how it came to that" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        s.build(2.0)?
+        s.checkpoint("start")
+        let first = s.glb()?
+        // Equal boxes share one mesh in the file.
+        assert rows(doc(first), "meshes").len() == 1
+        s.build(1.0)?
+        s.now.settings.smooth_deg = .Some(120.0)
+        s.set_part_group("b", "assembly")?
+        let other = Scene.new()
+        other.now.settings.smooth_deg = .Some(120.0)
+        other.build(1.0)?
+        other.set_part_group("b", "assembly")?
+        assert s.glb()? == other.glb()? && s.glb(yup: false)? == other.glb(yup: false)? && s.glb()? != first
+        s.rollback("start")?
+        assert s.glb()? == first
+    }
+}
+
+test "what an export of the newest part leaves out" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new()
+        assert s.implicit_single_export_omitted() is .None
+        let _ = s.set_part("z", small(1.0, 1.0, 1.0))?
+        assert s.implicit_single_export_omitted() is .None
+        for i in 0..4 { let _ = s.set_part("p$i", small(1.0, 1.0, 1.0))? }
+        let _ = s.add_instances("nut", small(1.0, 1.0, 1.0), [sc.inst.Trs {} for _ in 0..3])?
+        let .Some((last, left, count)) = s.implicit_single_export_omitted() else { assert false; return }
+        assert last == "p3" && left == ["p0", "p1", "p2", "z", "nut_0", "nut_1"] && count == 7
+    }
+}

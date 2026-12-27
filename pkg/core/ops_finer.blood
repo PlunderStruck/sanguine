@@ -1,0 +1,167 @@
+namespace sc.ops
+
+/// Everything a new face needs to know about one of its corners.
+@derive(Copy) priv struct Stop { id: u64, uv: [f32; 2], color: [f32; 4], normal: sc.V3 }
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// Halving this often turns a kilometre into a hundredth of a millimetre.
+priv const MAX_PASSES: u64 = 36
+
+/// A mesh being split, with what its faces carry beside the mesh itself.
+priv struct Split {
+    m: sc.Mesh
+    /// Exact shading directions in corner order, or none.
+    normals: Vec<sc.V3>
+    /// Faces that need no look any more: the skin of the form does not reach them.
+    clear: Vec<bool>
+}
+
+/// Split the triangles along the skin of `form` until those within `reach` of it have no side longer than `detail`.
+/// The shape stays as it is, and a closed skin stays closed. More than `most` faces are refused; 0 is no limit.
+pub fn finer_along(m: sc.Mesh, form: sc.solid.Solid, reach: f64, detail: f64, most: u64) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if !(detail > 0.0 && std.f64.is_finite(detail)) { fail sc.err("detail must be above 0 (got ${sc.num(detail)})") }
+    let exact = m.has_exact_normals()
+    let cur = Split { m: m.clone(), normals: if exact { m.corner_normals().normals.clone() } else { [] }, clear: Vec.filled(m.faces.len(), false) }
+    cur.m.exact = .None
+    let changed = false
+    for _ in 0..MAX_PASSES {
+        cur.look(form, reach)
+        // Faces with many corners become triangles first. Their sides are looked at next time.
+        let many = false
+        for fi in 0..cur.m.faces.len() { if !cur.clear[fi] && cur.m.faces[fi].ring.len() > 3 { many = true } }
+        let marks: Map<(u64, u64), u64> = Map.new()
+        if !many { for fi in 0..cur.m.faces.len() { if !cur.clear[fi] { for key in sides(cur.m.faces[fi]) {
+            if cur.m.verts[key.0].sub(cur.m.verts[key.1]).len() > detail { marks.insert(key, NONE) }
+        } } } }
+        if marks.is_empty() && !many { break }
+        cur.close(mut marks)
+        cur = cur.halved(marks)
+        changed = true
+        if most > 0 && cur.m.faces.len() > most {
+            fail sc.err("detail = ${sc.num(detail)} needs more than the limit of $most faces. Raise detail=, or run sanguine with --max-faces N (or SANGUINE_MAX_FACES=N) for a higher limit")
+        }
+    }
+    if !changed { return m.clone() }
+    if exact { cur.m.set_exact(cur.normals.clone()) }
+    // The surface is the same, so what holds for it still does. Looking at the pieces instead would also find where two
+    // neighbours of the old mesh fold over each other, which is allowed at a shared corner.
+    let (clean, closed) = m.certified()
+    cur.m.certify(clean || sc.check.check_self_intersections(m, sc.check.SELF_INTERSECTION_BUDGET) == .Clear, closed)
+    move cur.m
+}
+/// Settle the faces that the skin of the form cannot reach.
+priv fn Split.look(mut s: Split, form: sc.solid.Solid, reach: f64) -> () needs { std.tasks.Tasks } {
+    let ids = [fi for fi in 0..s.m.faces.len() if !s.clear[fi]]
+    let mids = [s.m.face_centroid(fi) for fi in ids]
+    let far = form.distances(mids)
+    for i in 0..ids.len() {
+        let size = 0.0
+        for v in s.m.faces[ids[i]].ring.view() { size = sc.greater(size, s.m.verts[v].sub(mids[i]).len()) }
+        if std.f64.abs(far[i]) > reach + size { s.clear[ids[i]] = true }
+    }
+}
+priv fn sides(f: sc.Face) -> Vec<(u64, u64)> { [sc.edge_key(f.ring.at(k), f.ring.at((k + 1) % f.ring.len())) for k in 0..f.ring.len()] }
+/// The longest side of a triangle. Equal sides are told apart by their ends, so that both faces choose alike.
+priv fn longest(m: sc.Mesh, f: sc.Face) -> (u64, u64) {
+    let long = -1.0
+    let top: (u64, u64) = (0, 0)
+    for key in sides(f) {
+        let len = m.verts[key.0].sub(m.verts[key.1]).len_sq()
+        if len > long || (len == long && key > top) {
+            long = len
+            top = key
+        }
+    }
+    top
+}
+/// Mark the longest side of every triangle that is cut at all. This keeps the pieces from getting thinner each time.
+priv fn Split.close(s: Split, mut marks: Map<(u64, u64), u64>) {
+    let before: u64 = 0
+    while marks.len() > before {
+        before = marks.len()
+        for f in s.m.faces { if f.ring.len() == 3 && sides(f).any({ key => marks.contains(key) }) { marks.insert(longest(s.m, f), NONE) } }
+    }
+}
+/// Cut every marked side in half, and the faces beside it. Faces in reach that have more than three corners become triangles.
+priv fn Split.halved(s: Split, marks: Map<(u64, u64), u64>) -> Split {
+    let out = Split { m: s.m.without_geometry(), normals: [], clear: [] }
+    out.m.verts = s.m.verts.clone()
+    let middles: Map<(u64, u64), u64> = Map.new()
+    let at: u64 = 0
+    let tris: Vec<[u64; 3]> = []
+    for fi in 0..s.m.faces.len() {
+        let f = s.m.faces[fi]
+        let n = f.ring.len()
+        // The loop with the middles of its marked sides, and which of its points are middles.
+        let ring: Vec<Stop> = []
+        let is_mid: Vec<bool> = []
+        let spots = [s.spot(f, k, at + k) for k in 0..n]
+        at += n
+        for k in 0..n {
+            let (p, q) = (spots[k], spots[(k + 1) % n])
+            ring.push(p)
+            is_mid.push(false)
+            let key = sc.edge_key(p.id, q.id)
+            if !marks.contains(key) { continue }
+            let id = middles.get(key) ?? NONE
+            if id == NONE {
+                id = out.m.add_vert(s.m.verts[key.0].lerp(s.m.verts[key.1], 0.5))
+                middles.insert(key, id)
+            }
+            ring.push(Stop { id, uv: sc.lerp_uv(p.uv, q.uv, 0.5), color: sc.lerp_color(p.color, q.color, 0.5), normal: p.normal.add(q.normal).normalized() })
+            is_mid.push(true)
+        }
+        let first = out.m.faces.len()
+        tris.clear()
+        if n == 3 { cut(out.m.verts, ring, is_mid, mut tris) } else if !s.clear[fi] { s.m.triangulate_face_into(fi, mut tris) }
+        // Out of reach, a face with many corners only takes in the middles of its sides.
+        if tris.is_empty() { out.add(f, ring) }
+        for t in tris { out.add(f, [ring[t[0]], ring[t[1]], ring[t[2]]]) }
+        for i in first..out.m.faces.len() {
+            out.clear.push(s.clear[fi])
+            if i > first { out.m.faces[i].lineage = out.m.alloc_lineage() }
+        }
+        if s.m.smooth_spans.len() > 0 { sc.push_span(mut out.m.smooth_spans, out.m.faces.len(), s.m.face_smooth(fi)) }
+    }
+    out
+}
+priv fn Split.spot(s: Split, f: sc.Face, k: u64, at: u64) -> Stop {
+    Stop {
+        id: f.ring.at(k), uv: if f.has_uvs() { f.uvs[k] } else { [0.0f32, 0.0f32] }
+        color: if f.has_colors() { f.colors[k] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        normal: if s.normals.is_empty() { sc.ZERO } else { s.normals[at] }
+    }
+}
+/// Add a piece of face `f`.
+priv fn Split.add(mut s: Split, f: sc.Face, ring: [Stop]) {
+    let g = f.with_ring(sc.Ring.from([q.id for q in ring]))
+    if f.has_uvs() { g.uvs = [q.uv for q in ring] }
+    if f.has_colors() { g.colors = [q.color for q in ring] }
+    s.m.faces.push(move g)
+    for q in ring { s.normals.push(q.normal) }
+}
+/// Triangles for a triangle whose loop has the middles of up to three sides in it, as places in that loop.
+priv fn cut(verts: [sc.V3], ring: [Stop], is_mid: [bool], mut out: Vec<[u64; 3]>) {
+    let n = ring.len()
+    if n == 3 { out.push([0, 1, 2]) }
+    if n == 6 { for t in [[0u64, 1, 5], [1, 2, 3], [3, 4, 5], [1, 3, 5]] { out.push(t) } }
+    if n == 4 {
+        let i = is_mid.find_index { b => b } ?? 0
+        out.push([i, (i + 1) % 4, (i + 2) % 4])
+        out.push([i, (i + 2) % 4, (i + 3) % 4])
+    }
+    if n == 5 {
+        // One corner lies between the two middles. The four-sided rest is cut the shorter way.
+        let i: u64 = 0
+        while i < 4 && !(is_mid[i] && is_mid[(i + 2) % 5]) { i += 1 }
+        let (m0, m1, a, b) = (i, (i + 2) % 5, (i + 3) % 5, (i + 4) % 5)
+        out.push([m0, (i + 1) % 5, m1])
+        let p = [verts[q.id] for q in ring]
+        if p[m0].sub(p[a]).len_sq() <= p[m1].sub(p[b]).len_sq() {
+            out.push([m0, m1, a])
+            out.push([m0, a, b])
+        } else {
+            out.push([m0, m1, b])
+            out.push([m1, a, b])
+        }
+    }
+}

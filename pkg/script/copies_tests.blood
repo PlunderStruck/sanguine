@@ -1,0 +1,112 @@
+namespace sc.script
+
+fn sizes_of(st: Stage) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    for c in st.scene.copies() { for t in c.places { out.push(t.scale) } }
+    out
+}
+
+test "two parts of one shape in a group with a centre stay where they are" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("a = box(2,2,2,at=(4,1,3)) | group(\"pair\",pivot=\"center\")\nb = box(2,2,2,at=(8,1,3)) | group(\"pair\")")
+        let v = file_of(st)?
+        assert place_of(node_of(v, "pair")) == sc.v3(6.0, 3.0, -1.0) && !sc.export.has(v, "meshes.1")
+        for p in sc.import.glb_parts(st.scene.glb()?, .{})?.parts { std.test.assert_eq(p.name, p.mesh.aabb().center().x, if p.name == "a" { 4.0 } else { 8.0 }) }
+    }
+}
+test "copies in a group with a centre stay where they are, one by one or in bulk" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged(r##"_box = box(1,2,3,at=(1,0,0))
+inst(_box, at=[(4*i,1,3) for i in range(64)], rot=(0,0,90), scale=(2,1,1), name="row")
+group("bank", "row", pivot="center")"##)
+        for bulk in [false, true] {
+            let glb = st.scene.glb(sc.export.GlbOptions { gpu_instancing: bulk })?
+            let v = sc.export.doc_of(glb)?
+            assert place_of(node_of(v, "bank")) == sc.v3(126.0, 3.0, -3.0)
+            if bulk { assert std.json.encode(sc.export.find(v, "extensionsRequired")) == "[\"EXT_mesh_gpu_instancing\"]" }
+            else { assert near3(place_of(node_of(v, "row_0")), sc.v3(-126.0, 0.0, 2.0)) }
+            let middles = [p.mesh.aabb().center() for p in sc.import.glb_parts(glb, .{})?.parts]
+            assert middles.len() == 64 && [i for i in 0..64u64].all { i => middles.any { c => near3(c, sc.v3(4.0 * i.to_f64(), 3.0, 3.0), 1e-5) } }
+        }
+    }
+}
+test "copies without a name never take the place of others from the same run" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let code = "_pin = box(1,1,1)\na = inst(box(1,1,1), at=[(0,0,0),(2,0,0)])\nb = inst(cyl(1,1), at=[(0,3,0),(2,3,0),(4,3,0)])\ninst(_pin, at=(0,6,0))\ninst(_pin, at=(0,9,0))"
+        let st = staged(code)
+        std.test.assert_eq("two, three, one and one", st.scene.total_instance_count(), 7)
+        // The same script once more puts the same things in the same places.
+        std.test.assert_eq(code, outcome(mut st, code), "ok")
+        std.test.assert_eq("once more", st.scene.total_instance_count(), 7)
+        std.test.assert_eq("a name twice", outcome(mut st, "inst(_q, at=(0,0,0), name=\"pin\")".replace("_q", "box(1,1,1)")), "ok")
+        std.test.assert_eq("a name that is given is replaced", st.scene.total_instance_count(), 7)
+    }
+}
+test "a group call that fails changes nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("a = box(1,2,3,at=(5,0,1)) | group(\"g\")")
+        let before = st.scene.glb()?
+        assert outcome(mut st, "group(\"g\", [\"a\"], pivot=\"origin\")") == "ok" && st.scene.glb()? == before
+        for code in [
+            "group(\"g\", [\"a\"], pivot=\"side\")", "group(\"g\", [\"a\"], \"base\")", "group(\"g\", [\"a\"], pivot=(1e80,0,0))"
+            "a = box(1,1,1) | group(\"g\", pivot=(1,2))", "group(\"/\", \"a\", pivot=\"center\")", "group(\"g\", \"a\", pivot=\"center\")\ndel(\"missing\")"
+        ] {
+            std.test.assert_eq(code, outcome(mut st, code) == "ok", false)
+            std.test.assert_eq(code, st.scene.glb()? == before, true)
+        }
+    }
+}
+
+test "too many places for one mesh are no problem for copies" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let places = "[(i, 0, 0) for i in range(513)]"
+        let e = alone("p = box(0.5, 0.5, 0.5, at=$places)")
+        assert e.contains("count 513 exceeds limit (512)") && e.contains("inst(shape, at=[...])")
+        let st = stage(true)
+        assert st.eval(sc.lang.Table.new(), .Pipe, "p = inst(box(0.5, 0.5, 0.5), at=$places, name=\"b\")")?.text.contains("insts=513")
+    }
+}
+test "copies may be made anew but not under a name that is taken" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let pair = "inst(pin, at=[(2,0,0),(4,0,0)], name=\"peg\")"
+        let single = "inst(pin, at=[(6,0,0)], name=\"peg_0\")"
+        for (first, second) in [(pair.clone(), single.clone()), (single, pair)] {
+            let st = staged("pin = box(1,1,1)\n$first\n$first\npeg_00 = box(1,1,1)")
+            let count = st.scene.total_instance_count()
+            let e = outcome(mut st, second)
+            assert e.contains("peg_0") && e.contains("instance set")
+            assert st.scene.total_instance_count() == count && st.scene.has_part("peg_00")
+        }
+    }
+}
+test "turned and stretched copies come back from a file alike either way" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = staged("_box = box(1, 2, 3)\ninst(_box, at=[(4*i, i, -i) for i in range(64)], rot=(20,30,40), scale=(1,2,3), name=\"box\")")
+        let bulk = st.scene.glb(sc.export.GlbOptions { gpu_instancing: true })?
+        assert std.json.encode(sc.export.doc_of(bulk)?).contains("EXT_mesh_gpu_instancing")
+        let one = sc.import.glb_parts(st.scene.glb()?, .{})?
+        let many = sc.import.glb_parts(bulk, .{})?
+        assert one.parts.len() == 64 && many.parts.len() == 64 && sc.check.compute(sc.import.glb(bulk, .{})?).components == 64
+        for p in one.parts {
+            let a = p.mesh.aabb()
+            assert many.parts.any { q => near3(q.mesh.aabb().min, a.min, 1e-5) && near3(q.mesh.aabb().max, a.max, 1e-5) }
+        }
+    }
+}
+fn rocks(n: u64, scale: str) -> str { "_r = box(1, 1, 1)\ninst(_r, at=[(2*k, 0, 0) for k in range($n)], scale=$scale, name=\"rock\")" }
+fn even(sizes: [f64]) -> Vec<sc.V3> { [sc.v3(s, s, s) for s in sizes] }
+
+test "three sizes for three copies must say which they mean" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (n, scale, want) in [
+            (2u64, "[0.5 + 0.25*k for k in range(2)]", even([0.5, 0.75])), (4, "[0.5 + 0.25*k for k in range(4)]", even([0.5, 0.75, 1.0, 1.25]))
+            (3, "[(0.5 + 0.25*k, 0.5 + 0.25*k, 0.5 + 0.25*k) for k in range(3)]", even([0.5, 0.75, 1.0])), (3, "[(1, 2, 3)]", Vec.filled(3, sc.v3(1.0, 2.0, 3.0)))
+            (3, "(2, 2, 2)", even([2.0, 2.0, 2.0])), (3, "0.5", even([0.5, 0.5, 0.5])), (4, "(1, 2, 3)", Vec.filled(4, sc.v3(1.0, 2.0, 3.0)))
+        ] { std.test.assert_eq("$n of $scale", sizes_of(staged(rocks(n, scale))), want) }
+        let st = stage(true)
+        let e = outcome(mut st, rocks(3, "[0.5 + 0.25*k for k in range(3)]"))
+        assert e.contains("ambiguous") && e.contains("[(s, s, s), ...]") && e.contains("[(sx, sy, sz)]") && st.scene.total_instance_count() == 0
+        assert alone(rocks(3, "[1, 0, 2]")).contains("positive")
+        assert alone("_p = box(1,1,1)\ninst(_p, [(0,0,0),(2,0,0),(4,0,0)], (0,0,0), (1,2,3))").contains("ambiguous")
+    }
+}

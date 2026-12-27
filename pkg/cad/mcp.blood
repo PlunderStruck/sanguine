@@ -1,0 +1,145 @@
+namespace sc.cad.cli
+
+priv const TOOLS: str = """
+[
+ {"name": "cad_inspect_step", "description": "Inspect a STEP (.step/.stp) file or inline STEP text: schema, units, assembly hierarchy, AP214 colors, and analytic/NURBS surface counts.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string", "description": "Path to .step/.stp file or inline ISO-10303-21 text"}}, "required": ["input"]}},
+ {"name": "cad_import_step", "description": "Import a STEP (.step/.stp) file into Sanguine geometry (preserving analytic surfaces & colors) and optionally export to .glb/.png/.svg/.3mf/.stl/.obj/.step. Check watertight, skipped_faces and open_parts. A requested export can contain incomplete geometry.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string"}, "out": {"type": "string", "description": "Optional output file path (.glb, .png, .svg, .3mf, .stl, .obj, .step)"}, "view": {"type": "string", "enum": ["quad", "iso", "front", "back", "right", "left", "top"]}, "size": {"type": "integer"}}, "required": ["input"]}},
+ {"name": "cad_cnc_check", "description": "Audit CNC machinability (6 analytic checks: watertight, bore L/D, internal corners, thin walls, standard drills, setups) on .sang/.step/.glb/.obj/.stl or inline Sanguine-Pipe.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string"}, "machine": {"type": "string", "enum": ["3axis", "5axis", "lathe"]}, "material": {"type": "string", "enum": ["alu6061", "steel304", "brass360", "delrin"]}, "min_endmill_radius_mm": {"type": "number"}, "scale_to_mm": {"type": "number"}}, "required": ["input"]}},
+ {"name": "cad_iso_fit", "description": "Compute an ISO 286-1/2 hole/shaft fit (e.g. nominal_mm=20, hole='H7', shaft='g6') or look up ISO metric fastener clearance/tap/counterbore dims (fastener='M3' or 'all').", "inputSchema": {"type": "object", "properties": {"nominal_mm": {"type": "number"}, "hole": {"type": "string"}, "shaft": {"type": "string"}, "fastener": {"type": "string", "description": "Optional metric fastener size (M2..M12 or 'all')"}}}},
+ {"name": "cad_params", "description": "Extract slider parameter schema from a .sang script, apply bounded overrides, compute variant drift, and optionally evaluate/export updated geometry.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string", "description": "Path to .sang file or inline Sanguine-Pipe script"}, "overrides": {"type": "object", "additionalProperties": {"type": "number"}}, "enforce_bounds": {"type": "boolean"}, "out": {"type": "string", "description": "Optional output path (.glb, .step, .3mf, .stl, .svg, .png)"}, "view": {"type": "string"}, "size": {"type": "integer"}}, "required": ["input"]}},
+ {"name": "cad_probe", "description": "Probe the closest analytic surface (Plane, Cylinder diameter/axis, Cone, Sphere, Torus) to a 3D point, or verify persistent Named Spot anchors after a rebuild.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string"}, "point": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "part": {"type": "string"}, "anchors": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "part": {"type": "string"}, "point": {"type": "array", "items": {"type": "number"}}, "expected_normal": {"type": "array", "items": {"type": "number"}}}, "required": ["name", "point"]}}, "pos_tol": {"type": "number"}, "detach_tol": {"type": "number"}, "normal_tol_deg": {"type": "number"}}, "required": ["input"]}},
+ {"name": "cad_solve_sketch", "description": "Solve a dimensioned 2D parametric sketch (points, circles, rects + geometric/distance/symmetry/tangency constraints), returning solved coordinates, remaining degrees of freedom, reference dimensions, or conflicting constraint names.", "inputSchema": {"type": "object", "properties": {"entities": {"type": "array", "items": {"type": "object"}}, "constraints": {"type": "array", "items": {"type": "object"}}}, "required": ["entities", "constraints"]}},
+ {"name": "cad_resolve_workplane", "description": "Resolve persistent face-attached workplane references against a Sanguine scene, reporting resolved local frames or split/ambiguous/missing face diagnostics with affected feature IDs.", "inputSchema": {"type": "object", "properties": {"input": {"type": "string", "description": "Path to .sang/.step file or inline Sanguine-Pipe script"}, "references": {"type": "array", "items": {"type": "object"}}}, "required": ["input", "references"]}}
+]
+"""
+
+/// Answer requests until the input ends. `args` are the words after `--mcp`.
+fn serve(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let (log, rest) = sc.stdio.take_log(args, std.sys.Env.var("SANGUINE_MCP_LOG")) catch { e => fail sc.stdio.misuse(e.msg) }
+    let roots = sc.roots.parse_mcp_root_args(rest, std.sys.Env.var(sc.roots.ROOT_ENV)) catch { e => fail sc.stdio.misuse(e.msg) }
+    let about = sc.stdio.About { name: "sanguine-cad", version: VERSION, tools: TOOLS, manner: .Json, journal_name: "sanguine-cad" }
+    let s = sc.stdio.Session.new(move about, log)
+    answer_all(mut s, roots) catch {
+        std.sys.IoError { kind, .. } => sc.stdio.hung_up(kind, "MCP stdio I/O failed")?
+        _ => fail sc.stdio.stop("MCP stdio I/O failed: a request is longer than ${sc.stdio.MAX_LINE} bytes")
+    }
+}
+priv fn answer_all(mut s: sc.stdio.Session, roots: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.io.TooLong } {
+    while s.next()? is .Some(call) { s.answer(call, try use_tool(call, roots))? }
+}
+
+priv fn use_tool(call: sc.stdio.Request, roots: Vec<str>) -> sc.stdio.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let json = match call.name {
+        "cad_inspect_step" => std.json.encode(sc.cad.step.inspect(step_bytes(call, roots)?)?)
+        "cad_import_step" => import_tool(call, roots)?
+        "cad_cnc_check" => cnc_tool(call, roots)?
+        "cad_iso_fit" => fit_tool(call)?
+        "cad_params" => params_tool(call, roots)?
+        "cad_probe" => probe_tool(call, roots)?
+        "cad_solve_sketch" => {
+            let text = call.args.encode()
+            let spec: sc.cad.sketch.Spec = std.json.decode(text) catch { e => fail sc.err("invalid sketch spec: ${sc.stdio.json_text(e, text)}") }
+            std.json.encode(sc.cad.sketch.solve(spec)?)
+        }
+        "cad_resolve_workplane" => workplane_tool(call, roots)?
+        _ => fail sc.err("unknown tool '${call.name}'")
+    }
+    sc.stdio.Reply { text: sc.stdio.sorted(json) }
+}
+
+priv fn need(call: sc.stdio.Request, name: str) -> str fails { sc.Error } { call.text([name.clone()])? ?? { fail sc.err("missing required string argument '$name'") } }
+/// The bytes of a STEP file, which may be the argument itself.
+priv fn step_bytes(call: sc.stdio.Request, roots: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { sc.Error } {
+    let text = need(call, "input")?.trim().clone()
+    if text.starts_with("ISO-10303-21;") { return std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+    sc.roots.check_inside_roots(roots, text, "input path")?
+    sc.cad.step.read_file(text) catch { e => fail sc.err("failed to read '$text': ${e.msg}") }
+}
+/// Where to write, refused before any work when it is not allowed.
+priv fn out_path(call: sc.stdio.Request, roots: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { sc.Error } {
+    let out = call.text(["out"])?
+    if out is .Some(p) { sc.roots.check_inside_roots(roots, p, "output path")? }
+    out
+}
+priv fn export_tool(call: sc.stdio.Request, scene: sc.scene.Scene, out: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let .Some(p) = out else { return "null" }
+    let view = call.text(["view"])? ?? "iso"
+    let size: u64 = 512
+    if call.arg(["size"]) is .Some((_, v)) { size = v.as_u64() ?? { fail sc.err("'size' must be a whole number that is not negative") } }
+    written_json(.Some(p.clone()), sc.cad.export_scene_to_path(scene, p, view, size, sc.stdio.Rules.from_env().blender_of())?)
+}
+
+priv fn import_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let out = out_path(call, roots)?
+    let i = sc.cad.step.load(step_bytes(call, roots)?)?
+    let scene = i.take_scene()?
+    import_json(i, scene.part_names(), export_tool(call, scene, out)?)
+}
+priv fn cnc_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let input = need(call, "input")?
+    let how = sc.cad.CncOptions { scale_to_mm: call.number("scale_to_mm")? }
+    if call.text(["machine"])? is .Some(name) { how.machine = sc.cad.CncMachine.parse(name)? }
+    if call.text(["material"])? is .Some(name) { how.material = sc.cad.CncMaterial.parse(name)? }
+    if call.number("min_endmill_radius_mm")? is .Some(r) { how.min_endmill_radius_mm = r }
+    cnc_json(cnc_reports(sc.cad.load_model_or_text(input, roots)?, how)?)
+}
+priv fn fit_tool(call: sc.stdio.Request) -> str fails { sc.Error } {
+    if call.text(["fastener"])? is .Some(size) {
+        if std.text.eq_ignore_ascii_case(size, "all") { return "{\"fasteners\":${std.json.encode(sc.cad.metric_fasteners())}}" }
+        return std.json.encode(sc.cad.lookup_metric_fastener(size)?)
+    }
+    let nominal = call.number("nominal_mm")? ?? { fail sc.err("provide either 'fastener' or ('nominal_mm', 'hole', 'shaft')") }
+    std.json.encode(sc.cad.compute_iso_fit(nominal, need(call, "hole")?, need(call, "shaft")?)?)
+}
+priv fn params_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
+    let out = out_path(call, roots)?
+    let script = need(call, "input")?
+    let name = script.trim().clone()
+    if sc.cad.is_file(name) {
+        sc.roots.check_inside_roots(roots, name, "input path")?
+        script = sc.stdio.read_script(name) catch { e => fail sc.err("failed to read '$name': ${sc.stdio.read_error(e)}") }
+    }
+    let changes: Map<str, f64> = Map.new()
+    if call.arg(["overrides"]) is .Some((_, v)) {
+        match v {
+            .Object { keys, values } => for i in 0..keys.len() { changes.insert(keys[i].clone(), values[i].as_f64() ?? { fail sc.err("override '${keys[i]}' must be a number") }) }
+            _ => fail sc.err("'overrides' must be an object")
+        }
+    }
+    let bounds = call.flag("enforce_bounds", true)?
+    let before = sc.cad.extract_params(script)
+    if changes.len() == 0 && out.is_none() { return "{\"schema\":${std.json.encode(before)},\"deltas\":[]}" }
+    let made = sc.cad.eval_with_params(script, changes, bounds, roots)?
+    params_json(made.schema, sc.cad.diff_params(before, changes), made.scene.part_names(), export_tool(call, made.scene, out)?)
+}
+/// A list among the arguments, as `what` for its errors.
+priv fn list<T: std.Json>(v: std.json.Value, what: str) -> Vec<T> fails { sc.Error } {
+    let text = v.encode()
+    std.json.decode<Vec<T>>(text) catch { e => fail sc.err("invalid $what: ${sc.stdio.json_text(e, text)}") }
+}
+priv fn probe_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let input = need(call, "input")?
+    if call.arg(["anchors"]) is .Some((_, v)) {
+        let anchors: Vec<sc.cad.NamedAnchor> = list(v, "anchors")?
+        let near = call.number("pos_tol")? ?? 0.25
+        let far = call.number("detach_tol")? ?? 5.0
+        let tilt = call.number("normal_tol_deg")? ?? 10.0
+        let scene = sc.cad.load_model_or_text(input, roots)?
+        let copies = sc.cad.copies_of(scene)?
+        return "{\"anchors\":${std.json.encode(sc.cad.verify_anchors(sc.cad.views(scene, copies), anchors, near, far, tilt))}}"
+    }
+    let .Some((_, given)) = call.arg(["point"]) else { fail sc.err("provide either 'point': [x,y,z] or 'anchors': [...]") }
+    if given.len() != 3 || !given.is_array() { fail sc.err("'point' must be an array of 3 numbers [x, y, z]") }
+    let c: Vec<f64> = []
+    for i in 0..3u64 { if given.at_view(i) is .Some(v) { c.push(v.as_f64() ?? { fail sc.err("point[$i] must be a number") }) } }
+    let only = call.text(["part"])?
+    std.json.encode(probed(sc.cad.load_model_or_text(input, roots, needs_names(only))?, sc.v3(c[0], c[1], c[2]), only)?)
+}
+priv fn workplane_tool(call: sc.stdio.Request, roots: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let input = need(call, "input")?
+    let .Some((_, v)) = call.arg(["references"]) else { fail sc.err("missing required 'references' array") }
+    let refs: Vec<sc.cad.FaceReference> = list(v, "references")?
+    let scene = sc.cad.load_model_or_text(input, roots)?
+    let copies = sc.cad.copies_of(scene)?
+    "{\"resolutions\":${std.json.encode(sc.cad.verify_workplane_references(sc.cad.views(scene, copies), refs))}}"
+}

@@ -1,0 +1,204 @@
+namespace sc.bool
+
+priv struct Answer { built: Built, nudge: Option<sc.bool.ToolNudge> }
+
+/// How far apart points may lie and still count as one, compared with [`REACH`]. Where one contradicts itself
+/// because something lies just at its limit, another one settles it.
+priv const REACHES: [f64; 5] = [1.0, 0.0625, 16.0, 0.00390625, 256.0]
+/// Meshes with no proof of their own are checked for self-intersection up to this many faces.
+priv const CHECK_LIMIT: u64 = 4096
+
+/// Results with fewer faces are checked by one thread.
+priv const SMALL: u64 = 400
+
+/// The tool's faces must count as newer than all of the base's.
+priv fn naming(base: sc.Mesh, name: str, op_id: u32) -> Naming {
+    let id = op_id
+    for f in base.faces { if f.op_id >= id { id = if f.op_id == std.u32.MAX { f.op_id } else { f.op_id + 1 } } }
+    Naming { op_id: .Some(id), tag: if name.len() > 0 { "bool:$name" } else { "" } }
+}
+
+/// The exact result, or one with a moved tool if `nudging` allows it.
+priv fn answer(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op, nudging: sc.bool.Nudging, regroup: bool, name: Naming) -> Answer needs { std.tasks.Tasks } fails { sc.Error } {
+    // Who asks for every single corner gets the base's own faces.
+    if regroup { if finer_rounds(a, b) is .Some(m) { if solve(m, b, kind, true, name, [m.certified(), b.certified()])? is .Some(x) { return Answer { built: move x, nudge: .None } } } }
+    if untouched(a, b, kind) is .Some(x) { return Answer { built: move x, nudge: .None } }
+    let sure = [a.certified(), b.certified()]
+    if regroup {
+        // Where parts of one operand overlap, some of its faces bound nothing: join the parts first.
+        let one_a = untangled(a, sure[0])?
+        let one_b = untangled(b, sure[1])?
+        if one_a.is_some() || one_b.is_some() { return answer(one_a ?? a.clone(), one_b ?? b.clone(), kind, nudging, true, name)? }
+    }
+    if nudging != .Always { if solve(a, b, kind, regroup, name, sure)? is .Some(x) { return Answer { built: move x, nudge: .None } } }
+    if nudging != .Never {
+        for k in 0..SHIFTS.len() {
+            let (tool, far) = shifted(b, k)
+            if solve(a, tool, kind, regroup, name, [sure[0], tool.certified()])? is .Some(x) { return Answer { built: move x, nudge: .Some(nudge_note(a, b, kind, name.op_id ?? 0, k, far)) } }
+        }
+    }
+    for (m, who) in [(a.clone(), "base"), (b.clone(), "tool")] {
+        if sc.bool.diagnose_bad_edges(m) is .Some(why) { fail sc.err("${word_of(kind)}: the $who is not a closed solid $why") }
+        if sc.bool.has_overlapping_components(m) { fail sc.err("${word_of(kind)}: parts of the $who overlap each other; join them first") }
+        let (hit, spot) = sc.bool.check_self_intersections_with_witness(m, sc.bool.SELF_INTERSECTION_BUDGET)
+        if hit == .Overlap { fail sc.err("${word_of(kind)}: the $who runs through itself near ${place(spot ?? sc.ZERO)}") }
+    }
+    fail sc.err("${word_of(kind)}: the solids have no exact combination; ${sc.bool.diagnose_pair(a, b, kind) ?? "move the tool a little or split it"}")
+}
+
+/// The solid that overlapping parts of one mesh make up together. `.None` when none overlap or some are holes.
+priv fn untangled(m: sc.Mesh, sure: (bool, bool)) -> Option<sc.Mesh> needs { std.tasks.Tasks } fails { sc.Error } {
+    if sure.0 { return .None }
+    let .Some(s) = find_shells(m) else { return .None }
+    if s.volume.any({ v => v <= 0.0 }) { return .None }
+    let .Some(near) = close_shells(s) else { return .None }
+    if shells_overlap(near, sc.bool.SELF_INTERSECTION_BUDGET) != .Overlap { return .None }
+    .Some(join_parts(m, .None)?)
+}
+/// Join the separate skins of a mesh, each made to face outward. Those clear of each other go together.
+priv fn join_parts(m: sc.Mesh, op_id: Option<u32>) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let groups = sc.bool.connected_face_groups(m)
+    if groups.len() < 2 { return m.clone() }
+    let boxes: Vec<sc.Aabb> = Vec.filled(groups.len(), sc.Aabb.empty())
+    for g in 0..groups.len() { for fi in groups[g] { for v in m.faces[fi].ring.view() { boxes[g].include(m.verts[v]) } } }
+    let layers = clear_groups(boxes.clone(), 1e-6 * largest(m.aabb()), false)
+    let out = sc.Mesh.new()
+    for k in 0..layers.len() {
+        let part = m.clone()
+        part.faces.clear()
+        part.smooth_spans.clear()
+        if k > 0 { part.decals.clear() }
+        for g in layers[k] {
+            let volume = 0.0
+            for fi in groups[g] { volume += m.verts[m.faces[fi].ring.at(0)].sub(boxes[g].min).dot(sc.loop_normal(m.verts, m.faces[fi].ring.view())) }
+            for fi in groups[g] {
+                let f = m.faces[fi].clone()
+                if volume < 0.0 {
+                    f.reverse()
+                    if f.surface is .Some(r) { f.surface = .Some(r.flipped()) }
+                }
+                part.faces.push(move f)
+                if m.smooth_spans.len() > 0 { sc.push_span(mut part.smooth_spans, part.faces.len(), m.face_smooth(fi)) }
+            }
+        }
+        part.compact_unused_verts()
+        if k == 0 {
+            out = move part
+            continue
+        }
+        let name = if op_id is .Some(id) { naming(out, "", id.wrapping_add((k - 1).to_u32())) } else { Naming { op_id: .None, tag: "" } }
+        let r = answer(out, part, .Union, .Never, true, name)?
+        out = r.built.mesh
+    }
+    out
+}
+/// Sort things into groups whose boxes are at least `gap` apart. With `in_order`, each joins the group after the last
+/// one it touches, so things that touch keep their order. Without, it joins the first group it touches nothing of: a
+/// long row of things that each touch the next then needs two groups, not one for each.
+priv fn clear_groups(move boxes: Vec<sc.Aabb>, gap: f64, in_order: bool) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let slot = Vec.filled(boxes.len(), 0u64)
+    // For each group, the last thing that touched something in it, plus one.
+    let touched: Vec<u64> = []
+    let tree = sc.bvh.build(boxes.clone())
+    for i in 0..boxes.len() {
+        let last: u64 = 0
+        if boxes[i].is_valid() {
+            tree.each_near_box(boxes[i], gap) { j =>
+                if j < i {
+                    touched[slot[j]] = i + 1
+                    last = std.num.max(last, slot[j] + 1)
+                }
+            }
+        }
+        let at: u64 = if in_order { last } else { 0 }
+        if !in_order { while at < last && touched[at] == i + 1 { at += 1 } }
+        slot[i] = at
+        if at == out.len() {
+            out.push([])
+            touched.push(0)
+        }
+        out[at].push(i)
+    }
+    out
+}
+
+/// The result where the solids cannot meet: one is empty, or their boxes share no space.
+priv fn untouched(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op) -> Option<Built> {
+    let p = a.aabb()
+    let q = b.aabb()
+    if kind is .Union {
+        if a.faces.is_empty() { return .Some(as_it_is(b, true)) }
+        return if b.faces.is_empty() { .Some(as_it_is(a, false)) } else { .None }
+    }
+    let lo = p.min.max(q.min)
+    let hi = p.max.min(q.max)
+    if a.faces.len() > 0 && b.faces.len() > 0 && lo.x < hi.x && lo.y < hi.y && lo.z < hi.z { return .None }
+    if kind is .Difference { return .Some(as_it_is(a, false)) }
+    .Some(Built { mesh: sc.Mesh.new(), from: [] })
+}
+priv fn as_it_is(m: sc.Mesh, tool: bool) -> Built {
+    Built { mesh: m.clone(), from: [if tool { sc.bool.Source.Tool(i) } else { sc.bool.Source.Base(i) } for i in 0..m.faces.len()] }
+}
+priv fn checks_of(r: Built, whole: bool, clean: bool, near: sc.Aabb) -> (sc.Print, bool, bool) needs { std.tasks.Tasks } {
+    (r.mesh.fingerprint(), !whole || is_whole(r.mesh), !clean || !runs_into_itself(r, near))
+}
+
+/// Combine at the first reach whose result holds up. `.None` when there is none. `sure` is what `certified` says of both.
+priv fn solve(a: sc.Mesh, b: sc.Mesh, kind: sc.bool.Op, regroup: bool, name: Naming, sure: [(bool, bool); 2]) -> Option<Built> needs { std.tasks.Tasks } fails { sc.Error } {
+    let (clean_a, whole_a) = proven(a, sure[0])
+    let (clean_b, whole_b) = proven(b, sure[1])
+    let base = reach_of(a, b)
+    let p = a.aabb()
+    let q = b.aabb()
+    let shared = sc.Aabb { min: p.min.max(q.min), max: p.max.min(q.max) }
+    let lost = ""
+    let spare: Option<Built> = .None
+    for k in REACHES {
+        let r = match try combine(a, b, kind, k * base, regroup, name) {
+            .Ok(.Some(r)) => r
+            .Ok(.None) => continue
+            .Err(e) => {
+                lost = e.msg
+                continue
+            }
+        }
+        if r.blurred {
+            if lost_part(a, b, kind, r.mesh) is .Some(why) {
+                lost = move why
+                continue
+            }
+        }
+        // Two closed solids give a closed one, unless one of them covers some place twice or points close by were
+        // told apart in one place and taken as one in another.
+        let whole = whole_a && whole_b && r.mesh.faces.len() > 0
+        // Two clean solids give a clean result. If this one runs through itself, points close by were moved too far.
+        let clean = clean_a && clean_b
+        let near = shared.grown(4.0 * k * base)
+        let (print, stays_whole, stays_clean) = if r.mesh.faces.len() < SMALL { checks_of(r, whole, clean, near) } else {
+            // Nearly every result passes both, so in a large one they are looked for side by side.
+            scope {
+                let printed = fork { r.mesh.fingerprint() }
+                let kept = fork { !whole || is_whole(r.mesh) }
+                let is_clear = !clean || !runs_into_itself(r, near)
+                (std.tasks.Task.join_ok(move printed), std.tasks.Task.join_ok(move kept), is_clear)
+            }
+        }
+        if !stays_whole { continue }
+        if !stays_clean {
+            if spare is .None { spare = .Some(move r) }
+            continue
+        }
+        r.mesh.certify_as(print, clean, whole)
+        return .Some(move r)
+    }
+    if spare is .None && lost.len() > 0 { fail sc.err(lost) }
+    spare
+}
+/// Whether a mesh is `(free of self-intersections, closed with one fan of faces round every point)`.
+priv fn proven(m: sc.Mesh, sure: (bool, bool)) -> (bool, bool) needs { std.tasks.Tasks } {
+    let (clean, whole) = sure
+    (clean || (m.faces.len() <= CHECK_LIMIT && sc.bool.check_self_intersections(m, sc.bool.SELF_INTERSECTION_BUDGET) == .Clear), whole || is_whole(m))
+}
+/// Is every edge shared by two faces that run opposite ways, and every point surrounded by a single fan?
+priv fn is_whole(m: sc.Mesh) -> bool { m.walks_round { _, _ => } }

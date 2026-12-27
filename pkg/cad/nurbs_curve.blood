@@ -1,0 +1,219 @@
+namespace sc.cad.nurbs
+
+/// A rational curve made of polynomial pieces.
+@derive(Eq) pub struct Curve { pub degree: u64, pub knots: Vec<f64>, pub points: Vec<sc.V3>, pub weights: Vec<f64> }
+
+/// Build a curve. Without weights every control point counts the same.
+pub fn Curve.new(degree: u64, move knots: Vec<f64>, move points: Vec<sc.V3>, weights: Option<Vec<f64>>) -> sc.cad.nurbs.Curve fails { sc.Error } {
+    let n = points.len()
+    if degree == 0 || degree >= n || degree > MAX_DEGREE {
+        fail bad("invalid NURBS degree $degree for $n control points (max degree $MAX_DEGREE)")
+    }
+    check_knots(knots, degree, n, "t")?
+    let w = if weights is .Some(given) { given.clone() } else { Vec.filled(n, 1.0) }
+    if w.len() != n { fail bad("NURBS weight count ${w.len()} != $n control points") }
+    check_weights(w)?
+    sc.cad.nurbs.Curve { degree, knots: move knots, points: move points, weights: move w }
+}
+/// Build a curve from knots stored as distinct values and repeat counts, as a STEP file has them.
+pub fn Curve.from_step_knots(degree: u64, mults: [u64], unique: [f64], move points: Vec<sc.V3>, weights: Option<Vec<f64>>) -> sc.cad.nurbs.Curve fails { sc.Error } {
+    let n = points.len()
+    if degree == 0 || degree >= n || degree > MAX_DEGREE {
+        fail bad("invalid NURBS degree $degree for $n control points (max degree $MAX_DEGREE)")
+    }
+    let knots = expand_knots(mults, unique, n + degree + 1)?
+    sc.cad.nurbs.Curve.new(degree, move knots, move points, weights)?
+}
+
+pub fn Curve.domain(c: sc.cad.nurbs.Curve) -> (f64, f64) { (c.knots[c.degree], c.knots[c.points.len()]) }
+
+/// The point at `t` and its slope. Outside the range the nearer end counts. Where two pieces meet in a corner,
+/// the slope is that of the piece after it.
+pub fn Curve.eval_with_slope(c: sc.cad.nurbs.Curve, t: f64) -> (sc.V3, sc.V3) { c.eval_on(t, .After) }
+priv fn Curve.eval_on(c: sc.cad.nurbs.Curve, t: f64, side: sc.cad.nurbs.Side) -> (sc.V3, sc.V3) {
+    let (t0, t1) = c.domain()
+    let b = basis_at(c.knots, c.degree, c.points.len(), std.f64.clamp(t, t0, t1), side)
+    // Measured from the control point that counts most, so an end point comes out exactly.
+    let top = -1.0
+    let near = sc.ZERO
+    for i in 0..c.degree + 1 {
+        let x = b.value[i] * c.weights[b.first + i]
+        if x > top {
+            top = x
+            near = c.points[b.first + i]
+        }
+    }
+    let a = sc.ZERO
+    let da = sc.ZERO
+    let w = 0.0
+    let dw = 0.0
+    for i in 0..c.degree + 1 {
+        let p = c.points[b.first + i].sub(near)
+        let x = b.value[i] * c.weights[b.first + i]
+        let dx = b.slope[i] * c.weights[b.first + i]
+        a = a.add_scaled(p, x)
+        da = da.add_scaled(p, dx)
+        w += x
+        dw += dx
+    }
+    let q = a.div(w)
+    (near.add(q), da.sub(q.scale(dw)).div(w))
+}
+pub fn Curve.eval(c: sc.cad.nurbs.Curve, t: f64) -> sc.V3 { c.eval_with_slope(t).0 }
+
+/// The control points span this box diagonal, a measure of size that costs no evaluation.
+priv fn Curve.size(c: sc.cad.nurbs.Curve) -> f64 { sc.Aabb.of(c.points).size().len() }
+
+/// Parameters from `t0` to `t1` (either way round) close enough that the curve turns less than `turn_deg`
+/// from one to the next. Every knot in between is one of them, so corners are kept.
+pub fn Curve.params_between(c: sc.cad.nurbs.Curve, t0: f64, t1: f64, turn_deg: f64) -> Vec<f64> {
+    let lo = std.f64.min(t0, t1)
+    let hi = std.f64.max(t0, t1)
+    let stops: Vec<f64> = [lo]
+    stops.append_copy(inner_knots(c.knots, lo, hi, 1))
+    if hi > lo { stops.push(hi) }
+    // Two halves of one step turn half as much as two whole steps.
+    let limit = std.f64.cos(sc.radians(0.5 * turn_deg))
+    let tiny = 1e-9 * c.size()
+    // A long file could ask for millions of points; pieces stay few enough to read any real curve.
+    let per_span = std.num.clamp(4096 / stops.len(), 1, 64)
+    let out: Vec<f64> = [lo]
+    for i in 1..stops.len() {
+        let a = stops[i - 1]
+        let b = stops[i]
+        let n = std.num.min(c.degree, per_span)
+        while n * 2 <= per_span && c.degree > 1 && !c.is_smooth(a, b, n, limit, tiny) { n *= 2 }
+        for k in 1..n { out.push(a + (b - a) * (k.to_f64() / n.to_f64())) }
+        out.push(b)
+    }
+    if t0 > t1 { out.reverse() }
+    out
+}
+/// Whether `n` even chords between knots `a` and `b` each turn little against the next half chord.
+priv fn Curve.is_smooth(c: sc.cad.nurbs.Curve, a: f64, b: f64, n: u64, limit: f64, tiny: f64) -> bool {
+    let halves = 2 * n
+    let prev = c.eval(a)
+    let before = sc.ZERO
+    for i in 1..halves + 1 {
+        let p = c.eval(a + (b - a) * (i.to_f64() / halves.to_f64()))
+        let step = p.sub(prev)
+        if i > 1 && step.len() > tiny && before.len() > tiny && step.dot(before) < limit * step.len() * before.len() { return false }
+        before = step
+        prev = p
+    }
+    true
+}
+
+/// Fewest steps for a smooth stretch, however little it turns. Arcs get as many.
+const LEAST_STEPS: u64 = 4
+
+/// Parameters from `t0` to `t1` (either way round) that share out all the turning in between evenly, so that a
+/// smooth curve gets as many points as an arc that turns as much, whatever the number of its knots. Corners and
+/// knots that could hold one are always among them.
+pub fn Curve.turns_between(c: sc.cad.nurbs.Curve, t0: f64, t1: f64, turn_deg: f64) -> Vec<f64> {
+    let all = c.params_between(t0, t1, turn_deg)
+    let n = all.len()
+    let firm = inner_knots(c.knots, std.f64.min(t0, t1), std.f64.max(t0, t1), c.degree)
+    if t0 > t1 { firm.reverse() }
+    let at = [c.eval(t) for t in all]
+    let tiny = 1e-9 * c.size()
+    let out: Vec<f64> = [all[0]]
+    // How far the curve has turned at the middle of each step of the present stretch.
+    let turned: Vec<f64> = []
+    let from: u64 = 0
+    let next_firm: u64 = 0
+    for i in 1..n {
+        if turned.is_empty() { turned.push(0.0) }
+        let bend = 0.0
+        if i + 1 < n {
+            let (a, b) = (at[i].sub(at[i - 1]), at[i + 1].sub(at[i]))
+            if a.len() > tiny && b.len() > tiny { bend = sc.degrees(std.f64.atan2(a.cross(b).len(), a.dot(b))) }
+        }
+        let is_firm = next_firm < firm.len() && firm[next_firm] == all[i]
+        if is_firm { next_firm += 1 }
+        if i + 1 < n && !is_firm && bend <= 1.01 * turn_deg {
+            turned.push(turned[turned.len() - 1] + bend)
+            continue
+        }
+        share_out(all[from..i + 1], turned, turn_deg, mut out)
+        turned.clear()
+        from = i
+    }
+    out
+}
+/// Add the parameters after the first for one smooth stretch. `ts` are close steps along it, and `turned` tells how
+/// far the curve has turned at the middle of each.
+priv fn share_out(ts: [f64], turned: [f64], turn_deg: f64, mut out: Vec<f64>) {
+    let last = turned.len() - 1
+    // Before the first middle and after the last one the curve goes on turning as it does beside them.
+    let low = if last > 0 { -0.5 * turned[1] } else { 0.0 }
+    let high = if last > 0 { turned[last] + 0.5 * (turned[last] - turned[last - 1]) } else { 0.0 }
+    let steps = std.num.max(std.f64.ceil((high - low) / turn_deg - 1e-9).to_u64(), LEAST_STEPS)
+    if steps >= ts.len() - 1 || !(high > low) {
+        for t in ts[1..ts.len()] { out.push(t) }
+        return
+    }
+    let k: u64 = 0
+    for s in 1..steps {
+        let goal = low + (high - low) * (s.to_f64() / steps.to_f64())
+        while k <= last && turned[k] < goal { k += 1 }
+        let (t_a, a) = if k == 0 { (ts[0], low) } else { (0.5 * (ts[k - 1] + ts[k]), turned[k - 1]) }
+        let (t_b, b) = if k > last { (ts[last + 1], high) } else { (0.5 * (ts[k] + ts[k + 1]), turned[k]) }
+        out.push(if b > a { t_a + (t_b - t_a) * ((goal - a) / (b - a)) } else { t_b })
+    }
+    out.push(ts[last + 1])
+}
+
+/// `segs + 1` points at even parameters over the whole curve.
+pub fn Curve.sample(c: sc.cad.nurbs.Curve, segs: u64) -> Vec<sc.V3> {
+    let (t0, t1) = c.domain()
+    let n = std.num.max(segs, 1)
+    [c.eval(if i == n { t1 } else { t0 + (t1 - t0) * (i.to_f64() / n.to_f64()) }) for i in 0..n + 1]
+}
+
+/// The parameter whose point lies nearest `p`, and how far away that point is.
+pub fn Curve.nearest(c: sc.cad.nurbs.Curve, p: sc.V3) -> (f64, f64) {
+    let (t0, t1) = c.domain()
+    let steps = c.params_between(t0, t1, 15.0)
+    let best = t0
+    let least = std.f64.INFINITY
+    // Along one short step the distance falls and then rises, so its lowest point is at an end or
+    // where the curve runs square to the line to `p`.
+    let start = c.approach(p, t0, .After)
+    for i in 1..steps.len() {
+        let a = steps[i - 1]
+        let b = steps[i]
+        let end = c.approach(p, b, .Before)
+        if start.dist < least {
+            least = start.dist
+            best = a
+        }
+        if start.closing > 0.0 && end.closing < 0.0 {
+            let (t, d) = c.lowest(p, a, b)
+            if d < least {
+                least = d
+                best = t
+            }
+        }
+        start = c.approach(p, b, .After)
+    }
+    if start.dist < least { (t1, start.dist) } else { (best, least) }
+}
+/// How far the curve is from a point, and whether moving on brings it nearer (`closing` above zero).
+@derive(Copy) struct Approach { dist: f64, closing: f64 }
+priv fn Curve.approach(c: sc.cad.nurbs.Curve, p: sc.V3, t: f64, side: sc.cad.nurbs.Side) -> sc.cad.nurbs.Approach {
+    let (q, slope) = c.eval_on(t, side)
+    let gap = p.sub(q)
+    sc.cad.nurbs.Approach { dist: gap.len(), closing: gap.dot(slope) }
+}
+/// Halve the step until the turning point between nearing and leaving is as exact as a double allows.
+priv fn Curve.lowest(c: sc.cad.nurbs.Curve, p: sc.V3, from: f64, to: f64) -> (f64, f64) {
+    let a = from
+    let b = to
+    loop {
+        let mid = 0.5 * (a + b)
+        let m = c.approach(p, mid, .After)
+        if m.dist == 0.0 || !(mid > a && mid < b) { return (mid, m.dist) }
+        if m.closing > 0.0 { a = mid } else { b = mid }
+    }
+}

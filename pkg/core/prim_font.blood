@@ -1,0 +1,344 @@
+namespace sc.prim
+
+/// A stretch of the file. Every read is checked against its end.
+@derive(Copy) priv struct Table { at: u64, len: u64 }
+
+/// The parts of a TrueType file that drawing text needs.
+priv struct Font { units: f64, long_loca: bool, glyphs: u64, metrics: u64, cmap: Table, loca: Table, glyf: Table, hmtx: Table }
+
+priv fn u8_at(data: [u8], t: Table, off: u64) -> Option<u64> { if off < t.len { .Some(data[t.at + off].to_u64()) } else { .None } }
+priv fn u16_at(data: [u8], t: Table, off: u64) -> Option<u64> {
+    if t.len < 2 || off > t.len - 2 { return .None }
+    .Some(data[t.at + off].to_u64() * 256 + data[t.at + off + 1].to_u64())
+}
+priv fn u32_at(data: [u8], t: Table, off: u64) -> Option<u64> {
+    if t.len < 4 || off > t.len - 4 { return .None }
+    let high = u16_at(data, t, off) ?? 0
+    .Some(high * 65_536 + (u16_at(data, t, off + 2) ?? 0))
+}
+priv fn signed(v: u64, bits: u64) -> i64 { if v < 1 << (bits - 1) { v.to_i64() } else { v.to_i64() - (1 << bits).to_i64() } }
+
+/// Find the tables of a font and check its header.
+priv fn open_font(data: [u8]) -> Font fails { sc.Error } {
+    if data.len() < 12 { fail sc.err("font: file too short to be a TrueType (.ttf) font") }
+    let file = Table { at: 0, len: data.len() }
+    let kind = u32_at(data, file, 0) ?? 0
+    if kind == 0x4f54544f { fail sc.err("font: OpenType CFF (.otf) outlines are not supported; provide a TrueType (.ttf) font") }
+    if kind != 0x00010000 && kind != 0x74727565 { fail sc.err("font: unrecognized header (expected TrueType .ttf)") }
+    let tables: Map<u64, Table> = Map.new()
+    for i in 0..u16_at(data, file, 4) ?? 0 {
+        let entry = 12 + 16 * i
+        let name = u32_at(data, file, entry) ?? fail sc.err("font: truncated table directory")
+        let at = u32_at(data, file, entry + 8) ?? fail sc.err("font: bad table offset")
+        let len = u32_at(data, file, entry + 12) ?? fail sc.err("font: bad table length")
+        if at <= data.len() && len <= data.len() - at { tables.insert(name, Table { at, len }) }
+    }
+    let head = tables.lookup(0x68656164) ?? fail sc.err("font: missing 'head' table")
+    let maxp = tables.lookup(0x6d617870) ?? fail sc.err("font: missing 'maxp' table")
+    let hhea = tables.lookup(0x68686561) ?? fail sc.err("font: missing 'hhea' table")
+    let cmap = tables.lookup(0x636d6170) ?? fail sc.err("font: missing 'cmap' table")
+    let loca = tables.lookup(0x6c6f6361) ?? fail sc.err("font: missing 'loca' table")
+    let glyf = tables.lookup(0x676c7966) ?? fail sc.err("font: missing 'glyf' table (not TrueType outlines)")
+    let hmtx = tables.lookup(0x686d7478) ?? fail sc.err("font: missing 'hmtx' table")
+    let units = u16_at(data, head, 18) ?? fail sc.err("font: truncated head")
+    if units < 16 { fail sc.err("font: invalid unitsPerEm") }
+    Font {
+        units: units.to_f64()
+        long_loca: (u16_at(data, head, 50) ?? fail sc.err("font: truncated head")) != 0
+        glyphs: u16_at(data, maxp, 4) ?? fail sc.err("font: truncated maxp")
+        metrics: u16_at(data, hhea, 34) ?? fail sc.err("font: truncated hhea")
+        cmap, loca, glyf, hmtx
+    }
+}
+
+/// The glyph that shows character `c`, or glyph 0, the font's picture for a missing one.
+priv fn glyph_of(data: [u8], f: Font, c: u64) -> u64 {
+    let short: Option<u64> = .None
+    let long: Option<u64> = .None
+    for i in 0..u16_at(data, f.cmap, 2) ?? 0 {
+        let .Some(platform) = u16_at(data, f.cmap, 4 + 8 * i) else { break }
+        let .Some(at) = u32_at(data, f.cmap, 8 + 8 * i) else { break }
+        if platform != 0 && platform != 3 { continue }
+        let format = u16_at(data, f.cmap, at) ?? 0
+        if format == 12 { long = .Some(at) }
+        if format == 4 && short.is_none() { short = .Some(at) }
+    }
+    let found: u64 = 0
+    if long is .Some(at) { found = long_lookup(data, f.cmap, at, c) }
+    if found == 0 && short is .Some(at) { found = short_lookup(data, f.cmap, at, c) }
+    if found < f.glyphs { found } else { 0 }
+}
+/// Look `c` up in a format 12 list: (first character, last character, first glyph).
+priv fn long_lookup(data: [u8], cmap: Table, at: u64, c: u64) -> u64 {
+    for g in 0..u32_at(data, cmap, at + 12) ?? 0 {
+        let entry = at + 16 + 12 * g
+        let .Some(glyph) = u32_at(data, cmap, entry + 8) else { return 0 }
+        let first = u32_at(data, cmap, entry) ?? 0
+        if c >= first && c <= (u32_at(data, cmap, entry + 4) ?? 0) { return glyph + (c - first) }
+    }
+    0
+}
+/// Look `c` up in a format 4 list, which holds four columns one after the other: last characters, first
+/// characters, steps from character to glyph, and offsets into a list of glyphs behind them.
+priv fn short_lookup(data: [u8], cmap: Table, at: u64, c: u64) -> u64 {
+    let count = (u16_at(data, cmap, at + 6) ?? 0) / 2
+    for s in 0..count {
+        let last = u16_at(data, cmap, at + 14 + 2 * s) ?? 0
+        let first = u16_at(data, cmap, at + 16 + 2 * (count + s)) ?? 0
+        if c < first || c > last { continue }
+        let step = u16_at(data, cmap, at + 16 + 2 * (2 * count + s)) ?? 0
+        let here = at + 16 + 2 * (3 * count + s)
+        let offset = u16_at(data, cmap, here) ?? 0
+        let glyph = if offset == 0 { c } else { u16_at(data, cmap, here + offset + 2 * (c - first)) ?? 0 }
+        return if offset != 0 && glyph == 0 { 0 } else { (glyph + step) % 65_536 }
+    }
+    0
+}
+/// How far the pen moves on after a glyph.
+priv fn advance_of(data: [u8], f: Font, glyph: u64) -> f64 {
+    let row = std.num.min(glyph, if f.metrics > 0 { f.metrics - 1 } else { 0 })
+    (u16_at(data, f.hmtx, 4 * row) ?? (0.5 * f.units).to_u64()).to_f64()
+}
+
+/// A point of a glyph's outline. One that is not `on` the curve pulls it like a control point.
+@derive(Copy) priv struct Dot { at: sc.V2, on: bool }
+
+/// Far more points than any real letter has. It stops a broken font from drawing for ever.
+priv const MAX_DOTS: u64 = 10_000
+
+priv fn damaged(glyph: u64) -> sc.Error { sc.err("font: the outline of glyph ${glyph} is damaged") }
+
+/// The contours of a glyph in font units. `left` counts down the points it may still have.
+priv fn glyph_dots(data: [u8], f: Font, glyph: u64, depth: u64, mut left: u64) -> Vec<Vec<Dot>> fails { sc.Error } {
+    if glyph >= f.glyphs { return [] }
+    let from: u64 = 0
+    let to: u64 = 0
+    if f.long_loca {
+        from = u32_at(data, f.loca, 4 * glyph) ?? fail damaged(glyph)
+        to = u32_at(data, f.loca, 4 * glyph + 4) ?? fail damaged(glyph)
+    } else {
+        from = 2 * (u16_at(data, f.loca, 2 * glyph) ?? fail damaged(glyph))
+        to = 2 * (u16_at(data, f.loca, 2 * glyph + 2) ?? fail damaged(glyph))
+    }
+    if to <= from { return [] }
+    if to > f.glyf.len { fail damaged(glyph) }
+    let g = Table { at: f.glyf.at + from, len: to - from }
+    let count = signed(u16_at(data, g, 0) ?? fail damaged(glyph), 16)
+    if count < 0 { compound_dots(data, f, g, glyph, depth, mut left)? } else { simple_dots(data, g, glyph, count.to_u64(), mut left)? }
+}
+priv fn spend(mut left: u64, n: u64, glyph: u64) fails { sc.Error } {
+    if n > left { fail sc.err("font: glyph ${glyph} has more than ${MAX_DOTS} points") }
+    left -= n
+}
+
+priv fn simple_dots(data: [u8], g: Table, glyph: u64, contours: u64, mut left: u64) -> Vec<Vec<Dot>> fails { sc.Error } {
+    if contours == 0 { return [] }
+    let ends: Vec<u64> = []
+    for c in 0..contours {
+        let end = u16_at(data, g, 10 + 2 * c) ?? fail damaged(glyph)
+        if c > 0 && end < ends[c - 1] { fail damaged(glyph) }
+        ends.push(end)
+    }
+    let count = ends[contours - 1] + 1
+    spend(mut left, count, glyph)?
+    // Hints for small sizes come first and are not needed.
+    let at = 12 + 2 * contours + (u16_at(data, g, 10 + 2 * contours) ?? fail damaged(glyph))
+    let flags: Vec<u64> = []
+    while flags.len() < count {
+        let flag = u8_at(data, g, at) ?? fail damaged(glyph)
+        at += 1
+        let times: u64 = 1
+        if flag & 8 != 0 {
+            times += u8_at(data, g, at) ?? fail damaged(glyph)
+            at += 1
+        }
+        for _ in 0..std.num.min(times, count - flags.len()) { flags.push(flag) }
+    }
+    let xs = coordinates(data, g, glyph, flags, 2, 16, mut at)?
+    let ys = coordinates(data, g, glyph, flags, 4, 32, mut at)?
+    let out: Vec<Vec<Dot>> = []
+    let first: u64 = 0
+    for end in ends {
+        out.push([Dot { at: sc.v2(xs[i], ys[i]), on: flags[i] & 1 != 0 } for i in first..end + 1])
+        first = end + 1
+    }
+    out
+}
+/// One coordinate of every point, stored as steps. `short` marks a one-byte step, whose sign is then in
+/// `same`; without it `same` means no step at all.
+priv fn coordinates(data: [u8], g: Table, glyph: u64, flags: [u64], short: u64, same: u64, mut at: u64) -> Vec<f64> fails { sc.Error } {
+    let out: Vec<f64> = []
+    let here: i64 = 0
+    for f in flags {
+        if f & short != 0 {
+            let step = (u8_at(data, g, at) ?? fail damaged(glyph)).to_i64()
+            here += if f & same != 0 { step } else { -step }
+            at += 1
+        } else if f & same == 0 {
+            here += signed(u16_at(data, g, at) ?? fail damaged(glyph), 16)
+            at += 2
+        }
+        out.push(here.to_f64())
+    }
+    out
+}
+
+/// A glyph put together from others, each moved, scaled or turned.
+priv fn compound_dots(data: [u8], f: Font, g: Table, glyph: u64, depth: u64, mut left: u64) -> Vec<Vec<Dot>> fails { sc.Error } {
+    if depth >= 6 { fail sc.err("font: glyph ${glyph} is built from parts nested too deeply") }
+    let out: Vec<Vec<Dot>> = []
+    let at: u64 = 10
+    let more = true
+    while more {
+        spend(mut left, 1, glyph)?
+        let flags = u16_at(data, g, at) ?? fail damaged(glyph)
+        let part = u16_at(data, g, at + 2) ?? fail damaged(glyph)
+        let wide = flags & 1 != 0
+        let bits: u64 = if wide { 16 } else { 8 }
+        let a = (if wide { u16_at(data, g, at + 4) } else { u8_at(data, g, at + 4) }) ?? fail damaged(glyph)
+        let b = (if wide { u16_at(data, g, at + 6) } else { u8_at(data, g, at + 5) }) ?? fail damaged(glyph)
+        at += 4 + bits / 4
+        // The columns of the 2x2 matrix the part is multiplied by.
+        let numbers: u64 = if flags & 0x08 != 0 { 1 } else if flags & 0x40 != 0 { 2 } else if flags & 0x80 != 0 { 4 } else { 0 }
+        let k: Vec<f64> = []
+        for i in 0..numbers { k.push(signed(u16_at(data, g, at + 2 * i) ?? fail damaged(glyph), 16).to_f64() / 16_384.0) }
+        at += 2 * numbers
+        let x = match numbers { 0 => sc.v2(1.0, 0.0), 4 => sc.v2(k[0], k[1]), _ => sc.v2(k[0], 0.0) }
+        let y = match numbers { 0 => sc.v2(0.0, 1.0), 1 => sc.v2(0.0, k[0]), 2 => sc.v2(0.0, k[1]), _ => sc.v2(k[2], k[3]) }
+
+        let dots = glyph_dots(data, f, part, depth + 1, mut left)?
+        for c in mut dots { for d in mut c { d.at = x.scale(d.at.x).add(y.scale(d.at.y)) } }
+        let shift = sc.v2(0.0, 0.0)
+        if flags & 2 != 0 {
+            shift = sc.v2(signed(a, bits).to_f64(), signed(b, bits).to_f64())
+            if flags & 0x800 != 0 { shift = sc.v2(shift.x * x.len(), shift.y * y.len()) }
+        } else if dot_number(out, a) is .Some(p) && dot_number(dots, b) is .Some(q) {
+            // The part is hung by one of its points from a point already placed.
+            shift = p.sub(q)
+        }
+        for c in mut dots {
+            for d in mut c { d.at = d.at.add(shift) }
+            out.push(c.clone())
+        }
+        more = flags & 0x20 != 0
+    }
+    out
+}
+priv fn dot_number(contours: [Vec<Dot>], n: u64) -> Option<sc.V2> {
+    let i = n
+    for c in contours {
+        if i < c.len() { return .Some(c[i].at) }
+        i -= c.len()
+    }
+    .None
+}
+
+/// Straight pieces for each curve of a glyph.
+priv const CURVE_STEPS: u64 = 4
+
+/// One piece of a letter's outline: on to `to`, straight, or as a parabola pulled towards `pull`.
+@derive(Copy, Show) pub struct Stroke { pub to: sc.V2, pub pull: Option<sc.V2> }
+/// A closed outline: a starting point and the pieces that lead back to it.
+pub struct Contour { pub from: sc.V2, pub strokes: Vec<Stroke> }
+
+/// Between two control points lies a point of the curve that the font leaves out.
+priv fn contour_of(dots: [Dot]) -> Contour {
+    let n = dots.len()
+    if n < 2 { return Contour { from: sc.v2(0.0, 0.0), strokes: [] } }
+    let first: u64 = 0
+    while first < n && !dots[first].on { first += 1 }
+    let start = if first < n { dots[first].at } else { dots[n - 1].at.lerp(dots[0].at, 0.5) }
+    let rest: Vec<Dot> = if first < n { [dots[(first + k) % n] for k in 1..n] } else { dots.to_vec() }
+    rest.push(Dot { at: start, on: true })
+    let out = Contour { from: start, strokes: [] }
+    let pull: Option<sc.V2> = .None
+    for d in rest {
+        if pull is .Some(c) { out.strokes.push(Stroke { to: if d.on { d.at } else { c.lerp(d.at, 0.5) }, pull }) } else if d.on { out.strokes.push(Stroke { to: d.at, pull: .None }) }
+        pull = if d.on { .None } else { .Some(d.at) }
+    }
+    out
+}
+/// The outlines of a line of text as the font draws them, for an em square of side 1, with the pen starting at 0.
+/// Strokes that overlap are left that way.
+pub fn text_curves(text: str, font: [u8]) -> Vec<Contour> fails { sc.Error } {
+    let f = open_font(font)?
+    let k = 1.0 / f.units
+    let out: Vec<Contour> = []
+    let pen = 0.0
+    for c in text.chars() {
+        let glyph = glyph_of(font, f, c.to_u64())
+        if glyph == 0 && c.to_u64() > 32 {
+            let missing = ""
+            missing.push_char(c)
+            fail sc.err("the font has no '$missing'")
+        }
+        let left = MAX_DOTS
+        for dots in glyph_dots(font, f, glyph, 0, mut left)? {
+            let line = contour_of(dots)
+            if line.strokes.is_empty() { continue }
+            let at = sc.v2(pen, 0.0)
+            out.push(Contour { from: line.from.add(at).scale(k), strokes: [Stroke { to: s.to.add(at).scale(k), pull: if s.pull is .Some(q) { .Some(q.add(at).scale(k)) } else { .None } } for s in line.strokes] })
+        }
+        pen += advance_of(font, f, glyph)
+    }
+    out
+}
+/// A contour as a polygon.
+priv fn flattened(dots: [Dot]) -> Vec<sc.V2> {
+    let line = contour_of(dots)
+    let out: Vec<sc.V2> = []
+    let here = line.from
+    for s in line.strokes {
+        if s.pull is .Some(c) {
+            for i in 0..CURVE_STEPS {
+                let t = i.to_f64() / CURVE_STEPS.to_f64()
+                push_apart(mut out, here.lerp(c, t).lerp(c.lerp(s.to, t), t))
+            }
+        } else { push_apart(mut out, here) }
+        here = s.to
+    }
+    while out.len() > 1 && out[0].sub(out[out.len() - 1]).len() < 1e-4 { let _ = out.try_pop() }
+    out
+}
+priv fn push_apart(mut out: Vec<sc.V2>, p: sc.V2) { if out.is_empty() || out[out.len() - 1].sub(p).len() > 1e-4 { out.push(p) } }
+
+/// The outlines of a line of text in font units: outer ones counter-clockwise, holes clockwise. Strokes
+/// that overlap, within a letter or between letters, become one.
+priv fn text_outlines(data: [u8], f: Font, text: str) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    let all: Vec<Vec<sc.V2>> = []
+    let pen = 0.0
+    for c in text.chars() {
+        let glyph = glyph_of(data, f, c.to_u64())
+        let left = MAX_DOTS
+        let polys: Vec<Vec<sc.V2>> = []
+        for dots in glyph_dots(data, f, glyph, 0, mut left)? {
+            let p = flattened(dots)
+            if p.len() >= 3 && std.f64.abs(sc.sketch.signed_area(p)) > 1e-6 { polys.push(move p) }
+        }
+        for p in sc.sketch.filled(polys)? { all.push([sc.v2(q.x + pen, q.y) for q in p]) }
+        pen += advance_of(data, f, glyph)
+    }
+    sc.sketch.filled(all)?
+}
+
+/// Raised letters from a TrueType font, centred about the origin. `height` is the size of the font's em
+/// square, a little more than a capital letter; `depth` is how thick they are.
+pub fn text_3d_ttf(text: str, font: [u8], height: f64, depth: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if !std.f64.is_finite(height) || height <= 1e-6 { fail sc.err("text3d: height must be finite and > 0 (got ${sc.num(height)})") }
+    if !std.f64.is_finite(depth) || depth <= 1e-6 { fail sc.err("text3d: depth must be finite and > 0 (got ${sc.num(depth)})") }
+    let f = open_font(font)?
+    let scale = height / f.units
+    let loops: Vec<Vec<sc.V2>> = []
+    for l in text_outlines(font, f, text)? { loops.push([p.scale(scale) for p in l]) }
+    if loops.is_empty() { fail sc.err("text3d: font produced no outline geometry for '$text'") }
+    let nest = sc.sketch.nest_of(loops)
+    let m = sc.Mesh.new()
+    for i in 0..loops.len() {
+        if nest[i].depth % 2 != 0 { continue }
+        let holes = [loops[j].clone() for j in 0..loops.len() if nest[j].parent == .Some(i)]
+        m.append(sc.curve.extrude_2d_with_holes(loops[i], holes, -0.5 * depth, 0.5 * depth, op_id)?)
+    }
+    let bb = m.aabb()
+    m.translate(sc.v3(-0.5 * (bb.min.x + bb.max.x), -0.5 * (bb.min.y + bb.max.y), 0.0))
+    m
+}

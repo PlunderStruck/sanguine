@@ -1,0 +1,268 @@
+namespace sc.fmt.vox
+
+/// One little cube: its corner and its colour's number.
+@derive(Copy) priv struct Cube { x: u8, y: u8, z: u8, color: u8 }
+
+/// The colours of a file that has none of its own: steps of red, green and blue, then greys.
+priv fn standard_colors() -> Vec<[u8; 4]> {
+    let out: Vec<[u8; 4]> = [[0, 0, 0, 0]]
+    for i in 0..216u64 { out.push([((5 - i / 36) * 51).to_u8(), ((5 - i / 6 % 6) * 51).to_u8(), ((5 - i % 6) * 51).to_u8(), 255]) }
+    for i in 0..39u64 { let g = (i * 255 / 38).to_u8(); out.push([g, g, g, 255]) }
+    out
+}
+
+/// What the chunks of a file hold.
+priv struct Contents { models: Vec<Vec<Cube>> = [], colors: Vec<[u8; 4]> }
+priv fn Contents.chunks(mut c: Contents, bytes: [u8], from: u64, to: u64, depth: u64) fails { sc.Error } {
+    if depth > 16 { fail sc.err("VOX chunk nesting too deep") }
+    let at = from
+    while at + 12 <= to {
+        let kind = std.bytes.load_u32_le(bytes, at)
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let inner = std.bytes.load_u32_le(bytes, at + 8).to_u64()
+        at += 12
+        if size > to - at { fail sc.err("truncated VOX chunk content") }
+        let end = at + size
+        if inner > to - end { fail sc.err("truncated VOX children chunk") }
+        if kind == XYZI {
+            if size < 4 { fail sc.err("truncated VOX XYZI chunk") }
+            let n = std.bytes.load_u32_le(bytes, at).to_u64()
+            if n > sc.fmt.MAX_FACES / 2 || 4 + n * 4 > size { fail sc.err("VOX XYZI voxel count out of bounds") }
+            c.models.push([Cube { x: bytes[at + 4 + i * 4], y: bytes[at + 5 + i * 4], z: bytes[at + 6 + i * 4], color: bytes[at + 7 + i * 4] } for i in 0..n])
+        } else if kind == RGBA && size >= 1024 {
+            for i in 0..255u64 { c.colors[i + 1] = [bytes[at + i * 4], bytes[at + i * 4 + 1], bytes[at + i * 4 + 2], bytes[at + i * 4 + 3]] }
+        }
+        if inner > 0 { c.chunks(bytes, end, end + inner, depth + 1)? }
+        at = end + inner
+    }
+}
+priv const XYZI: u32 = 0x495A_5958
+priv const RGBA: u32 = 0x4142_4752
+
+/// The way each side of a cube looks, and its four corners seen from outside.
+priv const SIDES: [([i32; 3], [[u64; 3]; 4]); 6] = [
+    ([1, 0, 0], [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]]),
+    ([-1, 0, 0], [[0, 1, 0], [0, 0, 0], [0, 0, 1], [0, 1, 1]]),
+    ([0, 1, 0], [[1, 1, 0], [0, 1, 0], [0, 1, 1], [1, 1, 1]]),
+    ([0, -1, 0], [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]),
+    ([0, 0, 1], [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]),
+    ([0, 0, -1], [[0, 1, 0], [1, 1, 0], [1, 0, 0], [0, 0, 0]]),
+]
+/// A cell as one number. Cells one step outside the model have numbers of their own.
+priv fn cell(x: i32, y: i32, z: i32) -> i32 { (x + 1) * 66_564 + (y + 1) * 258 + z + 1 }
+
+/// The outside of a model, one coloured square for each cube side that is not against another cube.
+priv fn mesh_of(cubes: Vec<Cube>, colors: Vec<[u8; 4]>, mut budget: sc.fmt.Budget) -> Option<sc.Mesh> fails { sc.Error } {
+    let full: std.Set<i32> = std.Set.new()
+    let once: Vec<Cube> = []
+    for c in cubes { if full.insert(cell(c.x.to_i32(), c.y.to_i32(), c.z.to_i32())) { once.push(c) } }
+    let b = sc.fmt.Builder.new()
+    for c in once {
+        let rgba = colors[c.color.to_u64()]
+        let color = [rgba[0].to_f32() / 255.0, rgba[1].to_f32() / 255.0, rgba[2].to_f32() / 255.0, rgba[3].to_f32() / 255.0]
+        for (way, corners) in SIDES {
+            if full.contains(cell(c.x.to_i32() + way[0], c.y.to_i32() + way[1], c.z.to_i32() + way[2])) { continue }
+            let ids = [b.point(sc.v3((c.x.to_u64() + p[0]).to_f64(), (c.y.to_u64() + p[1]).to_f64(), (c.z.to_u64() + p[2]).to_f64())) for p in corners]
+            let _ = b.face(mut budget, ids, [color, color, color, color], 0, false)?
+        }
+    }
+    b.finish("VOX")?
+}
+
+/// Read a MagicaVoxel file as one part for each model, a unit for each cube, with colours on the faces.
+pub fn read(bytes: [u8]) -> Vec<sc.fmt.Part> fails { sc.Error } {
+    sc.fmt.check_size(bytes, "VOX")?
+    if bytes.len < 20 || std.bytes.load_u32_le(bytes, 0) != 0x2058_4F56 { fail sc.err("invalid VOX header (expected 'VOX ')") }
+    let c = Contents { colors: standard_colors() }
+    c.chunks(bytes, 8, bytes.len, 0)?
+    let budget = sc.fmt.Budget.new("VOX")
+    let parts: Vec<sc.fmt.Part> = []
+    for i in 0..c.models.len() {
+        if mesh_of(c.models[i], c.colors, mut budget)? is .Some(mesh) { parts.push(sc.fmt.Part { name: "vox_${i + 1}", mesh }) }
+    }
+    if parts.is_empty() { fail sc.err("VOX file contained no voxels") }
+    parts
+}
+
+/// Up to 255 colours; later ones get the closest that is there.
+priv struct Palette { colors: Vec<[u8; 4]>, used: u64 = 0, known: Map<u32, u8> }
+priv fn Palette.number(mut p: Palette, c: [u8; 4]) -> u8 {
+    let key = std.bytes.load_u32_le(c, 0)
+    if p.known.get_cloned(key) is .Some(i) { return i }
+    if p.used < 255 {
+        p.used += 1
+        p.colors[p.used] = c
+        p.known.insert(key, p.used.to_u8())
+        return p.used.to_u8()
+    }
+    let best: u64 = 1
+    let best_off: i64 = 1 << 40
+    for i in 1..p.colors.len() {
+        let off: i64 = 0
+        for k in 0..3u64 {
+            let d = p.colors[i][k].to_i64() - c[k].to_i64()
+            off += d * d
+        }
+        if off < best_off {
+            best_off = off
+            best = i
+        }
+    }
+    best.to_u8()
+}
+priv fn bytes_of_color(c: [f32; 4]) -> [u8; 4] {
+    let out = [0u8; 4]
+    for k in 0..4u64 { out[k] = std.f32.round(std.f32.clamp(c[k], 0.0, 1.0) * 255.0).to_u8() }
+    out
+}
+/// A triangle in cells from the low corner of the box. `up` is 1 when it looks up, -1 when it looks down.
+@derive(Copy) priv struct Tri { a: sc.V3, b: sc.V3, c: sc.V3, color: u8, up: i32 }
+/// Where the upright line at (`x`, `y`) meets the triangle.
+priv fn height_at(t: Tri, x: f64, y: f64) -> Option<f64> {
+    let (ax, ay) = (t.a.x - x, t.a.y - y)
+    let (bx, by) = (t.b.x - x, t.b.y - y)
+    let (cx, cy) = (t.c.x - x, t.c.y - y)
+    let u = bx * cy - by * cx
+    let v = cx * ay - cy * ax
+    let w = ax * by - ay * bx
+    let all = u + v + w
+    if std.f64.abs(all) < 1e-12 { return .None }
+    let inv = 1.0 / all
+    if u * inv < -1e-9 || v * inv < -1e-9 || w * inv < -1e-9 { return .None }
+    .Some(u * inv * t.a.z + v * inv * t.b.z + w * inv * t.c.z)
+}
+
+/// The middle of cell `i`. The small `nudge` keeps upright lines off edges and corners that sit on round numbers.
+priv fn middle(i: u64, nudge: f64) -> f64 { i.to_f64() + 0.5 + nudge }
+/// The cells whose middle may lie from `lo` to `hi`, one too many on each side.
+priv fn span(lo: f64, hi: f64, n: u64) -> (u64, u64) {
+    (std.f64.clamp(std.f64.floor(lo) - 1.0, 0.0, n.to_f64()).to_u64(), std.f64.clamp(std.f64.floor(hi) + 2.0, 0.0, n.to_f64()).to_u64())
+}
+
+/// The cells inside a closed mesh: those with more faces below them that look down than up, or the other way round in a
+/// mesh that is inside out. Counting faces alone would empty the space that two parts share.
+priv fn inside(tris: Vec<Tri>, n: [u64; 3]) -> Vec<Cube> {
+    let out: Vec<Cube> = []
+    let slabs: Vec<Vec<u64>> = [[] for _ in 0..n[0]]
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let (from, to) = span(std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x)), std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x)), n[0])
+        for k in from..to { slabs[k].push(i) }
+    }
+    for ix in 0..n[0] {
+        let x = middle(ix, 1.37e-7)
+        let hits: Vec<Vec<(f64, u8, i32)>> = [[] for _ in 0..n[1]]
+        for i in slabs[ix] {
+            let t = tris[i]
+            if x < std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x)) || x > std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x)) { continue }
+            let lo = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+            let hi = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+            let (from, to) = span(lo, hi, n[1])
+            for iy in from..to {
+                let y = middle(iy, 2.11e-7)
+                if y < lo || y > hi { continue }
+                if height_at(t, x, y) is .Some(z) { hits[iy].push((z, t.color, t.up)) }
+            }
+        }
+        for iy in 0..n[1] {
+            hits[iy].sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            let below: u64 = 0
+            let turns: i32 = 0
+            for iz in 0..n[2] {
+                let z = middle(iz, 0.0)
+                while below < hits[iy].len() && hits[iy][below].0 < z {
+                    turns += hits[iy][below].2
+                    below += 1
+                }
+                if turns == 0 { continue }
+                let near = if below < hits[iy].len() && std.f64.abs(hits[iy][below].0 - z) < std.f64.abs(z - hits[iy][below - 1].0) { below } else { below - 1 }
+                out.push(Cube { x: ix.to_u8(), y: iy.to_u8(), z: iz.to_u8(), color: hits[iy][near].1 })
+            }
+        }
+    }
+    out
+}
+/// The cells that a skin without an inside goes through, found at places on it that are half a cell apart.
+priv fn on_skin(tris: Vec<Tri>, n: [u64; 3], mut seen: std.Set<(u8, u8, u8)>) -> Vec<Cube> {
+    let out: Vec<Cube> = []
+    for t in tris {
+        let (u, v) = (t.b.sub(t.a), t.c.sub(t.a))
+        let m = (std.f64.ceil(2.0 * std.f64.max(u.len(), std.f64.max(v.len(), v.sub(u).len()))) + 1.0).to_u64()
+        for i in 0..m + 1 {
+            for j in 0..m + 1 - i {
+                let p = t.a.add(u.scale(i.to_f64() / m.to_f64())).add(v.scale(j.to_f64() / m.to_f64())).to_array()
+                let at = [std.f64.clamp(std.f64.floor(p[k] + 1e-9), 0.0, (n[k] - 1).to_f64()).to_u8() for k in 0..3u64]
+                if seen.insert((at[0], at[1], at[2])) { out.push(Cube { x: at[0], y: at[1], z: at[2], color: t.color }) }
+            }
+        }
+    }
+    out
+}
+/// For each face whether the piece it belongs to is closed, so that it has an inside.
+priv fn closed_faces(mesh: sc.Mesh) -> Vec<bool> {
+    let pieces = sc.Groups.new(mesh.verts.len())
+    let turns: Map<(u64, u64), i32> = Map.new()
+    for f in mesh.faces {
+        for i in 0..f.ring.len() {
+            let (a, b) = (f.ring.at(i), f.ring.after(i))
+            pieces.join(a, b)
+            let key = sc.edge_key(a, b)
+            turns.insert(key, (turns.get(key) ?? 0) + if a < b { 1 } else { -1 })
+        }
+    }
+    let open: Vec<bool> = Vec.filled(mesh.verts.len(), false)
+    for (key, n) in turns.entries() { if n != 0 { open[pieces.find(key.0)] = true } }
+    [!open[pieces.find(f.ring.at(0))] for f in mesh.faces]
+}
+
+/// Cut a mesh into cubes, `res` (4 to 128) along its longest side, and write them as a MagicaVoxel file.
+pub fn write(mesh: sc.Mesh, res: u64 = 32) -> Vec<u8> fails { sc.Error } {
+    if mesh.verts.is_empty() || mesh.faces.is_empty() { fail sc.err("cannot export empty mesh to VOX") }
+    sc.fmt.check_finite(mesh, "VOX")?
+    let box = mesh.aabb()
+    let size = box.size()
+    let longest = std.f64.max(size.x, std.f64.max(size.y, size.z))
+    if longest <= 1e-12 || !std.f64.is_finite(longest) { fail sc.err("cannot voxelize degenerate zero-size mesh") }
+    let most = std.num.clamp(res, 4, 128)
+    let step = longest / most.to_f64()
+    // A side that is a rounding error over a whole number of cubes needs no empty layer for it.
+    let count = [std.f64.clamp(std.f64.ceil(size.to_array()[k] / step - 1e-9), 1.0, most.to_f64()).to_u64() for k in 0..3u64]
+    let n = [count[0], count[1], count[2]]
+    let palette = Palette { colors: standard_colors(), known: Map.new() }
+    let closed = closed_faces(mesh)
+    let solid: Vec<Tri> = []
+    let sheets: Vec<Tri> = []
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let color = palette.number(bytes_of_color(sc.fmt.face_color(mesh, f, [c for c in 0..f.ring.len()])))
+        for t in mesh.triangulate_face(fi) {
+            let (a, b, c) = (mesh.verts[t[0]].sub(box.min).scale(1.0 / step), mesh.verts[t[1]].sub(box.min).scale(1.0 / step), mesh.verts[t[2]].sub(box.min).scale(1.0 / step))
+            let tri = Tri { a, b, c, color, up: if b.sub(a).cross(c.sub(a)).z > 0.0 { 1 } else { -1 } }
+            if closed[fi] { solid.push(tri) } else { sheets.push(tri) }
+        }
+    }
+    let cubes = inside(solid, n)
+    let seen: std.Set<(u8, u8, u8)> = std.Set.new()
+    for c in cubes { let _ = seen.insert((c.x, c.y, c.z)) }
+    // Walls thinner than a cube may have no middle of a cell inside.
+    if cubes.is_empty() { sheets.append_copy(solid) }
+    cubes.append_copy(on_skin(sheets, n, mut seen))
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("VOX ")
+    out.push_u32_le(150)
+    out.push_str("MAIN")
+    out.push_u32_le(0)
+    out.push_u32_le((24 + 16 + cubes.len() * 4 + 12 + 1024).to_u32())
+    out.push_str("SIZE")
+    for v in [12u32, 0, n[0].to_u32(), n[1].to_u32(), n[2].to_u32()] { out.push_u32_le(v) }
+    out.push_str("XYZI")
+    for v in [(4 + cubes.len() * 4).to_u32(), 0, cubes.len().to_u32()] { out.push_u32_le(v) }
+    for c in cubes { for v in [c.x, c.y, c.z, c.color] { out.push_byte(v) } }
+    out.push_str("RGBA")
+    out.push_u32_le(1024)
+    out.push_u32_le(0)
+    for i in 1..256u64 { for v in palette.colors[i] { out.push_byte(v) } }
+    out.push_u32_le(0)
+    out.into_vec()
+}

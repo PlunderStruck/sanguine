@@ -1,0 +1,288 @@
+namespace sc.ops
+
+/// More levels than this give no visible gain and very many faces.
+priv const MAX_LEVELS: u64 = 4
+/// Where different faces meet at more than this angle, a seam can count as sharp.
+priv const SEAM_DEG: f64 = 20.0
+
+/// Faces that one thread takes at a time.
+priv const FACES: u64 = 2048
+
+/// A mesh between two steps, and which face of the original each of its faces comes from.
+priv struct Cage { verts: Vec<sc.V3>, faces: Vec<sc.Face>, src: Vec<u64> }
+
+/// Which edges a subdivision leaves sharp. That keeps the size of mechanical parts.
+@derive(Copy, Eq, Show) pub struct Creases {
+    /// Edges that bend by at least this angle.
+    pub deg: Option<f64> = .None
+    /// With `deg`: also dents and joints between different faces that bend by more than 20 degrees.
+    pub seams: bool = false
+}
+
+/// Round a mesh off by `levels` steps (at most 4) of Catmull-Clark subdivision: every corner of a face becomes a quad.
+/// Faces keep their names, and texture places and colours are blended.
+pub fn subsurf_catmull_clark(m: sc.Mesh, levels: u64, op_id: u32, creases: sc.ops.Creases = sc.ops.Creases {}) -> sc.Mesh needs { std.tasks.Tasks } {
+    if levels == 0 { return m.clone() }
+    let sharp: Option<f64> = if creases.deg is .Some(d) { .Some(std.f64.cos(sc.radians(d))) } else { .None }
+    let cage = Cage { verts: m.verts.clone(), faces: m.faces.clone(), src: [fi for fi in 0..m.faces.len()] }
+    for _ in 0..std.num.min(levels, MAX_LEVELS) { cage = step(split_dented(move cage), m, sharp, creases.seams) }
+    let out = m.without_geometry()
+    let near = 1e-9 * m.aabb().size().len()
+    out.verts = std.mem.take(mut cage.verts)
+    let faces = std.mem.take(mut cage.faces)
+    let i: u64 = 0
+    for g in mut faces {
+        g.op_id = op_id
+        // Only what stayed flat still lies on its exact surface.
+        let flat = g.surface is .Some(r) && r.id.to_u64() < m.surfaces.len() && m.surfaces[r.id.to_u64()].shape is .Plane
+            && g.ring.view().all { v => std.f64.abs(m.surfaces[r.id.to_u64()].signed_distance(out.verts[v])) <= near }
+        if !flat { g.surface = .None }
+        i += 1
+        if m.smooth_spans.len() > 0 { sc.push_span(mut out.smooth_spans, i, m.face_smooth(cage.src[i - 1])) }
+    }
+    out.faces = move faces
+    out
+}
+
+priv fn middle_of(verts: [sc.V3], f: sc.Face) -> sc.V3 {
+    let sum = sc.ZERO
+    for v in f.ring.view() { sum = sum.add(verts[v]) }
+    sum.div(f.ring.len().to_f64())
+}
+
+/// Twice the area of the triangle between side `i` of a face and its middle, below zero where the side is seen from behind.
+priv fn turn_about(verts: [sc.V3], f: sc.Face, mid: sc.V3, n: sc.V3, i: u64) -> f64 {
+    verts[f.ring.at(i)].sub(mid).cross(verts[f.ring.after(i)].sub(mid)).dot(n)
+}
+
+/// Where the quads of a face meet, whether that is another place than the mean of the corners, and whether they would fold over.
+@derive(Copy) priv struct Hub { at: sc.V3, moved: bool = false, folds: bool = false }
+/// The mean of the corners. When that sees a side from behind or straight on, as in a face shaped like an L, it is a place
+/// that sees all sides from the front.
+priv fn hub_of(verts: [sc.V3], f: sc.Face) -> Hub {
+    let mid = middle_of(verts, f)
+    if f.ring.len() < 4 { return Hub { at: mid } }
+    let n = sc.loop_normal(verts, f.ring.view())
+    let slack = 1e-9 * n.len_sq()
+    if faces_all(verts, f, mid, n, slack) { return Hub { at: mid } }
+    if kernel_middle(verts, f, mid, n) is .Some(at) { if faces_all(verts, f, at, n, slack) { return Hub { at, moved: true } } }
+    // A side that points straight at the middle, as the flanks of gear teeth do, only makes the quads beside it thin.
+    // Two of them in a row would leave a quad without area.
+    let past = turn_about(verts, f, mid, n, f.ring.len() - 1)
+    for i in 0..f.ring.len() {
+        let turn = turn_about(verts, f, mid, n, i)
+        if !(turn >= -slack) || (turn <= slack && past <= slack) { return Hub { at: mid, folds: true } }
+        past = turn
+    }
+    Hub { at: mid }
+}
+priv fn faces_all(verts: [sc.V3], f: sc.Face, at: sc.V3, n: sc.V3, slack: f64) -> bool {
+    for i in 0..f.ring.len() { if !(turn_about(verts, f, at, n, i) > slack) { return false } }
+    true
+}
+/// How much every corner of a face counts at its hub. At a moved hub, places and colours that run evenly over the face stay even.
+priv fn corner_weights(verts: [sc.V3], f: sc.Face, hub: Hub) -> Vec<f64> {
+    let n = f.ring.len()
+    if !hub.moved { return Vec.filled(n, 1.0) }
+    let up = sc.loop_normal(verts, f.ring.view()).normalized()
+    let out = [1.0 / verts[v].sub(hub.at).len() for v in f.ring.view()]
+    // Mean value coordinates: a corner counts by the tangents of half the angles to its neighbours, over its distance.
+    let halves: Vec<f64> = []
+    for i in 0..n {
+        let (a, b) = (verts[f.ring.at(i)].sub(hub.at), verts[f.ring.after(i)].sub(hub.at))
+        halves.push((a.len() * b.len() - a.dot(b)) / a.cross(b).dot(up))
+    }
+    for i in 0..n { out[i] *= halves[i] + halves[if i == 0 { n - 1 } else { i - 1 }] }
+    out
+}
+/// The middle of that part of a face from which all of its sides are seen from the front, or `.None` when there is no such part.
+priv fn kernel_middle(verts: [sc.V3], f: sc.Face, mid: sc.V3, n: sc.V3) -> Option<sc.V3> {
+    let up = n.normalized()
+    let u = (if std.f64.abs(up.x) < 0.9 { sc.AXIS_X } else { sc.AXIS_Y }).cross(up).normalized()
+    let v = up.cross(u)
+    let flat = [sc.v2(verts[i].sub(mid).dot(u), verts[i].sub(mid).dot(v)) for i in f.ring.view()]
+    let far = 0.0
+    for p in flat { far = std.f64.max(far, std.f64.max(std.f64.abs(p.x), std.f64.abs(p.y))) }
+    let left: Vec<sc.V2> = [sc.v2(-far, -far), sc.v2(far, -far), sc.v2(far, far), sc.v2(-far, far)]
+    for i in 0..flat.len() {
+        let a = flat[i]
+        let along = flat[(i + 1) % flat.len()].sub(a)
+        let next: Vec<sc.V2> = []
+        for k in 0..left.len() {
+            let p = left[k]
+            let q = left[(k + 1) % left.len()]
+            let (hp, hq) = (along.cross(p.sub(a)), along.cross(q.sub(a)))
+            if hp >= 0.0 { next.push(p) }
+            if (hp > 0.0 && hq < 0.0) || (hp < 0.0 && hq > 0.0) { next.push(p.add(q.sub(p).scale(hp / (hp - hq)))) }
+        }
+        left = move next
+        if left.len() < 3 { return .None }
+    }
+    let sum = sc.v2(0.0, 0.0)
+    let twice = 0.0
+    for k in 1..left.len() - 1 {
+        let w = left[k].sub(left[0]).cross(left[k + 1].sub(left[0]))
+        sum = sum.add(left[0].add(left[k]).add(left[k + 1]).scale(w / 3.0))
+        twice += w
+    }
+    if !(twice > 1e-6 * n.len()) { return .None }
+    let c = sum.scale(1.0 / twice)
+    .Some(mid.add(u.scale(c.x)).add(v.scale(c.y)))
+}
+/// Cut faces into triangles that no place sees all sides of from the front: quads around their middle would fold over.
+priv fn split_dented(move c: Cage) -> Cage needs { std.tasks.Tasks } {
+    let some = std.tasks.par_map_dynamic(sc.shares(c.faces.len(), FACES), 1) { r => c.faces[r.0..r.1].any { f => hub_of(c.verts, f).folds } }
+    if !some.contains(true) { return c }
+    let look = sc.Mesh { verts: std.mem.take(mut c.verts), faces: std.mem.take(mut c.faces) }
+    let out = Cage { verts: [], faces: [], src: [] }
+    let cut: Vec<[u64; 3]> = []
+    for fi in 0..look.faces.len() {
+        let f = look.faces[fi]
+        cut.clear()
+        if hub_of(look.verts, f).folds { look.triangulate_face_into(fi, mut cut) }
+        if cut.is_empty() {
+            out.faces.push(f.clone())
+            out.src.push(c.src[fi])
+        }
+        for t in cut {
+            let g = f.with_ring(sc.Ring.tri(f.ring.at(t[0]), f.ring.at(t[1]), f.ring.at(t[2])))
+            if f.has_uvs() { g.uvs = [f.uvs[t[0]], f.uvs[t[1]], f.uvs[t[2]]] }
+            if f.has_colors() { g.colors = [f.colors[t[0]], f.colors[t[1]], f.colors[t[2]]] }
+            out.faces.push(move g)
+            out.src.push(c.src[fi])
+        }
+    }
+    out.verts = std.mem.take(mut look.verts)
+    out
+}
+
+/// One step. New vertices are the old ones moved, then a point per face, then one per edge.
+priv fn step(move c: Cage, m: sc.Mesh, sharp: Option<f64>, seams: bool) -> Cage needs { std.tasks.Tasks } {
+    let nv = c.verts.len()
+    let nf = c.faces.len()
+    let adj = sc.EdgeAdjacency.of_faces(c.faces)
+    let hubs = [hub_of(c.verts, f) for f in c.faces]
+    let middles = [h.at for h in hubs]
+    let normals: Vec<sc.V3> = if sharp.is_some() { [sc.loop_normal(c.verts, f.ring.view()).normalized() for f in c.faces] } else { [] }
+    let face_sum = Vec.filled(nv, sc.ZERO)
+    let face_count = Vec.filled(nv, 0u64)
+    for fi in 0..nf {
+        for v in c.faces[fi].ring.view() {
+            face_sum[v] = face_sum[v].add(middles[fi])
+            face_count[v] += 1
+        }
+    }
+    let edge_sum = Vec.filled(nv, sc.ZERO)
+    let edge_count = Vec.filled(nv, 0u64)
+    let flat_count = Vec.filled(nv, 0u64)
+    let sharp_sum = Vec.filled(nv, sc.ZERO)
+    let sharp_count = Vec.filled(nv, 0u64)
+    let edge_points: Vec<sc.V3> = Vec.with_capacity(adj.len())
+    for e in 0..adj.len() {
+        let (u, v) = adj.key(e)
+        let sides = adj.sides(e)
+        let mid = c.verts[u].add(c.verts[v]).scale(0.5)
+        let stays = sides.len() != 2 || is_crease(c, m, middles, normals, sides[0].face.to_u64(), sides[1].face.to_u64(), sharp, seams)
+        // Smoothing inside a flat part only slides points about, and next to a dent it pushes them out of the part.
+        let flat = !stays && sharp.is_some() && normals[sides[0].face.to_u64()].dot(normals[sides[1].face.to_u64()]) > 1.0 - 1e-12
+        edge_points.push(if stays || flat { mid } else {
+            c.verts[u].add(c.verts[v]).add(middles[sides[0].face.to_u64()]).add(middles[sides[1].face.to_u64()]).scale(0.25)
+        })
+        for x in [u, v] {
+            edge_sum[x] = edge_sum[x].add(mid)
+            edge_count[x] += 1
+            if flat { flat_count[x] += 1 }
+            if stays {
+                sharp_sum[x] = sharp_sum[x].add(mid)
+                sharp_count[x] += 1
+            }
+        }
+    }
+    let out = Cage { verts: Vec.with_capacity(nv + nf + adj.len()), faces: [], src: [] }
+    for v in 0..nv {
+        let p = c.verts[v]
+        out.verts.push(match sharp_count[v] {
+            0 => {
+                let n = face_count[v].to_f64()
+                if edge_count[v] != face_count[v] || flat_count[v] == edge_count[v] { p } else {
+                    face_sum[v].add(edge_sum[v].scale(2.0)).scale(1.0 / (n * n)).add(p.scale((n - 3.0) / n))
+                }
+            }
+            1 => sharp_sum[v].add(p).scale(0.5)
+            2 => sharp_sum[v].scale(0.25).add(p.scale(0.5))
+            _ => p
+        })
+    }
+    out.verts.append_copy(middles)
+    out.verts.append_copy(edge_points)
+    // Every corner of a face with an edge on both sides, as the face and the place in its ring.
+    let corners: Vec<(u32, u32)> = Vec.with_capacity(4 * nf)
+    for fi in 0..nf {
+        let ring = c.faces[fi].ring.view()
+        let prev = if ring.len > 0 { ring[ring.len - 1] } else { 0 }
+        for i in 0..ring.len {
+            if ring[i] != prev && ring[i] != ring[if i + 1 == ring.len { 0 } else { i + 1 }] { corners.push((fi.to_u32(), i.to_u32())) }
+            prev = ring[i]
+        }
+    }
+    out.src = [c.src[x.0.to_u64()] for x in corners]
+    out.faces = std.tasks.par_map_dynamic(corners, FACES) { x =>
+        let (fi, i) = (x.0.to_u64(), x.1.to_u64())
+        let f = c.faces[fi]
+        let h = if i == 0 { f.ring.len() - 1 } else { i - 1 }
+        let next = nv + nf + (adj.find(f.ring.at(i), f.ring.after(i)) ?? 0)
+        let prev = nv + nf + (adj.find(f.ring.at(h), f.ring.at(i)) ?? 0)
+        let g = f.with_ring(sc.Ring.quad(f.ring.at(i), next, nv + fi, prev))
+        let j = if i + 1 == f.ring.len() { 0 } else { i + 1 }
+        if f.has_uvs() { g.uvs = [f.uvs[i], sc.lerp_uv(f.uvs[i], f.uvs[j], 0.5), mean_uv(f.uvs, corner_weights(c.verts, f, hubs[fi])), sc.lerp_uv(f.uvs[h], f.uvs[i], 0.5)] }
+        if f.has_colors() { g.colors = [f.colors[i], sc.lerp_color(f.colors[i], f.colors[j], 0.5), mean_color(f.colors, corner_weights(c.verts, f, hubs[fi])), sc.lerp_color(f.colors[h], f.colors[i], 0.5)] }
+        g
+    }
+    out
+}
+priv fn mean_uv(all: [[f32; 2]], weights: [f64]) -> [f32; 2] {
+    let sum = [0.0f64, 0.0]
+    for i in 0..all.len() { for k in 0..2u64 { sum[k] += weights[i] * all[i][k].to_f64() } }
+    let n = 0.0
+    for w in weights { n += w }
+    [(sum[0] / n).to_f32(), (sum[1] / n).to_f32()]
+}
+priv fn mean_color(all: [[f32; 4]], weights: [f64]) -> [f32; 4] {
+    let sum = [0.0f64, 0.0, 0.0, 0.0]
+    for i in 0..all.len() { for k in 0..4u64 { sum[k] += weights[i] * all[i][k].to_f64() } }
+    let n = 0.0
+    for w in weights { n += w }
+    [(sum[0] / n).to_f32(), (sum[1] / n).to_f32(), (sum[2] / n).to_f32(), (sum[3] / n).to_f32()]
+}
+
+priv fn is_crease(c: Cage, m: sc.Mesh, middles: [sc.V3], normals: [sc.V3], f: u64, g: u64, sharp: Option<f64>, seams: bool) -> bool {
+    let .Some(limit) = sharp else { return false }
+    let cos = normals[f].dot(normals[g])
+    if cos < limit { return true }
+    if !seams || cos >= std.f64.cos(sc.radians(SEAM_DEG)) { return false }
+    let on = middles[g].sub(middles[f])
+    if on.dot(normals[f]) > 1e-6 * on.len() { return true }
+    let a = c.src[f]
+    let b = c.src[g]
+    a != b && (m.faces[a].surface != m.faces[b].surface || m.faces[a].tags != m.faces[b].tags)
+}
+
+/// How many edges between two faces bend by more than `deg` degrees, outwards and inwards.
+pub fn count_sharp_dihedral_edges(m: sc.Mesh, deg: f64) -> (u64, u64) {
+    let limit = std.f64.cos(sc.radians(deg))
+    let normals = [m.face_normal(fi) for fi in 0..m.faces.len()]
+    let adj = m.build_adjacency()
+    let convex: u64 = 0
+    let concave: u64 = 0
+    for e in 0..adj.len() {
+        let sides = adj.sides(e)
+        if sides.len() != 2 { continue }
+        let a = normals[sides[0].face.to_u64()]
+        let b = normals[sides[1].face.to_u64()]
+        if a == sc.ZERO || b == sc.ZERO || a.dot(b) >= limit { continue }
+        let (u, v) = adj.key(e)
+        let along = if sides[0].forward { m.verts[v].sub(m.verts[u]) } else { m.verts[u].sub(m.verts[v]) }
+        if a.cross(b).dot(along) < 0.0 { concave += 1 } else { convex += 1 }
+    }
+    (convex, concave)
+}

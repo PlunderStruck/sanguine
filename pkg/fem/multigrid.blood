@@ -1,0 +1,226 @@
+namespace sc.fem
+
+/// Grids with at most this many moving numbers are solved directly.
+priv const DIRECT: u64 = 500
+/// Smoothing steps before and after each visit to the coarser grid.
+priv const SMOOTH_STEPS: u64 = 3
+/// Part of the range of stretch factors that smoothing leaves to the coarser grid.
+priv const SMOOTH_SPAN: f64 = 12.0
+priv const MOST_STEPS: u64 = 2000
+
+/// Sparse rows that turn values along one axis into values on another grid.
+struct Along { start: Vec<u64>, from: Vec<u64>, by: Vec<f64> }
+/// Values at the points of a fine axis from the parabolas of an axis with half the cells.
+priv fn finer(fine: u64, coarse_cells: u64) -> Along {
+    let out = Along { start: [0], from: [], by: [] }
+    for i in 0..fine {
+        let c = std.num.min(i / 4, coarse_cells - 1)
+        let w = parabolas((i - 4 * c).to_f64() / 2.0 - 1.0)
+        for a in 0..3 { if w[a] != 0.0 { out.from.push(2 * c + a); out.by.push(w[a]) } }
+        out.start.push(out.from.len())
+    }
+    out
+}
+/// The same weights the other way: forces at fine points handed to the coarse ones.
+fn Along.turned(a: Along, count: u64) -> Along {
+    let out = Along { start: [0], from: [], by: [] }
+    for c in 0..count {
+        for i in 0..a.start.len() - 1 { for e in a.start[i]..a.start[i + 1] { if a.from[e] == c { out.from.push(i); out.by.push(a.by[e]) } } }
+        out.start.push(out.from.len())
+    }
+    out
+}
+/// Apply rows along one axis of an array of points with four numbers each.
+fn Along.pass(rows: Along, u: [f64], points: [u64; 3], axis: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let to = points
+    to[axis] = rows.start.len() - 1
+    let step = 4 * (if axis == 0 { points[1] * points[2] } else if axis == 1 { points[2] } else { 1 })
+    let plane_in = 4 * points[1] * points[2]
+    let plane = 4 * to[1] * to[2]
+    let out = std.Vec.filled<f64>(to[0] * plane, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, plane) { x, mut o =>
+        let runs = plane / (step * (if axis == 0 { 1 } else { to[axis] }))
+        for run in 0..runs {
+            for i in (if axis == 0 { x..x + 1 } else { 0..to[axis] }) {
+                let at = if axis == 0 { 0 } else { run * to[axis] * step + i * step }
+                let base = if axis == 0 { 0 } else { x * plane_in + run * points[axis] * step }
+                for e in rows.start[i]..rows.start[i + 1] {
+                    let from = base + rows.from[e] * step
+                    add_scaled(mut o[at..at + step], u[from..from + step], rows.by[e])
+                }
+            }
+        }
+    }
+    out
+}
+@inline priv fn add_scaled(mut o: [f64], x: [f64], by: f64) {
+    let b = std.simd.f64x4.splat(by)
+    let i: u64 = 0
+    while i < o.len {
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(b, std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(o, i)), mut o, i)
+        i += 4
+    }
+}
+
+/// One grid of the solver with its smoother, and how it hands over to the next coarser one.
+struct Floor { level: Level, blocks: Blocks, up: Vec<(u64, Along, Along)> }
+/// Grids from fine to coarse. The coarsest is solved directly.
+struct Solver { floors: Vec<Floor>, last: Level, direct: Vec<f64>, moving: Vec<u64> }
+
+/// Which cells of the held side are held, on a grid with cells twice as long along some axes.
+priv fn held_coarser(held: Vec<bool>, g: Grid, double: [bool; 3], coarse: Grid, axis: u64) -> Vec<bool> {
+    let (b, c) = across(axis)
+    let out = std.Vec.filled<bool>(coarse.n[b] * coarse.n[c], false)
+    for i in 0..g.n[b] { for j in 0..g.n[c] {
+        if held[i * g.n[c] + j] { out[(if double[b] { i / 2 } else { i }) * coarse.n[c] + (if double[c] { j / 2 } else { j })] = true }
+    } }
+    out
+}
+
+fn Solver.new(move fill: Fill, move held: Vec<bool>, held_axis: u64, s: Stiffness) -> Solver needs { std.tasks.Tasks } fails { sc.Error } {
+    let floors: Vec<Floor> = []
+    let spare: Vec<f64> = []
+    let level = Level.new(move fill, held, held_axis, s)
+    loop {
+        let g = level.fill.grid
+        let moving: u64 = 0
+        for f in level.free { if f { moving += 3 } }
+        if moving <= DIRECT || (g.n[0] == 1 && g.n[1] == 1 && g.n[2] == 1) { break }
+        let shortest = std.f64.INFINITY
+        for a in 0..3 { if g.n[a] > 1 { shortest = std.f64.min(shortest, g.h[a]) } }
+        // Axes with the shortest cells first, so that all cells become alike.
+        let double = [false; 3]
+        let coarse = g
+        for a in 0..3 {
+            if g.n[a] > 1 && g.h[a] < 1.5 * shortest { double[a] = true; coarse.n[a] = (g.n[a] + 1) / 2; coarse.h[a] = 2.0 * g.h[a] }
+        }
+        let next_fill = level.fill.coarser(double, coarse)
+        held = held_coarser(held, g, double, coarse, held_axis)
+        let next = Level.new(move next_fill, held, held_axis, s)
+        let up: Vec<(u64, Along, Along)> = []
+        for a in 0..3u64 {
+            if !double[a] { continue }
+            let rows = finer(g.points(a), coarse.n[a])
+            let turned = rows.turned(coarse.points(a))
+            up.push((a, move rows, move turned))
+        }
+        let blocks = Blocks.new(level, mut spare)?
+        floors.push(Floor { level: move level, blocks: move blocks, up: move up })
+        level = move next
+    }
+    let moving: Vec<u64> = []
+    for p in 0..level.free.len() { if level.free[p] { for d in 0..3u64 { moving.push(4 * p + d) } } }
+    let n = moving.len()
+    let direct = std.Vec.filled<f64>(n * n, 0.0)
+    let u = std.Vec.filled<f64>(4 * level.free.len(), 0.0)
+    let f = std.Vec.filled<f64>(4 * level.free.len(), 0.0)
+    for c in 0..n {
+        u[moving[c]] = 1.0
+        level.apply(u, mut f, mut spare)
+        u[moving[c]] = 0.0
+        for r in 0..n { direct[r * n + c] = f[moving[r]] }
+    }
+    if n > 0 && !invert(mut direct, n) { fail unsolved("the part can still move") }
+    Solver { floors: move floors, last: move level, direct: move direct, moving: move moving }
+}
+
+/// Smooth the error of `x`, which starts at zero when `fresh`.
+priv fn Floor.smooth(f: Floor, r0: [f64], mut x: Vec<f64>, fresh: bool, mut spare: Vec<f64>) needs { std.tasks.Tasks } {
+    let g = f.level.fill.grid
+    let n = r0.len
+    let (hi, lo) = (f.blocks.reach, f.blocks.reach / SMOOTH_SPAN)
+    let (middle, half) = (0.5 * (hi + lo), 0.5 * (hi - lo))
+    let r: Vec<f64> = r0.to_vec()
+    let moved = std.Vec.filled<f64>(n, 0.0)
+    if !fresh { f.level.apply(x, mut moved, mut spare); blend(mut r, 1.0, moved, -1.0) }
+    let quick = std.Vec.filled<f64>(n, 0.0)
+    f.blocks.solve(g, r, mut quick)
+    let step = std.Vec.filled<f64>(n, 0.0)
+    blend(mut step, 0.0, quick, 1.0 / middle)
+    let rho = half / middle
+    for k in 1..=SMOOTH_STEPS {
+        blend(mut x, 1.0, step, 1.0)
+        if k == SMOOTH_STEPS { break }
+        f.level.apply(step, mut moved, mut spare)
+        blend(mut r, 1.0, moved, -1.0)
+        let next = 1.0 / (2.0 * middle / half - rho)
+        f.blocks.solve(g, r, mut quick)
+        blend(mut step, next * rho, quick, 2.0 * next / half)
+        rho = next
+    }
+}
+/// A good guess of the shape under the forces `r`.
+priv fn Solver.guess(s: Solver, depth: u64, r: [f64], mut spare: Vec<f64>) -> Vec<f64> needs { std.tasks.Tasks } {
+    if depth == s.floors.len() {
+        let out = std.Vec.filled<f64>(r.len, 0.0)
+        let n = s.moving.len()
+        for a in 0..n {
+            let sum = 0.0
+            for b in 0..n { sum += s.direct[a * n + b] * r[s.moving[b]] }
+            out[s.moving[a]] = sum
+        }
+        return out
+    }
+    let f = s.floors[depth]
+    let x = std.Vec.filled<f64>(r.len, 0.0)
+    f.smooth(r, mut x, true, mut spare)
+    let left = std.Vec.filled<f64>(r.len, 0.0)
+    f.level.apply(x, mut left, mut spare)
+    blend(mut left, -1.0, r, 1.0)
+    let g = f.level.fill.grid
+    let points = [g.points(0), g.points(1), g.points(2)]
+    for k in 0..f.up.len() {
+        left = f.up[k].2.pass(left, points, f.up[k].0)
+        points[f.up[k].0] = f.up[k].2.start.len() - 1
+    }
+    let free = if depth + 1 < s.floors.len() { s.floors[depth + 1].level.free.view_of() } else { s.last.free.view_of() }
+    only_free(mut left, free)
+    let better = s.guess(depth + 1, left, mut spare)
+    for back in 0..f.up.len() {
+        let k = f.up.len() - 1 - back
+        better = f.up[k].1.pass(better, points, f.up[k].0)
+        points[f.up[k].0] = f.up[k].1.start.len() - 1
+    }
+    only_free(mut better, f.level.free)
+    blend(mut x, 1.0, better, 1.0)
+    f.smooth(r, mut x, false, mut spare)
+    x
+}
+priv fn only_free(mut x: Vec<f64>, free: [bool]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x, 4 * STRIDE) { c, mut part =>
+        for p in 0..part.len / 4 { if !free[c * STRIDE + p] { for d in 0..4 { part[4 * p + d] = 0.0 } } }
+    }
+}
+
+/// The finest grid.
+fn Solver.top(s: Solver) -> view Level from { s } { if s.floors.is_empty() { s.last } else { s.floors[0].level } }
+
+struct Solved { u: Vec<f64>, steps: u64, left: f64 }
+/// The shape that holds the forces `f`, which act only on points that move. `left` is what remains of them.
+fn Solver.solve(s: Solver, f: Vec<f64>, tolerance: f64) -> Solved needs { std.tasks.Tasks } fails { sc.Error } {
+    let spare: Vec<f64> = []
+    let level = s.top()
+    let n = f.len()
+    let u = std.Vec.filled<f64>(n, 0.0)
+    let r = f.clone()
+    let whole = std.f64.sqrt(dot(f, f))
+    if whole == 0.0 { return Solved { u: move u, steps: 0, left: 0.0 } }
+    let z = s.guess(0, r, mut spare)
+    let p = z.clone()
+    let q = std.Vec.filled<f64>(n, 0.0)
+    let rz = dot(r, z)
+    for k in 1..=MOST_STEPS {
+        level.apply(p, mut q, mut spare)
+        let a = rz / dot(p, q)
+        if !std.f64.is_finite(a) { fail unsolved("the calculation broke down after $k steps") }
+        blend(mut u, 1.0, p, a)
+        blend(mut r, 1.0, q, -a)
+        let left = std.f64.sqrt(dot(r, r)) / whole
+        if left < tolerance { return Solved { u: move u, steps: k, left } }
+        z = s.guess(0, r, mut spare)
+        let next = dot(r, z)
+        blend(mut p, next / rz, z, 1.0)
+        rz = next
+    }
+    fail unsolved("no answer after $MOST_STEPS steps, try fewer cells")
+}

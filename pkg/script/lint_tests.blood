@@ -1,0 +1,244 @@
+/// What the lint says about scenes that scripts made.
+namespace sc.script
+
+fn lint_of(script: str, options: sc.check.LintOptions = sc.check.LintOptions {}) -> sc.check.LintReport needs { std.sys.Fs, std.tasks.Tasks } fails { sc.lang.Error } {
+    let st = stage()
+    let _ = look(mut st, script)?
+    st.scene.lint(options)
+}
+fn finds(r: sc.check.LintReport, code: sc.check.LintCode) -> bool { r.findings.any { f => f.code == code } }
+
+test "the lint names each kind of mistake" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (script, code) in [
+            ("a = box(1, 1, 1) | add(box(1, 1, 1, at=(4, 0, 0)))", sc.check.LintCode.FloatingShell), ("sheet = box(10, 10, 0.02)", .ThinWall), ("needle = box(25, 0.5, 0.5)", .ExtremeAspect)
+            ("a = box(2, 2, 1, z0=0)\nb = box(2, 2, 1, z0=1.0005)", .GrazingGap), ("a = box(2, 2, 2, at=(0, 0, 0))\nb = box(2, 2, 2, at=(1, 0, 0))", .PartIntersection)
+            ("block = box(3, 3, 1) | cut(cyl(0.4, 2, segs=24))\npin = cyl(0.6, 1.4, segs=24)", .PartIntersection)
+        ] {
+            let r = lint_of(script)?
+            std.test.assert_eq("$script: ${r.full_text()}", !r.clean && finds(r, code), true)
+            if code == .GrazingGap { assert r.contacts.len() == 1 && r.contacts[0].kind == .NearGap }
+            if script.starts_with("a = box(2, 2, 2") { assert r.contacts.len() == 1 && r.contacts[0].kind == .Intersecting }
+        }
+        assert lint_of("b = box(2, 2, 2)")?.clean
+        let raw = lint_of("b = box(2, 2, 2)", sc.check.LintOptions { include_raw_box: true })?
+        assert !raw.clean && finds(raw, .RawBox) && (raw.critique_text() ?? "").contains("lint[INFO|RAW_BOX]: b:")
+    }
+}
+
+test "a gap counts as close by the length asked for, and pairs apart are listed on request" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        // 0.05 mm is a tiny share of these parts, so the usual window, a share of their size, says nothing.
+        let near = "units(\"mm\")\na = box(10,10,2, z0=0)\nb = box(10,10,2, z0=2.05)"
+        assert lint_of(near)?.contacts.is_empty()
+        let close = lint_of(near, sc.check.LintOptions { contact_tolerance: .Some(0.1) })?
+        assert close.contacts.len() == 1 && close.contacts[0].kind == .NearGap && std.f64.abs(close.contacts[0].min_distance - 0.05) < 1e-9 && finds(close, .GrazingGap)
+        assert lint_of("units(\"mm\")\na = box(10,10,2, z0=0)\nb = box(10,10,2, z0=2.5)", sc.check.LintOptions { contact_tolerance: .Some(0.1) })?.contacts.is_empty()
+        let apart = lint_of(near, sc.check.LintOptions { report_disjoint: true })?
+        assert apart.contacts.len() == 1 && apart.contacts[0].kind == .Disjoint && std.f64.abs(apart.contacts[0].min_distance - 0.05) < 1e-9
+    }
+}
+
+test "an empty scene is not called clean" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for script in ["w = 5", "_h = box(1, 1, 1)"] {
+            let r = lint_of(script)?
+            assert !r.clean && r.findings.any { f => f.code == .EmptyScene && f.part == "scene" }
+            assert !r.full_text().starts_with("OK") && r.full_text().contains("EMPTY_SCENE") && r.critique_text().is_none()
+        }
+        for script in ["b = box(1, 1, 1)", "_p = box(1, 1, 1)\ninst(_p, at=(0, 0, 0))"] {
+            let r = lint_of(script)?
+            assert r.clean
+            std.test.assert_eq(script, r.full_text(), "OK lint: 0 findings")
+        }
+    }
+}
+
+test "a copy and a part cannot have one name" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let pegs = "_p = cyl(0.5, 2)\ninst(_p, at=[(0, 0, 1.5), (2, 0, 1.5)], name=\"peg\")"
+        for (script, name, why) in [
+            ("peg_0 = box(1, 1, 1, at=(5, 5, 5))\n$pegs", "'peg_0'", "is already a part"), ("$pegs\npeg_1 = box(1, 1, 1, at=(5, 5, 5))", "'peg_1'", "instance set 'peg'")
+            ("lamp = box(1, 1, 1)\n_q = sphere(0.3)\ninst(_q, at=[(3, 0, 0)], name=\"lamp\")", "'lamp'", "is already a part")
+        ] {
+            let st = stage()
+            let said = complaint(mut st, script)
+            std.test.assert_eq("$script: $said", said.contains(name) && said.contains(why), true)
+        }
+        // The copies of `tree` are called tree_0 and tree_1.
+        let st = stage(true)
+        let o = look(mut st, "tree = cone(1, 0, 2)\ninst(tree, at=[(3, 0, 0), (6, 0, 0)])\n$pegs\npeg_2 = box(1, 1, 1, at=(9, 9, 9))")?
+        assert o.parts.contains("tree") && o.parts.contains("peg_2") && o.text.contains("insts=4")
+    }
+}
+
+test "copies that a script asks for are no loose pieces, others are" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let pair = "box(1,1,1, at=[(0,0,0),(3,0,0)])"
+        for (script, loose) in [
+            ("units(\"mm\")\np = cyl(0.3,0.32, at=[[0,0,0],[3,0,0],[6,0,0]])", false), ("p = $pair | move(0,1,0)", false), ("_p = $pair\ninst(_p, at=(0,0,0))", false)
+            ("p = cyl(0.3,0.32) | add(cyl(0.3,0.32, at=(3,0,0)))", true), ("p = $pair | add($pair | move(0,4,0))", true)
+        ] { std.test.assert_eq(script, finds(lint_of(script)?, .FloatingShell), loose) }
+        let thin = lint_of("p = box(10,10,0.02, at=[(0,0,0),(12,0,0)])")?
+        assert finds(thin, .ThinWall) && !finds(thin, .FloatingShell)
+    }
+}
+
+test "a shaft turned with its gear fits the bore, and an unturned one does not" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let wheel = "units(\"mm\")\nwheel = gear(40, module=2, h=8, bore=5) | rot(0, 0, 180 / 40)\nshaft = "
+        for shaft in ["cyl(5, 20) | rot(0, 0, 180 / 40)", "cyl(4.9, 20)"] { std.test.assert_eq(shaft, [f.message.clone() for f in lint_of("$wheel$shaft")?.findings], []) }
+        assert finds(lint_of("${wheel}cyl(5, 20)")?, .PartIntersection)
+    }
+}
+
+/// The lint of a script whose parts must all be sound.
+priv fn lint_clean(script: str, options: sc.check.LintOptions = sc.check.LintOptions {}) -> sc.check.LintReport needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { sc.lang.Error } {
+    let st = stage()
+    let o = look(mut st, script)?
+    std.test.assert_eq("$script\n${o.text}", o.ok, true)
+    st.scene.lint(options)
+}
+
+test "the lint has nothing to say of parts and assemblies without a fault" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for script in [
+            "p = box(4, 2, 0.5) | bevel(vertical, 0.2, segs=2) | cut(cyl(0.4, 2))", "base = box(4, 4, 0.6, z0=0) | bevel(vertical, 0.2)\npillar = cyl(0.6, 2.0, segs=24) | on(base)"
+            "units(\"mm\")\nm = 2.0\ng1 = gear(16, module=m, h=8, bore=6)\ng2 = gear(24, module=m, h=8, bore=8) | rot(0, 0, 180/24) | move(m*(16+24)/2, 0, 0)"
+            "block = box(3, 3, 1) | cut(cyl(0.55, 2, segs=24))\npin = cyl(0.50, 1.4, segs=24)", "block = box(3, 3, 1) | cut(cyl(0.5, 2, segs=24))\npin = cyl(0.5, 1.4, segs=24)"
+            "cup = cyl(1.2, 2.4, segs=24) | shell(0.15, open_top=true)"
+        ] {
+            let r = lint_clean(script)?
+            std.test.assert_eq("$script\n${r.full_text()}", r.clean && r.findings.is_empty() && r.critique_text().is_none(), true)
+        }
+        let stacked = lint_clean("base = box(4, 4, 0.6, z0=0)\npillar = cyl(0.6, 2.0, segs=24) | on(base)")?
+        assert stacked.contacts.len() == 1 && stacked.contacts[0].kind == .FlushContact
+    }
+}
+
+test "a pattern without joining may leave loose copies, and nothing else may" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (script, clean) in [
+            ("drawers = box(1,1,1) | array(6,(2,0,0),union=false)", true), ("p = box(1,1,1) | radial(6,r=4,union=false)", true)
+            ("p = box(1,1,1) | pattern_linear(3,(2,0,0),union=false) | array(2,(0,2,0),union=false)", true), ("p = box(1,1,1,at=[(0,0,0),(0,0,2)]) | pattern_radial(4,r=3,union=false)", true)
+            ("p = box(1,1,1) | add(box(1,1,1,at=(0,0,3))) | array(2,(2,0,0),union=false)", false), ("p = box(1,1,1) | radial(4,r=3,union=false) | add(box(1,1,1))", false)
+            ("p = box(1,1,1) | array(2,(2,0,0),union=true)", false)
+        ] {
+            let r = lint_clean(script)?
+            std.test.assert_eq("$script\n${r.full_text()}", (r.clean, finds(r, .FloatingShell)), (clean, !clean))
+        }
+        let thin = lint_clean("p = box(10,10,0.02) | array(2,(12,0,0),union=false)")?
+        assert finds(thin, .ThinWall) && !finds(thin, .FloatingShell)
+    }
+}
+
+test "contacts are found among copies and in large scenes" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let others = std.text.join(["other$i=box(1,1,1,at=(${20 + i * 2},0,0))" for i in 0..64u64], "\n")
+        let many = lint_clean("body=box(3,3,3,at=(5,0,0))\n_pin=box(1,1,1)\ninst(_pin, at=(5,0,0), name=\"pin\")\n$others")?
+        assert many.contacts.len() == 1 && many.contacts[0].a == "body" && many.contacts[0].b == "pin" && many.contacts[0].kind == .Intersecting && !finds(many, .ContactCheckIncomplete)
+        let row = lint_clean("_p=box(1,1,1)\ninst(_p,at=[(0,3*i,0) for i in range(65)])")?
+        assert row.clean && row.findings.is_empty()
+        // 91 boxes in one heap are 4095 pairs, and the two beside them are the last that is allowed.
+        let full = lint_clean("_p=box(1,1,1)\ninst(_p,at=[(0,0.01*i,0) for i in range(91)])\na=box(1,1,1,at=(4,0,0))\nb=box(1,1,1,at=(5,0,0))")?
+        assert full.contacts.len() == 4096 && !finds(full, .ContactCheckIncomplete)
+    }
+}
+
+/// What is said when more pairs are close than the lint looks at.
+priv fn skipped(script: str, apart: bool) -> str needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { sc.lang.Error } {
+    let r = lint_clean(script, sc.check.LintOptions { report_disjoint: apart })?
+    assert !r.clean && r.contacts.len() == 4096
+    for f in r.findings { if f.code == .ContactCheckIncomplete { return f.message.clone() } }
+    ""
+}
+test "pairs left out are counted, roof tiles" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        // Every tile lies on the slab and touches its neighbours at a side or a corner.
+        let said = skipped("slab=box(50,20,1,z0=-1)\n_tile=box(1,1,1,z0=0)\ninst(_tile,at=[(i%50-24.5,floor(i/50)-9.5,0) for i in range(500)],name=\"a\")\ninst(_tile,at=[(i%50-24.5,floor(i/50)+0.5,0) for i in range(500)],name=\"b\")", false)?
+        std.test.assert_eq(said, said.contains("4096 of 4792 candidate pairs checked, 696 skipped"), true)
+    }
+}
+test "pairs left out are counted, a heap and a row" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let heap = skipped("_p=box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range(400)])", false)?
+        std.test.assert_eq(heap, heap.contains("4096 candidate pairs checked, at least"), true)
+        let row = skipped("_p=box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range(92)],name=\"cluster\")\ninst(_p,at=[(5,3*i,0) for i in range(400)],name=\"row\")\na=box(1,1,1,at=(9,0,0))\nb=box(1,1,1,at=(10,0,0))", false)?
+        std.test.assert_eq(row, row.contains("4096 candidate pairs checked"), true)
+        // Asked for every pair, each of the 400 * 399 / 2 counts.
+        let far = skipped("_p=box(1,1,1)\ninst(_p,at=[(3*i,0,0) for i in range(400)])", true)?
+        std.test.assert_eq(far, far.contains("4096 of 79800 candidate pairs checked, 75704 skipped"), true)
+    }
+}
+
+test "parts used up in others are left out, and profiles ask for different things" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let bracket = """
+            plate = box(2.0, 1.0, 0.4, at=(0, 0, -0.8))
+            wall = box(0.4, 1.0, 2.0, at=(-0.8, 0, 0))
+            h1 = cyl(0.25, 0.8, segs=32, at=(0.4, 0, -0.8))
+            h2 = cyl(0.25, 0.8, segs=32, axis=x, at=(-0.8, 0, 0.4))
+            bracket = plate | add(wall) | cut(h1) | cut(h2)
+            """
+        let st = staged(bracket)
+        std.test.assert_eq("used up", st.scene.consumed_helper_names(), ["h1", "h2", "plate", "wall"])
+        assert lint_clean(bracket)?.findings.is_empty() && finds(lint_clean(bracket, sc.check.LintOptions { include_consumed_helpers: true })?, .PartIntersection)
+
+        let chain = "raw = box(4, 2, 0.5)\nbev = raw | bevel(vertical, 0.2, segs=2)\nout = bev | cut(cyl(0.4, 2))"
+        std.test.assert_eq("a chain", staged(chain).scene.consumed_helper_names(), ["bev", "raw"])
+        assert lint_clean(chain)?.clean
+
+        let legs = "leg_l = cyl(0.4, 3, segs=20) | move(-2, 0, 0)\nleg_r = leg_l | move(4, 0, 0)\nleg_c = leg_l | bevel(top_rim, 0.05) | move(0, 3, 0)"
+        assert !staged(legs).scene.is_consumed_operand("leg_l") && lint_clean(legs)?.clean
+        assert !staged("a = box(2, 2, 2)\nb = a | move(0.5, 0, 0)").scene.is_consumed_operand("a") && finds(lint_clean("a = box(2, 2, 2)\nb = a | move(0.5, 0, 0)")?, .PartIntersection)
+
+        // Neither a refused line nor a helper uses a part up.
+        let kept = staged("a = box(2, 2, 2)")
+        assert outcome(mut kept, "a | add(box(2, 2, 2, at=(0.5, 0, 0)))") != "ok" && !kept.scene.is_consumed_operand("a")
+        assert outcome(mut kept, "_tmp = a | add(box(2, 2, 2, at=(0.5, 0, 0)))") == "ok" && !kept.scene.is_consumed_operand("a")
+
+        assert !finds(lint_clean("lbl = text3d(\"SANGUINE\", height=1.0, depth=0.2)")?, .FloatingShell)
+        assert lint_clean("units(\"mm\")\npcb = box(100, 80, 1.6)")?.clean
+        let card = "units(\"mm\")\ncard = box(120, 80, 1.0)"
+        assert lint_clean(card)?.clean && !lint_clean(card, sc.check.lint_options(.Print))?.clean
+        assert lint_clean("units(\"mm\")\nm = 1.5\np = gear(12, module=m, h=8, bore=3, z0=0)\nw = gear(36, module=m, h=8, bore=6, z0=0) | rot(0, 0, 180/36) | move(m*(12+36)/2, 0, 0)")?.clean
+    }
+}
+
+test "what a script says it means to do is noted and not held against it" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let meant = lint_of("""
+            ground = box(10, 10, 1, z0=-1)
+            rock = sphere(0.5, at=(0, 0, 0.2)) | intent("seated")
+            wall = box(20, 1, 5, at=(0, 0, 2.5))
+            trim = box(1, 1, 1, at=(0, 1.004, 2.5)) | intent("reveal")
+            cove = box(600, 400, 1, at=(0, -500, 0)) | intent("display")
+            drawers = box(1, 1, 1, at=(0, 10, 0)) | array(6, (2, 0, 0), union=false)
+            """)?
+        std.test.assert_eq(meant.full_text(), meant.clean && meant.findings.all({ f => f.severity == .Info }) && finds(meant, .PartIntersection) && finds(meant, .ThinWall), true)
+        let clash = lint_of("a = box(2,2,2)\nb = box(2,2,2, at=(0.5, 0, 0))")?
+        assert !clash.clean && clash.findings.any { f => f.code == .PartIntersection && f.severity == .Warn }
+    }
+}
+
+test "small hardware may sit in a big part when only looks count, big parts may not" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let st = stage(true)
+        let o = look(mut st, "p1 = box(20, 20, 10, at=(0, 0, 5))\np2 = cyl(1.2, 4, at=(0, 0, 9.5))\n${std.text.join(["p$i = box(2, 2, 2, at=(${15 + 5 * i}, 0, 1))" for i in 3..8u64], "\n")}")?
+        assert o.ok && o.text.contains("diff: +7 parts")
+        verify.property(seed: 7601, trials: 60) { mut t =>
+            let more = t.pick(12)
+            let large = t.pick(2) == 0
+            let body = 14.0 + 0.5 * t.pick(25).to_f64()
+            let second = if large { "major = box(${body * 0.8}, ${body * 0.9}, 10, at=(4, 0, 5))" } else { "pin = cyl(${0.6 + 0.1 * t.pick(11).to_f64()}, 4, at=(0, 0, 9.2))" }
+            let script = "body = box($body, $body, 10, z0=0)\n$second"
+            for i in 0..more { script.push("\naux_$i = box(2, 2, 2, at=(${40 + 6 * i}, 0, 1))") }
+            let st = stage(true)
+            let o = look(mut st, script) catch { e => return dbg(e.text()) == "" }
+            let told = if 2 + more > 6 { "diff: +${2 + more} parts" } else { "diff: +" }
+            let general = st.scene.lint(sc.check.lint_options(.General))
+            let visual = st.scene.lint(sc.check.lint_options(.Visual))
+            o.text.contains(told) && finds(general, .PartIntersection) && finds(visual, .PartIntersection) == large && (visual.contacts.any { c => c.kind == .Intersecting })
+        }
+    }
+}

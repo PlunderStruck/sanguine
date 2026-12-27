@@ -1,0 +1,123 @@
+namespace sc.prim
+
+/// A ball stretched to three half-widths about the origin.
+pub fn ellipsoid(rx: f64, ry: f64, rz: f64, segs: u64, rings: u64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if !positive(rx) || !positive(ry) || !positive(rz) { fail sc.err("ellipsoid: semi-axes must be finite and > 0 (got rx=${sc.num(rx)}, ry=${sc.num(ry)}, rz=${sc.num(rz)})") }
+    if std.f64.abs(rx - ry) <= 1e-12 && std.f64.abs(rx - rz) <= 1e-12 { return sc.prim.sphere(rx, segs, rings, op_id) }
+    let m = sc.prim.sphere(1.0, segs, rings, op_id)
+    m.clear_surfaces()
+    for v in mut m.verts { v = v.mul(sc.v3(rx, ry, rz)) }
+    m.certify(true, true)
+    m
+}
+
+/// A bar with round ends about the origin: a cylinder of length `h` between two half balls. `axis` is x, y or z.
+pub fn capsule(r: f64, h: f64, segs: u64, axis: str, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if !positive(r) { fail sc.err("capsule: radius must be finite and > 0 (got ${sc.num(r)})") }
+    if !std.f64.is_finite(h) || h < 0.0 { fail sc.err("capsule: cylindrical height h must be finite and >= 0 (got ${sc.num(h)})") }
+    let sides = std.num.clamp(segs, 6, 128)
+    let bands = std.num.clamp(sides / 4, 4, 24)
+    let m = if h <= 1e-9 { sc.prim.sphere(r, sides, 2 * bands, op_id) } else {
+        let profile: Vec<sc.V2> = []
+        for end in [-1.0f64, 1.0f64] { for i in 0..bands + 1 {
+            let a = 0.5 * std.f64.PI * (i.to_f64() / bands.to_f64() + 0.5 * (end - 1.0))
+            let pole = if end < 0.0 { i == 0 } else { i == bands }
+            profile.push(sc.v2(if pole { 0.0 } else { r * std.f64.cos(a) }, end * 0.5 * h + r * std.f64.sin(a)))
+        } }
+        sc.prim.revolve(profile, sides, op_id)?
+    }
+    match std.text.ascii_lower_str(axis) {
+        "x" => m.rotate_deg(0.0, 90.0, 0.0),
+        "y" => m.rotate_deg(-90.0, 0.0, 0.0),
+        "z" => {},
+        _ => fail sc.err("capsule: invalid axis '$axis' (expected x, y, or z)"),
+    }
+    m.certify(true, true)
+    m
+}
+
+/// A [`nurbs_surface`]: rows of control points run along V, the points of a row along U.
+pub struct NurbsPatch {
+    pub ctrl: Vec<Vec<sc.V3>>,
+    /// How hard each control point pulls. Empty means evenly.
+    pub weights: Vec<Vec<f64>> = [],
+    pub degree_u: u64 = 3,
+    pub degree_v: u64 = 3,
+    /// Join the last column to the first.
+    pub wrap: bool = false,
+}
+/// The finest grid a patch is split into.
+priv const MAX_GRID_POINTS: u64 = 65_536
+
+/// A smooth surface that control points pull into shape, made into a wall. It is split until its flat
+/// pieces lie within `tol` of the true surface.
+pub fn nurbs_surface(patch: sc.prim.NurbsPatch, tol: f64, thickness: f64, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    let rows = patch.ctrl.len()
+    if rows < 2 { fail sc.err("nurbs_surface requires at least 2 control rows (v direction)") }
+    let cols = patch.ctrl[0].len()
+    let least: u64 = if patch.wrap { 3 } else { 2 }
+    if cols < least { fail sc.err("nurbs_surface requires at least ${least} control columns (got ${cols})") }
+    for r in 0..rows {
+        if patch.ctrl[r].len() != cols { fail sc.err("nurbs_surface row ${r} has ${patch.ctrl[r].len()} points, expected ${cols}") }
+        if !(patch.ctrl[r].all { p => p.is_finite() }) { fail sc.err("nurbs_surface control points must be finite") }
+    }
+    if patch.weights.len() > 0 {
+        if patch.weights.len() != rows || (patch.weights.any { w => w.len() != cols }) { fail sc.err("nurbs_surface weights must match control grid dimensions (${rows}x${cols})") }
+        for row in patch.weights { for w in row { if !std.f64.is_finite(w) || w <= 0.0 { fail sc.err("nurbs_surface weights must be finite and > 0") } } }
+    }
+    if !std.f64.is_finite(tol) || tol <= 0.0 { fail sc.err("nurbs_surface tol must be finite and > 0 (got ${sc.num(tol)})") }
+
+    let pu = std.num.clamp(patch.degree_u, 1, std.num.min(cols - 1, 5))
+    let pv = std.num.clamp(patch.degree_v, 1, std.num.min(rows - 1, 5))
+    let us = even_steps(if patch.wrap { std.num.max(cols, 6) } else if pu == 1 { cols - 1 } else { std.num.max(cols - 1, 2) })
+    let vs = even_steps(if pv == 1 { rows - 1 } else { std.num.max(rows - 1, 2) })
+    for _ in 0..8 {
+        let before = us.len() + vs.len()
+        if pu > 1 { us = split_steps(us, vs, tol) { u: f64, v: f64 => patch_point(patch, pu, pv, u, v) } }
+        if pv > 1 { vs = split_steps(vs, us, tol) { v: f64, u: f64 => patch_point(patch, pu, pv, u, v) } }
+        if us.len() + vs.len() == before { break }
+    }
+    if patch.wrap { let _ = us.try_pop() }
+    sc.prim.sheet([[patch_point(patch, pu, pv, u, v) for u in us] for v in vs], thickness, patch.wrap, op_id)?
+}
+priv fn even_steps(n: u64) -> Vec<f64> { [i.to_f64() / n.to_f64() for i in 0..n + 1] }
+
+/// Halve every step along one direction where the surface leaves the straight line by more than `tol`,
+/// seen at every step `across` the other direction.
+priv fn split_steps(at: [f64], across: [f64], tol: f64, point: (f64, f64) -> sc.V3) -> Vec<f64> {
+    let ends = [[point(t, s) for s in across] for t in at]
+    let out: Vec<f64> = []
+    for i in 0..at.len() - 1 {
+        out.push(at[i])
+        let far = false
+        // The middle alone would miss an S bend, which crosses its line there.
+        for part in [0.5f64, 0.25f64, 0.75f64] {
+            let t = at[i] + part * (at[i + 1] - at[i])
+            for k in 0..across.len() {
+                if !far && point(t, across[k]).sub(ends[i][k].lerp(ends[i + 1][k], part)).len() > tol { far = true }
+            }
+        }
+        if far && (out.len() + at.len()) * across.len() < MAX_GRID_POINTS { out.push(0.5 * (at[i] + at[i + 1])) }
+    }
+    out.push(at[at.len() - 1])
+    out
+}
+/// The surface at `u`, `v`, each from 0 to 1.
+priv fn patch_point(patch: sc.prim.NurbsPatch, pu: u64, pv: u64, u: f64, v: f64) -> sc.V3 {
+    let cols = patch.ctrl[0].len()
+    let spans_u = if patch.wrap { cols } else { cols - pu }
+    let spans_v = patch.ctrl.len() - pv
+    let su = std.num.min((u * spans_u.to_f64()).to_u64(), spans_u - 1)
+    let sv = std.num.min((v * spans_v.to_f64()).to_u64(), spans_v - 1)
+    let rows: Vec<(sc.V3, f64)> = []
+    for r in sv..sv + pv + 1 {
+        let row: Vec<(sc.V3, f64)> = []
+        for c in su..su + pu + 1 {
+            let w = if patch.weights.len() > 0 { patch.weights[r][c % cols] } else { 1.0 }
+            row.push((patch.ctrl[r][c % cols].scale(w), w))
+        }
+        rows.push(sc.curve.spline_point(row, u * spans_u.to_f64(), su, spans_u, patch.wrap))
+    }
+    let p = sc.curve.spline_point(rows, v * spans_v.to_f64(), sv, spans_v, false)
+    p.0.div(p.1)
+}

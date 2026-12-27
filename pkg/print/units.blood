@@ -1,0 +1,93 @@
+namespace sc.print
+
+/// How to read a file's numbers. `Auto` trusts the file, or guesses from its size.
+@derive(Copy, Eq, Show, Default, std.Json) @std.Json(rename_all: "lowercase") pub enum UnitMode { @std.Default(default) Auto, Meters, Millimeters }
+
+pub fn UnitMode.parse(s: str) -> sc.print.UnitMode fails { sc.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    match name {
+        "auto" => .Auto
+        "m" | "meter" | "meters" => .Meters
+        "mm" | "millimeter" | "millimeters" => .Millimeters
+        _ => fail sc.err("invalid unit or scale: unknown unit '$name' (use m, mm, or auto)")
+    }
+}
+pub fn UnitMode.label(m: sc.print.UnitMode) -> str { match m { .Auto => "auto", .Meters => "m", .Millimeters => "mm" } }
+
+/// The length unit a file's numbers are in. `assumed` marks a unit that is only the language's
+/// default, not one the author wrote.
+@derive(Eq, Show) pub struct SourceUnit { pub symbol: str, pub meters: f64, pub assumed: bool = false }
+
+/// How to turn a file's numbers into mm, and how that was decided.
+@derive(Eq, Show, std.Json) pub struct UnitScale {
+    pub source_unit: str
+    pub scale_to_mm: f64
+    pub inferred: bool
+    pub warnings: Vec<str>
+}
+
+/// Decide the scale for a model with bounds `bb`. An explicit `scale` wins, then `mode`, then the
+/// unit the file came with, then a guess: under 2 units across means meters.
+pub fn resolve_units(mode: sc.print.UnitMode, scale: Option<f64>, source: Option<sc.print.SourceUnit>, bb: sc.Aabb) -> sc.print.UnitScale fails { sc.Error } {
+    let nothing = bb == sc.Aabb.empty()
+    if !nothing && !(bb.min.is_finite() && bb.max.is_finite()) {
+        fail sc.err("invalid or empty mesh: mesh AABB contains non-finite coordinates")
+    }
+    let valid = bb.is_valid()
+    let size = bb.size()
+    let widest = std.f64.max(std.f64.max(size.x, size.y), size.z)
+    let warnings: Vec<str> = []
+
+    if scale is .Some(k) {
+        if !std.f64.is_finite(k) || k <= 0.0 { fail sc.err("invalid unit or scale: scale must be finite and > 0, got ${sc.num(k)}") }
+        if !nothing && !stays_finite(bb, k) { fail sc.err(TOO_LARGE.clone()) }
+        if mode != .Auto { warnings.push("explicit --scale=${sc.num(k)} overrides --unit ${mode.label()}") }
+        return sc.print.UnitScale { source_unit: "custom", scale_to_mm: k, inferred: false, warnings: move warnings }
+    }
+
+    let mm = sc.print.SourceUnit { symbol: "mm", meters: 0.001 }
+    let m = sc.print.SourceUnit { symbol: "m", meters: 1.0 }
+    let known: Option<sc.print.SourceUnit> = match mode { .Auto => source.clone(), .Meters => .Some(m.clone()), .Millimeters => .Some(mm.clone()) }
+    let unit = if known is .Some(u) {
+        if u.symbol == "m" && valid && widest > 5.0 {
+            warnings.push("input max dimension ${sc.fixed(widest, 3)} m exceeds 5.0 m; verify units")
+        }
+        u.clone()
+    } else if !valid {
+        warnings.push("mesh has empty or invalid AABB; defaulting unit to mm (scale=1.0)")
+        mm
+    } else if widest >= 2.0 {
+        mm
+    } else {
+        warnings.push("mesh max dimension ${sc.fixed(widest, 4)} < 2.0; auto-inferred meters (scaling 1000x to mm); pass --unit mm for sub-2mm parts")
+        m
+    }
+    let k = unit.meters * 1000.0
+    if valid && !std.f64.is_finite(widest * k) { fail sc.err("invalid or empty mesh: mesh dimensions are too large to hold when scaled to mm") }
+    if !nothing && !stays_finite(bb, k) { fail sc.err(TOO_LARGE.clone()) }
+    sc.print.UnitScale { source_unit: unit.symbol.clone(), scale_to_mm: k, inferred: known.is_none() || unit.assumed, warnings: move warnings }
+}
+
+/// Decide the scale without a fixed one given, then multiply it by `times`, for numbers that are off by a factor.
+pub fn resolve_units_times(mode: sc.print.UnitMode, times: Option<f64>, source: Option<sc.print.SourceUnit>, bb: sc.Aabb) -> sc.print.UnitScale fails { sc.Error } {
+    let k = times ?? 1.0
+    if !std.f64.is_finite(k) || k <= 0.0 { fail sc.err("invalid unit or scale: scale must be finite and > 0, got ${sc.num(k)}") }
+    let out = resolve_units(mode, .None, source, bb)?
+    if times.is_none() { return out }
+    let both = out.scale_to_mm * k
+    if !std.f64.is_finite(both) || both <= 0.0 { fail sc.err("invalid unit or scale: combined unit scale must be finite and > 0, got ${sc.num(both)}") }
+    if bb != sc.Aabb.empty() && !stays_finite(bb, both) { fail sc.err(TOO_LARGE.clone()) }
+    out.scale_to_mm = both
+    if std.f64.abs(k - 1.0) > 1e-12 { out.warnings.push("applied --scale=${sc.num(k)} multiplier (effective scale_to_mm=${sc.num(both)})") }
+    out
+}
+priv const TOO_LARGE: str = "invalid or empty mesh: mesh coordinates are too large to hold when scaled to mm"
+
+priv fn stays_finite(bb: sc.Aabb, k: f64) -> bool { bb.min.scale(k).is_finite() && bb.max.scale(k).is_finite() }
+
+/// The mesh in mm. A scale of 1, or one that makes no sense, leaves it alone.
+pub fn mesh_in_mm(mesh: sc.Mesh, scale_to_mm: f64) -> sc.Mesh {
+    let out = mesh.clone()
+    if std.f64.is_finite(scale_to_mm) && scale_to_mm > 0.0 && std.f64.abs(scale_to_mm - 1.0) > 1e-12 { out.scale(sc.V3.splat(scale_to_mm)) }
+    out
+}

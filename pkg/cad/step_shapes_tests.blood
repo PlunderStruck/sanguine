@@ -1,0 +1,214 @@
+namespace sc.cad.step
+
+/// Angles that cut a full turn into `n` uneven parts.
+priv fn cuts(mut t: std.Tape, n: u64) -> Vec<f64> { [360.0 * (i.to_f64() + 0.6 * (t.pick(100).to_f64() / 100.0)) / n.to_f64() for i in 0..n] }
+
+/// The two ends and the sides of a body of revolution between z = 0 and `h`.
+struct Barrel { rims: Vec<Vec<u64>>, ends: Vec<Vec<u64>> }
+
+/// A frustum with radius `r0` at the bottom and `r1` at the top, which may be zero. The wall is cut into `cuts.len()`
+/// faces; with a single cut it is one face, either with a seam or with two separate rims.
+priv fn Pen.frustum(mut p: sc.cad.step.Pen, f: sc.cad.Frame, r0: f64, r1: f64, h: f64, at: [f64], seam: bool, backward: bool, as_spline: bool) -> Vec<u64> {
+    let n = at.len()
+    let top = lifted(f, h)
+    let wall = if as_spline { p.spline(frustum_spline(f, r0, r1, h)) } else if r0 == r1 { p.shape("CYLINDRICAL_SURFACE", lifted(f, 0.3 * h), [r0]) } else {
+        // The file may put the origin of a cone anywhere on its axis.
+        let k = if r0 > r1 { 0.0 } else { 0.5 }
+        p.shape("CONICAL_SURFACE", lifted(f, k * h), [r0 + (r1 - r0) * k, std.f64.atan((r1 - r0) / h)])
+    }
+    let low: Vec<u64> = []
+    let high: Vec<u64> = []
+    let tip = if r1 == 0.0 { p.vertex(top.origin) } else { 0 }
+    for a in at {
+        let (s, c) = sc.cad.sin_cos_deg(a)
+        low.push(p.vertex(f.point_out(sc.v3(r0 * c, r0 * s, 0.0))))
+        high.push(if r1 == 0.0 { tip } else { p.vertex(top.point_out(sc.v3(r1 * c, r1 * s, 0.0))) })
+    }
+    let circle0 = p.shape("CIRCLE", f, [r0])
+    let rim0 = [p.edge(low[i], low[(i + 1) % n], circle0, true) for i in 0..n]
+    let rim1: Vec<u64> = []
+    if r1 > 0.0 {
+        // Drawn against its curve.
+        let circle1 = p.shape("CIRCLE", upside_down(top), [r1])
+        rim1 = [p.edge(high[i], high[(i + 1) % n], circle1, false) for i in 0..n]
+    }
+    let faces: Vec<u64> = []
+    if n == 1 && !seam {
+        let bounds: Vec<u64> = [p.bound([(rim0[0], true)])]
+        if r1 > 0.0 { bounds.push(p.bound([(rim1[0], false)])) } else {
+            let ring = p.put("VERTEX_LOOP('',#$tip)")
+            bounds.push(p.put("FACE_BOUND('',#$ring,.T.)"))
+        }
+        faces.push(p.face(bounds, wall, true))
+    } else {
+        let up = [p.straight(low[i], high[i]) for i in 0..n]
+        for i in 0..n {
+            let steps: Vec<(u64, bool)> = [(rim0[i], true), (up[(i + 1) % n], true)]
+            if r1 > 0.0 { steps.push((rim1[i], false)) }
+            steps.push((up[i], false))
+            let ring = p.bound(steps)
+            faces.push(p.face([ring], wall, true))
+        }
+    }
+    let under = p.bound([(rim0[n - 1 - i], false) for i in 0..n])
+    faces.push(p.lid(upside_down(f), [under], backward))
+    if r1 > 0.0 {
+        let over = p.bound([(e, true) for e in rim1])
+        faces.push(p.lid(top, [over], backward))
+    }
+    faces
+}
+priv fn frustum_spline(f: sc.cad.Frame, r0: f64, r1: f64, h: f64) -> sc.cad.nurbs.Surface {
+    let points: Vec<sc.V3> = []
+    let weights: Vec<f64> = []
+    for (x, y, w) in RING { for (r, z) in [(r0, 0.0f64), (r1, h)] {
+        points.push(f.point_out(sc.v3(x * r, y * r, z)))
+        weights.push(w)
+    } }
+    sc.cad.nurbs.Surface { degree_u: 2, degree_v: 1, knots_u: RING_KNOTS.to_vec(), knots_v: [0.0, 0.0, 1.0, 1.0], nu: 9, nv: 2, points: move points, weights: move weights }
+}
+
+/// What is wrong with a file that holds one solid: it must come in whole, lie on its surfaces, face the way they do
+/// and have the exact volume less what flat faces lose. `least` is how far a face may lean from its surface, as a cosine.
+fn fault(p: sc.cad.step.Pen, exact: f64, loss: f64, size: f64, least: f64) -> str {
+    let m = match try whole_part(step_file(p.text), "body") {
+        .Ok(m) => m.clone()
+        .Err(e) => return e.msg.clone()
+    }
+    if worst_gap(m) > 1e-9 * size { return "a corner is ${sc.num(worst_gap(m))} off its surface" }
+    for i in 0..m.faces.len() {
+        let .Some(s) = m.faces[i].surface else { continue }
+        // A pole or corner between a rim's chord and its arc makes a triangle with no direction to speak of. Three
+        // neighbours on a rim, which must not make one, give a height of 0.066 of the longest side.
+        let ids = m.faces[i].ring.clone()
+        let long = 0.0
+        for k in 0..ids.len() { long = std.f64.max(long, m.verts[ids.at(k)].sub(m.verts[ids.after(k)]).len()) }
+        if 2.0 * m.face_area(i) < 0.06 * long * long { continue }
+        let along = m.surfaces[s.id.to_u64()].oriented_normal(m.face_centroid(i), s.same_sense).dot(m.face_normal(i))
+        if along < least { return "face $i looks ${sc.num(along)} along its surface" }
+    }
+    let v = m.signed_volume() / exact
+    if v < 1.0 - loss || v > 1.0 + 0.2 * loss { return "volume is ${sc.num(v)} of the exact one" }
+    ""
+}
+/// Whether a file is as it should be. The reason and the file are printed when not.
+fn is_sound(p: sc.cad.step.Pen, exact: f64, loss: f64, size: f64) -> bool { is_nearly(p, exact, loss, size, 0.8) }
+fn is_nearly(p: sc.cad.step.Pen, exact: f64, loss: f64, size: f64, least: f64) -> bool {
+    let why = fault(p, exact, loss, size, least)
+    if why == "" { return true }
+    let _ = dbg("$why\n${p.text}")
+    false
+}
+
+test "cylinders, cones and frustums come in whole however they are cut and turned" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let size = [0.02f64, 1.0, 35.0, 4000.0][t.pick(4)]
+        let f = any_frame(mut t, size)
+        let r0 = size * (0.05 + t.pick(100).to_f64() / 100.0)
+        let r1 = [r0, 0.0, 0.4 * r0, 1.7 * r0][t.pick(4)]
+        let h = size * [0.03f64, 0.4, 1.0, 9.0][t.pick(4)]
+        let n = 1 + t.pick(5)
+        let as_spline = t.pick(3) == 0
+        let p = Pen.new()
+        let at = cuts(mut t, n)
+        // A spline starts and ends at angle zero, and its seam may be crossed.
+        let faces = p.frustum(f, r0, r1, h, at, t.pick(2) == 0, t.pick(2) == 0, as_spline)
+        p.solid("body", faces)
+        is_sound(p, std.f64.PI * h * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0, 0.02, 10.0 * size + h)
+    }
+}
+
+/// The part of a ball over a flat disc.
+priv fn cap_volume(a: f64, h: f64) -> f64 { std.f64.PI * h * (3.0 * a * a + h * h) / 6.0 }
+/// A ball that passes through a rim of radius `a` and stands `h` over its middle, or under it.
+priv fn Pen.dome(mut p: sc.cad.step.Pen, f: sc.cad.Frame, a: f64, h: f64) -> u64 {
+    let r = 0.5 * (a * a + h * h) / std.f64.abs(h)
+    p.shape("SPHERICAL_SURFACE", lifted(f, if h > 0.0 { h - r } else { h + r }), [r])
+}
+// In a shallow lens the flat triangles of both sides would use the very same lines between points of the rim.
+test "lenses come in closed however shallow they are" {
+    verify.property(seed: 14, trials: 200) { mut t =>
+        let a = [0.02f64, 1.0, 35.0][t.pick(3)]
+        let f = any_frame(mut t, a)
+        let over = a * [0.001f64, 0.01, 0.06, 0.3, 0.9][t.pick(5)]
+        // The lower side bulges down, or up into a shell that is thickest in the middle.
+        let under = if t.pick(2) == 0 { -a * [0.001f64, 0.02, 0.1, 0.7][t.pick(4)] } else { 0.7 * over }
+        let p = Pen.new()
+        let at = cuts(mut t, 1 + t.pick(4))
+        let n = at.len()
+        let corners = [p.vertex(f.point_out(sc.v3(a * sc.cad.sin_cos_deg(x).1, a * sc.cad.sin_cos_deg(x).0, 0.0))) for x in at]
+        let circle = p.shape("CIRCLE", f, [a])
+        let rim = [p.edge(corners[i], corners[(i + 1) % n], circle, true) for i in 0..n]
+        let top = p.dome(f, a, over)
+        let low = p.dome(f, a, under)
+        let round = p.bound([(e, true) for e in rim])
+        let back = p.bound([(rim[n - 1 - i], false) for i in 0..n])
+        p.solid("body", [p.face([round], top, true), p.face([back], low, under < 0.0)])
+        let exact = cap_volume(a, over) + (if under < 0.0 { cap_volume(a, -under) } else { -cap_volume(a, under) })
+        is_nearly(p, exact, 0.12, 40.0 * a, 0.5)
+    }
+}
+
+/// The volume that a rod of radius `r`, `d` off the middle, takes out of a ball of radius one.
+priv fn hole_volume(r: f64, d: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..200u64 { for j in 0..60u64 {
+        let (s, c) = sc.cad.sin_cos_deg(1.8 * (i.to_f64() + 0.5))
+        let q = r * (j.to_f64() + 0.5) / 60.0
+        sum += q * 2.0 * std.f64.sqrt(1.0 - (d + q * c) * (d + q * c) - q * q * s * s)
+    } }
+    sum * (std.f64.TAU / 200.0) * (r / 60.0)
+}
+// Where the hole comes near the skin, the wall is a blade: its two sides are held by the same points of both rims.
+test "a wide hole off the middle of a ball leaves a closed wall" {
+    verify.property(seed: 15, trials: 60) { mut t =>
+        let size = [0.02f64, 1.0, 35.0][t.pick(3)]
+        let f = any_frame(mut t, size)
+        let r = 0.6 + 0.01 * t.pick(38).to_f64()
+        let d = (1.0 - r) * [0.0f64, 0.5, 0.86, 0.95, 0.99][t.pick(5)]
+        let p = Pen.new()
+        let bounds: Vec<(u64, u64)> = []
+        for side in [1.0f64, -1.0] {
+            let points = [f.point_out(rim_point(r, d, 7.5 * k.to_f64(), side).scale(size)) for k in 0..48u64]
+            let ids = [p.point(q) for q in points]
+            ids.push(ids[0])
+            let knots = std.text.join([sc.num(k.to_f64()) for k in 0..49u64], ",")
+            let mults = std.text.join([if k % 48 == 0 { "2" } else { "1" } for k in 0..49u64], ",")
+            let curve = p.put("B_SPLINE_CURVE_WITH_KNOTS('',1,(${refs(ids)}),.UNSPECIFIED.,.T.,.F.,($mults),($knots),.UNSPECIFIED.)")
+            let v = p.vertex(points[0])
+            let e = p.edge(v, v, curve, true)
+            bounds.push((p.bound([(e, side < 0.0)]), p.bound([(e, side > 0.0)])))
+        }
+        let ball = p.shape("SPHERICAL_SURFACE", f, [size])
+        let wall = p.shape("CYLINDRICAL_SURFACE", sc.cad.Frame { origin: f.origin.add_scaled(f.x, d * size), ..f }, [r * size])
+        let around = bounds[0]
+        let under = bounds[1]
+        p.solid("body", [p.face([around.0, under.0], ball, true), p.face([around.1, under.1], wall, false)])
+        // Flat faces lose a part of the whole ball, however little of it is left.
+        let whole = 4.0 / 3.0 * std.f64.PI
+        let left = whole - hole_volume(r, d)
+        is_nearly(p, size * size * size * left, 0.03 * whole / left, 10.0 * size, 0.5)
+    }
+}
+priv fn rim_point(r: f64, d: f64, deg: f64, side: f64) -> sc.V3 {
+    let (s, c) = sc.cad.sin_cos_deg(deg)
+    let (x, y) = (d + r * c, r * s)
+    sc.v3(x, y, side * std.f64.sqrt(1.0 - x * x - y * y))
+}
+
+test "a tube with thousands of points on its rims takes work in step with their number" {
+    let c = Chart.of(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, 1.0))
+    for n in [1000u64, 4000] {
+        let verts: Vec<sc.V3> = []
+        for z in [0.0f64, 0.5] { for i in 0..n {
+            let (s, k) = sc.cad.sin_cos_deg(360.0 * i.to_f64() / n.to_f64())
+            verts.push(sc.v3(k, s, z + 0.1 * s * k))
+        } }
+        let work = sc.cad.step.Work { left: 400 * n }
+        let .Some(low) = c.track([i for i in 0..n], verts, 15.0, mut work)? else { fail sc.err("no low rim") }
+        let .Some(high) = c.track([2 * n - 1 - i for i in 0..n], verts, 15.0, mut work)? else { fail sc.err("no high rim") }
+        let loops = [low.clone(), high.clone()]
+        let .Done(f) = c.fill(loops, 15.0, mut verts, mut work)? else { fail sc.err("not filled") }
+        assert f.tris.len() >= 2 * n && f.tris.len() < 5 * n
+    }
+}

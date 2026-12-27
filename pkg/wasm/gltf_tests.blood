@@ -1,0 +1,344 @@
+/// glTF files, their materials, copies and groups.
+namespace sc.wasm
+
+/// The numbers under a path, or `otherwise` when the file leaves them out.
+priv fn row_at(v: std.json.Value, path: str, otherwise: Vec<f64>) -> Vec<f64> {
+    let r = sc.export.find(v, path)
+    if r.len() == 0 { return otherwise.clone() }
+    [sc.export.find(r, "$i").as_f64() ?? 0.0 for i in 0..r.len()]
+}
+priv fn node_named(doc: std.json.Value, name: str) -> std.json.Value {
+    for i in 0..sc.export.find(doc, "nodes").len() { if sc.export.text_at(doc, "nodes.$i.name") == name { return sc.export.find(doc, "nodes.$i") } }
+    .Null
+}
+/// The materials that the triangles of a mesh use, in alphabetical order.
+priv fn worn(doc: std.json.Value, mesh: u64) -> Vec<str> {
+    let pieces = sc.export.find(doc, "meshes.$mesh.primitives")
+    let out = [sc.export.text_at(doc, "materials.${sc.export.whole_at(pieces, "$i.material")}.name") for i in 0..pieces.len()]
+    out.sort()
+    out
+}
+
+test "a tool that misses gives its material only when it is added" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let t = tab()
+        // The tool lies within the box round the ball, but not within the ball.
+        let _ = t.run("p = sphere(1,segs=16) | mat(\"base\",color=(1,0,0))\ntool = box(0.125,0.125,0.125) | move(0.875,0.875,0.875) | mat(\"tool\",color=(0,0,1))")?
+        for op in ["cut", "add", "add", "cut", "add"] {
+            let _ = t.run("p = p | $op(tool)")?
+            assert worn(sc.export.doc_of(t.file("glb", "p")?)?, 0) == (if op == "add" { ["base", "tool"] } else { ["base"] })
+        }
+    }
+}
+
+priv fn painted(glb: [u8]) -> bool fails { std.Malformed, std.json.Bad } { sc.export.has(sc.export.doc_of(glb)?, "meshes.0.primitives.0.attributes.COLOR_0") }
+test "painted corners stay painted through cuts, joins and thinning" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let paint = "vcolor(low=(1,0,0),high=(0,0,1))"
+        for base in ["box(2,2,2)", "sphere(1,segs=16)"] { for op in ["cut", "add"] {
+            let t = tab()
+            let _ = t.run("base = $base | $paint")?
+            assert painted(t.file("glb")?)?
+            for _ in 0..2u64 {
+                let _ = t.run("result = base | $op(box(1,1,3))")?
+                assert painted(t.file("glb")?)?
+            }
+        } }
+        for base in ["pipe(1,0.99,1,segs=24)", "sphere(1,segs=12) | cut(sphere(0.98,segs=12))"] { for share in ["0.5", "0.25"] {
+            let t = tab()
+            let o = t.run("base = $base | $paint\nresult = base | decimate($share)")?
+            let (a, b) = (part(o, "base")?, part(o, "result")?)
+            assert b.watertight && b.components == a.components && b.tris < a.tris && painted(t.file("glb")?)?
+        } }
+    }
+}
+
+test "every corner of a file has all that the part had, also after reading it back" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (step, mapped) in [("flat()", false), ("mirror(x)", false), ("decimate(0.75)", false), ("unwrap()", true), ("tangents(\"radial\")", true)] {
+            let t = tab()
+            let _ = t.run("p = sphere(1,segs=16,rings=8) | vcolor(low=(1,0,0),high=(0,0,1)) | $step")?
+            for _ in 0..2u64 {
+                let file = t.file("glb")?
+                let doc = sc.export.doc_of(file)?
+                let had = sc.export.find(doc, "meshes.0.primitives.0.attributes")
+                let n = sc.export.whole_at(doc, "accessors.${sc.export.whole_at(had, "POSITION")}.count")
+                for (what, there) in [("NORMAL", true), ("COLOR_0", true), ("TEXCOORD_0", mapped), ("TANGENT", mapped)] {
+                    std.test.assert_eq("$step $what", sc.export.has(had, what) && sc.export.whole_at(doc, "accessors.${sc.export.whole_at(had, what)}.count") == n, there)
+                }
+                t.upload("paint.glb", move file)
+                let _ = t.run("p = load(\"paint.glb\")")?
+            }
+        }
+    }
+}
+
+test "a packed file is refused with the program that unpacks it" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for op in ["load", "load_scene", "import", "load_solid"] { for ext in ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression"] { for must in [false, true] {
+            let t = tab()
+            let _ = t.run("p = box(1,2,3)")?
+            let marks: Vec<(str, str)> = [("extensionsUsed", "[\"$ext\"]")]
+            if must { marks.push(("extensionsRequired", "[\"$ext\"]")) }
+            t.upload("box.glb", sc.export.edited(t.scene()?, marks)?)
+            let _ = t.run("del(\"p\")")?
+            let code = "${if op == "load_scene" { "" } else { "p = " }}$op(\"box.glb\")"
+            if must { assert mentions(t.why(code), [ext.clone(), "uncompressed", if ext == "KHR_meshopt_compression" { "gltfpack -i in.glb -o out.glb -noq" } else { "gltf-transform copy" }]) } else {
+                let p = t.part(code)?
+                assert p.watertight && near(p.volume, 6.0)
+            }
+        } } }
+    }
+}
+
+test "a strip of triangles is read as the triangles it stands for" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for strip in [true, false] { for mirrored in [false, true] {
+            // Two pyramids on the same corners. Only the second one is written as a strip.
+            let bin = std.bytes.Bytes.new()
+            for x in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0] { bin.push_u32_le(std.f32.to_bits(x)) }
+            for i in [0u16, 1, 2, 2, 1, 3, 2, 3, 0, 0, 3, 1, 0, 1, 2, 3, 0, 1] { bin.push_u16_le(i) }
+            let mesh: fn(bool) -> str = { strip => "{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":${if strip { "2" } else { "1" }},\"mode\":${if strip { "5" } else { "4" }}}]}" }
+            let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0},{\"mesh\":1,\"translation\":[3,0,0],\"scale\":[${if mirrored { "-1" } else { "1" }},1,1]}],\"meshes\":[${mesh(false)},${mesh(strip)}],\"buffers\":[{\"byteLength\":84}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,-1],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"},{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}]}"
+            let t = tab()
+            t.upload("pair.glb", sc.export.joined(json, bin.view_of())?)
+            let p = t.part("p = load(\"pair.glb\")")?
+            assert sound(p) && p.components == 2 && p.verts == 8 && p.faces == 8 && near(p.volume, 1.0 / 3.0)
+        } }
+    }
+}
+
+/// A box with a picture on it as a GLB file, with changes to its JSON.
+priv fn labelled(edits: [(str, str)]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error, std.json.Bad, std.Malformed } {
+    let t = tab()
+    let _ = t.run("p = box(1,1,1) | unwrap() | mat(\"label\",color=(1,1,1))")?
+    let png = t.file("png", "", 64)?
+    let (json, bin) = sc.export.split_glb(t.file("glb")?)?
+    let doc = std.json.Value.parse(json)?
+    let (view, at) = (sc.export.find(doc, "bufferViews").len(), sc.export.whole_at(doc, "buffers.0.byteLength"))
+    let all = bin[..at].to_vec()
+    all.push_bytes(png)
+    while all.len() % 4 != 0 { all.push(0) }
+    for (path, to) in [("bufferViews.$view", "{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${png.len()}}"), ("buffers.0.byteLength", "${all.len()}"), ("images", "[{\"bufferView\":$view,\"mimeType\":\"image/png\"}]"), ("textures", "[{\"source\":0}]")] { json = sc.export.with(std.json.Value.parse(json)?, path, to) }
+    for (path, to) in edits { json = sc.export.with(std.json.Value.parse(json)?, path, to) }
+    sc.export.joined(json, all)?
+}
+priv fn places(glb: [u8]) -> Vec<Vec<f64>> fails { std.json.Bad, std.Malformed } {
+    let doc = sc.export.doc_of(glb)?
+    sc.export.rows_of(doc, sc.export.split_glb(glb)?.1, sc.export.whole_at(doc, "meshes.0.primitives.0.attributes.TEXCOORD_0"))
+}
+test "a picture that a file moves, turns or shrinks is where the file puts it" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for glows in [true, false] { for turned in [true, false] { for other in [true, false] {
+            let how = "{\"index\":0,\"texCoord\":${if other { "1" } else { "0" }},\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.25,0.75],\"scale\":[0.5,0.25],\"rotation\":${if turned { "1.5707963267948966" } else { "0" }},\"texCoord\":0}}}"
+            let file = labelled([("extensionsUsed", "[\"KHR_texture_transform\"]"), (if glows { "materials.0.emissiveTexture" } else { "materials.0.pbrMetallicRoughness.baseColorTexture" }, how)])?
+            let was = places(file)?
+            let t = tab()
+            t.upload("atlas.glb", move file)
+            let _ = t.run("p = load(\"atlas.glb\")")?
+            let out = t.file("glb")?
+            assert sc.export.find(sc.export.doc_of(out)?, "images").len() == 1
+            let now = places(out)?
+            assert now.len() == was.len()
+            for p in was {
+                let want = if turned { [0.25 + p[1] / 4.0, 0.75 - p[0] / 2.0] } else { [0.25 + p[0] / 2.0, 0.75 + p[1] / 4.0] }
+                assert now.any({ q => near_all(q, want, 1e-5) })
+            }
+        } } }
+    }
+}
+
+test "only what is lost from a file is warned about" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (kind, words) in [("kept", ""), ("conflict", "emissive"), ("normal", "normal maps"), ("extra", "extra UV sets"), ("override", "textures sampled from TEXCOORD_1+")] {
+            let edits = [("extensionsUsed", "[\"KHR_texture_transform\"]"), ("materials.0.pbrMetallicRoughness.baseColorTexture", "{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.25,0],\"texCoord\":${if kind == "override" { "1" } else { "0" }}}}}")].to_vec()
+            if kind == "conflict" { edits.push(("materials.0.emissiveTexture", "{\"index\":0}")) }
+            if kind == "normal" { edits.push(("materials.0.normalTexture", "{\"index\":0}")) }
+            let file = labelled(edits)?
+            if kind == "extra" || kind == "override" {
+                let at = sc.export.whole_at(sc.export.doc_of(file)?, "meshes.0.primitives.0.attributes.TEXCOORD_0")
+                file = sc.export.edited(file, [("meshes.0.primitives.0.attributes.TEXCOORD_1", "$at")])?
+            }
+            for op in ["load", "import", "load_scene", "load_solid"] {
+                let t = tab()
+                t.upload("asset.glb", file.clone())
+                let o = t.run("${if op == "load_scene" { "" } else { "item = " }}$op(\"asset.glb\")")?
+                let told = std.text.join([w.clone() for w in o.warnings if w.contains("GLB features")], "\n")
+                std.test.assert_eq("$op $kind: $told", if words == "" { told == "" } else { told.contains(words) && !told.contains("texture transforms") }, true)
+            }
+        }
+    }
+}
+
+test "a part stays where it was through a file, in any unit and about any pivot" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        verify.property(seed: 21, trials: 40) { mut t =>
+            let s = tab()
+            let ok: Option<bool> = try {
+                let _ = s.run("p = box(1,2,3)")?
+                for _ in 0..5u64 {
+                    match t.pick(4) {
+                        0 => { let _ = s.run("p = p | move(3,2,1)")? }
+                        1 => { let _ = s.run("pivot(\"base\")")? }
+                        2 => s.st.scene.set_unit(if t.pick(2) == 0 { .Millimeter } else { .Micrometer })
+                        _ => {}
+                    }
+                    let before = corners(part(s.report()?, "p")?)
+                    s.upload("p.glb", s.scene()?)
+                    // A file holds single precision numbers.
+                    if !near_all(corners(s.part("p = load(\"p.glb\")")?), before, 1e-4) { return false }
+                }
+                true
+            }
+            ok ?? false
+        }
+    }
+}
+
+priv fn mesh_paths(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let roots = sc.export.find(doc, "scenes.0.nodes")
+    let todo = [(sc.export.whole_at(roots, "$i"), "") for i in 0..roots.len()]
+    while todo.try_pop() is .Some((at, above)) {
+        let node = sc.export.find(doc, "nodes.$at")
+        let path = "$above${sc.export.text_at(node, "name")}"
+        if sc.export.has(node, "mesh") { out.push(path.clone()) }
+        for i in 0..sc.export.find(node, "children").len() { todo.push((sc.export.whole_at(node, "children.$i"), "$path/")) }
+    }
+    out.sort()
+    out
+}
+test "groups in groups come back from a file" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (edit, want) in [("", ["b", "house/floor/a"]), ("group(\"house/roof\", [\"b\"])", ["house/floor/a", "house/roof/b"]), ("b = b | move(1,0,0)", ["b", "house/floor/a"])] {
+            let t = tab()
+            let _ = t.run("a = box(1,1,1) | group(\"house/floor\")\nb = box(1,1,1) | move(0,0,2)\n$edit")?
+            for _ in 0..2u64 {
+                assert mesh_paths(t.doc()?) == want
+                t.upload("house.glb", t.scene()?)
+                // Without the old parts nothing can hide a failed import.
+                let _ = t.run("del(\"a\")\ndel(\"b\")\nload_scene(\"house.glb\")")?
+            }
+        }
+    }
+}
+
+test "a turned group keeps its axes when asked to, and the part stays in place either way" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for frames in [true, false] { for pivot in [true, false] {
+            let t = tab()
+            let _ = t.run("a = box(2,4,6) | group(\"rig\")")?
+            let file = t.scene()?
+            let rig = sc.export.whole_at(sc.export.doc_of(file)?, "scenes.0.nodes.0")
+            t.upload("rig.glb", sc.export.edited(file, [("nodes.$rig.rotation", "[0,0,0.7071067811865476,0.7071067811865476]"), ("nodes.$rig.translation", "[4,5,0]")])?)
+            let _ = t.run("del(\"a\")\nload_scene(\"rig.glb\"${if frames { ", frames=true" } else { "" }})\na = a | move(1,0,0)${if pivot { "\ngroup(\"rig\",\"a\",pivot=(1,2,3))" } else { "" }}")?
+            let out = t.scene()?
+            let doc = sc.export.doc_of(out)?
+            let node = sc.export.find(doc, "nodes.${sc.export.whole_at(doc, "scenes.0.nodes.0")}")
+            let turn = row_at(node, "rotation", [0.0, 0.0, 0.0, 1.0])
+            assert near_all(row_at(node, "translation", [0.0, 0.0, 0.0]), if pivot { [1.0, 3.0, -2.0] } else if frames { [4.0, 5.0, 0.0] } else { [0.0, 0.0, 0.0] }, 1e-5) && near(2.0 * turn[2] * turn[3], if frames { 1.0 } else { 0.0 }, 1e-5)
+            t.upload("edited.glb", move out)
+            assert near_all(corners(t.part("del(\"a\")\nload_scene(\"edited.glb\")", "a")?), [2.0, -2.0, 4.0, 8.0, 2.0, 6.0], 1e-5)
+        } }
+    }
+}
+
+test "a group turns about the point it was given" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (pivot, at) in [("\"base\"", [4.0f64, 5.0, -5.0]), ("\"center\"", [4.0, 6.0, -5.0]), ("(1,2,3)", [1.0, 3.0, -2.0]), ("\"origin\"", [0.0, 0.0, 0.0])] {
+            for group in [" | group(\"rig\", pivot=", "\ngroup(\"rig\", [\"a\"], pivot="] {
+                let t = tab()
+                let _ = t.run("a = box(2,2,2) | move(4,5,6)$group$pivot)")?
+                assert near_all(row_at(node_named(t.doc()?, "rig"), "translation", [0.0, 0.0, 0.0]), at)
+                t.upload("rig.glb", t.scene()?)
+                assert near_all(corners(t.part("del(\"a\")\nload_scene(\"rig.glb\")", "a")?), [3.0, 4.0, 5.0, 5.0, 6.0, 7.0])
+            }
+        }
+    }
+}
+
+test "no two things in a file have the same name" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let edits = ["peg_0 = box(1,1,1) | move(8,0,0)", "_pin = cyl(0.25,1)\ninst(_pin, at=[(0,0,2),(2,0,2)], name=\"peg\")", "peg_00 = box(1,1,1) | move(10,0,0)"]
+        verify.property(seed: 4, trials: 40) { mut t =>
+            let s = tab()
+            let ok: Option<bool> = try {
+                let _ = s.run("base = box(2,2,1)")?
+                for _ in 0..5u64 {
+                    let before = s.scene()?
+                    let told = s.why(edits[t.pick(3)])
+                    if told != "accepted" && (!told.contains("peg_0") || s.scene()? != before) { return false }
+                    let doc = s.doc()?
+                    let seen: Set<str> = Set.new()
+                    for i in 0..sc.export.find(doc, "nodes").len() { if !seen.insert(sc.export.text_at(doc, "nodes.$i.name")) { return false } }
+                }
+                true
+            }
+            ok ?? false
+        }
+    }
+}
+
+test "each copy has the size it was given, and three numbers for three copies are refused" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for n in 2..5u64 { for (kind, scale) in [("numbers", "[0.5+0.2*k for k in range($n)]"), ("explicit", "[(0.5+0.2*k,0.5+0.2*k,0.5+0.2*k) for k in range($n)]"), ("shared", "[(1,2,3)]"), ("equal", "(2,2,2)")] {
+            let t = tab()
+            let code = "_p = box(1,1,1)\ninst(_p, at=[(2*k,0,0) for k in range($n)], scale=$scale, name=\"peg\")"
+            if kind == "numbers" && n == 3 {
+                assert t.why(code).contains("ambiguous")
+                continue
+            }
+            let _ = t.run(code)?
+            let doc = t.doc()?
+            assert sc.export.find(doc, "nodes").len() == n
+            for i in 0..n {
+                let x = if kind == "equal" { 2.0 } else { 0.5 + 0.2 * i.to_f64() }
+                // A file has Y up.
+                assert near_all(row_at(node_named(doc, "peg_$i"), "scale", [1.0, 1.0, 1.0]), if kind == "shared" { [1.0, 3.0, 2.0] } else { [x, x, x] }, 1e-5)
+            }
+        } }
+    }
+}
+
+test "painted panels in a group share one mesh" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for n in [2u64, 3, 5] { for rise in ["0", "0.2"] {
+            let t = tab()
+            let _ = t.run("_tile = sheet([[(0,0,0),(1,0,0)],[(0,1,0),(1,1,$rise)]], t=0.05)\n  | vcolor(color=(0.2,0.5,0.8)) | tangents()\ninst(_tile, at=[(2*i,0,0) for i in range($n)], group=\"roof/panels\", name=\"panel\")")?
+            let doc = t.doc()?
+            let roof = sc.export.find(doc, "nodes.${sc.export.whole_at(doc, "scenes.0.nodes.0")}")
+            let panels = sc.export.find(doc, "nodes.${sc.export.whole_at(roof, "children.0")}")
+            assert sc.export.text_at(roof, "name") == "roof" && sc.export.text_at(panels, "name") == "panels" && sc.export.find(doc, "meshes").len() == 1 && sc.export.find(panels, "children").len() == n
+            for i in 0..n { assert sc.export.whole_at(doc, "nodes.${sc.export.whole_at(panels, "children.$i")}.mesh") == 0 }
+            for what in ["COLOR_0", "TANGENT"] { assert sc.export.has(doc, "meshes.0.primitives.0.attributes.$what") }
+        } }
+    }
+}
+
+test "a material that has two colours in one scene is warned about" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for edit in ["mat(\"wood\")", "material(name=\"wood\")", "mat(\"wood\",color=(1,0,0))", "mat(\"steel\")", "mat(\"wood\") | mat(\"steel\")"] {
+            let t = tab()
+            let _ = t.run("a = box(1,1,1) | mat(\"wood\",color=(1,0,0))")?
+            let o = t.run("b = box(1,1,1,at=(2,0,0)) | $edit")?
+            let doc = t.doc()?
+            let colours: Set<str> = Set.new()
+            for m in 0..sc.export.find(doc, "meshes").len() { for k in 0..sc.export.find(doc, "meshes.$m.primitives").len() {
+                let worn = sc.export.find(doc, "materials.${sc.export.whole_at(doc, "meshes.$m.primitives.$k.material")}")
+                if sc.export.text_at(worn, "name") == "wood" { colours.insert(std.json.encode(sc.export.find(worn, "pbrMetallicRoughness.baseColorFactor"))) }
+            } }
+            std.test.assert_eq(edit, [w.clone() for w in o.warnings if w.contains("mat(\"wood\")")].len(), if colours.len() > 1 { 1u64 } else { 0 })
+        }
+    }
+}
+
+test "a name put together from a number reads like the number" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        for (n, label) in [("\"red\"", "red"), ("1+2", "3"), ("-0", "0"), ("1.5", "1.5"), ("\"青\"", "青")] {
+            let t = tab()
+            let _ = t.run("def tile(n, c) = box(1,1,1) | mat(\"tile_\" + n, color=c)\na = tile($n, (1,0,0))\nb = tile(4, (0,0,1)) | move(2,0,0)")?
+            let doc = t.doc()?
+            assert worn(doc, sc.export.whole_at(node_named(doc, "a"), "mesh")) == ["tile_$label"] && worn(doc, sc.export.whole_at(node_named(doc, "b"), "mesh")) == ["tile_4"]
+        }
+    }
+}

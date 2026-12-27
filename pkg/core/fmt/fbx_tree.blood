@@ -1,0 +1,283 @@
+namespace sc.fmt.fbx
+
+/// A value of a node. All lists are kept as numbers; both kinds we need fit in one.
+priv enum Prop { Number(f64), Id(i64), Text(str), List(Vec<f64>), Other }
+/// A node of an FBX file, with only the parts below it that we use.
+priv struct Node { name: str, props: Vec<Prop> = [], inside: Vec<Node> = [] }
+
+priv fn child(n: Node, name: str) -> Option<view Node> from { n } {
+    for c in n.inside { if c.name == name { return .Some(c) } }
+    .None
+}
+priv fn id_at(n: Node, i: u64) -> Option<i64> {
+    if i >= n.props.len() { return .None }
+    match n.props[i] {
+        .Id(v) => .Some(v),
+        .Number(v) => if std.f64.abs(v) < 9e18 { .Some(v.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+priv fn number_at(n: Node, i: u64) -> Option<f64> {
+    if i >= n.props.len() { return .None }
+    match n.props[i] {
+        .Id(v) => .Some(v.to_f64()),
+        .Number(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        _ => .None,
+    }
+}
+priv fn text_at(n: Node, i: u64) -> Option<str> {
+    if i >= n.props.len() { return .None }
+    if n.props[i] is .Text(s) { .Some(s.clone()) } else { .None }
+}
+/// The list in a node such as `Vertices`.
+priv fn list_in(n: Node, name: str) -> Vec<f64> {
+    if child(n, name) is .Some(c) { for p in c.props { if p is .List(v) { return v.clone() } } }
+    []
+}
+
+/// Whether anything is read from a node called `name` inside one called `parent`. The rest of a file is stepped over.
+priv fn wanted(parent: str, name: str) -> bool {
+    match parent {
+        "" => name == "GlobalSettings" || name == "Objects" || name == "Connections",
+        "Objects" => name == "Geometry" || name == "Model" || name == "Material",
+        "Geometry" => name == "Vertices" || name == "PolygonVertexIndex" || name == "LayerElementMaterial",
+        "LayerElementMaterial" => name == "MappingInformationType" || name == "Materials",
+        "GlobalSettings" | "Model" | "Material" => name == "Properties70" || name == "Properties60",
+        "Properties70" | "Properties60" => name == "P" || name == "Property",
+        "Connections" => name == "C" || name == "Connect",
+        _ => false,
+    }
+}
+priv fn holds_list(name: str) -> bool { name == "Vertices" || name == "PolygonVertexIndex" || name == "Materials" }
+
+/// Reads the binary form. `wide` files, from version 7500, have 8-byte offsets.
+priv struct Binary { src: [u8], at: u64 = 27, wide: bool, left: u64 }
+
+priv fn Binary.take(mut b: Binary, n: u64) -> u64 fails { sc.Error } {
+    if n > b.src.len - b.at { fail sc.err("truncated binary FBX") }
+    b.at += n
+    b.at - n
+}
+priv fn Binary.word(mut b: Binary) -> u64 fails { sc.Error } { let at = b.take(4)?; std.bytes.load_u32_le(b.src, at).to_u64() }
+priv fn Binary.offset(mut b: Binary) -> u64 fails { sc.Error } {
+    if !b.wide { return b.word()? }
+    let at = b.take(8)?
+    std.bytes.load_u64_le(b.src, at)
+}
+priv fn whole_at(src: [u8], at: u64, size: u64) -> i64 {
+    match size {
+        1 => src[at].to_i64(),
+        2 => std.bytes.load_i16_le(src, at).to_i64(),
+        4 => std.bytes.load_i32_le(src, at).to_i64(),
+        _ => std.bytes.load_i64_le(src, at),
+    }
+}
+priv fn real_at(src: [u8], at: u64, size: u64) -> f64 {
+    if size == 4 { std.f32.from_bits(std.bytes.load_u32_le(src, at)).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(src, at)) }
+}
+/// How many bytes a value of this type has, and whether it is a real number. 0 for types that are no number.
+priv fn size_of(kind: u8) -> (u64, bool) {
+    match kind {
+        'C' | 'b' | 'B' => (1, false),
+        'Y' => (2, false),
+        'I' | 'i' => (4, false),
+        'L' | 'l' => (8, false),
+        'F' | 'f' => (4, true),
+        'D' | 'd' => (8, true),
+        _ => (0, false),
+    }
+}
+priv fn Binary.list(mut b: Binary, size: u64, real: bool, keep: bool) -> Prop fails { sc.Error } {
+    let n = b.word()?
+    let packing = b.word()?
+    let packed = b.word()?
+    let from = b.take(packed)?
+    if !keep { return .Other }
+    if n * size > b.left { fail sc.err("binary FBX array exceeds size budget") }
+    if packing > 1 { fail sc.err("unsupported binary FBX array encoding $packing") }
+    let raw = b.src[from..from + packed]
+    let data = if packing == 1 { sc.codec.inflate_zlib(raw, b.left)? } else { raw.to_vec() }
+    // Many small lists could each unpack to something huge, so they share one limit.
+    if data.len() > b.left { fail sc.err("binary FBX array exceeds size budget") }
+    b.left -= data.len()
+    if data.len() < n * size { fail sc.err("truncated binary FBX array data") }
+    .List([if real { real_at(data, i * size, size) } else { whole_at(data, i * size, size).to_f64() } for i in 0..n])
+}
+priv fn Binary.prop(mut b: Binary, keep: bool) -> Prop fails { sc.Error } {
+    let kind = b.src[b.take(1)?]
+    if kind == 'S' || kind == 'R' {
+        let n = b.word()?
+        let from = b.take(n)?
+        return if kind == 'S' { .Text(std.text.from_utf8_lossy(b.src[from..from + n])) } else { .Other }
+    }
+    let (size, real) = size_of(kind)
+    if size == 0 || kind == 'B' {
+        let code = std.bytes.Bytes.new()
+        code.push_hex(kind.to_u64(), 2, .Upper)
+        fail sc.err("unsupported binary FBX property type 0x${std.text.from_utf8_lossy(code.view_of())}")
+    }
+    if kind == 'b' || kind == 'i' || kind == 'l' || kind == 'f' || kind == 'd' { return b.list(size, real, keep)? }
+    let at = b.take(size)?
+    if real { .Number(real_at(b.src, at, size)) } else { .Id(whole_at(b.src, at, size)) }
+}
+/// The nodes from here to `stop`.
+priv fn Binary.nodes(mut b: Binary, parent: str, stop: u64, depth: u64) -> Vec<Node> fails { sc.Error } {
+    let out: Vec<Node> = []
+    let shortest: u64 = if b.wide { 25 } else { 13 }
+    while b.at + shortest <= stop {
+        let end = b.offset()?
+        let count = b.offset()?
+        let _ = b.offset()?
+        let size = b.src[b.take(1)?].to_u64()
+        if end == 0 && count == 0 && size == 0 { break }
+        if end > stop || end < b.at + size { fail sc.err("binary FBX node end offset out of bounds") }
+        let from = b.take(size)?
+        let node = Node { name: std.text.from_utf8_lossy(b.src[from..from + size]) }
+        if wanted(parent, node.name) {
+            if count > 1024 { fail sc.err("binary FBX node has too many properties") }
+            for _ in 0..count { node.props.push(b.prop(holds_list(node.name))?) }
+            if b.at > end { fail sc.err("binary FBX node end offset out of bounds") }
+            node.inside = b.nodes(node.name, end, depth + 1)?
+            out.push(node)
+        }
+        b.at = end
+    }
+    out
+}
+
+/// Reads the text form: `Name: value, value { nodes }`.
+@derive(Copy, Eq) priv enum Token { Open, Shut, Colon, Comma, Text, Word, End }
+priv struct Plain { src: view str, at: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+priv fn plain_byte(p: Plain, at: u64) -> u8 { if at < p.src.len() { p.src.byte(at) } else { 0 } }
+priv fn Plain.next(mut p: Plain) -> Token {
+    let n = p.src.len()
+    while p.at < n {
+        let c = plain_byte(p, p.at)
+        if c == ';' { p.at = std.bytes.find_byte(p.src, p.at, n, '\n') } else if std.text.is_ascii_space(c) { p.at += 1 } else { break }
+    }
+    if p.at >= n { return .End }
+    let c = plain_byte(p, p.at)
+    p.from = p.at
+    p.at += 1
+    match c {
+        '{' => return .Open,
+        '}' => return .Shut,
+        ':' => return .Colon,
+        ',' => return .Comma,
+        '"' => {
+            p.from = p.at
+            p.to = std.bytes.find_byte(p.src, p.at, n, '"')
+            p.at = std.num.min(p.to + 1, n)
+            return .Text
+        },
+        _ => {},
+    }
+    while p.at < n {
+        let d = plain_byte(p, p.at)
+        if std.text.is_ascii_space(d) || d == '{' || d == '}' || d == ':' || d == ',' || d == ';' || d == '"' { break }
+        p.at += 1
+    }
+    p.to = p.at
+    .Word
+}
+priv fn Plain.peek(mut p: Plain) -> Token {
+    let (at, from, to) = (p.at, p.from, p.to)
+    let t = p.next()
+    p.at = at
+    p.from = from
+    p.to = to
+    t
+}
+priv fn Plain.held(p: Plain) -> view str { p.src[p.from..p.to] }
+priv fn Plain.value(p: Plain) -> Prop fails { sc.Error } {
+    let text = p.held()
+    let v = std.num.parse_f64(text) ?? { return .Text(text.to_owned()) }
+    if !std.f64.is_finite(v) { fail sc.err("ASCII FBX contains non-finite number") }
+    .Id(std.num.parse_i64(text) ?? { return .Number(v) })
+}
+/// The numbers of a list such as `*6 { a: 0,1,2 }`. The `*6` is no number and falls away.
+priv fn Plain.list(mut p: Plain) -> Vec<f64> fails { sc.Error } {
+    let out: Vec<f64> = []
+    let open = false
+    loop {
+        let t = p.peek()
+        if t is .End || (t is .Shut && !open) { return out }
+        let before = p.at
+        let _ = p.next()
+        if t is .Shut { return out }
+        if t is .Open { open = true }
+        if !(t is .Word) { continue }
+        if p.peek() is .Colon {
+            if open { continue }
+            // The next node has begun.
+            p.at = before
+            return out
+        }
+        let v = p.value()?
+        if v is .Id(x) { out.push(x.to_f64()) }
+        if v is .Number(x) { out.push(x) }
+    }
+}
+/// The nodes up to the end of the `{` around them.
+priv fn Plain.nodes(mut p: Plain, parent: str) -> Vec<Node> fails { sc.Error } {
+    let out: Vec<Node> = []
+    loop {
+        match p.next() {
+            .End | .Shut => return out,
+            .Open => p.skip(),
+            .Word => {
+                let node = Node { name: p.held().to_owned() }
+                if !(p.peek() is .Colon) { continue }
+                let _ = p.next()
+                if !wanted(parent, node.name) { continue }
+                if holds_list(node.name) { node.props.push(.List(p.list()?)) } else { p.fill(mut node)? }
+                out.push(node)
+            },
+            _ => {},
+        }
+    }
+}
+/// The values and inner nodes that follow `Name:`.
+priv fn Plain.fill(mut p: Plain, mut node: Node) fails { sc.Error } {
+    loop {
+        let t = p.peek()
+        if t is .End || t is .Shut { return }
+        let before = p.at
+        let _ = p.next()
+        if t is .Open {
+            node.inside = p.nodes(node.name)?
+            return
+        }
+        if t is .Word && p.peek() is .Colon {
+            p.at = before
+            return
+        }
+        if t is .Word { node.props.push(p.value()?) }
+        if t is .Text { node.props.push(.Text(p.held().to_owned())) }
+    }
+}
+/// Go past the end of the `{` just read.
+priv fn Plain.skip(mut p: Plain) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match p.next() {
+            .Open => depth += 1,
+            .Shut => depth -= 1,
+            .End => return,
+            _ => {},
+        }
+    }
+}
+
+priv const MAGIC: str = "Kaydara FBX Binary  \0"
+priv fn read_tree(bytes: [u8]) -> Vec<Node> fails { sc.Error } {
+    if !std.bytes.starts_with(bytes, MAGIC) {
+        let text = sc.fmt.text_of(bytes, "ASCII FBX")?
+        let p = Plain { src: text }
+        return p.nodes("")?
+    }
+    if bytes.len < 27 { fail sc.err("binary FBX header too short") }
+    let b = Binary { src: bytes, wide: std.bytes.load_u32_le(bytes, 23) >= 7500, left: 2 * sc.fmt.MAX_BYTES }
+    b.nodes("", bytes.len, 0)?
+}

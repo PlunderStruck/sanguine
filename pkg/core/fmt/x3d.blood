@@ -1,0 +1,152 @@
+namespace sc.fmt.x3d
+
+priv fn three(r: sc.fmt.xml.Reader, key: str, plain: sc.V3) -> sc.V3 {
+    let v = sc.fmt.floats(r.attr(key) ?? { return plain }) ?? { return plain }
+    if v.len() >= 3 { sc.v3(v[0], v[1], v[2]) } else { plain }
+}
+/// An axis and an angle in radians.
+priv fn turn(r: sc.fmt.xml.Reader, key: str) -> (sc.V3, f64) {
+    let none: (sc.V3, f64) = (sc.v3(0.0, 0.0, 1.0), 0.0)
+    let v = sc.fmt.floats(r.attr(key) ?? { return none }) ?? { return none }
+    if v.len() >= 4 { (sc.v3(v[0], v[1], v[2]), v[3]) } else { none }
+}
+priv fn place_of(r: sc.fmt.xml.Reader) -> sc.fmt.Place {
+    let zero = sc.v3(0.0, 0.0, 0.0)
+    let (axis, rad) = turn(r, "rotation")
+    let (stretch_axis, stretch_rad) = turn(r, "scaleOrientation")
+    sc.fmt.Place.around(three(r, "translation", zero), three(r, "center", zero), axis, rad, three(r, "scale", sc.v3(1.0, 1.0, 1.0)), stretch_axis, stretch_rad)
+}
+priv fn color_of(r: sc.fmt.xml.Reader) -> Option<[f32; 4]> {
+    let c = sc.fmt.floats(r.attr("diffuseColor") ?? { return .None }) ?? { return .None }
+    if c.len() < 3 { return .None }
+    let clear = std.num.parse_f64((r.attr("transparency") ?? "0").trim()) ?? 0.0
+    .Some([std.f64.clamp(c[0], 0.0, 1.0).to_f32(), std.f64.clamp(c[1], 0.0, 1.0).to_f32(), std.f64.clamp(c[2], 0.0, 1.0).to_f32(), std.f64.clamp(1.0 - (if std.f64.is_finite(clear) { clear } else { 0.0 }), 0.0, 1.0).to_f32()])
+}
+
+/// Read an X3D file as one part for each shape. The format has Y up, so points are turned unless `y_up` is false.
+pub fn read(bytes: [u8], y_up: bool = true) -> Vec<sc.fmt.Part> fails { sc.Error } { read_scene(bytes, y_up)?.0.clone() }
+/// The name that stands beside a group whose `DEF` could not hold it: the first text of a list of texts.
+priv fn title_of(value: str) -> Option<str> {
+    let text = value.trim()
+    if text.len() < 2 || !text.starts_with("\"") { return .None }
+    let out = ""
+    let escaped = false
+    for c in text[1..].chars() {
+        if escaped { out.push_char(c) } else if c == '"' { break } else if c != '\\' { out.push_char(c) }
+        escaped = !escaped && c == '\\'
+    }
+    .Some(out)
+}
+/// The same with the unit, when the file says one. Lengths in a unit that has no name here are put into the closest.
+pub fn read_scene(bytes: [u8], y_up: bool = true) -> (Vec<sc.fmt.Part>, Option<sc.units.Unit>) fails { sc.Error } {
+    sc.fmt.check_size(bytes, "X3D")?
+    let text = sc.fmt.text_of(bytes, "X3D")?
+    let r = sc.fmt.xml.Reader.over(text)
+    let places: Vec<sc.fmt.Place> = [sc.fmt.Place.identity()]
+    // The names of the open groups, those without one left out, and how many were open at each tag.
+    let owners: Vec<str> = []
+    let named: Vec<bool> = []
+    let color: Option<[f32; 4]> = .None
+    let shape: Option<sc.fmt.IndexedFaces> = .None
+    // Whether the colours of the shape's corners have an opacity.
+    let clear = false
+    let parts: Vec<sc.fmt.Part> = []
+    let names = sc.fmt.Names.new()
+    let budget = sc.fmt.Budget.new("X3D")
+    let unit: Option<sc.units.Unit> = .None
+    let scale = 1.0
+    loop {
+        let event = r.next()?
+        if event is .End { break }
+        let tag = r.name()
+        if event is .Close {
+            if tag == "Transform" && places.len() > 1 { let _ = places.try_pop() }
+            if tag == "Transform" || tag == "Group" || tag == "Shape" { if (named.try_pop() ?? false) { let _ = owners.try_pop() } }
+            if tag == "Shape" { color = .None }
+            if (tag == "IndexedFaceSet" || tag == "IndexedTriangleSet") && shape.take() is .Some(s) {
+                if s.mesh(places[places.len() - 1], y_up, "X3D coordinate index out of bounds", mut budget)? is .Some(mesh) {
+                    let owner = if owners.is_empty() { "shape" } else { owners[owners.len() - 1].clone() }
+                    if color is .Some(c) {
+                        // The colours of the corners take the place of the material's, and those with four numbers of
+                        // its transparency too.
+                        let own = if sc.fmt.has_corner_colors(mesh) { [1.0f32, 1.0, 1.0, if clear { 1.0 } else { c[3] }] } else { c }
+                        mesh.materials.push(sc.fmt.painted(owner.clone(), own))
+                    }
+                    parts.push(sc.fmt.Part { name: names.unique(owner), mesh })
+                }
+            }
+            continue
+        }
+        if !(event is .Open) { continue }
+        match tag {
+            "Transform" | "Group" | "Shape" => if !r.empty {
+                let name = r.attr("DEF") ?? ""
+                named.push(!name.is_empty())
+                if tag == "Transform" { places.push(places[places.len() - 1].mul(place_of(r))) }
+                if !name.is_empty() { owners.push(name) }
+            },
+            "unit" => if (r.attr("category") ?? "") == "length" {
+                let metres = std.num.parse_f64((r.attr("conversionFactor") ?? "").trim()) ?? 0.0
+                if std.f64.is_finite(metres) && metres > 0.0 {
+                    let (closest, k) = sc.fmt.unit_and_scale(metres)
+                    unit = .Some(closest)
+                    scale = k
+                }
+            },
+            "MetadataString" => if (r.attr("name") ?? "") == "title" && !owners.is_empty() && title_of(r.attr("value") ?? "") is .Some(title) { owners[owners.len() - 1] = title },
+            "Material" => if color_of(r) is .Some(c) { color = .Some(c) },
+            "IndexedFaceSet" | "IndexedTriangleSet" => if !r.empty {
+                let loops = tag == "IndexedFaceSet"
+                let index = sc.fmt.indices(r.attr(if loops { "coordIndex" } else { "index" }) ?? "") ?? { fail sc.err("X3D <$tag> has an index that is not a whole number") }
+                shape = .Some(sc.fmt.IndexedFaces { index, loops, inside_out: std.text.eq_ignore_ascii_case(r.attr("ccw") ?? "", "false"), shades: if loops { sc.fmt.indices(r.attr("colorIndex") ?? "") ?? [] } else { [] }, by_corner: !std.text.eq_ignore_ascii_case(r.attr("colorPerVertex") ?? "", "false") })
+            },
+            "Color" | "ColorRGBA" => if r.attr("color") is .Some(p) && shape.take() is .Some(s) {
+                s.colors = sc.fmt.colors_of(sc.fmt.floats(p) ?? { fail sc.err("X3D <$tag> has a colour that is not a number") }, if tag == "Color" { 3 } else { 4 })
+                clear = tag == "ColorRGBA"
+                shape = .Some(s)
+            },
+            "Coordinate" => if r.attr("point") is .Some(p) && shape.take() is .Some(s) {
+                let v = sc.fmt.floats(p) ?? { fail sc.err("X3D <Coordinate> has a point that is not a number") }
+                if v.len() / 3 > sc.fmt.MAX_VERTS { fail sc.err("X3D exceeds max vertex budget (${sc.fmt.MAX_VERTS})") }
+                s.points = [sc.v3(v[3 * i], v[3 * i + 1], v[3 * i + 2]) for i in 0..v.len() / 3]
+                shape = .Some(s)
+            },
+            _ => {},
+        }
+    }
+    if parts.is_empty() { fail sc.err("X3D contained no valid IndexedFaceSet/IndexedTriangleSet meshes") }
+    if scale != 1.0 { for p in mut parts { for v in mut p.mesh.verts { v = v.scale(scale) } } }
+    (parts, unit)
+}
+
+/// Write parts as X3D text. The format has Y up; `y_up: false` leaves the points as they are. The numbers stay in `unit`,
+/// and the file says what it is; without that a program would take them for metres.
+pub fn write(parts: Vec<sc.fmt.PartView>, unit: sc.units.Unit, y_up: bool = true) -> Vec<u8> fails { sc.Error } {
+    let keep = sc.fmt.drawable(parts, "X3D")?
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<X3D profile=\"Interchange\" version=\"3.3\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <head><unit category=\"length\" name=\"${unit.threemf_name()}\" conversionFactor=\"${sc.num(unit.meters_per_unit())}\"/><meta name=\"generator\" content=\"${sc.fmt.PRODUCER}\"/></head>\n  <Scene>\n"
+    let names = sc.fmt.Names.new()
+    for k in keep {
+        let mesh = parts[k].mesh
+        let lists = sc.fmt.face_lists(mesh, [fi for fi in 0..mesh.faces.len()], y_up, " ")
+        let looks = lists.looks
+        // The colours of the points take the place of the material's. White does no harm where a program multiplies them.
+        let c = if looks.len() > 1 { [1.0f32, 1.0, 1.0, 1.0] } else { looks[0] }
+        // A name in the file may only have letters, digits and `_`, so the real one stands beside it.
+        let name = parts[k].name.to_owned()
+        let id = names.unique(sc.fmt.ident(name))
+        let title = if id == name { "" } else { "      <MetadataString containerField=\"metadata\" name=\"title\" value=\"&quot;${sc.fmt.xml_escape(name.replace("\\", "\\\\").replace("\"", "\\\""))}&quot;\"/>\n" }
+        out.push("    <Group DEF=\"$id\">\n$title      <Shape>\n        <Appearance><Material diffuseColor=\"${rgb(c)}\" transparency=\"${sc.fixed((1.0 - c[3]).to_f64(), 5)}\"/></Appearance>\n        <IndexedFaceSet solid=\"${!sc.fmt.has_back(mesh)}\" coordIndex=\"${lists.index}\"")
+        if looks.len() > 1 { out.push(" colorPerVertex=\"true\"") }
+        out.push(">\n          <Coordinate point=\"${lists.points}\"/>\n")
+        if looks.len() > 1 {
+            let clear = looks.any { x => x[3] < 1.0 }
+            out.push("          <Color${if clear { "RGBA" } else { "" }} color=\"")
+            for i in 0..looks.len() { out.push("${if i > 0 { " " } else { "" }}${rgb(looks[i])}${if clear { " ${sc.fixed(looks[i][3].to_f64(), 5)}" } else { "" }}") }
+            out.push("\"/>\n")
+        }
+        out.push("        </IndexedFaceSet>\n      </Shape>\n    </Group>\n")
+    }
+    out.push("  </Scene>\n</X3D>\n")
+    std.bytes.of_str(out)
+}
+priv fn rgb(c: [f32; 4]) -> str { "${sc.fixed(c[0].to_f64(), 5)} ${sc.fixed(c[1].to_f64(), 5)} ${sc.fixed(c[2].to_f64(), 5)}" }

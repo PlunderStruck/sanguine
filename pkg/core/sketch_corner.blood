@@ -1,0 +1,141 @@
+namespace sc.sketch
+
+/// A corner to round or cut: `reach` is how far along both sides the cut starts, `half` is half the
+/// angle between the sides, `to_prev` and `to_next` point along them. A sharp corner has no reach.
+@derive(Copy) priv struct Corner { at: sc.V2, to_prev: sc.V2, to_next: sc.V2, half: f64, reach: f64 }
+
+priv fn corner_at(prev: sc.V2, at: sc.V2, next: sc.V2) -> Corner {
+    let sharp = Corner { at, to_prev: sc.v2(0.0, 0.0), to_next: sc.v2(0.0, 0.0), half: 0.0, reach: 0.0 }
+    let a = prev.sub(at)
+    let b = next.sub(at)
+    if a.len() <= 1e-9 || b.len() <= 1e-9 { return sharp }
+    let u = a.scale(1.0 / a.len())
+    let v = b.scale(1.0 / b.len())
+    if std.f64.abs(u.cross(v)) <= 1e-9 { return sharp }
+    Corner { half: 0.5 * std.f64.atan2(std.f64.abs(u.cross(v)), u.dot(v)), to_prev: u, to_next: v, ..sharp }
+}
+
+/// Share every side between the corners at its ends: where two cuts want more than the side has, both shrink alike.
+priv fn share_sides(mut corners: Vec<Corner>, closed: bool) {
+    let n = corners.len()
+    let want = [c.reach for c in corners]
+    for i in 0..if closed { n } else { n - 1 } {
+        let j = (i + 1) % n
+        let side = corners[j].at.sub(corners[i].at).len()
+        let sum = want[i] + want[j]
+        if sum <= side { continue }
+        corners[i].reach = std.f64.min(corners[i].reach, want[i] * side / sum)
+        corners[j].reach = std.f64.min(corners[j].reach, want[j] * side / sum)
+    }
+}
+
+/// Replace every corner that has a reach by an arc of `segs` steps that meets both sides without a kink,
+/// or by a straight cut when `segs` is 1. A cut that would run into another part of the outline gets smaller.
+priv fn cut_corners(mut corners: Vec<Corner>, closed: bool, segs: u64) -> Vec<sc.V2> {
+    share_sides(mut corners, closed)
+    for _ in 0..80u64 {
+        let points: Vec<sc.V2> = []
+        // Which corner each point belongs to.
+        let owner: Vec<u64> = []
+        for i in 0..corners.len() {
+            for p in arc_of(corners[i], segs) {
+                if points.len() > 0 && points[points.len() - 1].sub(p).len() <= 1e-9 { continue }
+                points.push(p)
+                owner.push(i)
+            }
+        }
+        while closed && points.len() > 1 && points[0].sub(points[points.len() - 1]).len() <= 1e-9 { let _ = points.try_pop() }
+        let clash = clashing(corners, points, owner, closed)
+        if clash.is_empty() { return points }
+        for i in clash { corners[i].reach *= 0.8 }
+    }
+    [c.at for c in corners]
+}
+priv fn arc_of(c: Corner, segs: u64) -> Vec<sc.V2> {
+    let r = c.reach * std.f64.tan(c.half)
+    if c.reach <= 1e-9 || r <= 1e-9 { return [c.at] }
+    let from = c.at.add(c.to_prev.scale(c.reach))
+    let to = c.at.add(c.to_next.scale(c.reach))
+    let middle = c.to_prev.add(c.to_next)
+    let center = c.at.add(middle.scale(std.f64.hypot(c.reach, r) / middle.len()))
+    let a = from.sub(center)
+    let b = to.sub(center)
+    let start = std.f64.atan2(a.y, a.x)
+    let sweep = std.f64.atan2(a.cross(b), a.dot(b))
+    let out = [from]
+    for k in 1..segs { out.push(arc_point(center, r, r, start + sweep * k.to_f64() / segs.to_f64())) }
+    out.push(to)
+    out
+}
+/// The cut corners whose arcs run into something that is not next to them.
+priv fn clashing(corners: [Corner], points: [sc.V2], owner: [u64], closed: bool) -> Vec<u64> {
+    let n = points.len()
+    let count = if closed { n } else { n - 1 }
+    let out: Vec<u64> = []
+    let tree = sc.bvh.build([box_of(points[i], points[(i + 1) % n]) for i in 0..count])
+    tree.each_self_pair(0.0) { i, j =>
+        let a = owner[i]
+        let b = owner[j]
+        if i + 1 != j && (j + 1) % n != i && sc.sketch.segments_cross(points[i], points[(i + 1) % n], points[j], points[(j + 1) % n]) {
+            // Only the pieces of an arc have the same corner at both ends.
+            if owner[(i + 1) % n] == a && corners[a].reach > 0.0 && !out.contains(a) { out.push(a) }
+            if owner[(j + 1) % n] == b && corners[b].reach > 0.0 && !out.contains(b) { out.push(b) }
+        }
+    }
+    out
+}
+
+priv fn corners_of(poly: [sc.V2]) -> Vec<Corner> {
+    let n = poly.len()
+    [corner_at(poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]) for i in 0..n]
+}
+
+/// Round every corner of a closed outline, inner corners too. Where `radius` does not fit, the corner
+/// gets the largest one that does.
+pub fn fillet(poly: [sc.V2], radius: f64, segs: u64 = 8) -> Vec<sc.V2> fails { sc.Error } {
+    if !std.f64.is_finite(radius) || radius < 0.0 { fail sc.err("fillet2d: radius must be >= 0 (got ${sc.num(radius)})") }
+    let clean = sc.sketch.clean_loop(poly)
+    if clean.len() < 3 { fail sc.err("fillet2d: polygon requires at least 3 distinct vertices") }
+    if radius <= 1e-9 { return clean }
+    let corners = corners_of(clean)
+    for c in mut corners {
+        // Rounding a side that is all but straight would only add points on top of each other.
+        if c.half >= 5e-4 && std.f64.HALF_PI - c.half >= 5e-4 { c.reach = radius / std.f64.tan(c.half) }
+    }
+    cut_corners(mut corners, true, std.num.clamp(segs, 2, 256))
+}
+
+/// Cut every corner of a closed outline `dist` along both sides, or as far as the sides allow.
+pub fn chamfer(poly: [sc.V2], dist: f64) -> Vec<sc.V2> fails { sc.Error } {
+    if !std.f64.is_finite(dist) || dist < 0.0 { fail sc.err("chamfer2d: dist must be >= 0 (got ${sc.num(dist)})") }
+    let clean = sc.sketch.clean_loop(poly)
+    if clean.len() < 3 { fail sc.err("chamfer2d: polygon requires at least 3 distinct vertices") }
+    if dist <= 1e-9 { return clean }
+    let corners = corners_of(clean)
+    for c in mut corners { if c.half > 0.0 { c.reach = dist } }
+    cut_corners(mut corners, true, 1)
+}
+
+/// Round each corner of an outline, or of an open line, by its own radius: `z` of each point is the
+/// radius there, 0 to keep it sharp. One step per arc makes it a straight cut.
+pub fn fillet_per_corner(points: [sc.V3], segs: u64 = 8, closed: bool = true) -> Vec<sc.V2> fails { sc.Error } {
+    if points.len() > 512 { fail sc.err("fillet2d input length (${points.len()}) exceeds limit (512)") }
+    let clean: Vec<sc.V3> = []
+    for p in points {
+        if !p.is_finite() { fail sc.err("fillet2d requires finite coordinates and radii") }
+        if p.z < 0.0 { fail sc.err("fillet2d radius must be >= 0 (got ${sc.num(p.z)})") }
+        if clean.len() > 0 && clean[clean.len() - 1].xy().sub(p.xy()).len() <= 1e-9 { continue }
+        clean.push(p)
+    }
+    if closed && clean.len() > 1 && clean[0].xy().sub(clean[clean.len() - 1].xy()).len() <= 1e-9 { let _ = clean.try_pop() }
+    let need: u64 = if closed { 3 } else { 2 }
+    if clean.len() < need { fail sc.err("fillet2d requires at least ${need} distinct 2D points (got ${clean.len()})") }
+    let corners = corners_of([p.xy() for p in clean])
+    for i in 0..corners.len() {
+        let end = !closed && (i == 0 || i + 1 == corners.len())
+        if !end && corners[i].half > 0.0 && clean[i].z > 1e-9 { corners[i].reach = clean[i].z / std.f64.tan(corners[i].half) }
+    }
+    let out = cut_corners(mut corners, closed, std.num.clamp(segs, 1, 64))
+    if out.len() > 4096 { fail sc.err("fillet2d output length (${out.len()}) exceeds limit (4096)") }
+    out
+}

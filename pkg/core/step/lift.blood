@@ -1,0 +1,223 @@
+namespace sc.step
+
+/// What one try at an exact shell came to.
+enum Outcome {
+    Done(sc.step.Shell)
+    /// Some facets had more than three corners that no plane holds, or some corners were one. Here that is mended.
+    Again(Skin)
+    /// Some patches do not work out with their neighbours.
+    Stuck(Vec<Snag>)
+}
+/// A patch that does not work out, and a corner of the mesh where the trouble is, or `NONE` when it
+/// is the patch as a whole.
+@derive(Copy) struct Snag { patch: u64, at: u64 }
+
+priv fn attempt(s: Skin, mut lay: Layout, size: f64) -> Outcome {
+    let stuck: Vec<Snag> = []
+    let corner: Vec<bool> = []
+    let cuts = s.band_cuts(lay)
+    let borders = s.borders(lay, cuts, mut corner)
+    let runs = plan(s, lay, mut borders, size, mut corner, mut stuck)
+    if stuck.len() > 0 { return .Stuck(move stuck) }
+    let at = place_corners(s, lay, runs, borders.sides, corner, cuts, size, mut stuck)
+    if stuck.len() > 0 { return .Stuck(move stuck) }
+    if move s.join_corners(lay, runs, borders.sides, at, size) is .Some(k) { return .Again(move k) }
+    let cut = flatten_facets(s, mut lay, at, size)
+    if move cut is .Some(k) { return .Again(move k) }
+    let loops = s.loops(lay, runs, borders.sides)
+    find_crowds(s, lay, runs, borders.sides, loops, at, size, mut stuck)
+    if stuck.len() > 0 { return .Stuck(move stuck) }
+    let seams = plan_seams(s, mut lay, runs, borders.sides, loops, at, size)
+    let out = draw(s, lay, runs, borders.sides, at, seams.rings, size, mut stuck)
+    if stuck.is_empty() { find_crossings(s, lay, runs, borders.sides, loops, out, size, mut stuck) }
+    if stuck.is_empty() { fill_faces(s, lay, loops, seams.zero, size, mut out, mut stuck) }
+    if stuck.len() > 0 { return .Stuck(move stuck) }
+    out.closed = s.is_closed()
+    .Done(move out)
+}
+/// Let the polygons around the trouble spots give up their exact surfaces. A stuck facet has none
+/// to give up, so the round patches next to it do. Of two neighbours only the smaller goes, as that
+/// often settles the other one too. A surface that has given way often enough goes altogether.
+priv fn Skin.give_way(mut s: Skin, lay: Layout, stuck: [Snag], mut strikes: Map<u64, u64>) {
+    let hit = Vec.filled(lay.patches.len(), false)
+    let whole = Vec.filled(lay.patches.len(), false)
+    let spot = Vec.filled(s.verts.len(), false)
+    for k in stuck {
+        hit[k.patch] = true
+        if k.at == NONE { whole[k.patch] = true } else { spot[k.at] = true }
+    }
+    let going = [hit[i] && lay.patches[i].is_exact() for i in 0..lay.patches.len()]
+    for h in 0..s.from.len() {
+        let i = lay.of[s.face[h]]
+        if !hit[i] || lay.patches[i].is_exact() { continue }
+        spot[s.from[h]] = true
+        if s.twin[h] == NONE { continue }
+        let j = lay.of[s.face[s.twin[h]]]
+        if lay.patches[j].is_exact() { going[j] = true }
+    }
+    let waits = Vec.filled(lay.patches.len(), false)
+    for h in 0..s.from.len() {
+        if s.twin[h] == NONE { continue }
+        let i = lay.of[s.face[h]]
+        let j = lay.of[s.face[s.twin[h]]]
+        if i != j && going[i] && going[j] && (lay.patches[i].count, i) > (lay.patches[j].count, j) { waits[i] = true }
+    }
+    for i in 0..lay.patches.len() {
+        if !going[i] || waits[i] { continue }
+        let on = lay.patches[i].on
+        let n = (strikes.lookup(on) ?? 0) + 1
+        strikes.insert(on, n)
+        if n > 12 { whole[i] = true }
+    }
+    let next: Vec<u64> = []
+    for f in 0..lay.of.len() {
+        let i = lay.of[f]
+        if going[i] && !waits[i] && (whole[i] || s.loop_of(f).any({ v => spot[v] })) { next.push(f) }
+    }
+    // Polygons of a round surface that lie in one plane go together: no curve on it follows the line between them.
+    while next.try_pop() is .Some(f) {
+        s.kinds[f].on = FLAT
+        if lay.patches[lay.of[f]].surface.shape is .Plane { continue }
+        let n = sc.loop_normal(s.verts, s.loop_of(f)).normalized()
+        for h in s.start[f]..s.start[f + 1] {
+            if s.twin[h] == NONE { continue }
+            let g = s.face[s.twin[h]]
+            if lay.of[g] != lay.of[f] || s.kinds[g].on == FLAT { continue }
+            if sc.loop_normal(s.verts, s.loop_of(g)).normalized().cross(n).len() < 1e-5 { next.push(g) }
+        }
+    }
+}
+/// How many polygons claim each surface.
+priv fn Skin.claims(s: Skin, surfaces: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(surfaces, 0)
+    for k in s.kinds { if k.on != FLAT { out[k.on] += 1 } }
+    out
+}
+
+/// Give each facet the plane through its corners' final places. When some facet is not flat any
+/// more, returns the skin with those facets cut into triangles instead.
+priv fn flatten_facets(s: Skin, mut lay: Layout, at: Vec<sc.V3>, size: f64) -> Option<Skin> {
+    let bent: Vec<u64> = []
+    for i in 0..lay.patches.len() {
+        let p = lay.patches[i]
+        if p.is_exact() { continue }
+        let plane = s.plane_of(p.lead, at)
+        lay.patches[i].surface = plane
+        let ids = s.loop_of(p.lead)
+        if ids.len() > 3 && ids.any({ v => std.f64.abs(plane.signed_distance(at[v])) > FLATNESS * size }) { bent.push(p.lead) }
+    }
+    if bent.is_empty() { return .None }
+    let m = sc.Mesh { verts: at.clone() }
+    for f in bent { m.faces.push(sc.Face { ring: sc.Ring.from(s.loop_of(f)) }) }
+    // Sides keep their partners. Finding them anew could mix up edges that lie on each other.
+    let out = Skin { verts: s.verts.clone() }
+    let place: Vec<u64> = Vec.filled(s.from.len(), NONE)
+    let old: Vec<u64> = []
+    let k: u64 = 0
+    for f in 0..s.kinds.len() {
+        let ids = s.loop_of(f)
+        let first = s.start[f]
+        if k == bent.len() || bent[k] != f {
+            for i in 0..ids.len() {
+                place[first + i] = out.from.len()
+                old.push(first + i)
+                out.from.push(ids[i])
+                out.face.push(out.kinds.len())
+                out.twin.push(NONE)
+            }
+            out.start.push(out.from.len())
+            out.kinds.push(s.kinds[f])
+            continue
+        }
+        k += 1
+        let n = ids.len()
+        // Diagonals wait for the triangle on their other side.
+        let open: Map<(u64, u64), u64> = Map.new()
+        for t in fuller(m.triangulate_face_corners(k - 1), [at[v] for v in ids]) {
+            for j in 0..3u64 {
+                let (a, b) = (t[j], t[(j + 1) % 3])
+                let h = out.from.len()
+                out.from.push(ids[a])
+                out.face.push(out.kinds.len())
+                out.twin.push(NONE)
+                old.push(if b == (a + 1) % n { first + a } else { NONE })
+                if b == (a + 1) % n { place[first + a] = h } else if open.lookup((b, a)) is .Some(g) {
+                    out.twin[h] = g
+                    out.twin[g] = h
+                } else { open.insert((a, b), h) }
+            }
+            out.start.push(out.from.len())
+            out.kinds.push(s.kinds[f])
+        }
+    }
+    for h in 0..out.twin.len() { if old[h] != NONE && s.twin[old[h]] != NONE { out.twin[h] = place[s.twin[old[h]]] } }
+    .Some(move out)
+}
+
+/// Height of a triangle over its longest side, below zero when it faces away from `n`.
+priv fn height_of(t: [sc.V3; 3], n: sc.V3) -> f64 {
+    let up = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+    let long = std.f64.max(t[1].sub(t[0]).len(), std.f64.max(t[2].sub(t[1]).len(), t[0].sub(t[2]).len()))
+    std.f64.copysign(up.len(), up.dot(n)) / long
+}
+/// The same polygon cut into triangles along other diagonals, as long as that leaves the thinner triangle on either side
+/// of one with more height. A corner almost on the line between two others would else give a triangle without any.
+priv fn fuller(cuts: [[u64; 3]], at: [sc.V3]) -> Vec<[u64; 3]> {
+    let out = cuts.to_vec()
+    let n = sc.ZERO
+    for t in cuts { n = n.add(at[t[1]].sub(at[t[0]]).cross(at[t[2]].sub(at[t[0]]))) }
+    for _ in 0..2 * cuts.len() {
+        let again = false
+        for i in 0..out.len() {
+            for j in i + 1..out.len() {
+                for x in 0..3u64 {
+                    // The diagonal from b to c, with a on this side of it and d on the other.
+                    let (a, b, c) = (out[i][x], out[i][(x + 1) % 3], out[i][(x + 2) % 3])
+                    let .Some(y) = [0u64, 1, 2].find_index({ k => out[j][k] == c && out[j][(k + 1) % 3] == b }) else { continue }
+                    let d = out[j][(y + 2) % 3]
+                    if std.f64.min(height_of([at[a], at[b], at[d]], n), height_of([at[a], at[d], at[c]], n)) <= 1.000001 * std.f64.min(height_of([at[a], at[b], at[c]], n), height_of([at[d], at[c], at[b]], n)) { continue }
+                    out[i] = [a, b, d]
+                    out[j] = [a, d, c]
+                    again = true
+                    break
+                }
+            }
+        }
+        if !again { break }
+    }
+    out
+}
+
+/// The exact shell of one connected skin. Where an exact surface does not work out with its
+/// neighbours, the polygons around that place become plain facets, and the rest is tried again.
+/// `.None` when not even plain facets fit together.
+fn lift(move s: Skin, surfaces: [sc.Surface]) -> Option<sc.step.Shell> {
+    let size = s.size()
+    if s.is_closed() { s.settle(surfaces, size) } else { s.forget_surfaces() }
+    let tries: u64 = 0
+    let strikes: Map<u64, u64> = Map.new()
+    let had = s.claims(surfaces.len())
+    while true {
+        let lay = s.lay_out(surfaces, size)
+        let outcome = attempt(s, mut lay, size)
+        match move outcome {
+            .Done(shell) => { return .Some(move shell) }
+            .Again(cut) => {
+                s = move cut
+                if !s.is_closed() { s.forget_surfaces() }
+            }
+            .Stuck(snags) => {
+                s.give_way(lay, snags, mut strikes)
+                // The last scraps of a surface between facets are worth nothing.
+                let left = s.claims(surfaces.len())
+                for k in mut s.kinds { if k.on != FLAT && 4 * left[k.on] < had[k.on] { k.on = FLAT } }
+            }
+        }
+        tries += 1
+        // Each try gives up at least one patch. One that stays stuck this long gains nothing more.
+        if tries == 40 { s.forget_surfaces() }
+        if tries > 44 { break }
+    }
+    .None
+}
+priv fn Skin.forget_surfaces(mut s: Skin) { for k in mut s.kinds { k.on = FLAT } }

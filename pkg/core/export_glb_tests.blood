@@ -1,0 +1,337 @@
+namespace sc.export
+
+priv const POINTS: str = "meshes.0.primitives.0.attributes.POSITION"
+priv fn point_count(m: sc.Mesh) -> u64 needs { std.tasks.Tasks } {
+    let r: Option<u64> = try {
+        let doc = doc_of(glb(m, .{})?)?
+        whole_at(doc, "accessors.${whole_at(doc, POINTS)}.count")
+    }
+    r ?? 0
+}
+
+test "equal corners become one vertex and seams stay" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.Mesh { verts: [sc.ZERO, sc.AXIS_X, sc.AXIS_Y] }
+        let _ = m.add_face([0, 1, 2], 1, "")
+        let _ = m.add_face([0, 1, 2], 2, "")
+        assert point_count(m) == 3
+        m.faces[1].ring.reverse()
+        assert point_count(m) == 6
+        m.faces[1].ring.reverse()
+        for f in mut m.faces { f.uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]] }
+        m.faces[1].uvs[0][0] = 0.25
+        assert point_count(m) == 4
+        for f in mut m.faces {
+            f.uvs = []
+            f.colors = [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]
+        }
+        m.faces[1].colors[1][0] = 0.5
+        assert point_count(m) == 4
+    }
+}
+test "each material has vertices of its own, in 16 bits when few" {
+    provide { std.tasks.PoolTasks } {
+        let a = sc.test_cylinder(0.1, 1.0, 16)
+        let _ = a.add_material(sc.Material { name: "orange", color: [0.92, 0.28, 0.08, 1.0], metallic: 0.2, roughness: 0.3 })
+        let b = sc.test_box(sc.v3(-0.2, -0.2, -0.6), sc.v3(0.2, 0.2, -0.5))
+        let _ = b.add_material(sc.Material { name: "steel", color: [0.58, 0.62, 0.67, 1.0], metallic: 0.85, roughness: 0.35 })
+        a.smooth = sc.Smooth { angle_deg: .None, weighted: false }
+        b.smooth = a.smooth
+        a.append(b)
+        let one = glb(a, .{})?
+        let many = glb_of([Shown { name: "prop", mesh: a }], .{})?
+        for file in [one.clone(), many] {
+            assert broken_rule(file) == ""
+            let doc = doc_of(file)?
+            assert find(doc, "meshes.0.primitives").len() == 2
+            assert whole_at(doc, POINTS) != whole_at(doc, "meshes.0.primitives.1.attributes.POSITION")
+            for i in 0..2u64 {
+                let p = find(doc, "meshes.0.primitives.$i")
+                let ids = find(doc, "accessors.${whole_at(p, "indices")}")
+                assert whole_at(ids, "componentType") == 5123
+                assert whole_at(doc, "accessors.${whole_at(p, "attributes.POSITION")}.count") < whole_at(ids, "count")
+            }
+        }
+        let back = sc.import.glb(one, .{})?
+        assert back.faces.any { f => f.ring.len() == 4 }
+        assert back.triangulated().faces.len() == a.triangulated().faces.len()
+    }
+}
+
+/// Distinct pairs of position and normal, the only thing that may keep corners of an untextured mesh apart.
+priv fn corner_kinds(m: sc.Mesh) -> u64 {
+    let seen: Map<str, ()> = Map.new()
+    let shading = m.corner_normals()
+    for fi in 0..m.faces.len() {
+        for k in 0..m.faces[fi].ring.len() {
+            let p = m.verts[m.faces[fi].ring.at(k)]
+            let n = shading.of(fi)[k]
+            let _ = seen.ensure("${grid(p, 1e6)} ${grid(n, 1e4)}", ())
+        }
+    }
+    seen.len()
+}
+priv fn grid(p: sc.V3, k: f64) -> str { "${std.f64.round(p.x.to_f32().to_f64() * k).to_i64()} ${std.f64.round(p.y.to_f32().to_f64() * k).to_i64()} ${std.f64.round(p.z.to_f32().to_f64() * k).to_i64()}" }
+/// A ball of `n` by `n / 2` patches, open at the poles' seams nowhere.
+fn ball(r: f64, n: u64) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let rows = n / 2
+    let _ = m.add_vert(sc.v3(0.0, 0.0, -r))
+    for j in 1..rows {
+        let v = std.f64.PI * j.to_f64() / rows.to_f64()
+        for i in 0..n {
+            let u = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+            m.verts.push(sc.v3(r * std.f64.sin(v) * std.f64.cos(u), r * std.f64.sin(v) * std.f64.sin(u), -r * std.f64.cos(v)))
+        }
+    }
+    let top = m.add_vert(sc.v3(0.0, 0.0, r))
+    let s = m.add_surface(sc.Surface.sphere(sc.ZERO, r))
+    for i in 0..n {
+        let k = (i + 1) % n
+        let _ = m.add_face([0, 1 + k, 1 + i], 1, "ball")
+        for j in 0..rows - 2 { let _ = m.add_face([1 + j * n + i, 1 + j * n + k, 1 + (j + 1) * n + k, 1 + (j + 1) * n + i], 1, "ball") }
+        let _ = m.add_face([1 + (rows - 2) * n + i, 1 + (rows - 2) * n + k, top], 1, "ball")
+    }
+    for f in mut m.faces { f.surface = .Some(sc.SurfaceRef { id: s, same_sense: true }) }
+    m
+}
+test "smooth surfaces share vertices all the way round" {
+    provide { std.tasks.PoolTasks } {
+        let round = ball(1.0, 32)
+        round.smooth = sc.Smooth { angle_deg: .Some(60.0), weighted: true }
+        let bar = sc.test_cylinder(0.12, 1.0, 48)
+        bar.smooth = sc.Smooth { angle_deg: .Some(180.0), weighted: true }
+        for m in [round.clone(), bar] {
+            let file = glb(m, .{})?
+            assert broken_rule(file) == ""
+            let doc = doc_of(file)?
+            assert !has(doc, "meshes.0.primitives.0.attributes.TEXCOORD_0")
+            assert point_count(m) == corner_kinds(m)
+            let back = sc.import.glb(file, .{})?
+            let want: u64 = 0
+            for f in m.faces { want += if f.ring.len() <= 4 { 1 } else { f.ring.len() - 2 } }
+            assert back.faces.len() == want
+            assert back.triangulated().faces.len() == m.triangulated().faces.len()
+        }
+        let file = glb_of([Shown { name: "smooth", mesh: round }, Shown { name: "uv", mesh: textured_box(), at: sc.inst.Trs.from_translation(sc.v3(3.0, 0.0, 0.0)) }], .{})?
+        let doc = doc_of(file)?
+        assert !has(doc, "meshes.0.primitives.0.attributes.TEXCOORD_0") && has(doc, "meshes.1.primitives.0.attributes.TEXCOORD_0")
+        // One face with texture coordinates is enough for the whole primitive to need them.
+        let mixed = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        mixed.faces[0].uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        let part = glb(mixed, .{})?
+        assert broken_rule(part) == "" && has(doc_of(part)?, "meshes.0.primitives.0.attributes.TEXCOORD_0")
+    }
+}
+
+test "pictures and their samplers survive a round trip" {
+    provide { std.tasks.PoolTasks } {
+        let file = glb(textured_box(), .{})?
+        assert broken_rule(file) == ""
+        let doc = doc_of(file)?
+        assert find(doc, "images").len() == 2
+        assert text_at(doc, "images.0.mimeType") == "image/png" && text_at(doc, "images.0.name") == "albedo" && text_at(doc, "images.1.mimeType") == "image/jpeg"
+        assert find(doc, "samplers").encode() == r#"[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}]"#
+        let base = whole_at(doc, "materials.0.pbrMetallicRoughness.baseColorTexture.index")
+        let glow = whole_at(doc, "materials.0.emissiveTexture.index")
+        assert whole_at(doc, "textures.$base.source") == 0 && whole_at(doc, "textures.$base.sampler") == 0
+        assert whole_at(doc, "textures.$glow.source") == 1 && !has(doc, "textures.$glow.sampler")
+
+        let back = sc.import.glb(file, .{})?
+        assert back.materials == textured_box().materials
+        let again = glb(back, .{})?
+        assert find(doc_of(again)?, "samplers") == find(doc, "samplers")
+        assert sc.import.glb(again, .{})?.materials == back.materials
+
+        // A picture that two parts share is in the file once.
+        let scene = doc_of(glb_of([Shown { name: "a", mesh: back }, Shown { name: "b", mesh: back, at: sc.inst.Trs.from_translation(sc.v3(3.0, 0.0, 0.0)) }], .{})?)?
+        assert find(scene, "images").len() == 2 && find(scene, "materials").len() == 1
+        assert has(scene, "materials.0.pbrMetallicRoughness.baseColorTexture")
+    }
+}
+test "one picture sampled two ways stays two textures" {
+    provide { std.tasks.PoolTasks } {
+        let a = textured_box()
+        let b = textured_box()
+        b.materials[0].base_color_tex = .Some(sc.Texture { name: "albedo", mime: "image/png", data: TINY_PNG.to_vec(), sampler: [9729, 9729, 10497, 10497] })
+        let doc = doc_of(glb_of([Shown { name: "a", mesh: a }, Shown { name: "b", mesh: b, at: sc.inst.Trs.from_translation(sc.v3(3.0, 0.0, 0.0)) }], .{})?)?
+        assert find(doc, "images").len() == 2
+        let filters: Vec<u64> = []
+        for i in 0..2u64 {
+            let mat = whole_at(doc, "meshes.${whole_at(doc, "nodes.$i.mesh")}.primitives.0.material")
+            let tex = whole_at(doc, "materials.$mat.pbrMetallicRoughness.baseColorTexture.index")
+            filters.push(whole_at(doc, "samplers.${whole_at(doc, "textures.$tex.sampler")}.magFilter"))
+        }
+        assert filters == [9728, 9729]
+    }
+}
+test "without texture coordinates no picture is written" {
+    provide { std.tasks.PoolTasks } {
+        let m = textured_box()
+        for f in mut m.faces { f.uvs = [] }
+        for file in [glb(m, .{})?, glb_of([Shown { name: "p", mesh: m }], .{})?] {
+            assert broken_rule(file) == ""
+            let doc = doc_of(file)?
+            assert !has(doc, "meshes.0.primitives.0.attributes.TEXCOORD_0") && !has(doc, "images") && !has(doc, "textures")
+            assert !has(doc, "materials.0.pbrMetallicRoughness.baseColorTexture") && !has(doc, "materials.0.emissiveTexture")
+        }
+    }
+}
+
+test "by corner, faces keep their own vertices" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.Mesh { verts: [sc.ZERO, sc.v3(1.0, 0.0, 0.0), sc.v3(1.0, 1.0, 0.0), sc.v3(0.0, 1.0, 0.0)] }
+        let _ = m.add_face([0, 1, 2], 0, "")
+        let _ = m.add_face([0, 2, 3], 0, "")
+        m.faces[0].colors = [[0.5, 0.0, 0.0, 1.0], [0.5, 0.0, 0.0, 1.0], [0.5, 0.0, 0.0, 1.0]]
+        m.faces[1].colors = [[0.50000006, 0.0, 0.0, 1.0], [0.50000006, 0.0, 0.0, 1.0], [0.50000006, 0.0, 0.0, 1.0]]
+        for (by_corner, want) in [(false, 4u64), (true, 6u64)] {
+            let doc = doc_of(glb_of([Shown { name: "plane", mesh: m }], by_corner: by_corner)?)?
+            for key in ["POSITION", "COLOR_0"] { assert whole_at(doc, "accessors.${whole_at(doc, "meshes.0.primitives.0.attributes.$key")}.count") == want }
+        }
+        // The two triangles of one quad still share its corners.
+        let doc = doc_of(glb_of([Shown { name: "box", mesh: sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0)) }], by_corner: true)?)?
+        assert whole_at(doc, "accessors.${whole_at(doc, POINTS)}.count") == 24
+    }
+}
+
+test "colours are stored as linear light" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        let srgb: [f32; 4] = [0.5, 0.2, 0.8, 0.75]
+        let _ = m.add_material(sc.Material { name: "swatch", color: srgb, metallic: 0.2, roughness: 0.7 })
+        let want: [f64; 4] = [0.21404114, 0.03310477, 0.60382734, 0.75]
+        let one = glb(m, .{})?
+        for file in [one.clone(), glb_of([Shown { name: "swatch", mesh: m }], .{})?] {
+            let doc = doc_of(file)?
+            for i in 0..4u64 { assert std.f64.abs((find(doc, "materials.0.pbrMetallicRoughness.baseColorFactor.$i").as_f64() ?? 9.0) - want[i]) < 1e-4 }
+        }
+        let back = sc.import.glb(one, .{})?
+        assert back.materials.len() == 1
+        for i in 0..4u64 { assert std.f32.abs(back.materials[0].color[i] - srgb[i]) < 1e-4 }
+    }
+}
+
+test "corner colours survive a round trip and stay with their part" {
+    provide { std.tasks.PoolTasks } {
+        let plain = sc.test_box(sc.v3(-0.5, -0.5, -1.0), sc.v3(0.5, 0.5, 1.0))
+        let low: [f32; 4] = [0.2, 0.3, 0.4, 1.0]
+        let high: [f32; 4] = [0.8, 0.9, 1.0, 1.0]
+        let m = plain.clone()
+        for i in 0..m.faces.len() { m.faces[i].colors = [if m.verts[v].z < 0.0 { low } else { high } for v in m.faces[i].ring.view()] }
+        let file = glb(m, .{})?
+        assert broken_rule(file) == ""
+        let doc = doc_of(file)?
+        let color = find(doc, "accessors.${whole_at(doc, "meshes.0.primitives.0.attributes.COLOR_0")}")
+        assert whole_at(color, "componentType") == 5123 && yes_at(color, "normalized") && text_at(color, "type") == "VEC4"
+        assert whole_at(color, "count") == whole_at(doc, "accessors.${whole_at(doc, POINTS)}.count")
+        let back = sc.import.glb(file, yup: .Some(true))?
+        assert back.faces.len() == 6
+        for f in back.faces {
+            for k in 0..f.ring.len() {
+                let want = if back.verts[f.ring.at(k)].z < 0.0 { low } else { high }
+                for c in 0..4u64 { assert std.f32.abs(f.colors[k][c] - want[c]) < 2e-3 }
+            }
+        }
+        let scene = doc_of(glb_of([Shown { name: "painted", mesh: m }, Shown { name: "plain", mesh: plain }], .{})?)?
+        assert has(scene, "meshes.0.primitives.0.attributes.COLOR_0") && !has(scene, "meshes.1.primitives.0.attributes.COLOR_0")
+    }
+}
+test "see-through corner colours ask for blending" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        for f in mut m.faces { f.colors = [[0.2, 0.4, 0.9, 0.35], [0.2, 0.4, 0.9, 0.35], [0.2, 0.4, 0.9, 0.35], [0.2, 0.4, 0.9, 0.35]] }
+        for file in [glb(m, .{})?, glb_of([Shown { name: "glass", mesh: m }], .{})?] {
+            assert broken_rule(file) == ""
+            let doc = doc_of(file)?
+            assert text_at(doc, "materials.${whole_at(doc, "meshes.0.primitives.0.material")}.alphaMode") == "BLEND"
+        }
+    }
+}
+
+test "a single part keeps its name" {
+    provide { std.tasks.PoolTasks } {
+        let doc = doc_of(glb_named(sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0)), "bolt", .{})?)?
+        assert text_at(doc, "nodes.0.name") == "bolt" && text_at(doc, "meshes.0.name") == "bolt"
+    }
+}
+
+test "tangents point right in the picture and their sign finds its top" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.Mesh { verts: [sc.ZERO, sc.v3(2.0, 0.0, 0.0), sc.v3(2.0, 0.0, 1.0), sc.v3(0.0, 0.0, 1.0)] }
+        let _ = m.add_face([0, 1, 2, 3], 1, "")
+        for (left, right, sign) in [(0.0f32, 1.0f32, 1.0f64), (1.0, 0.0, -1.0)] {
+            m.faces[0].uvs = [[left, 0.0], [right, 0.0], [right, 1.0], [left, 1.0]]
+            let file = glb(m, .{})?
+            let rows = rows_of(doc_of(file)?, split_glb(file)?.1, whole_at(doc_of(file)?, "meshes.0.primitives.0.attributes.TANGENT"))
+            // The wall faces -Y, so its picture reads from left to right along X, or the other way when mirrored.
+            for r in rows { assert r[0] == sign && std.f64.abs(r[1]) + std.f64.abs(r[2]) < 1e-6 && r[3] == sign }
+        }
+    }
+}
+test "a tangent is at right angles to the normal also where the picture runs along that" {
+    // What is left of the picture's direction across the normal is rounding alone.
+    let up = sc.v3(1.0, 2.0, 3.0).normalized()
+    let side = up.cross(sc.AXIS_X).normalized()
+    let n = up.to_f32_array()
+    let p = Prim { slot: 0, points: [v.to_f32_array() for v in [sc.ZERO, up, up.add(side), side]], normals: [n, n, n, n], uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], tris: [[0, 1, 2], [0, 2, 3]] }
+    for t in tangents(p, .None, Space { yup: false, metres: 1.0 }) { assert std.f64.abs(sc.v3(t[0].to_f64(), t[1].to_f64(), t[2].to_f64()).dot(up)) < 1e-3 }
+    // Grooves round an axis in a part of a few micrometres: every vertex has a direction, and it goes round.
+    let q = Prim { slot: 0, points: [[2e-8, 0.0, 0.0], [0.0, 2e-8, 0.0]], normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]] }
+    let round = tangents(q, .Some(.Radial { origin: sc.ZERO, axis: sc.AXIS_Z }), Space { yup: false, metres: 1.0 })
+    assert std.f64.abs(round[0][1].to_f64() - 1.0) < 1e-6 && std.f64.abs(round[1][0].to_f64() + 1.0) < 1e-6
+}
+test "faces that meet in a point still meet when another part has one right beside it" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        let v = [m.add_vert(p) for p in [sc.v3(3e-7, 0.0, 0.0), sc.v3(1.5, 0.0, 0.0), sc.v3(0.0, 1.5, 0.0), sc.v3(0.3, 0.3, 2.0)]]
+        for f in [[0u64, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] { let _ = m.add_face([v[f[0]], v[f[1]], v[f[2]]], 1, "") }
+        let file = glb(m, .{})?
+        let doc = doc_of(file)?
+        let points = rows_of(doc, split_glb(file)?.1, whole_at(doc, POINTS))
+        let ids = [r[0].to_u64() for r in rows_of(doc, split_glb(file)?.1, whole_at(doc, "meshes.0.primitives.0.indices"))]
+        let open: Set<str> = Set.new()
+        for t in 0..ids.len() / 3 { for k in 0..3u64 {
+            let (a, b) = ("${points[ids[3 * t + k]]}", "${points[ids[3 * t + (k + 1) % 3]]}")
+            if !open.remove("$b $a") { let _ = open.insert("$a $b") }
+        } }
+        assert open.is_empty()
+    }
+}
+test "indices change to 32 bits before 65535, which means restart" {
+    provide { std.tasks.PoolTasks } {
+        for (n, component) in [(65534u64, 5123u64), (65535, 5125), (65536, 5125)] {
+            let m = sc.Mesh.new()
+            for i in 0..n { m.verts.push(sc.v3(i.to_f64(), if i % 2 == 0 { 0.0 } else { 1.0 }, 0.0)) }
+            for i in 0..n / 2 - 1 { let _ = m.add_face([2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1], 1, "") }
+            if n % 2 == 1 { let _ = m.add_face([n - 3, n - 1, n - 2], 1, "") }
+            let file = glb(m, .{})?
+            let doc = doc_of(file)?
+            let used = whole_at(doc, "accessors.${whole_at(doc, POINTS)}.count")
+            let ids = whole_at(doc, "meshes.0.primitives.0.indices")
+            let most = 0.0
+            for r in rows_of(doc, split_glb(file)?.1, ids) { most = std.f64.max(most, r[0]) }
+            assert used == n && most == (n - 1).to_f64()
+            assert whole_at(doc, "accessors.$ids.componentType") == component
+            assert sc.import.glb(file, .{})?.triangulated().faces.len() == m.triangulated().faces.len()
+        }
+    }
+}
+test "a face without area still gets unit normals, also far from the origin" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0))
+        m.translate(sc.v3(1000.0, -500.0, 250.0))
+        let edge = [m.faces[0].ring.view()[0], m.faces[0].ring.view()[1]]
+        m.verts.push(m.verts[edge[0]].add(m.verts[edge[1]]).scale(0.5))
+        let _ = m.add_face([edge[0], 8, edge[1]], 2, "sliver")
+        for smooth in [sc.Smooth { angle_deg: .None }, sc.Smooth { angle_deg: .Some(38.0), weighted: true }] {
+            m.smooth = smooth
+            for n in m.corner_normals().normals { assert std.f64.abs(n.len() - 1.0) < 1e-6 }
+            let file = glb(m, .{})?
+            assert broken_rule(file) == ""
+            let rows = rows_of(doc_of(file)?, split_glb(file)?.1, whole_at(doc_of(file)?, "meshes.0.primitives.0.attributes.NORMAL"))
+            assert rows.len() >= 24
+            for r in rows { assert std.f64.abs(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] - 1.0) < 1e-4 }
+        }
+    }
+}

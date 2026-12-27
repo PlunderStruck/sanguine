@@ -1,0 +1,166 @@
+namespace sc.render
+
+/// A free camera, in the scene's right-handed Z-up coordinates. Give one of `ortho_height` (model
+/// units shown from top to bottom) and `fov_y_degrees`.
+@derive(Eq, Show) pub struct Camera {
+    pub eye: [f64; 3]
+    pub target: [f64; 3]
+    pub up: [f64; 3]
+    pub width: u64
+    pub height: u64
+    pub ortho_height: Option<f64> = .None
+    pub fov_y_degrees: Option<f64> = .None
+}
+
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct CameraText {
+    eye: Vec<f64>
+    target: Vec<f64>
+    up: Vec<f64>
+    width: u64
+    height: u64
+    ortho_height: Option<f64> = .None
+    fov_y_degrees: Option<f64> = .None
+}
+priv fn triple(name: str, v: [f64]) -> [f64; 3] fails { sc.Error } {
+    if v.len() != 3 { fail sc.err("$name must have three numbers") }
+    [v[0], v[1], v[2]]
+}
+/// Read a camera from its JSON text. Unknown fields are refused.
+pub fn Camera.parse(text: str) -> sc.render.Camera fails { sc.Error } {
+    let c = try { std.json.decode<CameraText>(text)? } catch { bad => fail sc.err(bad.format_in(text)) }
+    sc.render.Camera {
+        eye: triple("eye", c.eye)?, target: triple("target", c.target)?, up: triple("up", c.up)?
+        width: c.width, height: c.height, ortho_height: c.ortho_height, fov_y_degrees: c.fov_y_degrees
+    }
+}
+
+/// The perspective part of a camera. Stored depth is linear in one over the distance, which is what
+/// runs evenly across the screen, with the farthest vertex at 1.
+@derive(Copy) priv struct Lens {
+    eye: sc.V3
+    span: f64
+    /// The farthest vertex's stored value before scaling.
+    origin: f64
+    /// Depth of something infinitely far away.
+    horizon: f32
+}
+/// One over the distance from the eye of a point stored at `depth`.
+@inline priv fn nearness(l: Lens, depth: f32) -> f64 { -(depth.to_f64() * l.span + l.origin) }
+
+/// A camera worked out for a model.
+priv struct Frame { axes: Axes, eye: sc.V3, scale: f64, perspective: bool, near: f64, w: u64, h: u64 }
+
+/// Largest width and height of any picture.
+pub const MAX_SIZE: u64 = 2048
+
+priv fn frame(c: sc.render.Camera) -> Frame fails { sc.Error } {
+    if c.width < 1 || c.width > MAX_SIZE || c.height < 1 || c.height > MAX_SIZE { fail sc.err("camera width and height must each be in 1..=2048") }
+    let eye = sc.V3.from_array(c.eye)
+    let look = sc.V3.from_array(c.target).sub(eye)
+    let a = axes(look, sc.V3.from_array(c.up).normalized())
+    if !(a.right.len_sq() >= 0.99) || !std.f64.is_finite(look.len()) { fail sc.err("eye, target and up must define a finite camera frame") }
+    let height = c.height.to_f64()
+    let wrong: sc.Error = sc.err("supply one positive ortho_height or fov_y_degrees in (0, 180)")
+    let (scale, perspective) = match (c.ortho_height, c.fov_y_degrees) {
+        (.Some(h), .None) => {
+            if !(std.f64.is_finite(h) && h > 0.0) { fail move wrong }
+            (height / h, false)
+        }
+        (.None, .Some(deg)) => {
+            if !(deg > 0.0 && deg < 180.0) { fail move wrong }
+            (height * 0.5 / std.f64.tan(sc.radians(deg) * 0.5), true)
+        }
+        _ => fail move wrong
+    }
+    Frame { axes: a, eye, scale, perspective, near: look.len() * 1e-4, w: c.width, h: c.height }
+}
+@inline priv fn Frame.distance(f: Frame, p: sc.V3) -> f64 { p.sub(f.eye).dot(f.axes.fwd) }
+
+/// The view of this camera onto the stage. Depths are scaled to what the model spans.
+priv fn camera_shot(f: Frame, s: Stage, transparent: bool) -> Shot {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for p in s.points {
+        let d = f.distance(p)
+        if !std.f64.is_finite(d) { continue }
+        lo = std.f64.min(lo, std.f64.max(d, f.near))
+        hi = std.f64.max(hi, std.f64.max(d, f.near))
+    }
+    if lo > hi { lo = f.near; hi = f.near }
+    let origin = if f.perspective { -1.0 / hi } else { lo }
+    let span = std.f64.max(if f.perspective { -1.0 / hi + 1.0 / lo } else { hi - lo }, 1e-12)
+    let points: Vec<[f32; 3]> = Vec.with_capacity(s.points.len())
+    for p in s.points {
+        let d = p.sub(f.eye)
+        let away = d.dot(f.axes.fwd)
+        let k = if f.perspective { f.scale / away } else { f.scale }
+        let z = if f.perspective { -1.0 / away } else { away }
+        points.push([
+            (f.w.to_f64() * 0.5 + d.dot(f.axes.right) * k).to_f32()
+            (f.h.to_f64() * 0.5 - d.dot(f.axes.up) * k).to_f32()
+            ((z - origin) / span).to_f32()
+        ])
+    }
+    let lens = if f.perspective { Option.Some(Lens { eye: f.eye, span, origin, horizon: (-origin / span).to_f32() }) } else { Option<Lens>.None }
+    Shot { w: f.w, h: f.h, axes: f.axes, lens, points: move points, fit: .None, grounded: false, left: 0, top: 0, full_h: f.h, transparent }
+}
+
+/// The part of the mesh in front of the camera, or `.None` when all of it is. Cut points on an edge
+/// two faces share stay shared, so the cut does not show up as extra edges.
+priv fn clipped(f: Frame, m: sc.Mesh) -> Option<sc.Mesh> {
+    let away = [f.distance(p) for p in m.verts]
+    if away.all({ d => d >= f.near }) { return .None }
+    let out = sc.Mesh { verts: m.verts.clone(), materials: m.materials.clone(), smooth: m.smooth }
+    let cuts: Map<(u64, u64), u64> = Map.new()
+    let tris: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let face = m.faces[fi]
+        // A loop too short to be a face may name vertices that are not there.
+        if face.ring.view().any({ v => v >= away.len() }) { continue }
+        if face.ring.view().all({ v => away[v] >= f.near }) {
+            out.faces.push(face.clone())
+        } else {
+            tris.clear()
+            m.triangulate_face_into(fi, mut tris)
+            for t in tris { clip_triangle(m, face, t, away, f.near, mut cuts, mut out) }
+        }
+        if m.smooth_spans.len() > 0 && out.faces.len() > 0 { sc.push_span(mut out.smooth_spans, out.faces.len(), m.face_smooth(fi)) }
+    }
+    out.compact_unused_verts()
+    .Some(move out)
+}
+priv fn clip_triangle(m: sc.Mesh, face: sc.Face, t: [u64; 3], away: [f64], near: f64, mut cuts: Map<(u64, u64), u64>, mut out: sc.Mesh) {
+    let ids: Vec<u64> = []
+    let colours: Vec<[f32; 4]> = []
+    let tinted = face.has_colors()
+    for k in 0..3 {
+        let u = t[k]
+        let v = t[(k + 1) % 3]
+        let a = face.ring.at(u)
+        let b = face.ring.at(v)
+        let da = away[a]
+        let db = away[b]
+        if da >= near {
+            ids.push(a)
+            if tinted { colours.push(face.colors[u]) }
+        }
+        if (da < near && db > near) || (da > near && db < near) {
+            let at = (near - da) / (db - da)
+            let key = (std.num.min(a, b), std.num.max(a, b))
+            let id = cuts.get(key) ?? { out.add_vert(m.verts[a].lerp(m.verts[b], at)) }
+            cuts.insert(key, id)
+            ids.push(id)
+            if tinted {
+                let x = face.colors[u]
+                let y = face.colors[v]
+                for j in 0..4 { x[j] += (y[j] - x[j]) * at.to_f32() }
+                colours.push(x)
+            }
+        }
+    }
+    if ids.len() < 3 { return }
+    let g = sc.Face.new(sc.Ring.from(ids), out.alloc_lineage(), face.op_id)
+    g.mat_id = face.mat_id
+    g.colors = move colours
+    out.faces.push(move g)
+}

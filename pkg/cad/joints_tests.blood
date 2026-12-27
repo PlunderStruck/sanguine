@@ -1,0 +1,124 @@
+namespace sc.cad
+
+/// The widest gap between two boxes along a face normal or across two edges: their distance, or below zero when they cut.
+priv fn box_gap(a: sc.Mesh, b: sc.Mesh) -> sc.cad.Gap {
+    let own = [[m.face_normal(f) for f in [1u64, 2, 3]] for m in [a.clone(), b.clone()]]
+    let axes: Vec<sc.V3> = own[0].clone()
+    axes.append_copy(own[1])
+    for p in own[0] { for q in own[1] { axes.push(p.cross(q).normalized()) } }
+    let gap = -std.f64.INFINITY
+    for n in axes {
+        if n == sc.ZERO { continue }
+        let (alo, ahi) = span(a, n)
+        let (blo, bhi) = span(b, n)
+        gap = std.f64.max(gap, std.f64.max(blo - ahi, alo - bhi))
+    }
+    sc.cad.Gap { intersecting: gap < 0.0, flush_contact: gap == 0.0, min_distance: std.f64.max(gap, 0.0) }
+}
+priv fn span(m: sc.Mesh, n: sc.V3) -> (f64, f64) {
+    let (lo, hi) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for v in m.verts {
+        lo = std.f64.min(lo, v.dot(n))
+        hi = std.f64.max(hi, v.dot(n))
+    }
+    (lo, hi)
+}
+
+priv fn hinge(y: f64) -> sc.cad.Joint {
+    let along_y = xyz(0.0, 1.0, 0.0)
+    sc.cad.Joint {
+        name: "lid_hinge"
+        host: sc.cad.JointFrame { name: "base_hinge_bore", part: "base", origin: xyz(0.0, y, 12.0), axis: xyz(1.0, 0.0, 0.0), ref_dir: along_y }
+        child: sc.cad.JointFrame { name: "lid_hinge_bore", part: "lid", origin: xyz(0.0, 0.0, 0.0), axis: xyz(1.0, 0.0, 0.0), ref_dir: along_y }
+        kind: .Revolute { min_deg: 0.0, max_deg: 110.0 }
+    }
+}
+priv fn sweep(to: f64, steps: u64) -> sc.cad.Sweep {
+    sc.cad.Sweep { from: 0.0, to, steps, clearance_tol: 0.1, bearing_parts: ["base"] }
+}
+
+test "a hinged lid opens to its limit and names the stop it hits" {
+    let base = block(40.0, 40.0, 10.0)
+    let lid = block(36.0, 30.0, 3.0)
+    lid.translate(sc.v3(0.0, 17.0, 1.5))
+    let stop = block(20.0, 6.0, 12.0)
+    stop.translate(sc.v3(0.0, 4.0, 30.0))
+
+    let open = evaluate_joint_motion(lid, hinge(-15.0), [sc.cad.PartView { name: "base", mesh: base }], sweep(110.0, 22), { a, b => box_gap(a, b) })?
+    assert open.clear && open.steps_evaluated == 23 && open.bearing_contacts_ignored == ["base"]
+    assert open.summary == "joint 'lid_hinge' clear across [0.00, 110.00] (min clearance 0.0000, 1 bearing contacts ignored)"
+
+    let at = [place_by_joint(lid, hinge(y).host, hinge(y).child, hinge(y).kind, 0.0)?.aabb().min.y for y in [-15.0f64, -11.0]]
+    assert at[1] - at[0] == 4.0
+
+    let far = evaluate_joint_motion(lid, hinge(-15.0), [sc.cad.PartView { name: "base", mesh: base }], sweep(120.0, 24), { a, b => box_gap(a, b) })?
+    assert !far.clear && far.limit_exceeded
+    assert far.summary == "revolute joint 'lid_hinge' sweep [0.0°, 120.0°] exceeds limits [0.0°, 110.0°]"
+
+    let hit = evaluate_joint_motion(lid, hinge(0.0), [sc.cad.PartView { name: "base", mesh: base }, sc.cad.PartView { name: "stop_wall", mesh: stop }], sweep(110.0, 44), { a, b => box_gap(a, b) })?
+    assert !hit.clear && !hit.limit_exceeded && hit.colliding_obstacle == .Some("stop_wall")
+    let first = hit.first_failing_value ?? 0.0
+    assert first >= 45.0 && first <= 95.0
+    assert hit.summary.starts_with("joint 'lid_hinge' interferes with 'stop_wall' at pose ${sc.fixed(first, 2)}")
+    let text = std.json.encode(hit)
+    assert std.json.decode<sc.cad.JointMotion>(text)? == hit && !text.contains("limit_violation")
+}
+
+priv fn apart(_a: sc.Mesh, _b: sc.Mesh) -> sc.cad.Gap { sc.cad.Gap { intersecting: false, flush_contact: false, min_distance: 1.0 } }
+
+test "rigid and sliding joints refuse travel they do not have" {
+    let m = block(1.0, 1.0, 1.0)
+    let j = hinge(0.0)
+    j.kind = .Rigid
+    assert evaluate_joint_motion(m, j, [], sc.cad.Sweep { from: 0.0, to: 1.0 }, { a, b => apart(a, b) })?.summary == "rigid joint 'lid_hinge' cannot travel across [0.00, 1.00]"
+    assert evaluate_joint_motion(m, j, [], sc.cad.Sweep { from: 0.0, to: 0.0, steps: 0 }, { a, b => apart(a, b) })?.steps_evaluated == 2
+    j.kind = .Slider { min_dist: 0.0, max_dist: 5.0 }
+    let r = evaluate_joint_motion(m, j, [], sc.cad.Sweep { from: 6.0, to: 0.0, steps: 1000 }, { a, b => apart(a, b) })?
+    assert r.steps_evaluated == 361 && r.limit_violation == .Some("slider joint 'lid_hinge' sweep [0.000, 6.000] exceeds limits [0.000, 5.000]")
+    let moved = place_by_joint(m, j.host, j.child, j.kind, 5.0)?
+    assert moved.aabb().center() == sc.v3(5.0, 0.0, 12.0)
+    let why = match try evaluate_joint_motion(m, j, [], sc.cad.Sweep { from: 0.0, to: std.f64.NAN }, { a, b => apart(a, b) }) { .Ok(_) => "", .Err(e) => e.msg.clone() }
+    assert why == "invalid CNC profile or option: joint sweep start, end, and clearance_tol must be finite"
+    j.child.axis = xyz(0.0, 0.0, 0.0)
+    let flat = match try place_by_joint(m, j.host, j.child, j.kind, 0.0) { .Ok(_) => "", .Err(e) => e.msg.clone() }
+    assert flat == "invalid CNC profile or option: joint frame 'lid_hinge_bore' has zero axis"
+}
+
+test "a quarter turn lands on exact coordinates" {
+    // Sine and cosine of rounded radians would leave 6e-17 where a zero belongs.
+    let m = block(2.0, 4.0, 6.0)
+    let j = hinge(0.0)
+    let turns: Vec<(f64, f64, f64)> = [(90.0, 6.0, 4.0), (180.0, 4.0, 6.0), (270.0, 6.0, 4.0), (360.0, 4.0, 6.0), (-90.0, 6.0, 4.0)]
+    for (deg, y, z) in turns {
+        assert place_by_joint(m, j.host, j.child, j.kind, deg)?.aabb().size() == sc.v3(2.0, y, z)
+    }
+}
+
+priv fn any_dir(mut t: std.Tape) -> sc.V3 {
+    sc.v3(t.pick(2001).to_f64() - 1000.0, t.pick(2001).to_f64() - 1000.0, t.pick(2001).to_f64() - 999.5).normalized()
+}
+
+test "a joint puts the child frame on the host frame and keeps the shape rigid" {
+    let m = bored_plate(20.0, 16.0, 6.0, 5.0, 8)
+    verify.property(seed: 441, trials: 500) { mut t =>
+        let j = hinge(t.pick(100).to_f64() / 7.0)
+        j.host.axis = xyz_of(any_dir(mut t).scale(3.0))
+        j.child.axis = xyz_of(any_dir(mut t))
+        j.child.origin = xyz_of(any_dir(mut t).scale(9.0))
+        j.kind = .Slider { min_dist: 0.0, max_dist: 9.0 }
+        let by = t.pick(900).to_f64() / 100.0
+        let .Ok(out) = try place_by_joint(m, j.host, j.child, j.kind, by) else { return false }
+        // A vertex's height over the child frame plus the slide is its height over the host frame.
+        let (from, to) = (j.child.axis.at.normalized(), j.host.axis.at.normalized())
+        let all = [i for i in 0..m.verts.len()].all { i =>
+            let was = m.verts[i].sub(j.child.origin.at)
+            let now = out.verts[i].sub(j.host.origin.at)
+            std.f64.abs(was.dot(from) + by - now.dot(to)) < 1e-12 && std.f64.abs(was.cross(from).len() - now.cross(to).len()) < 1e-12
+        }
+        let on = out.faces.all { f => match f.surface {
+            .Some(s) => f.ring.view().all { v => std.f64.abs(out.surfaces[s.id.to_u64()].signed_distance(out.verts[v])) < 1e-12 }
+            .None => false
+        } }
+        all && on && std.f64.abs(out.signed_volume() - m.signed_volume()) < 1e-9
+    }
+}

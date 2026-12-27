@@ -1,0 +1,251 @@
+namespace sc.sketch
+
+/// One straight piece of input. `source` is 0 or 1: which of the two regions it bounds.
+@derive(Copy) priv struct Line { a: sc.V2, b: sc.V2, source: u64 }
+
+priv fn push_lines(mut out: Vec<Line>, poly: [sc.V2], source: u64) {
+    for i in 0..poly.len() { out.push(Line { a: poly[i], b: poly[if i + 1 < poly.len() { i + 1 } else { 0 }], source }) }
+}
+
+/// Points no closer together than two `eps`, found again by position.
+priv struct Net { points: Vec<sc.V2>, cells: Map<(i64, i64), Vec<u64>>, origin: sc.V2, eps: f64 }
+
+priv fn cell_of(n: Net, p: sc.V2) -> (i64, i64) {
+    let w = 2.0 * n.eps
+    (std.f64.floor((p.x - n.origin.x) / w).to_i64(), std.f64.floor((p.y - n.origin.y) / w).to_i64())
+}
+/// The point already standing where `p` is, or `p` as a new one.
+priv fn weld(mut n: Net, p: sc.V2) -> u64 {
+    let c = cell_of(n, p)
+    for dx in -1..2i64 {
+        for dy in -1..2i64 {
+            if n.cells.get_view((c.0 + dx, c.1 + dy)) is .Some(ids) {
+                for id in ids.view_of() { if n.points[id].sub(p).len() < 2.0 * n.eps { return id } }
+            }
+        }
+    }
+    let id = n.points.len()
+    n.points.push(p)
+    let here = n.cells.get(c) ?? []
+    here.push(id)
+    let _ = n.cells.insert(c, move here)
+    id
+}
+
+priv fn box_of(a: sc.V2, b: sc.V2) -> sc.Aabb { sc.Aabb.of([a.at_z(0.0), b.at_z(0.0)]) }
+priv fn compare(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+priv fn ordered(a: u64, b: u64) -> (u64, u64) { if a < b { (a, b) } else { (b, a) } }
+
+/// Cut every chain where it meets another chain or itself, until chains share points and nothing else.
+priv fn settle(mut n: Net, mut chains: Vec<Vec<u64>>) {
+    // Bending a line onto a nearby point can make it cross something new, but only a few times over.
+    for _ in 0..32u64 {
+        let slot: Map<(u64, u64), u64> = Map.new()
+        let pieces: Vec<(u64, u64)> = []
+        for c in chains {
+            for i in 1..c.len() {
+                let key = ordered(c[i - 1], c[i])
+                if !slot.contains(key) {
+                    let _ = slot.insert(key, pieces.len())
+                    pieces.push(key)
+                }
+            }
+        }
+        let cuts: Vec<Vec<u64>> = [[] for _ in pieces]
+        let tree = sc.bvh.build([box_of(n.points[p.0], n.points[p.1]) for p in pieces])
+        let any = false
+        tree.each_self_pair(n.eps) { i, j => if meet(mut n, pieces, i, j, mut cuts) { any = true } }
+        if !any { return }
+        for c in mut chains {
+            let longer: Vec<u64> = [c[0]]
+            for i in 1..c.len() {
+                let key = ordered(c[i - 1], c[i])
+                let cut = cuts[slot.get(key) ?? 0].clone()
+                let from = n.points[c[i - 1]]
+                let along = n.points[c[i]].sub(from)
+                cut.sort_by { a, b => compare(n.points[a].sub(from).dot(along), n.points[b].sub(from).dot(along)) }
+                for id in cut { if id != longer[longer.len() - 1] { longer.push(id) } }
+                longer.push(c[i])
+            }
+            c = move longer
+        }
+    }
+}
+/// Note where pieces `i` and `j` must be cut. False when they are already clear of each other.
+priv fn meet(mut n: Net, pieces: [(u64, u64)], i: u64, j: u64, mut cuts: Vec<Vec<u64>>) -> bool {
+    let p = pieces[i]
+    let q = pieces[j]
+    let t1 = touch(n, q.0, p, mut cuts[i])
+    let t2 = touch(n, q.1, p, mut cuts[i])
+    let t3 = touch(n, p.0, q, mut cuts[j])
+    let t4 = touch(n, p.1, q, mut cuts[j])
+    if t1 || t2 || t3 || t4 { return true }
+    if p.0 == q.0 || p.0 == q.1 || p.1 == q.0 || p.1 == q.1 { return false }
+    let a = n.points[p.0]
+    let b = n.points[p.1]
+    let c = n.points[q.0]
+    let d = n.points[q.1]
+    let sa = sc.sketch.turn(c, d, a)
+    let sb = sc.sketch.turn(c, d, b)
+    let sq = sc.sketch.turn(a, b, c)
+    let sr = sc.sketch.turn(a, b, d)
+    if (sa > 0.0) == (sb > 0.0) || (sq > 0.0) == (sr > 0.0) { return false }
+    let id = weld(mut n, a.lerp(b, sa / (sa - sb)))
+    if id != p.0 && id != p.1 { cuts[i].push(id) }
+    if id != q.0 && id != q.1 { cuts[j].push(id) }
+    true
+}
+/// Cut `piece` at point `id` when the point lies on it.
+priv fn touch(n: Net, id: u64, piece: (u64, u64), mut cuts: Vec<u64>) -> bool {
+    if id == piece.0 || id == piece.1 { return false }
+    let p = n.points[id]
+    if sc.sketch.closest_on_segment(p, n.points[piece.0], n.points[piece.1]).sub(p).len() > n.eps { return false }
+    cuts.push(id)
+    true
+}
+
+/// A piece of the finished drawing from the lower to the higher point number, and by how much each
+/// source's winding number is higher on its left than on its right.
+@derive(Copy) priv struct Edge { from: u64, to: u64, d0: i64, d1: i64 }
+
+/// Split the plane along `lines` and return the outlines of the part where `keep` holds for the winding
+/// numbers of the two sources: outlines run counter-clockwise, holes clockwise, largest first.
+///
+/// Outlines never cross. Where a kept part touches itself at a point, each outline stays inside its own part.
+/// Points of `known` win over computed crossings that land on them.
+priv fn arrange(lines: [Line], known: [sc.V2], keep: (i64, i64) -> bool) -> Vec<Vec<sc.V2>> {
+    let lo = sc.v2(std.f64.INFINITY, std.f64.INFINITY)
+    let hi = sc.v2(-std.f64.INFINITY, -std.f64.INFINITY)
+    for l in lines {
+        lo = sc.v2(std.f64.min(lo.x, std.f64.min(l.a.x, l.b.x)), std.f64.min(lo.y, std.f64.min(l.a.y, l.b.y)))
+        hi = sc.v2(std.f64.max(hi.x, std.f64.max(l.a.x, l.b.x)), std.f64.max(hi.y, std.f64.max(l.a.y, l.b.y)))
+    }
+    let size = std.f64.max(std.f64.hypot(hi.x - lo.x, hi.y - lo.y), 1e-6)
+    if !std.f64.is_finite(size) { return [] }
+    if size > 1e100 {
+        // The product of two such lengths is no number any more, and then every line seems to cross every other.
+        let near = arrange([Line { a: l.a.scale(1.0 / size), b: l.b.scale(1.0 / size), source: l.source } for l in lines], [p.scale(1.0 / size) for p in known], keep)
+        return [[p.scale(size) for p in l] for l in near]
+    }
+    let net = Net { points: [], cells: Map.new(), origin: lo, eps: size * 1e-7 }
+    let chains: Vec<Vec<u64>> = []
+    for l in lines { chains.push([weld(mut net, l.a), weld(mut net, l.b)]) }
+    for p in known { let _ = weld(mut net, p) }
+    settle(mut net, mut chains)
+    let points: Vec<sc.V2> = []
+    let edges = edges_of(net, chains, lines, mut points)
+    let border = border_of(edges, points, keep)
+    trace(border, points, size * size * 1e-10)
+}
+
+/// Number the points in the order the input meets them, and collect the distinct pieces in that order.
+priv fn edges_of(net: Net, chains: [Vec<u64>], lines: [Line], mut points: Vec<sc.V2>) -> Vec<Edge> {
+    let number: Map<u64, u64> = Map.new()
+    let at: Map<(u64, u64), u64> = Map.new()
+    let edges: Vec<Edge> = []
+    for ci in 0..chains.len() {
+        for id in chains[ci] {
+            if !number.contains(id) {
+                let _ = number.insert(id, points.len())
+                points.push(net.points[id])
+            }
+        }
+        for i in 1..chains[ci].len() {
+            let a = number.get(chains[ci][i - 1]) ?? 0
+            let b = number.get(chains[ci][i]) ?? 0
+            if a == b { continue }
+            let key = ordered(a, b)
+            let ei = at.get(key) ?? edges.len()
+            if ei == edges.len() {
+                let _ = at.insert(key, ei)
+                edges.push(Edge { from: key.0, to: key.1, d0: 0, d1: 0 })
+            }
+            let step: i64 = if a < b { 1 } else { -1 }
+            if lines[ci].source == 0 { edges[ei].d0 += step } else { edges[ei].d1 += step }
+        }
+    }
+    edges.sort_by { a, b => a.from.cmp(b.from).then(a.to.cmp(b.to)) }
+    edges
+}
+
+/// The pieces with a kept side and a dropped side, as `(from, to)` with the kept side on the left.
+priv fn border_of(edges: [Edge], points: [sc.V2], keep: (i64, i64) -> bool) -> Vec<(u64, u64)> {
+    let tree = sc.bvh.build([box_of(points[e.from], points[e.to]) for e in edges])
+    let out: Vec<(u64, u64)> = []
+    for e in edges {
+        if e.d0 == 0 && e.d1 == 0 { continue }
+        let a = points[e.from]
+        let b = points[e.to]
+        let mid = a.lerp(b, 0.5)
+        // Count what a ray from the middle of the piece crosses, sent across it rather than along it.
+        let flat = std.f64.abs(b.x - a.x) > std.f64.abs(b.y - a.y)
+        let w0: i64 = 0
+        let w1: i64 = 0
+        let _ = tree.any_on_ray(mid.at_z(0.0), if flat { sc.AXIS_Y } else { sc.AXIS_X }, std.f64.INFINITY) { k =>
+            let f = edges[k]
+            let sign = if f.from == e.from && f.to == e.to { 0 } else { crossing(mid, points[f.from], points[f.to], flat) }
+            w0 += sign * f.d0
+            w1 += sign * f.d1
+            false
+        }
+        // The ray starts on the left of the piece or on its right.
+        let on_left = if flat { b.x > a.x } else { b.y < a.y }
+        let left = if on_left { keep(w0, w1) } else { keep(w0 + e.d0, w1 + e.d1) }
+        let right = if on_left { keep(w0 - e.d0, w1 - e.d1) } else { keep(w0, w1) }
+        if left && !right { out.push((e.from, e.to)) }
+        if right && !left { out.push((e.to, e.from)) }
+    }
+    out
+}
+/// How the winding number seen from `p` changes where its ray (up when `flat`, else to the right)
+/// crosses from the right of `a`-`b` to its left: 1, -1, or 0 for a miss.
+priv fn crossing(p: sc.V2, a: sc.V2, b: sc.V2, flat: bool) -> i64 {
+    let side = sc.sketch.turn(a, b, p)
+    if flat {
+        if b.x <= p.x && p.x < a.x && side > 0.0 { return 1 }
+        if a.x <= p.x && p.x < b.x && side < 0.0 { return -1 }
+    } else {
+        if a.y <= p.y && p.y < b.y && side > 0.0 { return 1 }
+        if b.y <= p.y && p.y < a.y && side < 0.0 { return -1 }
+    }
+    0
+}
+
+/// Join border pieces into closed outlines, dropping any that enclose less than `min_area`.
+priv fn trace(border: [(u64, u64)], points: [sc.V2], min_area: f64) -> Vec<Vec<sc.V2>> {
+    let leaving: Vec<Vec<u64>> = [[] for _ in points]
+    for i in 0..border.len() { leaving[border[i].0].push(i) }
+    let used = Vec.filled(border.len(), false)
+    let found: Vec<(f64, Vec<sc.V2>)> = []
+    for start in 0..border.len() {
+        let poly: Vec<sc.V2> = []
+        let at = start
+        while at < border.len() && !used[at] {
+            used[at] = true
+            poly.push(points[border[at].0])
+            at = next_piece(border, points, leaving[border[at].1], border[at])
+        }
+        if at != start || poly.len() < 3 { continue }
+        let area = sc.sketch.signed_area(poly)
+        if std.f64.abs(area) > min_area { found.push((area, move poly)) }
+    }
+    found.sort_by { a, b => (b.0 > 0.0).cmp(a.0 > 0.0).then(compare(std.f64.abs(b.0), std.f64.abs(a.0))) }
+    [f.1.clone() for f in found]
+}
+/// The piece that carries on round the kept corner to the left of `came`.
+priv fn next_piece(border: [(u64, u64)], points: [sc.V2], leaving: [u64], came: (u64, u64)) -> u64 {
+    let v = points[came.1]
+    let back = angle(points[came.0].sub(v))
+    let best = border.len()
+    let least = std.f64.INFINITY
+    for k in leaving {
+        let sweep = back - angle(points[border[k].1].sub(v))
+        if sweep <= 0.0 { sweep += std.f64.TAU }
+        if sweep < least {
+            least = sweep
+            best = k
+        }
+    }
+    best
+}
+@inline priv fn angle(d: sc.V2) -> f64 { std.f64.atan2(d.y, d.x) }

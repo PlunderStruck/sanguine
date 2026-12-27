@@ -1,0 +1,117 @@
+namespace sc.import
+
+/// Texture features a file uses that a mesh cannot hold, each named once in the order they turned up.
+struct Notes { kinds: Vec<str> }
+fn Notes.add(mut n: Notes, kind: str) {
+    if !(n.kinds.any { k => k == kind }) { n.kinds.push(kind.clone()) }
+}
+/// One line about everything that was dropped, or `.None` when nothing was.
+fn Notes.message(n: Notes) -> Option<str> {
+    if n.kinds.is_empty() { .None } else { .Some("GLB features not kept on import: ${std.text.join(n.kinds, ", ")}") }
+}
+
+/// The pictures of a file, read when a material first asks for one.
+///
+/// Every material holds its own copy of the bytes, so copies are rationed: `fresh` bytes for first
+/// copies, never more than the file holds however many images name the same bytes, and `again` for
+/// pictures that several materials share.
+struct Pictures {
+    seen: Map<u64, Option<(str, Vec<u8>)>>
+    fresh: u64
+    again: u64
+    /// Bytes of files next to the glTF file, by the name it gives them.
+    files: Map<str, Vec<u8>>
+}
+fn Pictures.new(fresh: u64, max_bytes: u64) -> Pictures { Pictures { seen: Map.new(), fresh, again: std.num.min(fresh, max_bytes) * 64, files: Map.new() } }
+
+priv fn Pictures.load(mut p: Pictures, g: Gltf, bin: Bin, i: ImageRef) -> Option<(str, Vec<u8>)> {
+    let bytes: Vec<u8> = []
+    if i.view_id is .Some(id) {
+        let .Some(at) = g.view_bytes(bin, id) else { return .None }
+        if at.1 > p.fresh { return .None }
+        bytes = bin.data[at.0..at.0 + at.1].to_vec()
+    } else if i.uri is .Some(u) {
+        if p.files.get_view(u) is .Some(f) { bytes = f.to_owned() } else {
+            let .Ok(b) = (try { data_uri(u, p.fresh)? }) else { return .None }
+            bytes = move b
+        }
+    }
+    let kind = if std.bytes.starts_with(bytes, [137, 80, 78, 71, 13, 10, 26, 10]) { "image/png" } else if std.bytes.starts_with(bytes, [0xFF, 0xD8, 0xFF]) { "image/jpeg" } else { return .None }
+    if bytes.len() > p.fresh { return .None }
+    p.fresh -= bytes.len()
+    .Some((kind, move bytes))
+}
+/// The PNG or JPEG picture `t` names, with its sampler. `.None` when it is another kind, cannot be
+/// read, or is looked up with a second set of texture coordinates, which faces do not have.
+fn Pictures.texture(mut p: Pictures, g: Gltf, bin: Bin, t: TextureRef) -> Option<sc.Texture> {
+    if t.uv_set != 0 { return .None }
+    let .Some(id) = t.texture else { return .None }
+    if id >= g.textures.len() { return .None }
+    let (image, sampler) = g.textures[id]
+    let .Some(src) = image else { return .None }
+    if src >= g.images.len() { return .None }
+    let first = !p.seen.contains(src)
+    if first {
+        let got = p.load(g, bin, g.images[src])
+        p.seen.insert(src, move got)
+    }
+    let .Some(kept) = p.seen.get_view(src) else { return .None }
+    let .Some(picture) = kept else { return .None }
+    let size = picture.1.len()
+    if !first {
+        if size > p.again { return .None }
+        p.again -= size
+    }
+    let how: [u16; 4] = [0, 0, 0, 0]
+    if sampler is .Some(s) { if s < g.samplers.len() { how = g.samplers[s] } }
+    .Some(sc.Texture { name: g.images[src].name.clone(), mime: picture.0.clone(), data: picture.1.clone(), sampler: how })
+}
+
+/// The bytes of a `data:` URI, at most `max` of them.
+fn data_uri(uri: str, max: u64) -> Vec<u8> fails { sc.Error } {
+    let .Some(at) = std.text.find_sub_in(uri, 0, uri.len(), ";base64,") else { fail sc.err("glTF data URI must use base64 encoding") }
+    let clean = std.bytes.Bytes.with_capacity(uri.len() - at - 8)
+    let text: [u8] = uri
+    for c in text[at + 8..] {
+        // Both alphabets are found in files, and so are line breaks.
+        if std.text.is_ascii_space(c) { continue }
+        clean.push_byte(if c == '-' { '+' } else if c == '_' { '/' } else { c })
+    }
+    if clean.len() / 4 * 3 > max + 3 { fail sc.err("base64 payload exceeds max size ($max bytes)") }
+    let out = std.enc.base64_decode_vec_with(clean.view_of(), .Standard, .Lenient) catch { e => fail sc.err("invalid base64 at character ${e.at}") }
+    if out.len() > max { fail sc.err("base64 payload exceeds max size ($max bytes)") }
+    out
+}
+
+/// The materials of one mesh being built, with the slot and picture layout of each file material used so far.
+struct Palette { slots: Map<u64, (u16, UvPlace)>, materials: Vec<sc.Material> }
+
+/// Slot for material `id` of the file. Slot 0 stays the default one for faces without a material.
+fn Palette.slot(mut p: Palette, g: Gltf, bin: Bin, id: Option<u64>, mut pictures: Pictures, mut notes: Notes) -> (u16, UvPlace) fails { sc.Error } {
+    let .Some(i) = id else { return (0, UV_PLAIN) }
+    if i >= g.looks.len() { return (0, UV_PLAIN) }
+    if p.slots.lookup(i) is .Some(known) { return known }
+    if p.materials.is_empty() { p.materials.push(sc.Material {}) }
+    if p.materials.len() > 65535 { fail sc.err("GLB uses more than 65535 materials") }
+    let look = g.looks[i]
+    if look.bumps { notes.add("normal maps") }
+    if look.shadows { notes.add("occlusion maps") }
+    if look.metal_map { notes.add("metallic-roughness maps") }
+    let mat = look.mat.clone()
+    // Faces hold one set of texture coordinates, so it follows the first picture kept, and a glow
+    // picture laid out differently is dropped.
+    let place = UV_PLAIN
+    if look.base is .Some(t) {
+        mat.base_color_tex = pictures.texture(g, bin, t)
+        if mat.base_color_tex.is_some() { place = t.place } else { notes.lost(t, "base-color images") }
+    }
+    if look.glow is .Some(t) {
+        if mat.base_color_tex.is_none() || t.place == place { mat.emissive_tex = pictures.texture(g, bin, t) }
+        if mat.emissive_tex.is_some() { place = t.place } else { notes.lost(t, "emissive images") }
+    }
+    let slot = p.materials.len().to_u16()
+    p.materials.push(move mat)
+    p.slots.insert(i, (slot, place))
+    (slot, place)
+}
+priv fn Notes.lost(mut n: Notes, t: TextureRef, kind: str) { n.add(if t.uv_set != 0 { "textures sampled from TEXCOORD_1+" } else { kind }) }

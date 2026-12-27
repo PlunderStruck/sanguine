@@ -1,0 +1,231 @@
+namespace sc.step
+
+// A second opinion on the files: a small STEP reader that shares no code with the writer.
+
+/// One value in a STEP file.
+enum Item { Ref(u64), Number(f64), Text(str), Word(str), List(Vec<Item>), Typed(Record), Blank }
+/// An entity: its name and values. Entities made of several parts have no name and a list of parts.
+struct Record { name: str = "", items: Vec<Item> = [] }
+
+struct Reader { text: view str, at: u64 }
+fn Reader.peek(mut r: Reader) -> u8 {
+    while r.at < r.text.len() && r.text.byte(r.at) <= 32 { r.at += 1 }
+    if r.at < r.text.len() { r.text.byte(r.at) } else { 0 }
+}
+/// Everything up to a byte that `stop` names.
+fn Reader.until(mut r: Reader, stop: fn(u8) -> bool) -> str {
+    let from = r.at
+    while r.at < r.text.len() && !stop(r.text.byte(r.at)) { r.at += 1 }
+    r.text[from..r.at]
+}
+fn Reader.list(mut r: Reader) -> Vec<Item> {
+    let out: Vec<Item> = []
+    r.at += 1
+    while r.peek() != ')' && r.peek() != 0 {
+        if r.peek() == ',' { r.at += 1 } else { out.push(r.item()) }
+    }
+    r.at += 1
+    out
+}
+fn Reader.item(mut r: Reader) -> Item {
+    let c = r.peek()
+    if c == '#' {
+        r.at += 1
+        return .Ref(r.whole())
+    }
+    if c == '(' { return .List(r.list()) }
+    if c == '$' || c == '*' {
+        r.at += 1
+        return .Blank
+    }
+    if c == '\'' {
+        r.at += 1
+        let s = r.until({ b => b == '\'' })
+        r.at += 1
+        return .Text(move s)
+    }
+    if c == '.' {
+        r.at += 1
+        let s = r.until({ b => b == '.' })
+        r.at += 1
+        return .Word(move s)
+    }
+    if c >= 'A' && c <= 'Z' { return .Typed(r.record()) }
+    let s = r.until({ b => b == ',' || b == ')' })
+    .Number(std.num.parse_f64(s) ?? std.f64.NAN)
+}
+fn Reader.whole(mut r: Reader) -> u64 {
+    let n: u64 = 0
+    while r.at < r.text.len() && r.text.byte(r.at) >= '0' && r.text.byte(r.at) <= '9' {
+        n = 10 * n + (r.text.byte(r.at) - '0').to_u64()
+        r.at += 1
+    }
+    n
+}
+fn Reader.record(mut r: Reader) -> Record {
+    if r.peek() == '(' {
+        r.at += 1
+        let parts: Vec<Item> = []
+        while r.peek() != ')' && r.peek() != 0 { parts.push(.Typed(r.record())) }
+        r.at += 1
+        return Record { items: move parts }
+    }
+    let name = r.until({ b => b == '(' })
+    Record { name: move name, items: r.list() }
+}
+
+fn Item.number(i: Item) -> f64 { match i { .Number(x) => x, _ => std.f64.NAN } }
+fn Item.id(i: Item) -> u64 { match i { .Ref(n) => n, _ => 0 } }
+fn Item.said(i: Item) -> str { match i { .Text(s) => s.clone(), .Word(s) => s.clone(), _ => "" } }
+fn Item.ids(i: Item) -> Vec<u64> { match i { .List(l) => [x.id() for x in l], _ => [] } }
+fn Item.numbers(i: Item) -> Vec<f64> { match i { .List(l) => [x.number() for x in l], _ => [] } }
+/// The number in `(PARAMETER_VALUE(x))`.
+fn Item.parameter(i: Item) -> f64 {
+    if i is .List(l) && l.len() == 1 && l[0] is .Typed(x) && x.name == "PARAMETER_VALUE" { x.items[0].number() } else { std.f64.NAN }
+}
+
+/// All entities of a file, by number. From 20 on they must stand in order, without a gap.
+struct Records { all: Vec<Record>, problems: Vec<str> }
+fn records(text: str) -> Records {
+    let out = Records { all: [Record {}], problems: [] }
+    let r = Reader { text, at: (text.find("DATA;") ?? 0) + 5 }
+    while r.peek() == '#' {
+        r.at += 1
+        let id = r.whole()
+        while out.all.len() <= id { out.all.push(Record {}) }
+        if out.all[id].items.len() > 0 || id > 20 && out.all[id - 1].items.is_empty() { out.problems.push("entity #$id is out of order") }
+        r.at += 1
+        out.all[id] = r.record()
+        if r.peek() != ';' { out.problems.push("entity #$id does not end") }
+        r.at += 1
+    }
+    if !text[r.at..].starts_with("ENDSEC;") { out.problems.push("the data does not end") }
+    if !text.starts_with("ISO-10303-21;\nHEADER;") || !text.ends_with("END-ISO-10303-21;\n") { out.problems.push("not a STEP file") }
+    for i in 1..out.all.len() {
+        for x in out.all[i].items {
+            match x {
+                .Ref(n) => if n >= out.all.len() || out.all[n].items.is_empty() { out.problems.push("#$i names #$n") }
+                .List(l) => for y in l { if y is .Ref(n) && (n >= out.all.len() || out.all[n].items.is_empty()) { out.problems.push("#$i names #$n") } }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+fn Records.named(r: Records, id: u64, name: str) -> view Vec<Item> {
+    r.all[if id < r.all.len() && r.all[id].name == name { id } else { 0 }].items
+}
+fn Records.count(r: Records, name: str) -> u64 { r.all.filter({ x => x.name == name }).len() }
+fn Records.triple(r: Records, id: u64) -> sc.V3 {
+    let x = r.all[id].items[1].numbers()
+    if x.len() == 3 { sc.v3(x[0], x[1], x[2]) } else { sc.v3(std.f64.NAN, 0.0, 0.0) }
+}
+/// Origin, axis and first direction of a placement.
+fn Records.frame(r: Records, id: u64) -> (sc.V3, sc.V3, sc.V3) {
+    let x = r.all[id].items
+    (r.triple(x[1].id()), r.triple(x[2].id()), r.triple(x[3].id()))
+}
+/// A ring that reaches its axis, written as an arc turned about it.
+priv fn Records.turned_arc(r: Records, arc: u64, axis: u64) -> Option<sc.Surface> {
+    let cut = r.named(arc, "TRIMMED_CURVE")
+    let circle = r.named(cut[1].id(), "CIRCLE")
+    let line = r.named(axis, "AXIS1_PLACEMENT")
+    let (at, up) = (r.triple(line[1].id()), r.triple(line[2].id()))
+    let (center, normal, from) = r.frame(circle[1].id())
+    let minor = circle[2].number()
+    let half = 0.5 * (cut[3].parameter() - cut[2].parameter())
+    let middle = center.add_scaled(from, minor * std.f64.cos(half)).add_scaled(normal.cross(from), minor * std.f64.sin(half))
+    let (a, b) = (center.sub(at), middle.sub(at))
+    let (out, there) = (a.add_scaled(up, -a.dot(up)), b.add_scaled(up, -b.dot(up)))
+    let major = std.f64.copysign(out.len(), out.dot(there))
+    .Some(sc.Surface { origin: at.add_scaled(up, a.dot(up)), axis: up, ref_dir: sc.ortho_ref_dir(up, .Some(there)), shape: .Torus { major, minor } })
+}
+fn Records.surface(r: Records, id: u64) -> Option<sc.Surface> {
+    let e = r.all[id]
+    let shape: sc.Shape = match e.name {
+        "PLANE" => .Plane
+        "CYLINDRICAL_SURFACE" => .Cylinder(e.items[2].number())
+        "CONICAL_SURFACE" => .Cone { base_radius: e.items[2].number(), semi_angle: e.items[3].number() }
+        "SPHERICAL_SURFACE" => .Sphere(e.items[2].number())
+        "TOROIDAL_SURFACE" => .Torus { major: e.items[2].number(), minor: e.items[3].number() }
+        "SURFACE_OF_REVOLUTION" => { return r.turned_arc(e.items[1].id(), e.items[2].id()) }
+        _ => { return .None }
+    }
+    let f = r.frame(e.items[1].id())
+    .Some(sc.Surface { origin: f.0, axis: f.1, ref_dir: f.2, shape })
+}
+
+/// A curve read from a file, as a function of one number.
+enum Wire {
+    Straight { at: sc.V3, dir: sc.V3 }
+    Oval { center: sc.V3, x: sc.V3, y: sc.V3 }
+    Poles { degree: u64, points: Vec<sc.V3>, knots: Vec<f64> }
+}
+/// Point and speed at `t`.
+fn Wire.at(w: Wire, t: f64) -> (sc.V3, sc.V3) {
+    match w {
+        .Straight { at, dir } => (at.add_scaled(dir, t), dir)
+        .Oval { center, x, y } => {
+            let c = std.f64.cos(t)
+            let s = std.f64.sin(t)
+            (center.add_scaled(x, c).add_scaled(y, s), y.scale(c).add_scaled(x, -s))
+        }
+        .Poles { degree, points, knots } => {
+            let k = degree
+            while k + 1 < points.len() && t >= knots[k + 1] { k += 1 }
+            let d = points[k - degree..k + 1].to_vec()
+            let speed = sc.ZERO
+            for r in 1..degree + 1 {
+                if r == degree { speed = d[degree].sub(d[degree - 1]).scale(degree.to_f64() / (knots[k + 1] - knots[k])) }
+                for back in 0..degree + 1 - r {
+                    let j = degree - back
+                    let lo = knots[j + k - degree]
+                    d[j] = d[j - 1].lerp(d[j], (t - lo) / (knots[j + 1 + k - r] - lo))
+                }
+            }
+            (d[degree], speed)
+        }
+    }
+}
+
+/// An edge: its end vertices, its curve and the numbers where the curve starts and ends.
+struct Joint { from: u64, to: u64, wire: Wire, t0: f64, t1: f64 }
+fn Records.vertex(r: Records, id: u64) -> sc.V3 { r.triple(r.named(id, "VERTEX_POINT")[1].id()) }
+fn Records.joint(r: Records, id: u64) -> Option<Joint> {
+    let e = r.named(id, "EDGE_CURVE")
+    let from = e[1].id()
+    let to = e[2].id()
+    let p = r.vertex(from)
+    let q = r.vertex(to)
+    let ahead = e[4].said() == "T"
+    let c = r.all[e[3].id()]
+    if c.name == "LINE" {
+        let at = r.triple(c.items[1].id())
+        let v = r.named(c.items[2].id(), "VECTOR")
+        let dir = r.triple(v[1].id()).normalized()
+        return .Some(Joint { from, to, wire: .Straight { at, dir }, t0: p.sub(at).dot(dir), t1: q.sub(at).dot(dir) })
+    }
+    if c.name == "CIRCLE" || c.name == "ELLIPSE" {
+        let f = r.frame(c.items[1].id())
+        let a = c.items[2].number()
+        let b = if c.name == "CIRCLE" { a } else { c.items[3].number() }
+        let y = f.1.cross(f.2)
+        let t0 = std.f64.atan2(p.sub(f.0).dot(y) / b, p.sub(f.0).dot(f.2) / a)
+        let end = std.f64.atan2(q.sub(f.0).dot(y) / b, q.sub(f.0).dot(f.2) / a)
+        let turn = std.f64.rem_euclid(if ahead { end - t0 } else { t0 - end }, std.f64.TAU)
+        if from == to { turn = std.f64.TAU }
+        return .Some(Joint { from, to, wire: .Oval { center: f.0, x: f.2.scale(a), y: y.scale(b) }, t0, t1: if ahead { t0 + turn } else { t0 - turn } })
+    }
+    if c.name == "B_SPLINE_CURVE_WITH_KNOTS" {
+        let points = [r.triple(i) for i in c.items[2].ids()]
+        let times = c.items[6].numbers()
+        let at = c.items[7].numbers()
+        let knots: Vec<f64> = []
+        for i in 0..at.len() { for _ in 0..times[i].to_u64() { knots.push(at[i]) } }
+        let lo = at[0]
+        let hi = at[at.len() - 1]
+        let degree = c.items[1].number().to_u64()
+        return .Some(Joint { from, to, wire: .Poles { degree, points: move points, knots: move knots }, t0: if ahead { lo } else { hi }, t1: if ahead { hi } else { lo } })
+    }
+    .None
+}

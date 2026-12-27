@@ -1,0 +1,177 @@
+namespace sc.bevel
+
+// How a bevel is worked out. Every point of the new skin starts at an old vertex and moves away from it in a
+// straight line as the bevel grows, so the whole result is known for every size at once. A vertex is looked at
+// from outside, going round it counter-clockwise: faces and selected edges (spokes) take turns.
+
+/// A point of the new skin: `base + shift * t`, where `t` is the part of the asked size that is used.
+@derive(Copy) priv struct Spot { v: u64, base: sc.V3, shift: sc.V3 }
+priv fn spot_at(s: Spot, t: f64) -> sc.V3 { s.base.add_scaled(s.shift, t) }
+
+/// How the cross-section of a bevel looks. With `by_radius` the size asked for is the radius of the arc, else it is
+/// how far the bevel goes along each face.
+@derive(Copy) priv struct Form { segments: u64, shape: f64, by_radius: bool }
+priv const ROUND: f64 = 0.5
+priv const LINE: f64 = 0.25
+
+/// How far a bevel reaches along the two faces of one edge, at one end of it.
+@derive(Copy) priv struct Reach { low: f64, high: f64 }
+priv fn reach_of(r: Reach, low: bool) -> f64 { if low { r.low } else { r.high } }
+
+/// The circle a round cross-section is part of: its middle, measured from the vertex.
+@derive(Copy) priv struct Round { middle: sc.V3, radius: f64 }
+priv fn round_of(p: sc.V3, q: sc.V3, form: Form) -> Option<Round> {
+    let a = p.len()
+    if form.shape != ROUND || form.segments < 2 || std.f64.abs(a - q.len()) > 1e-9 * a { return .None }
+    let u = p.normalized()
+    let w = q.normalized()
+    let half = (std.f64.PI - std.f64.atan2(u.cross(w).len(), u.dot(w))) / 2.0
+    if half < 1e-4 { return .None }
+    .Some(Round { middle: u.add(w).normalized().scale(a / std.f64.sin(half)), radius: a / std.f64.tan(half) })
+}
+
+/// A selected edge seen from one of its ends.
+priv struct Spoke {
+    /// Its place in the list of selected edges.
+    edge: u64
+    /// Unit direction along the edge, away from the vertex.
+    dir: sc.V3
+    /// The places in the fan of the faces just before and just after the edge.
+    cw: u64
+    ccw: u64
+    /// Unit directions in those two faces, square to the edge.
+    into_cw: sc.V3
+    into_ccw: sc.V3
+    reach_cw: f64
+    reach_ccw: f64
+    convex: bool
+    round: Option<Round>
+    /// The cross-section from the `cw` face to the `ccw` face, measured from the vertex.
+    pts: Vec<sc.V3>
+}
+
+/// How much the skin bends over the edge.
+priv fn turn_of(s: Spoke) -> f64 { std.f64.PI - std.f64.atan2(s.into_cw.cross(s.into_ccw).len(), s.into_cw.dot(s.into_ccw)) }
+
+/// The corners round a vertex, counter-clockwise from outside. The edge at place `i` runs to the vertex after the
+/// corner in its face, so corner `i` lies between edges `i` and `i + 1`. `normal` is where each face points.
+priv struct Fan { v: u64, at: Vec<sc.Corner>, closed: bool, normal: Vec<sc.V3> }
+priv fn place_after(f: Fan, i: u64) -> u64 { if i + 1 == f.at.len() { 0 } else { i + 1 } }
+priv fn place_before(f: Fan, i: u64) -> u64 { if i == 0 { f.at.len() - 1 } else { i - 1 } }
+/// The vertex at the far end of edge `i`.
+priv fn far_end(f: Fan, m: sc.Mesh, i: u64) -> u64 { m.faces[f.at[i].face.to_u64()].ring.after(f.at[i].pos.to_u64()) }
+
+priv fn place(p: sc.V3) -> str { "(${sc.fixed(p.x, 3)}, ${sc.fixed(p.y, 3)}, ${sc.fixed(p.z, 3)})" }
+
+priv fn ring_before(r: sc.Ring, i: u64) -> u64 { r.at(if i == 0 { r.len() - 1 } else { i - 1 }) }
+
+/// Put the corners of vertex `v` in order.
+priv fn fan_at(m: sc.Mesh, v: u64, corners: [sc.Corner]) -> Fan fails { sc.Error } {
+    let left = corners.to_vec()
+    let prev = [ring_before(m.faces[c.face.to_u64()].ring, c.pos.to_u64()) for c in left]
+    let next = [m.faces[c.face.to_u64()].ring.after(c.pos.to_u64()) for c in left]
+    // On an open skin the walk has to start at the border, where no face comes before the first one.
+    let first: u64 = 0
+    let open: u64 = 0
+    for i in 0..left.len() { if !prev.contains(next[i]) { first = i; open += 1 } }
+    let at: Vec<sc.Corner> = [left[first]]
+    let taken = Vec.filled(left.len(), false)
+    taken[first] = true
+    let here = first
+    loop {
+        let found: Option<u64> = .None
+        for j in 0..left.len() {
+            if next[j] != prev[here] || taken[j] { continue }
+            if found.is_some() { fail sc.err("bevel: more than two faces share an edge at ${place(m.verts[v])}") }
+            found = .Some(j)
+        }
+        let .Some(j) = found else { break }
+        taken[j] = true
+        at.push(left[j])
+        here = j
+    }
+    if at.len() != left.len() || open > 1 { fail sc.err("bevel: two parts of the model touch only at the point ${place(m.verts[v])}, so its edges cannot be bevelled") }
+    Fan { v, at: move at, closed: open == 0, normal: [] }
+}
+
+/// Points on the part of the curve `u^r + v^r = 1` between (1, 0) and (0, 1), evenly spread along it.
+/// `shape` picks the curve: 0.5 is a circle, 0.25 a straight line, below that it is hollow, 1 is a square corner.
+pub fn profile(segments: u64, shape: f64) -> Vec<sc.V2> {
+    let n = segments.to_f64()
+    if segments <= 1 { return [sc.v2(1.0, 0.0), sc.v2(0.0, 1.0)] }
+    if shape == ROUND {
+        return [if i == segments { sc.v2(0.0, 1.0) } else { sc.v2(std.f64.cos(i.to_f64() / n * std.f64.PI / 2.0), std.f64.sin(i.to_f64() / n * std.f64.PI / 2.0)) } for i in 0..segments + 1]
+    }
+    let bent: Option<f64> = if shape <= 0.0 { .Some(0.0) } else if shape >= 1.0 { .Some(1.0) } else { .None }
+    if bent is .Some(k) {
+        // Both ends of the range are two straight lines with a corner in the middle.
+        let out: Vec<sc.V2> = []
+        for i in 0..segments + 1 {
+            let t = 2.0 * i.to_f64() / n
+            let near = if t <= 1.0 { 1.0 - t } else { 0.0 }
+            let far = if t <= 1.0 { 0.0 } else { t - 1.0 }
+            out.push(if k == 0.0 { sc.v2(near, far) } else { sc.v2(1.0 - far, 1.0 - near) })
+        }
+        return out
+    }
+    let r = -2.0 * std.f64.ln(2.0) / std.f64.ln(shape)
+    let steps: u64 = 256
+    let quarter = std.f64.PI / 2.0
+    let along: Vec<f64> = [0.0]
+    let last = sc.v2(1.0, 0.0)
+    for i in 1..steps + 1 {
+        let p = if i == steps { sc.v2(0.0, 1.0) } else { on_curve(i.to_f64() / steps.to_f64() * quarter, r) }
+        along.push(along[i - 1] + std.f64.hypot(p.x - last.x, p.y - last.y))
+        last = p
+    }
+    let out: Vec<sc.V2> = [sc.v2(1.0, 0.0)]
+    let k: u64 = 1
+    // The curve is the same from both ends, so its second half is the first one turned round.
+    for i in 1..segments / 2 + 1 {
+        let want = along[steps] * i.to_f64() / n
+        while along[k] < want { k += 1 }
+        let part = (want - along[k - 1]) / (along[k] - along[k - 1])
+        out.push(on_curve(((k - 1).to_f64() + part) / steps.to_f64() * quarter, r))
+    }
+    for i in segments / 2 + 1..segments + 1 { out.push(sc.v2(out[segments - i].y, out[segments - i].x)) }
+    out
+}
+priv fn on_curve(angle: f64, r: f64) -> sc.V2 {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let k = std.f64.pow(std.f64.pow(c, r) + std.f64.pow(s, r), -1.0 / r)
+    sc.v2(c * k, s * k)
+}
+
+/// The curve from `p` to `q` that leaves both along the lines to the sharp corner at the origin. A round one
+/// with equal reach is a true arc of a circle, whatever the angle between the faces.
+priv fn bend(p: sc.V3, q: sc.V3, form: Form) -> Vec<sc.V3> {
+    let n = form.segments
+    let out: Vec<sc.V3> = [p]
+    let a = p.len()
+    let b = q.len()
+    if form.shape == ROUND && std.f64.abs(a - b) <= 1e-9 * (a + b) && n > 1 {
+        let u = p.normalized()
+        let w = q.normalized()
+        // Seen from the middle of the circle, the arc turns by what is missing to a straight line.
+        let turn = std.f64.PI - std.f64.atan2(u.cross(w).len(), u.dot(w))
+        let mid = u.add(w).normalized()
+        if turn < 1e-7 || mid == sc.ZERO {
+            for i in 1..n { out.push(p.lerp(q, i.to_f64() / n.to_f64())) }
+        } else {
+            let half = turn / 2.0
+            let r = a / std.f64.tan(half)
+            let middle = mid.scale(a / std.f64.sin(half))
+            let side = q.sub(p).normalized()
+            for i in 1..n {
+                let t = turn * (i.to_f64() / n.to_f64() - 0.5)
+                out.push(middle.add_scaled(mid, -r * std.f64.cos(t)).add_scaled(side, r * std.f64.sin(t)))
+            }
+        }
+    } else {
+        let curve = sc.bevel.profile(n, form.shape)
+        for i in 1..n { out.push(p.scale(1.0 - curve[i].y).add_scaled(q, 1.0 - curve[i].x)) }
+    }
+    out.push(q)
+    out
+}

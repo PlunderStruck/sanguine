@@ -1,0 +1,317 @@
+namespace sc.repair
+
+/// An open edge, in the direction the faces that close it must take, and the face it belongs to.
+@derive(Copy, Eq, Ord) priv struct Rim { from: u32, to: u32, face: u32 }
+/// A closed loop of open edges. `size` is twice its area times the way it faces.
+priv struct Hole { ids: Vec<u64>, face: u64, size: sc.V3, flat: bool, bounds: sc.Aabb }
+
+/// Close the holes with triangles. Holes in one plane that lie in each other, as at the end of a pipe
+/// without end faces, are closed by a ring instead of two lids.
+priv fn fill_holes(mut w: Work, reach: f64) {
+    let sides = sc.check.sorted_sides(w.m)
+    let rims: Vec<Rim> = []
+    let i: u64 = 0
+    while i < sides.len() {
+        let end = sc.check.run_end(sides, i)
+        let s = sides[i]
+        if end == i + 1 { rims.push(if s.up { Rim { from: s.hi, to: s.lo, face: s.face } } else { Rim { from: s.lo, to: s.hi, face: s.face } }) }
+        i = end
+    }
+    if rims.is_empty() { return }
+    rims.sort_unstable()
+    let holes = find_holes(w, rims, reach)
+    // Edges that are there already, among which a new one should not be.
+    let on_rim = Vec.filled(w.m.verts.len(), false)
+    for r in rims { on_rim[r.from.to_u64()] = true; on_rim[r.to.to_u64()] = true }
+    let known: Set<(u64, u64)> = Set.new()
+    for s in sides { if on_rim[s.lo.to_u64()] && on_rim[s.hi.to_u64()] { let _ = known.insert((s.lo.to_u64(), s.hi.to_u64())) } }
+    let inner = islands(holes, w.m.verts, reach)
+    for h in 0..holes.len() {
+        if inner[h].is_none() { close_hole(mut w, holes, [k for k in 0..holes.len() if inner[k] == .Some(h)], h, mut known) }
+    }
+}
+
+/// Follow the open edges into loops that visit no vertex twice.
+priv fn find_holes(w: Work, rims: [Rim], reach: f64) -> Vec<Hole> {
+    let ends: Vec<(u32, u32)> = []
+    for i in 0..rims.len() {
+        ends.push((rims[i].from, i.to_u32()))
+        ends.push((rims[i].to, i.to_u32()))
+    }
+    ends.sort_unstable()
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..ends.len() { if i == 0 || ends[i - 1].0 != ends[i].0 { at.insert(ends[i].0, i) } }
+    let used = Vec.filled(rims.len(), false)
+    let out: Vec<Hole> = []
+    for r in 0..rims.len() {
+        if used[r] { continue }
+        // The way so far: each vertex with the open edge that leaves it.
+        let way: Vec<(u32, u64)> = []
+        let seen: Map<u32, u64> = Map.new()
+        let cur = rims[r].from
+        let edge: Option<u64> = .Some(r)
+        while edge is .Some(e) {
+            used[e] = true
+            seen.insert(cur, way.len())
+            way.push((cur, e))
+            cur = if rims[e].from == cur { rims[e].to } else { rims[e].from }
+            let back = seen.get(cur) ?? std.u64.MAX
+            if back < way.len() {
+                out.push(hole_of(w.m.verts, [v.0.to_u64() for v in way[back..]], rims[way[back].1].face.to_u64(), reach))
+                for v in way[back..] { let _ = seen.remove(v.0) }
+                way.truncate(back)
+            }
+            edge = next_rim(w, rims, ends, at.get(cur) ?? ends.len(), used, cur, e)
+        }
+    }
+    out
+}
+/// The unused open edge to take from vertex `v` after edge `e`: the one that keeps the hole smallest.
+priv fn next_rim(w: Work, rims: [Rim], ends: [(u32, u32)], first: u64, used: [bool], v: u32, e: u64) -> Option<u64> {
+    let here = w.m.verts[v.to_u64()]
+    let came = if rims[e].to == v { rims[e].from } else { rims[e].to }
+    let ahead = here.sub(w.m.verts[came.to_u64()])
+    let up = w.m.face_normal(rims[e].face.to_u64())
+    let best: Option<(bool, f64, u64)> = .None
+    let k = first
+    while k < ends.len() && ends[k].0 == v {
+        let r = ends[k].1.to_u64()
+        k += 1
+        if used[r] { continue }
+        let forward = rims[r].from == v
+        let step = w.m.verts[(if forward { rims[r].to } else { rims[r].from }).to_u64()].sub(here)
+        let left = std.f64.atan2(up.dot(ahead.cross(step)), ahead.dot(step))
+        let better = if best is .Some(b) { if forward != b.0 { forward } else { left > b.1 } } else { true }
+        if better { best = .Some((forward, left, r)) }
+    }
+    if best is .Some(b) { .Some(b.2) } else { .None }
+}
+priv fn hole_of(verts: [sc.V3], move ids: Vec<u64>, face: u64, reach: f64) -> Hole {
+    let bounds = sc.Aabb.empty()
+    for v in ids { bounds.include(verts[v]) }
+    let size = sc.loop_normal(verts, ids)
+    let up = size.normalized()
+    let flat = up.len_sq() > 0.5 && (ids.all { v => std.f64.abs(verts[v].sub(verts[ids[0]]).dot(up)) <= reach })
+    Hole { ids: move ids, face, size, flat, bounds }
+}
+
+/// For each hole the larger hole it is an island in, if any: the smallest one around it in the same
+/// plane, when that one faces the other way.
+priv fn islands(holes: [Hole], verts: [sc.V3], reach: f64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.filled(holes.len(), .None)
+    if holes.len() < 2 { return out }
+    let tree = sc.bvh.build([h.bounds for h in holes])
+    let order = [i for i in 0..holes.len() if holes[i].flat]
+    order.sort_by { a, b => holes[b].size.len_sq().cmp(holes[a].size.len_sq()).then(a.cmp(b)) }
+    for i in order {
+        let own = holes[i].size.normalized()
+        let around: Option<u64> = .None
+        tree.each_near_box(holes[i].bounds, reach) { k =>
+            let up = holes[k].size.normalized()
+            let bigger = holes[k].flat && holes[k].size.len_sq() > holes[i].size.len_sq()
+            if !bigger || std.f64.abs(up.dot(own)) < 1.0 - 1e-6 { return }
+            if std.f64.abs(verts[holes[i].ids[0]].sub(verts[holes[k].ids[0]]).dot(up)) > 2.0 * reach { return }
+            let smaller = if around is .Some(a) { holes[k].size.len_sq() < holes[a].size.len_sq() } else { true }
+            if smaller && encloses(holes[k], holes[i], verts) { around = .Some(k) }
+        }
+        if around is .Some(k) { if out[k].is_none() && holes[k].size.dot(own) < 0.0 { out[i] = around } }
+    }
+    out
+}
+/// Directions along and across a plane that faces `up`, so that counter-clockwise stays so.
+priv fn plane_axes(up: sc.V3) -> (sc.V3, sc.V3) {
+    let u = sc.ortho_ref_dir(up, .None)
+    (u, up.cross(u))
+}
+/// Whether a loop in the same plane lies inside `outer`.
+priv fn encloses(outer: Hole, inner: Hole, verts: [sc.V3]) -> bool {
+    let (u, v) = plane_axes(outer.size.normalized())
+    let origin = verts[outer.ids[0]]
+    let rim = seen_from(verts, outer.ids, origin, u, v)
+    for k in inner.ids {
+        if !outer.ids.contains(k) { return inside_loop(seen_from(verts, [k], origin, u, v)[0], rim) }
+    }
+    false
+}
+priv fn inside_loop(p: sc.V2, rim: [sc.V2]) -> bool {
+    let odd = false
+    for i in 0..rim.len() {
+        let a = rim[i]
+        let b = rim[if i + 1 < rim.len() { i + 1 } else { 0 }]
+        if (a.y > p.y) != (b.y > p.y) && (sc.orient2d(a, b, p) > 0.0) == (b.y > a.y) { odd = !odd }
+    }
+    odd
+}
+
+/// Close hole `h`, leaving out its islands.
+priv fn close_hole(mut w: Work, holes: [Hole], islands: [u64], h: u64, mut known: Set<(u64, u64)>) {
+    let up = holes[h].size.normalized()
+    let (u, v) = plane_axes(if up.len_sq() > 0.5 { up } else { sc.AXIS_Z })
+    let origin = w.m.verts[holes[h].ids[0]]
+    let ids = holes[h].ids.clone()
+    let pts = seen_from(w.m.verts, ids, origin, u, v)
+    // Join the islands to the rim from right to left, so that none stands in the way of the next.
+    let next: Vec<(f64, u64)> = []
+    for k in islands {
+        let right = -std.f64.INFINITY
+        for p in seen_from(w.m.verts, holes[k].ids, origin, u, v) { right = std.f64.max(right, p.x) }
+        next.push((-right, k))
+    }
+    next.sort_unstable()
+    for (_, k) in next { join_island(mut ids, mut pts, holes[k].ids, seen_from(w.m.verts, holes[k].ids, origin, u, v)) }
+    let (tris, clean) = clip(ids, pts, known, holes[h].flat)
+    if !clean && islands.len() > 0 {
+        // The loops cross each other, so there is no ring between them.
+        close_hole(mut w, holes, [], h, mut known)
+        for k in islands { close_hole(mut w, holes, [], k, mut known) }
+        return
+    }
+    let near = holes[h].face
+    let smooth = w.smooth[near]
+    let mat = w.m.faces[near].mat_id
+    for t in tris {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] { let _ = known.insert((std.num.min(a, b), std.num.max(a, b))) }
+        let fi = w.m.add_face(t, 0, "repaired")
+        w.m.faces[fi].mat_id = mat
+        w.turned.push(false)
+        w.smooth.push(smooth)
+    }
+    w.report.holes_filled += 1 + islands.len()
+    w.report.fill_triangles += tris.len()
+}
+priv fn seen_from(verts: [sc.V3], ids: [u64], origin: sc.V3, u: sc.V3, v: sc.V3) -> Vec<sc.V2> {
+    [sc.v2(verts[k].sub(origin).dot(u), verts[k].sub(origin).dot(v)) for k in ids]
+}
+
+/// Make an island part of the loop around it, by a slit from its rightmost corner to a corner of the loop.
+priv fn join_island(mut ids: Vec<u64>, mut pts: Vec<sc.V2>, island: [u64], at: [sc.V2]) {
+    let n = pts.len()
+    let from: u64 = 0
+    for i in 1..at.len() { if at[i].x > at[from].x { from = i } }
+    let p = at[from]
+    // The nearest side to the right, and the end of it that lies further right.
+    let to: u64 = 0
+    let hit = sc.v2(std.f64.INFINITY, p.y)
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        if a.y > p.y || b.y < p.y || a.y == b.y || sc.orient2d(a, b, p) < 0.0 { continue }
+        let x = a.x + (b.x - a.x) * ((p.y - a.y) / (b.y - a.y))
+        if x < hit.x {
+            hit.x = x
+            to = if a.x > b.x { i } else { (i + 1) % n }
+        }
+    }
+    // A dent of the loop may stand between. The one seen closest to straight ahead is always in sight.
+    let far = pts[to]
+    let best = steep(p, far)
+    let (lower, upper) = if far.y < p.y { (far, hit) } else { (hit, far) }
+    for i in 0..n {
+        let q = pts[i]
+        let last = pts[(i + n - 1) % n]
+        let after = pts[(i + 1) % n]
+        if q.x < p.x || q == far || sc.orient2d(last, q, after) > 0.0 { continue }
+        // A corner with a slit is there twice, once for each side of it.
+        if sc.orient2d(last, q, p) < 0.0 && sc.orient2d(q, after, p) < 0.0 { continue }
+        if sc.orient2d(p, lower, q) < 0.0 || sc.orient2d(lower, upper, q) < 0.0 || sc.orient2d(upper, p, q) < 0.0 { continue }
+        let own = steep(p, q)
+        if own < best || (own == best && q.sub(p).len_sq() < pts[to].sub(p).len_sq()) {
+            best = own
+            to = i
+        }
+    }
+    let more_ids: Vec<u64> = []
+    let more: Vec<sc.V2> = []
+    for i in 0..=at.len() {
+        more_ids.push(island[(from + i) % at.len()])
+        more.push(at[(from + i) % at.len()])
+    }
+    more_ids.push(ids[to])
+    more.push(pts[to])
+    for i in to + 1..n {
+        more_ids.push(ids[i])
+        more.push(pts[i])
+    }
+    ids.truncate(to + 1)
+    pts.truncate(to + 1)
+    ids.append_copy(more_ids)
+    pts.append_copy(more)
+}
+priv fn steep(p: sc.V2, q: sc.V2) -> f64 { if q.x > p.x { std.f64.abs(q.y - p.y) / (q.x - p.x) } else { std.f64.INFINITY } }
+
+/// How good it is to cut off a corner.
+@derive(Copy, Eq) priv enum Ear {
+    Good
+    /// The new edge would lie on one that is there already.
+    Doubled
+    /// Not inside the loop.
+    Bad
+}
+/// Which corner to cut first. Seen from one side, a bent loop may only seem to be in its own way, but an edge with four faces is
+/// always wrong, so that comes last there.
+priv fn Ear.rank(e: Ear, flat: bool) -> u8 { match e { .Good => 0, .Doubled => if flat { 1 } else { 2 }, .Bad => if flat { 2 } else { 1 } } }
+/// Cut a loop into triangles, always cutting off the corner with the shortest new edge, and tell whether
+/// every one lies inside the loop.
+priv fn clip(ids: [u64], pts: [sc.V2], known: Set<(u64, u64)>, flat: bool) -> (Vec<[u64; 3]>, bool) {
+    let n = ids.len()
+    let c = Clip {
+        ids: ids.to_vec(), pts: pts.to_vec(), before: [(i + n - 1) % n for i in 0..n], after: [(i + 1) % n for i in 0..n]
+        kind: Vec.filled(n, .Bad), length: Vec.filled(n, 0.0), blocker: Vec.filled(n, std.u64.MAX), dented: []
+    }
+    c.dented = [sc.orient2d(pts[c.before[i]], pts[i], pts[c.after[i]]) <= 0.0 for i in 0..n]
+    for i in 0..n { c.judge(i, known) }
+    let out: Vec<[u64; 3]> = []
+    let clean = true
+    let at: u64 = 0
+    let gone = std.u64.MAX
+    for left in 0..n - 2 {
+        let best = at
+        let i = at
+        for _ in 0..n - left {
+            if gone != std.u64.MAX && c.blocker[i] == gone { c.judge(i, known) }
+            let (own, least) = (c.kind[i].rank(flat), c.kind[best].rank(flat))
+            if own < least || (own == least && c.length[i] < c.length[best]) { best = i }
+            i = c.after[i]
+        }
+        let a = c.before[best]
+        let b = c.after[best]
+        out.push([ids[a], ids[best], ids[b]])
+        clean = clean && c.kind[best] != .Bad
+        c.after[a] = b
+        c.before[b] = a
+        for k in [a, b] { c.dented[k] = sc.orient2d(pts[c.before[k]], pts[k], pts[c.after[k]]) <= 0.0 }
+        c.judge(a, known)
+        c.judge(b, known)
+        gone = best
+        at = a
+    }
+    (out, clean)
+}
+/// A loop while it is being cut: who is next to whom, and for each corner how good it is to cut off,
+/// how long the new edge would be, and which corner stands in the way.
+priv struct Clip {
+    ids: Vec<u64>, pts: Vec<sc.V2>, before: Vec<u64>, after: Vec<u64>
+    kind: Vec<Ear>, length: Vec<f64>, blocker: Vec<u64>, dented: Vec<bool>
+}
+priv fn Clip.judge(mut c: Clip, i: u64, known: Set<(u64, u64)>) {
+    let a = c.before[i]
+    let b = c.after[i]
+    let (p, q, r) = (c.pts[a], c.pts[i], c.pts[b])
+    c.length[i] = r.sub(p).len_sq()
+    c.blocker[i] = std.u64.MAX
+    c.kind[i] = .Bad
+    if sc.orient2d(p, q, r) <= 0.0 { return }
+    let k = c.after[b]
+    while k != a {
+        // Only a dent can reach into the corner. Both ends of a slit are there twice and touch it.
+        if c.dented[k] && c.ids[k] != c.ids[a] && c.ids[k] != c.ids[i] && c.ids[k] != c.ids[b] {
+            let s = c.pts[k]
+            if sc.orient2d(p, q, s) >= 0.0 && sc.orient2d(q, r, s) >= 0.0 && sc.orient2d(r, p, s) >= 0.0 {
+                c.blocker[i] = k
+                return
+            }
+        }
+        k = c.after[k]
+    }
+    c.kind[i] = if known.contains((std.num.min(c.ids[a], c.ids[b]), std.num.max(c.ids[a], c.ids[b]))) { .Doubled } else { .Good }
+}

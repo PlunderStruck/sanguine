@@ -1,0 +1,209 @@
+namespace sc.deform
+
+/// How to give a skin a thickness.
+@derive(Copy, Eq, Show) pub struct Solidify {
+    /// Where the old skin ends up in the new wall: -1 on the outside, 0 in the middle, 1 on the inside.
+    pub offset: f64 = -1.0
+    /// Leave out the flat top of a closed part, so that it becomes a cup.
+    pub open_top: bool = false
+}
+
+/// A corner moves at most this many wall thicknesses, so sharp edges do not grow long spikes. Walls that meet
+/// at more than 29 degrees keep their full thickness right into the edge.
+priv const MAX_MITER: f64 = 4.0
+
+/// Turn an open sheet into a solid wall, or a solid into a hollow one.
+///
+/// Every face moves by the thickness along its own normal, so walls are even. Faces of the wall are tagged
+/// `outer`, `cavity` and `rim`. A thickness that the part has no room for is an error.
+pub fn solidify(m: sc.Mesh, thickness: f64, op_id: u32, o: sc.deform.Solidify) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let size = m.aabb().size()
+    if !thickness.is_finite() { fail sc.err("solidify thickness must be finite (got ${sc.num(thickness)})") }
+    if m.faces.is_empty() || m.verts.is_empty() {
+        if thickness == 0.0 { fail sc.err("solidify thickness must be non-zero") }
+        fail sc.err("solidify: empty mesh")
+    }
+    if std.f64.abs(thickness) <= 1e-9 * size.len() { fail sc.err("solidify thickness must be non-zero") }
+    let kept = if o.open_top { without_top(m)? } else { [fi for fi in 0..m.faces.len()] }
+    if kept.is_empty() { fail sc.err("solidify: no faces left after removing top") }
+
+    let offset = if o.offset.is_finite() { std.f64.clamp(o.offset, -1.0, 1.0) } else { -1.0 }
+    let w = Wall { thickness, outer: 0.5 * (offset + 1.0) * thickness, inner: 0.5 * (offset - 1.0) * thickness, op_id }
+    let moves = corner_moves(m, kept)
+    let (out, folds) = shell(m, kept, moves, w)
+    let text = "solidify thickness (${sc.num(thickness)})"
+    if folds.outer { fail sc.err("$text inverts outer offset faces / self-intersects; reduce thickness") }
+    let crossed = folds.inner.is_empty() && sc.check.has_self_intersections(out)
+    if folds.inner.is_empty() && !crossed && !folds.turned {
+        out.certify(true, false)
+        return move out
+    }
+    if thickness > 0.0 && w.inner < 0.0 && folds.inner.len() > 0 {
+        if trimmed_shell(m, kept, moves, folds.inner, w) is .Some(better) { return better.clone() }
+    }
+    if folds.inner.len() > 0 { fail sc.err("$text inverts offset faces / self-intersects; reduce thickness") }
+    if crossed { fail sc.err("$text produces a self-intersecting shell; reduce thickness") }
+    fail sc.err("$text turns the inner wall inside out. Reduce the thickness")
+}
+
+/// How far the two skins of the wall lie from the old one, along its normals.
+@derive(Copy) struct Wall { thickness: f64, outer: f64, inner: f64, op_id: u32 }
+
+/// All faces but the flat ones at the very top.
+priv fn without_top(m: sc.Mesh) -> Vec<u64> fails { sc.Error } {
+    let bb = m.aabb()
+    let near = std.f64.max(1e-4 * bb.size().z, 1e-9 * bb.size().largest())
+    let kept: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        let n = m.face_normal(fi)
+        let sum = 0.0
+        for v in ring { sum += m.verts[v].z - bb.max.z }
+        let flat = n.z > 0.85 && std.f64.abs(sum / ring.len().to_f64()) < near
+        let speck = n.len_sq() < 0.5 && (ring.all { v => std.f64.abs(m.verts[v].z - bb.max.z) < near })
+        if !flat && !speck { kept.push(fi) }
+    }
+    if kept.len() == m.faces.len() { fail sc.err("open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)") }
+    kept
+}
+
+/// For every vertex, how to move it so that each of the given faces round it moves outwards by 1.
+priv fn corner_moves(m: sc.Mesh, faces: [u64]) -> Vec<sc.V3> {
+    let around: Vec<Vec<sc.V3>> = [[] for _ in 0..m.verts.len()]
+    let mean = Vec.filled(m.verts.len(), sc.ZERO)
+    for fi in faces {
+        let n = m.face_normal(fi)
+        if n.len_sq() < 0.5 { continue }
+        let ring = m.faces[fi].ring.view()
+        for k in 0..ring.len() {
+            let v = ring[k]
+            let p = m.verts[v]
+            let a = m.verts[ring[(k + ring.len() - 1) % ring.len()]].sub(p).normalized()
+            let b = m.verts[ring[(k + 1) % ring.len()]].sub(p).normalized()
+            mean[v] = mean[v].add(n.scale(std.f64.max(std.f64.acos(std.f64.clamp(a.dot(b), -1.0, 1.0)), 1e-4)))
+            around[v].push(n)
+        }
+    }
+    [corner_move(around[v], mean[v]) for v in 0..m.verts.len()]
+}
+/// The shortest move that takes every face with these normals out by at least 1. It lies along the axis of the
+/// narrowest cone that holds all normals. Up to three faces then move by exactly 1.
+fn corner_move(normals: [sc.V3], mean: sc.V3) -> sc.V3 {
+    if normals.is_empty() { return sc.ZERO }
+    let axis = narrowest_cone(normals)
+    let least = 1.0
+    for n in normals { least = std.f64.min(least, n.dot(axis)) }
+    if least > 1e-3 { return axis.scale(std.f64.min(1.0 / least, MAX_MITER)) }
+    // Faces that look opposite ways have no common outside. Follow most of them.
+    let way = mean.normalized()
+    least = 1.0
+    for n in normals { if n.dot(way) > 0.1 { least = std.f64.min(least, n.dot(way)) } }
+    way.scale(std.f64.min(1.0 / least, MAX_MITER))
+}
+/// The axis of the narrowest cone round some directions. Grows the cone whenever a direction lies outside,
+/// like the usual way to find the smallest circle round points.
+priv fn narrowest_cone(n: [sc.V3]) -> sc.V3 {
+    let axis = n[0]
+    let reach = 1.0
+    let outside: fn(sc.V3, sc.V3, f64) -> bool = { d, axis, reach => d.dot(axis) < reach - 1e-13 }
+    for i in 1..n.len() {
+        if !outside(n[i], axis, reach) { continue }
+        axis = n[i]
+        reach = 1.0
+        for j in 0..i {
+            if !outside(n[j], axis, reach) { continue }
+            axis = n[i].add(n[j]).normalized()
+            reach = axis.dot(n[i])
+            for k in 0..j {
+                if !outside(n[k], axis, reach) { continue }
+                let across = n[j].sub(n[i]).cross(n[k].sub(n[i])).normalized()
+                if across == sc.ZERO { continue }
+                axis = if across.dot(n[i]) < 0.0 { across.neg() } else { across }
+                reach = axis.dot(n[i])
+            }
+        }
+    }
+    axis
+}
+
+/// What went wrong with a wall: outer faces turned over, the faces whose inner side turned over, and whether
+/// an inner edge runs backwards.
+priv struct Folds { outer: bool, inner: Vec<u64>, turned: bool }
+
+/// Both skins of the wall and the rims between them. Each vertex gives an outer one and, right after it, an
+/// inner one, in the order in which faces use them.
+priv fn shell(m: sc.Mesh, faces: [u64], moves: [sc.V3], w: Wall) -> (sc.Mesh, Folds) {
+    let out = m.without_geometry()
+    out.next_lineage = 1
+    out.surfaces = []
+    let folds = Folds { outer: false, inner: [], turned: false }
+    let first = Vec.filled(m.verts.len(), NONE)
+    let round: Map<(u32, bool, bool), Option<u32>> = Map.new()
+    let pinched = false
+    for fi in faces {
+        let f = m.faces[fi]
+        let ring = f.ring.view()
+        for v in ring { if first[v] == NONE {
+            first[v] = out.add_vert(m.verts[v].add(moves[v].scale(w.outer)))
+            let _ = out.add_vert(m.verts[v].add(moves[v].scale(w.inner)))
+        } }
+        let a = out.add_face([first[v] for v in ring], w.op_id, "")
+        out.faces[a].tags = f.tags.clone()
+        out.faces[a].tags.add_first("outer")
+        let ids = [first[v] + 1 for v in ring]
+        ids.reverse()
+        let b = out.add_face(ids, w.op_id, "cavity")
+        for (at, shift, turned) in [(a, w.outer, false), (b, w.inner, true)] {
+            out.faces[at].mat_id = f.mat_id
+            if f.surface is .Some(s) {
+                let id = moved_surface(mut out, mut round, m, s, shift, turned)
+                if id is .Some(k) { out.faces[at].surface = .Some(sc.SurfaceRef { id: k, same_sense: s.same_sense != turned }) }
+            }
+        }
+        let n = m.face_normal(fi)
+        if n.len_sq() < 0.5 { continue }
+        folds.outer = folds.outer || out.face_normal(a).dot(n) <= 1e-4
+        let inside = out.face_normal(b)
+        if inside.len_sq() < 0.5 { pinched = true } else if inside.dot(n) >= -1e-4 { folds.inner.push(fi) }
+        for k in 0..ring.len() {
+            let v = ring[k]
+            let u = ring[(k + 1) % ring.len()]
+            let was = m.verts[u].sub(m.verts[v])
+            folds.turned = folds.turned || out.verts[first[u] + 1].sub(out.verts[first[v] + 1]).dot(was) < -1e-9 * was.len_sq()
+        }
+    }
+    add_rims(mut out, m, faces, w.op_id) { v => (first[v], first[v] + 1) }
+    if m.smooth_spans.len() > 0 {
+        for fi in faces { for _ in 0..2 { sc.push_span(mut out.smooth_spans, (if out.smooth_spans.is_empty() { 0 } else { out.smooth_spans[out.smooth_spans.len() - 1].face_end }) + 1, m.face_smooth(fi)) } }
+        if out.smooth_spans[out.smooth_spans.len() - 1].face_end < out.faces.len() { sc.push_span(mut out.smooth_spans, out.faces.len(), m.smooth) }
+    }
+    if pinched { out.weld_and_clean(1e-7 * m.aabb().size().len()) }
+    let _ = out.ensure_outward_winding()
+    (move out, move folds)
+}
+/// The exact surface behind a face, moved along with it. Each one is added once.
+priv fn moved_surface(mut out: sc.Mesh, mut made: Map<(u32, bool, bool), Option<u32>>, m: sc.Mesh, s: sc.SurfaceRef, by: f64, inner: bool) -> Option<u32> {
+    let key = (s.id, s.same_sense, inner)
+    made.get(key) ?? {
+        let id: Option<u32> = if m.surfaces[s.id.to_u64()].offset(if s.same_sense { by } else { -by }) is .Some(x) { .Some(out.add_surface(x)) } else { .None }
+        made.insert(key, id)
+        id
+    }
+}
+/// Join the two skins along every open edge of the given faces, sorted by vertex. `skins` names the outer and
+/// the inner vertex over an old one.
+priv fn add_rims(mut out: sc.Mesh, m: sc.Mesh, faces: [u64], op_id: u32, skins: (u64) -> (u64, u64)) {
+    let adj = sc.EdgeAdjacency.from_loops([m.faces[fi].ring.clone() for fi in faces])
+    let open: Vec<(u64, u64)> = []
+    for e in 0..adj.len() {
+        let (lo, hi) = adj.key(e)
+        let s = adj.sides(e)
+        if s.len() == 1 && lo != hi { open.push(if s[0].forward { (lo, hi) } else { (hi, lo) }) }
+    }
+    open.sort()
+    for (a, b) in open {
+        let (oa, ia) = skins(a)
+        let (ob, ib) = skins(b)
+        let _ = out.add_face([ob, oa, ia, ib], op_id, "rim")
+    }
+}

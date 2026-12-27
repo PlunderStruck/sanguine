@@ -1,0 +1,378 @@
+namespace sc.bevel
+
+// New faces have to look like the old ones they replace. A chart tells the texture coordinates and the colour of a
+// face at any point near its plane.
+
+/// Two corners of one point count as joined in the texture when their coordinates differ by no more than this.
+priv const SEAM: f64 = 1e-4 + 1e-7
+
+/// A value that runs evenly over a plane: what it is at the middle of the face, and its slope.
+@derive(Copy) priv struct Slope { at: f64, rise: sc.V3 }
+priv fn slope_at(s: Slope, off: sc.V3) -> f32 { (s.at + s.rise.dot(off)).to_f32() }
+
+priv struct Chart {
+    normal: sc.V3
+    middle: sc.V3
+    /// The best even fit through the corners, for points outside the face.
+    uv: Option<[Slope; 2]>
+    color: Option<[Slope; 4]>
+    uv_area: f64
+    tris: Vec<[u64; 3]>
+}
+
+/// The charts of all faces of a mesh.
+pub struct Charts { priv m: sc.Mesh, priv adj: sc.EdgeAdjacency, priv faces: Vec<Chart>, pub has_uvs: bool, pub has_colors: bool, priv scale: f64 }
+
+/// What one new face looks like: the old face that gives its material, and a value for each of its corners.
+/// The lists are empty when the mesh has no such data.
+@derive(Eq) pub struct Sample { pub face: u64, pub uvs: Vec<[f32; 2]>, pub colors: Vec<[f32; 4]> }
+
+/// A corner of a new face at the new point `out_vert`, taken from vertex `src_vert` of face `src_face`.
+@derive(Copy, Eq) pub struct UvCorner { pub out_vert: u64, pub src_vert: u64, pub src_face: u64, pub uv: [f32; 2] }
+
+/// For each selected edge, whether the texture is cut along it, and whether it is joined through selected edges to one
+/// where it is, so that its strip needs texture coordinates of its own.
+@derive(Eq) pub struct StripLayerMask { pub seams: Vec<bool>, pub independent_samples: Vec<bool> }
+
+/// Fit an even slope to a value at each corner of a face.
+priv fn slope_of(pts: Vec<sc.V3>, values: Vec<f64>, middle: sc.V3, normal: sc.V3) -> Option<Slope> {
+    let x = sc.ortho_ref_dir(normal, .None)
+    let y = normal.cross(x)
+    let n = pts.len().to_f64()
+    let mean = values.fold(0.0) { a, b => a + b } / n
+    let xx: f64 = 0.0
+    let xy: f64 = 0.0
+    let yy: f64 = 0.0
+    let xz: f64 = 0.0
+    let yz: f64 = 0.0
+    for i in 0..pts.len() {
+        let d = pts[i].sub(middle)
+        let (u, v, z) = (d.dot(x), d.dot(y), values[i] - mean)
+        xx += u * u
+        xy += u * v
+        yy += v * v
+        xz += u * z
+        yz += v * z
+    }
+    let det = xx * yy - xy * xy
+    if !(det > 1e-20 * (xx + yy) * (xx + yy)) { return .None }
+    .Some(Slope { at: mean, rise: x.scale((yy * xz - xy * yz) / det).add_scaled(y, (xx * yz - xy * xz) / det) })
+}
+
+/// Read the texture coordinates and colours of every face. Fails when only some corners have them.
+pub fn Charts.of(m: sc.Mesh) -> sc.bevel.Charts fails { sc.Error } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail sc.err("bevel charts: empty mesh") }
+    let has_uvs = m.faces.any { f => !f.uvs.is_empty() }
+    let has_colors = m.faces.any { f => !f.colors.is_empty() }
+    let faces: Vec<Chart> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.ring.len()
+        if n < 3 { fail sc.err("bevel charts: degenerate face $fi") }
+        if has_uvs {
+            if f.uvs.len() != n { fail sc.err("bevel charts: incomplete UV layer on face $fi (${f.uvs.len()} for $n verts)") }
+            if (f.uvs.any { u => !std.f32.is_finite(u[0]) || !std.f32.is_finite(u[1]) }) { fail sc.err("bevel charts: non-finite UV on face $fi") }
+        }
+        if has_colors {
+            if f.colors.len() != n { fail sc.err("bevel charts: incomplete color layer on face $fi (${f.colors.len()} for $n verts)") }
+            if (f.colors.any { c => !std.f32.is_finite(c[0]) || !std.f32.is_finite(c[1]) || !std.f32.is_finite(c[2]) || !std.f32.is_finite(c[3]) }) { fail sc.err("bevel charts: non-finite color on face $fi") }
+        }
+        let pts = [m.verts[v] for v in f.ring.view()]
+        let middle = pts.fold(sc.ZERO) { a, b => a.add(b) }.div(n.to_f64())
+        let normal = m.face_normal(fi)
+        let c = Chart { normal, middle, uv: .None, color: .None, uv_area: 0.0, tris: m.triangulate_face_corners(fi) }
+        if has_uvs {
+            let u = slope_of(pts, [x[0].to_f64() for x in f.uvs], middle, normal)
+            let v = slope_of(pts, [x[1].to_f64() for x in f.uvs], middle, normal)
+            if u is .Some(a) && v is .Some(b) { c.uv = .Some([a, b]) }
+            for t in c.tris {
+                let p = [sc.v2(f.uvs[i][0].to_f64(), f.uvs[i][1].to_f64()) for i in t]
+                c.uv_area += std.f64.abs(p[1].sub(p[0]).cross(p[2].sub(p[0]))) / 2.0
+            }
+        }
+        if has_colors {
+            let s = [slope_of(pts, [x[k].to_f64() for x in f.colors], middle, normal) for k in 0..4u64]
+            if s[0] is .Some(r) && s[1] is .Some(g) && s[2] is .Some(b) && s[3] is .Some(a) { c.color = .Some([r, g, b, a]) }
+        }
+        faces.push(move c)
+    }
+    sc.bevel.Charts { m: m.clone(), adj: m.build_adjacency(), faces: move faces, has_uvs, has_colors, scale: m.aabb().size().len() }
+}
+
+/// The three corners of face `fi` round the point `p` of its plane, and how much each counts. None outside the face.
+priv fn inside(c: sc.bevel.Charts, fi: u64, p: sc.V3) -> Option<([u64; 3], [f64; 3])> {
+    let best: Option<([u64; 3], [f64; 3])> = .None
+    let near = 1e-12 * c.scale * c.scale
+    for t in c.faces[fi].tris {
+        let ring = c.m.faces[fi].ring
+        if sc.closest_weights(p, [c.m.verts[ring.at(t[0])], c.m.verts[ring.at(t[1])], c.m.verts[ring.at(t[2])]]) is .Some(hit) {
+            if hit.0 <= near {
+                near = hit.0
+                best = .Some((t, hit.1))
+            }
+        }
+    }
+    best
+}
+priv fn onto_plane(c: Chart, p: sc.V3) -> sc.V3 { p.add_scaled(c.normal, c.middle.sub(p).dot(c.normal)) }
+
+/// The texture coordinates of face `fi` at the point of its plane nearest to `p`.
+pub fn Charts.uv_at(c: sc.bevel.Charts, fi: u64, p: sc.V3) -> [f32; 2] {
+    if !c.has_uvs { return [0.0, 0.0] }
+    let chart = c.faces[fi]
+    let q = onto_plane(chart, p)
+    let uvs = c.m.faces[fi].uvs
+    if inside(c, fi, q) is .Some(hit) {
+        let (t, w) = hit
+        let mix: fn([f64; 3], [f32; 2], [f32; 2], [f32; 2], u64) -> f32 = { w, a, b, d, k => (w[0] * a[k].to_f64() + w[1] * b[k].to_f64() + w[2] * d[k].to_f64()).to_f32() }
+        return [mix(w, uvs[t[0]], uvs[t[1]], uvs[t[2]], 0), mix(w, uvs[t[0]], uvs[t[1]], uvs[t[2]], 1)]
+    }
+    let .Some(s) = chart.uv else { return uvs[0] }
+    [slope_at(s[0], q.sub(chart.middle)), slope_at(s[1], q.sub(chart.middle))]
+}
+/// The colour of face `fi` at the point of its plane nearest to `p`.
+pub fn Charts.color_at(c: sc.bevel.Charts, fi: u64, p: sc.V3) -> [f32; 4] {
+    if !c.has_colors { return [1.0, 1.0, 1.0, 1.0] }
+    let chart = c.faces[fi]
+    let q = onto_plane(chart, p)
+    let colors = c.m.faces[fi].colors
+    if inside(c, fi, q) is .Some(hit) { return sc.mix_colors(hit.1, [colors[hit.0[0]], colors[hit.0[1]], colors[hit.0[2]]]) }
+    let .Some(s) = chart.color else { return colors[0] }
+    let d = q.sub(chart.middle)
+    [slope_at(s[0], d), slope_at(s[1], d), slope_at(s[2], d), slope_at(s[3], d)]
+}
+/// What a new face with these corners looks like when all of them are read from the chart of `fi`.
+priv fn sample(c: sc.bevel.Charts, fi: u64, pts: [sc.V3]) -> sc.bevel.Sample {
+    sc.bevel.Sample { face: fi, uvs: if c.has_uvs { [c.uv_at(fi, p) for p in pts] } else { [] }, colors: if c.has_colors { [c.color_at(fi, p) for p in pts] } else { [] } }
+}
+
+priv fn same_uv(a: [f32; 2], b: [f32; 2]) -> bool {
+    std.f64.abs(a[0].to_f64() - b[0].to_f64()) <= SEAM && std.f64.abs(a[1].to_f64() - b[1].to_f64()) <= SEAM
+}
+priv fn corner_uv(c: sc.bevel.Charts, fi: u64, v: u64) -> [f32; 2] {
+    let ring = c.m.faces[fi].ring.view()
+    for i in 0..ring.len() { if ring[i] == v { return c.m.faces[fi].uvs[i] } }
+    [0.0, 0.0]
+}
+/// Whether the texture runs on over the edge from `u` to `v`.
+priv fn joined(c: sc.bevel.Charts, u: u64, v: u64) -> bool {
+    if !c.has_uvs { return true }
+    let .Some(e) = c.adj.find(u, v) else { return false }
+    let s = c.adj.sides(e)
+    if s.len() != 2 { return false }
+    let (a, b) = (s[0].face.to_u64(), s[1].face.to_u64())
+    same_uv(corner_uv(c, a, u), corner_uv(c, b, u)) && same_uv(corner_uv(c, a, v), corner_uv(c, b, v))
+}
+/// Whether the texture is whole round vertex `v`.
+priv fn whole_at(c: sc.bevel.Charts, v: u64, faces: [u64]) -> bool {
+    if c.has_uvs { for f in faces { if !same_uv(corner_uv(c, faces[0], v), corner_uv(c, f, v)) { return false } } }
+    true
+}
+/// Which of the faces at vertex `v` a face that belongs to all of them looks like: the first one if the texture is
+/// whole there, else the one with the most room in the texture.
+priv fn speaker(c: sc.bevel.Charts, v: u64, faces: [u64], first: u64) -> u64 {
+    if whole_at(c, v, faces) { return first }
+    let best = faces[0]
+    for f in faces {
+        let gain = c.faces[f].uv_area - c.faces[best].uv_area
+        if gain > 1e-9 || (gain >= -1e-9 && f < best) { best = f }
+    }
+    best
+}
+/// The point of the edge from `u` to `v` beside `p`.
+priv fn on_edge(c: sc.bevel.Charts, u: u64, v: u64, p: sc.V3) -> sc.V3 {
+    let a = c.m.verts[u]
+    let along = c.m.verts[v].sub(a)
+    if along.len_sq() == 0.0 { a } else { a.add_scaled(along, p.sub(a).dot(along) / along.len_sq()) }
+}
+
+/// Looks for the squares of a strip along the edge from `u` to `v`, in order across it. Each half takes them from the
+/// face on its side. Where the texture is cut along the edge, the squares next to the cut reach up to the edge itself.
+pub fn Charts.strip_samples(c: sc.bevel.Charts, u: u64, v: u64, quads: [[sc.V3; 4]]) -> Vec<sc.bevel.Sample> fails { sc.Error } {
+    if quads.is_empty() { fail sc.err("strip_samples: empty quad list") }
+    let .Some(e) = c.adj.find(u, v) else { fail sc.err("strip_samples: edge ($u, $v) not found in mesh") }
+    let sides = c.adj.sides(e)
+    if sides.len() != 2 { fail sc.err("strip_samples: edge ($u, $v) is not manifold (incident=${sides.len()})") }
+    let n = quads.len()
+    // The squares may be listed from either end: corners 1 and 2 of each lie on corners 0 and 3 of the next, or the reverse.
+    let tol = 1e-4 * c.scale
+    let ahead = true
+    let back = true
+    for s in 1..n {
+        let (p, q) = (quads[s - 1], quads[s])
+        ahead = ahead && p[1].sub(q[0]).len() <= tol && p[2].sub(q[3]).len() <= tol
+        back = back && p[0].sub(q[1]).len() <= tol && p[3].sub(q[2]).len() <= tol
+    }
+    if !ahead && !back { fail sc.err("strip_samples: broken strip rail between consecutive quads") }
+    let start = if ahead { quads[0][0].lerp(quads[0][3], 0.5) } else { quads[0][1].lerp(quads[0][2], 0.5) }
+    let end = if ahead { quads[n - 1][1].lerp(quads[n - 1][2], 0.5) } else { quads[n - 1][0].lerp(quads[n - 1][3], 0.5) }
+    let (f0, f1) = (sides[0].face.to_u64(), sides[1].face.to_u64())
+    if height(c, f0, start) + height(c, f1, end) > height(c, f1, start) + height(c, f0, end) { std.mem.swap(mut f0, mut f1) }
+    let cut = !joined(c, u, v)
+    // Line `s` lies before square `s`. The looks change over on this one.
+    let change = if n % 2 == 1 && f0 < f1 { n / 2 + 1 } else { n / 2 }
+    let out: Vec<sc.bevel.Sample> = []
+    for s in 0..n {
+        let own = if s < change { f0 } else { f1 }
+        let middle = n % 2 == 1 && s == n / 2
+        let one = sc.bevel.Sample { face: own, uvs: [], colors: [] }
+        for k in 0..4u64 {
+            let line = if (k == 0 || k == 3) == ahead { s } else { s + 1 }
+            let p = quads[s][k]
+            let from = own
+            if cut { if line == change { p = on_edge(c, u, v, p) } } else if middle { from = if line == s { f0 } else { f1 } }
+            if c.has_uvs { one.uvs.push(c.uv_at(from, p)) }
+            if c.has_colors { one.colors.push(c.color_at(from, p)) }
+        }
+        out.push(move one)
+    }
+    out
+}
+priv fn height(c: sc.bevel.Charts, fi: u64, p: sc.V3) -> f64 { std.f64.abs(p.sub(c.faces[fi].middle).dot(c.faces[fi].normal)) }
+
+/// Find the selected edges along which the texture is cut, and those joined to them through selected edges.
+pub fn Charts.strip_layer_mask(c: sc.bevel.Charts, edges: [(u64, u64)]) -> sc.bevel.StripLayerMask fails { sc.Error } {
+    let seen: Map<(u64, u64), bool> = Map.new()
+    let at: Map<u64, Vec<u64>> = Map.new()
+    let seams: Vec<bool> = []
+    for i in 0..edges.len() {
+        let (u, v) = edges[i]
+        if u == v { fail sc.err("strip_layer_mask: degenerate edge ($u, $v)") }
+        if seen.contains(sc.edge_key(u, v)) { fail sc.err("strip_layer_mask: duplicate edge ($u, $v)") }
+        seen.insert(sc.edge_key(u, v), true)
+        let .Some(e) = c.adj.find(u, v) else { fail sc.err("strip_layer_mask: missing edge ($u, $v)") }
+        if c.adj.sides(e).len() != 2 { fail sc.err("strip_layer_mask: non-manifold edge ($u, $v)") }
+        seams.push(!joined(c, u, v))
+        for w in [u, v] {
+            let list = at.get(w) ?? []
+            list.push(i)
+            at.insert(w, move list)
+        }
+    }
+    let own = seams.clone()
+    let next = [i for i in 0..edges.len() if seams[i]]
+    let done: u64 = 0
+    while done < next.len() {
+        let e = edges[next[done]]
+        done += 1
+        for w in [e.0, e.1] {
+            for i in at.get(w) ?? [] {
+                if own[i] { continue }
+                own[i] = true
+                next.push(i)
+            }
+        }
+    }
+    sc.bevel.StripLayerMask { seams: move seams, independent_samples: move own }
+}
+
+/// Give corners that meet at one new point the mean of their texture coordinates, if the texture was whole between
+/// the corners they came from.
+pub fn Charts.merge_corner_uvs(c: sc.bevel.Charts, mut corners: Vec<sc.bevel.UvCorner>) fails { sc.Error } {
+    let by_point: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..corners.len() {
+        let x = corners[i]
+        if !std.f32.is_finite(x.uv[0]) || !std.f32.is_finite(x.uv[1]) { fail sc.err("merge_corner_uvs: non-finite UV at index $i") }
+        if x.src_face >= c.m.faces.len() { fail sc.err("merge_corner_uvs: source face ${x.src_face} out of range") }
+        if place_in(c.m.faces[x.src_face].ring.view(), x.src_vert) == NONE { fail sc.err("merge_corner_uvs: vertex ${x.src_vert} not in source face ${x.src_face}") }
+        let list = by_point.get(x.out_vert) ?? []
+        if list.len() > 0 { if corners[list[0]].src_vert != x.src_vert { fail sc.err("merge_corner_uvs: conflicting src_vert origins at out_vert ${x.out_vert}") } }
+        list.push(i)
+        by_point.insert(x.out_vert, move list)
+    }
+    if !c.has_uvs { return }
+    for list in by_point.values() {
+        // Corners go to the first one that had the same coordinates as they did.
+        let heads: Vec<u64> = []
+        for i in list {
+            let uv = corner_uv(c, corners[i].src_face, corners[i].src_vert)
+            let known = heads.any { h => same_uv(corner_uv(c, corners[h].src_face, corners[h].src_vert), uv) }
+            if !known { heads.push(i) }
+        }
+        let group: Vec<Vec<u64>> = [[] for _ in heads]
+        for i in list {
+            let uv = corner_uv(c, corners[i].src_face, corners[i].src_vert)
+            for h in 0..heads.len() {
+                if same_uv(corner_uv(c, corners[heads[h]].src_face, corners[heads[h]].src_vert), uv) {
+                    group[h].push(i)
+                    break
+                }
+            }
+        }
+        for g in group {
+            if g.len() < 2 { continue }
+            let n = g.len().to_f64()
+            let uv = [(g.fold(0.0) { a, i => a + corners[i].uv[0].to_f64() } / n).to_f32(), (g.fold(0.0) { a, i => a + corners[i].uv[1].to_f64() } / n).to_f32()]
+            for i in g { corners[i].uv = uv }
+        }
+    }
+}
+
+/// Looks for the faces of a corner where all edges are bevelled. `spokes` are the vertices round `v`, counter-clockwise
+/// from outside, and `grid` the corner faces in the order `edge_pairs` makes them.
+pub fn Charts.junction_samples(c: sc.bevel.Charts, v: u64, spokes: [u64], segments: u64, grid: [Vec<sc.V3>]) -> Vec<sc.bevel.Sample> fails { sc.Error } {
+    let m = spokes.len()
+    if v >= c.m.verts.len() { fail sc.err("junction_samples: vertex $v out of range") }
+    if m < 3 { fail sc.err("junction_samples: need at least 3 spokes") }
+    if segments == 0 { fail sc.err("junction_samples: segments must be >= 1") }
+    for i in 0..m { if spokes[i] == v || place_in(spokes, spokes[i]) != i { fail sc.err("junction_samples: duplicate or self spoke") } }
+    let fan: Vec<u64> = []
+    for i in 0..m {
+        let (a, b) = (spokes[i], spokes[if i + 1 == m { 0 } else { i + 1 }])
+        for w in [a, b] { if c.adj.find(v, w).is_none() { fail sc.err("junction_samples: missing spoke edge ($v, $w)") } }
+        let near = c.adj.faces(c.adj.find(v, a) ?? 0)
+        let far = c.adj.faces(c.adj.find(v, b) ?? 0)
+        let shared = [f for f in near if far.contains(f)]
+        if shared.is_empty() { fail sc.err("junction_samples: spokes $a and $b do not share a face at $v") }
+        // The face between them comes from `b`, passes the vertex and goes on to `a`.
+        let ring = c.m.faces[shared[0]].ring
+        let at = place_in(ring.view(), v)
+        if ring_before(ring, at) != b || ring.after(at) != a { fail sc.err("junction_samples: reversed or inconsistent spoke winding") }
+        fan.push(shared[0])
+    }
+    let round: u64 = 0
+    for f in c.m.faces { if place_in(f.ring.view(), v) != NONE { round += 1 } }
+    if round != m { fail sc.err("junction_samples: partial fan ($m spokes for $round incident faces)") }
+    let main = speaker(c, v, fan, fan.fold(NONE) { a, b => std.num.min(a, b) })
+    if segments == 1 {
+        if grid.len() != 1 || grid[0].len() != m { fail sc.err("junction_samples: expected 1 $m-gon for segments=1, got ${grid.len()}") }
+        if !whole_at(c, v, fan) { return [sample(c, main, grid[0])] }
+        // Each corner of the one face is read from the old face it lies on.
+        let one = sc.bevel.Sample { face: main, uvs: [], colors: [] }
+        for p in grid[0] {
+            let near = fan[0]
+            for f in fan { if height(c, f, p) < height(c, near, p) { near = f } }
+            if c.has_uvs { one.uvs.push(c.uv_at(near, p)) }
+            if c.has_colors { one.colors.push(c.color_at(near, p)) }
+        }
+        return [move one]
+    }
+    let h = segments / 2
+    let odd = segments % 2 == 1
+    let want = if odd { m * h * (h + 1) + 1 } else { m * h * h }
+    if grid.len() != want { fail sc.err("junction_samples: expected $want polygons for m=$m, segments=$segments, got ${grid.len()}") }
+    let out: Vec<sc.bevel.Sample> = []
+    for i in 0..m {
+        for _ in 0..h * h {
+            if grid[out.len()].len() != 4 { fail sc.err("junction_samples: expected quad in sector grid") }
+            out.push(sample(c, fan[i], grid[out.len()]))
+        }
+        if !odd { continue }
+        // The squares that carry on the middle of the strip along spoke `i`.
+        let from = std.num.min(fan[i], fan[if i == 0 { m - 1 } else { i - 1 }])
+        let cut = !joined(c, v, spokes[i])
+        for _ in 0..h {
+            let pts = grid[out.len()]
+            if pts.len() != 4 { fail sc.err("junction_samples: expected quad in bridge strip") }
+            let one = sample(c, from, pts)
+            if cut { one.uvs = [c.uv_at(from, on_edge(c, v, spokes[i], p)) for p in pts] }
+            out.push(move one)
+        }
+    }
+    if odd {
+        let last = grid[out.len()]
+        if last.len() != m { fail sc.err("junction_samples: expected central $m-gon, got ${last.len()}") }
+        out.push(sample(c, main, last))
+    }
+    out
+}

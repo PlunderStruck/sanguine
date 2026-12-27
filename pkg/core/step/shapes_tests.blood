@@ -1,0 +1,400 @@
+namespace sc.step
+
+// Solids with exact surfaces, built here by hand, whose volumes are known in closed form.
+
+/// A mesh in the making. Corners at one place become one vertex.
+struct Draft { m: sc.Mesh = sc.Mesh {}, seen: Map<(i64, i64, i64), u64> = Map.new() }
+fn Draft.corner(mut d: Draft, p: sc.V3) -> u64 {
+    // The same corner reached two ways can fall on both sides of a grid line, so look a hair around.
+    let cell: fn(f64, f64) -> i64 = { x, shift => std.f64.floor(x * 1e7 + shift).to_i64() }
+    for k in 0..8u64 {
+        let side: fn(u64) -> f64 = { bit => if bit == 0 { -0.01 } else { 0.01 } }
+        let key = (cell(p.x, side(k & 1)), cell(p.y, side(k & 2)), cell(p.z, side(k & 4)))
+        if d.seen.lookup(key) is .Some(v) { return v }
+    }
+    let v = d.m.add_vert(p)
+    d.seen.insert((cell(p.x, 0.0), cell(p.y, 0.0), cell(p.z, 0.0)), v)
+    v
+}
+/// Add a polygon, counter-clockwise seen from outside, that stands for a piece of surface `on`.
+/// Corners that repeat are left out.
+fn Draft.face(mut d: Draft, points: [sc.V3], on: Option<sc.SurfaceRef>) {
+    let ids: Vec<u64> = []
+    for p in points {
+        let v = d.corner(p)
+        if !ids.contains(v) { ids.push(v) }
+    }
+    if ids.len() < 3 { return }
+    let f = d.m.add_face(ids, 1, "")
+    d.m.faces[f].surface = on
+}
+fn Draft.on(mut d: Draft, s: sc.Surface, outward: bool) -> Option<sc.SurfaceRef> {
+    .Some(sc.SurfaceRef { id: d.m.add_surface(s), same_sense: outward })
+}
+
+/// The way from one point of an outline to the next: straight, or round about a centre in so many steps.
+struct Leg { to: sc.V2, bow: Option<(sc.V2, u64)> = .None }
+
+/// Sweep an outline once around the z axis in `n` steps. The outline gives distance from the axis
+/// and height, with the solid on its left. It starts and ends on the axis, or closes on itself.
+/// With a `core` the sweep runs around a rectangle of that half length and half width instead,
+/// with round corners. Fewer than sixteen steps make corners with flat facets.
+fn Draft.sweep(mut d: Draft, start: sc.V2, legs: [Leg], n: u64, core: sc.V2 = sc.v2(0.0, 0.0)) {
+    let steps = n / 4
+    let corners = [core, sc.v2(-core.x, core.y), sc.v2(-core.x, -core.y), sc.v2(core.x, -core.y)]
+    let place: fn(sc.V2, f64, sc.V2) -> sc.V3 = { c, angle, p => sc.v3(c.x + p.x * std.f64.cos(angle), c.y + p.x * std.f64.sin(angle), p.y) }
+    let a = start
+    for leg in legs {
+        let b = leg.to
+        let way = b.sub(a)
+        let points: Vec<sc.V2> = [a, b]
+        let bulges = true
+        if leg.bow is .Some(bow) {
+            let (c, count) = bow
+            let from = std.f64.atan2(a.y - c.y, a.x - c.x)
+            let turn = std.f64.rem_euclid(std.f64.atan2(b.y - c.y, b.x - c.x) - from + std.f64.PI, std.f64.TAU) - std.f64.PI
+            if a.sub(b).len() < 1e-12 { turn = std.f64.TAU }
+            // Half a turn can go either way. On the axis it has to bulge away from it.
+            if std.f64.abs(std.f64.abs(turn) - std.f64.PI) < 1e-9 { turn = std.f64.PI }
+            bulges = turn > 0.0
+            let r = a.sub(c).len()
+            points = [c.add(sc.v2(r * std.f64.cos(from + turn * i.to_f64() / count.to_f64()), r * std.f64.sin(from + turn * i.to_f64() / count.to_f64()))) for i in 0..count + 1]
+            points[0] = a
+            points[count] = b
+        }
+        for q in 0..4u64 {
+            let c = corners[q]
+            let hub = sc.v3(c.x, c.y, a.y)
+            let round: Option<sc.SurfaceRef> = if way.y != 0.0 && n < 16 { .None } else if leg.bow is .Some(bow) {
+                let r = a.sub(bow.0).len()
+                let center = sc.v3(c.x, c.y, bow.0.y)
+                d.on(if bow.0.x == 0.0 { sc.Surface.sphere(center, r) } else { sc.Surface.torus(center, sc.AXIS_Z, bow.0.x, r) }, bulges)
+            } else if way.y == 0.0 {
+                d.on(sc.Surface.plane(hub, sc.v3(0.0, 0.0, -way.x)), true)
+            } else if way.x == 0.0 {
+                d.on(sc.Surface.cylinder(hub, sc.AXIS_Z, a.x), way.y > 0.0)
+            } else {
+                let widens = if way.x * way.y > 0.0 { sc.AXIS_Z } else { sc.AXIS_Z.neg() }
+                d.on(sc.Surface.cone(hub, widens, a.x, std.f64.atan(std.f64.abs(way.x / way.y))), way.y > 0.0)
+            }
+            let quarter = 0.5 * std.f64.PI
+            for i in 0..steps {
+                let u = quarter * (q.to_f64() + i.to_f64() / steps.to_f64())
+                let v = quarter * (q.to_f64() + (i + 1).to_f64() / steps.to_f64())
+                for k in 1..points.len() {
+                    d.face([place(c, u, points[k - 1]), place(c, v, points[k - 1]), place(c, v, points[k]), place(c, u, points[k])], round)
+                }
+            }
+            // The straight stretch to the next corner.
+            let next = corners[(q + 1) % 4]
+            if next.sub(c).len() == 0.0 { continue }
+            let u = quarter * (q + 1).to_f64()
+            let out = sc.v3(std.f64.cos(u), std.f64.sin(u), 0.0)
+            let flat = if leg.bow is .Some(bow) {
+                d.on(sc.Surface.cylinder(place(c, u, bow.0), out.cross(sc.AXIS_Z), a.sub(bow.0).len()), bulges)
+            } else { d.on(sc.Surface.plane(place(c, u, a), out.scale(way.y).add_scaled(sc.AXIS_Z, -way.x)), true) }
+            for k in 1..points.len() {
+                d.face([place(c, u, points[k - 1]), place(next, u, points[k - 1]), place(next, u, points[k]), place(c, u, points[k])], flat)
+            }
+        }
+        a = b
+    }
+    if start.x == 0.0 && core.x * core.y != 0.0 {
+        let below = d.on(sc.Surface.plane(sc.v3(0.0, 0.0, start.y), sc.AXIS_Z.neg()), true)
+        d.face([sc.v3(corners[3 - i].x, corners[3 - i].y, start.y) for i in 0..4u64], below)
+        let above = d.on(sc.Surface.plane(sc.v3(0.0, 0.0, a.y), sc.AXIS_Z), true)
+        d.face([sc.v3(c.x, c.y, a.y) for c in corners], above)
+    }
+}
+fn swept(start: sc.V2, legs: [Leg], n: u64, core: sc.V2 = sc.v2(0.0, 0.0)) -> sc.Mesh {
+    let d = Draft {}
+    d.sweep(start, legs, n, core)
+    d.m
+}
+/// Straight legs through these points.
+fn legs(points: [(f64, f64)]) -> Vec<Leg> { [Leg { to: sc.v2(p.0, p.1) } for p in points] }
+
+/// A ring of triangles between an outline and a hole, both counter-clockwise in a flat map whose
+/// points `place` puts on the surface.
+fn Draft.between(mut d: Draft, outline: [sc.V2], hole: [sc.V2], on: Option<sc.SurfaceRef>, turned: bool, place: sc.V2 -> sc.V3) {
+    let mid = sc.v2(0.0, 0.0)
+    for p in hole { mid = mid.add(p) }
+    mid = mid.scale(1.0 / hole.len().to_f64())
+    let ahead: fn(f64, f64) -> f64 = { a, b => std.f64.rem_euclid(b - a + 1e-9, std.f64.TAU) - 1e-9 }
+    let bearing: fn(sc.V2, sc.V2) -> f64 = { p, mid => std.f64.atan2(p.y - mid.y, p.x - mid.x) }
+    let base = bearing(outline[0], mid)
+    let first: u64 = 0
+    for i in 0..hole.len() { if ahead(base, bearing(hole[i], mid)) < ahead(base, bearing(hole[first], mid)) { first = i } }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < outline.len() || j < hole.len() {
+        let p = outline[i % outline.len()]
+        let q = hole[(first + j) % hole.len()]
+        let next_p = outline[(i + 1) % outline.len()]
+        let next_q = hole[(first + j + 1) % hole.len()]
+        let reach_p = if i + 1 == outline.len() { std.f64.TAU } else { ahead(base, bearing(next_p, mid)) }
+        let reach_q = if j + 1 >= hole.len() { std.f64.TAU + ahead(base, bearing(hole[first], mid)) } else { ahead(base, bearing(next_q, mid)) }
+        // The side of the hole ahead may lie behind the hole from here: then the outline goes first.
+        let hidden = next_q.sub(p).cross(q.sub(p)) <= 0.0
+        let outer = j == hole.len() || i < outline.len() && (hidden || reach_p <= reach_q)
+        let t = if outer { [p, next_p, q] } else { [p, next_q, q] }
+        if outer { i += 1 } else { j += 1 }
+        d.face(if turned { [place(t[2]), place(t[1]), place(t[0])] } else { [place(t[0]), place(t[1]), place(t[2])] }, on)
+    }
+}
+fn circle(center: sc.V2, r: f64, n: u64) -> Vec<sc.V2> {
+    [sc.v2(center.x + r * std.f64.cos(std.f64.TAU * i.to_f64() / n.to_f64()), center.y + r * std.f64.sin(std.f64.TAU * i.to_f64() / n.to_f64())) for i in 0..n]
+}
+/// Walls between two rings of points, `low` counter-clockwise seen from `high`. They face away
+/// from the middle of the rings, or towards it when `inward`.
+fn Draft.wall(mut d: Draft, low: [sc.V3], high: [sc.V3], on: Option<sc.SurfaceRef>, inward: bool) {
+    let n = low.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        d.face(if inward { [low[i], high[i], high[j], low[j]] } else { [low[i], low[j], high[j], high[i]] }, on)
+    }
+}
+
+/// A round hole down from the top of a block; one as deep as the block goes through.
+struct Hole { at: sc.V2, r: f64, depth: f64, n: u64 = 32 }
+/// A strip of a block's top up to `to` along x, divided into fields at `ys`.
+struct Strip { to: f64, ys: Vec<f64> = [] }
+/// A block of the given size around the origin. Its top is divided into strips and those into
+/// fields, with at most one hole in each.
+fn drilled(size: sc.V3, strips: [Strip], holes: [Hole]) -> sc.Mesh {
+    let d = Draft {}
+    let h = 0.5 * size.z
+    let gx: Vec<f64> = [-0.5 * size.x]
+    let gy: Vec<Vec<f64>> = [[-0.5 * size.y]]
+    for s in strips {
+        gx.push(s.to)
+        let ys: Vec<f64> = [-0.5 * size.y]
+        for y in s.ys { ys.push(y) }
+        ys.push(0.5 * size.y)
+        gy.push(ys)
+    }
+    let ends = [gy[gy.len() - 1].clone(), gy[1].clone()]
+    for i in 1..gx.len() {
+        for j in 1..gy[i].len() {
+            // Strips side by side may be divided at different places, so a field takes in the corners
+            // of the fields next to it.
+            let (lo, hi) = (gy[i][j - 1], gy[i][j])
+            let field: Vec<sc.V2> = [sc.v2(gx[i - 1], lo), sc.v2(gx[i], lo)]
+            if i + 1 < gx.len() { for y in gy[i + 1] { if y > lo && y < hi { field.push(sc.v2(gx[i], y)) } } }
+            field.push(sc.v2(gx[i], hi))
+            field.push(sc.v2(gx[i - 1], hi))
+            if i > 1 { for k in 0..gy[i - 1].len() {
+                let y = gy[i - 1][gy[i - 1].len() - 1 - k]
+                if y > lo && y < hi { field.push(sc.v2(gx[i - 1], y)) }
+            } }
+            let hole = holes.find_index { o => o.at.x > gx[i - 1] && o.at.x < gx[i] && o.at.y > lo && o.at.y < hi }
+            for side in [1.0f64, -1.0] {
+                let z = side * h
+                let on = d.on(sc.Surface.plane(sc.v3(0.0, 0.0, z), sc.v3(0.0, 0.0, side)), true)
+                if hole is .Some(k) && (side > 0.0 || holes[k].depth >= size.z) {
+                    let o = holes[k]
+                    d.between(field, circle(o.at, o.r, o.n), on, side < 0.0, { p => sc.v3(p.x, p.y, z) })
+                } else {
+                    let flat = [sc.v3(p.x, p.y, z) for p in field]
+                    if side < 0.0 { flat.reverse() }
+                    d.face(flat, on)
+                }
+            }
+            let .Some(k) = hole else { continue }
+            let o = holes[k]
+            let floor = h - o.depth
+            let ring = circle(o.at, o.r, o.n)
+            let wall = d.on(sc.Surface.cylinder(sc.v3(o.at.x, o.at.y, 0.0), sc.AXIS_Z, o.r), false)
+            d.wall([sc.v3(p.x, p.y, floor) for p in ring], [sc.v3(p.x, p.y, h) for p in ring], wall, true)
+            if o.depth < size.z {
+                let bed = d.on(sc.Surface.plane(sc.v3(0.0, 0.0, floor), sc.AXIS_Z), true)
+                d.face([sc.v3(p.x, p.y, floor) for p in ring], bed)
+            }
+        }
+    }
+    for side in [1.0f64, -1.0] {
+        let x = 0.5 * side * size.x
+        let on_x = d.on(sc.Surface.plane(sc.v3(x, 0.0, 0.0), sc.v3(side, 0.0, 0.0)), true)
+        let ys = ends[if side > 0.0 { 0 } else { 1 }]
+        for j in 1..ys.len() {
+            let (a, b) = if side > 0.0 { (ys[j - 1], ys[j]) } else { (ys[j], ys[j - 1]) }
+            d.face([sc.v3(x, a, -h), sc.v3(x, b, -h), sc.v3(x, b, h), sc.v3(x, a, h)], on_x)
+        }
+        let y = 0.5 * side * size.y
+        let on_y = d.on(sc.Surface.plane(sc.v3(0.0, y, 0.0), sc.v3(0.0, side, 0.0)), true)
+        for i in 1..gx.len() {
+            let (a, b) = if side > 0.0 { (gx[i], gx[i - 1]) } else { (gx[i - 1], gx[i]) }
+            d.face([sc.v3(a, y, -h), sc.v3(b, y, -h), sc.v3(b, y, h), sc.v3(a, y, h)], on_y)
+        }
+    }
+    d.m
+}
+fn box_of(x: f64, y: f64, z: f64) -> sc.Mesh { drilled(sc.v3(x, y, z), [Strip { to: 0.5 * x }], []) }
+fn rod(r: f64, h: f64, n: u64) -> sc.Mesh { swept(sc.v2(0.0, -0.5 * h), legs([(r, -0.5 * h), (r, 0.5 * h), (0.0, 0.5 * h)]), n) }
+
+/// A rod of radius `big` along z, drilled right through along x with radius `small`.
+fn cross_drilled(big: f64, h: f64, small: f64, n: u64) -> sc.Mesh {
+    let d = Draft {}
+    let shell = d.on(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, big), true)
+    let bore = d.on(sc.Surface.cylinder(sc.ZERO, sc.AXIS_X, small), false)
+    let quarter = 0.5 * std.f64.PI
+    for side in [0.0f64, 2.0] {
+        let outline = [sc.v2(quarter * (side - 1.0 + 2.0 * i.to_f64() / 16.0), -0.5 * h) for i in 0..17u64]
+        for i in 0..17u64 { outline.push(sc.v2(quarter * (side + 1.0 - 2.0 * i.to_f64() / 16.0), 0.5 * h)) }
+        let ring = [sc.v2(quarter * side + std.f64.asin(p.x / big), p.y) for p in circle(sc.v2(0.0, 0.0), small, n)]
+        d.between(outline, ring, shell, false, { p => sc.v3(big * std.f64.cos(p.x), big * std.f64.sin(p.x), p.y) })
+    }
+    let mouth = circle(sc.v2(0.0, 0.0), small, n)
+    let far = [sc.v3(std.f64.sqrt(big * big - p.x * p.x), p.x, p.y) for p in mouth]
+    let back = [sc.v3(-std.f64.sqrt(big * big - p.x * p.x), p.x, p.y) for p in mouth]
+    d.wall(back, far, bore, true)
+    for side in [1.0f64, -1.0] {
+        let z = 0.5 * side * h
+        let on = d.on(sc.Surface.plane(sc.v3(0.0, 0.0, z), sc.v3(0.0, 0.0, side)), true)
+        let rim = [sc.v3(big * std.f64.cos(quarter * i.to_f64() / 8.0), big * std.f64.sin(quarter * i.to_f64() / 8.0), z) for i in 0..32u64]
+        if side < 0.0 { rim.reverse() }
+        d.face(rim, on)
+    }
+    d.m
+}
+/// Volume that two crossing rods share, summed around the smaller one. The sum over a full turn of
+/// a smooth function is exact to the last digit.
+fn crossing_volume(big: f64, small: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..400u64 {
+        let s = std.f64.sin(std.f64.TAU * i.to_f64() / 400.0)
+        sum += std.f64.sqrt(big * big - small * small * s * s) * small * small * (1.0 - s * s)
+    }
+    2.0 * std.f64.TAU / 400.0 * sum
+}
+
+/// Two rods of one radius, along z and along x, grown together crosswise.
+fn cross_pipes(r: f64, h: f64, n: u64) -> sc.Mesh {
+    let d = Draft {}
+    let ring = circle(sc.v2(0.0, 0.0), r, n)
+    for side in [1.0f64, -1.0] {
+        for along_x in [false, true] {
+            let place: fn(sc.V3, bool) -> sc.V3 = { p, swap => if swap { sc.v3(p.z, p.y, p.x) } else { p } }
+            let axis = if along_x { sc.AXIS_X } else { sc.AXIS_Z }
+            let on = d.on(sc.Surface.cylinder(sc.ZERO, axis, r), true)
+            let low = [place(sc.v3(p.x, p.y, side * std.f64.abs(p.x)), along_x) for p in ring]
+            let high = [place(sc.v3(p.x, p.y, 0.5 * side * h), along_x) for p in ring]
+            let flip = (side < 0.0) != along_x
+            d.wall(low, high, on, flip)
+            if flip { high.reverse() }
+            d.face(high, d.on(sc.Surface.plane(axis.scale(0.5 * side * h), axis.scale(side)), true))
+        }
+    }
+    d.m
+}
+
+/// A rod from `z = -h` up to a slanted top through the origin that rises by `rise` per unit of x.
+fn Draft.slanted(mut d: Draft, r: f64, h: f64, rise: f64, n: u64, capped: bool) {
+    let ring = circle(sc.v2(0.0, 0.0), r, n)
+    let low = [sc.v3(p.x, p.y, -h) for p in ring]
+    let high = [sc.v3(p.x, p.y, rise * p.x) for p in ring]
+    let on = d.on(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, r), true)
+    d.wall(low, high, on, false)
+    low.reverse()
+    let below = d.on(sc.Surface.plane(sc.v3(0.0, 0.0, -h), sc.AXIS_Z.neg()), true)
+    d.face(low, below)
+    if capped {
+        let above = d.on(sc.Surface.plane(sc.ZERO, sc.v3(-rise, 0.0, 1.0)), true)
+        d.face(high, above)
+    }
+}
+
+/// Part of a ring: a rod of radius `r` bent around the z axis at distance `big` by `turn` radians.
+fn bent_rod(big: f64, r: f64, turn: f64, n: u64, steps: u64) -> sc.Mesh {
+    let d = Draft {}
+    let on = d.on(sc.Surface.torus(sc.ZERO, sc.AXIS_Z, big, r), true)
+    let last: Vec<sc.V3> = []
+    for k in 0..steps + 1 {
+        let a = turn * k.to_f64() / steps.to_f64()
+        let out = sc.v3(std.f64.cos(a), std.f64.sin(a), 0.0)
+        // Seen against the way of the bend, z is up and outward is to the left.
+        let ring = [out.scale(big + p.x).add_scaled(sc.AXIS_Z, p.y) for p in circle(sc.v2(0.0, 0.0), r, n)]
+        if k > 0 { d.wall(last, ring, on, true) }
+        if k == 0 || k == steps {
+            let ahead = sc.AXIS_Z.cross(out).scale(if k == 0 { -1.0 } else { 1.0 })
+            let end = ring.clone()
+            if k > 0 { end.reverse() }
+            d.face(end, d.on(sc.Surface.plane(out.scale(big), ahead), true))
+        }
+        last = move ring
+    }
+    d.m
+}
+
+/// A ball with a hole of radius `r` drilled along z, `off` away from the middle.
+fn drilled_ball(big: f64, r: f64, off: f64, n: u64) -> sc.Mesh {
+    let d = Draft {}
+    let skin = d.on(sc.Surface.sphere(sc.ZERO, big), true)
+    let wall = d.on(sc.Surface.cylinder(sc.v3(off, 0.0, 0.0), sc.AXIS_Z, r), false)
+    let rim = circle(sc.v2(0.0, 0.0), big, n)
+    let mouth = circle(sc.v2(off, 0.0), r, n)
+    let mouths: Vec<Vec<sc.V3>> = []
+    for side in [-1.0f64, 1.0] {
+        let lift: fn(sc.V2, f64, f64) -> sc.V3 = { p, big, side => sc.v3(p.x, p.y, side * std.f64.sqrt(std.f64.max(0.0, big * big - p.x * p.x - p.y * p.y))) }
+        let last = [sc.v3(p.x, p.y, 0.0) for p in rim]
+        for k in 1..13u64 {
+            let part = std.f64.cos(0.5 * std.f64.PI * k.to_f64() / 12.0)
+            let ring = [lift(sc.v2(mouth[i].x + part * (rim[i].x - mouth[i].x), mouth[i].y + part * (rim[i].y - mouth[i].y)), big, side) for i in 0..n]
+            for i in 0..n {
+                let j = (i + 1) % n
+                for t in [[last[i], last[j], ring[j]], [last[i], ring[j], ring[i]]] {
+                    d.face(if side > 0.0 { t } else { [t[2], t[1], t[0]] }, skin)
+                }
+            }
+            last = move ring
+        }
+        mouths.push(move last)
+    }
+    d.wall(mouths[0], mouths[1], wall, true)
+    d.m
+}
+/// Volume that such a hole takes out of the ball: heights over the hole, summed over rings and
+/// turns. The rings get narrower towards the rim, where the ball falls away steeply.
+fn ball_hole_volume(big: f64, r: f64, off: f64) -> f64 {
+    let sum = 0.0
+    for (node, weight) in NODES {
+        for part in 0..16u64 {
+            let left = 1.0 - (part.to_f64() + node) / 16.0
+            let s = r * (1.0 - left * left)
+            for i in 0..200u64 {
+                let a = std.f64.TAU * i.to_f64() / 200.0
+                sum += r * left * weight * s * std.f64.sqrt(big * big - s * s - off * off - 2.0 * s * off * std.f64.cos(a))
+            }
+        }
+    }
+    0.25 * std.f64.TAU / 200.0 * sum
+}
+
+/// A prism over a counter-clockwise outline, with a round hole through its middle, or a round boss
+/// that stands up from its top. Its sides carry no surfaces when `rough`.
+fn prism(outline: [sc.V2], h: f64, r: f64, boss: Option<f64>, n: u64, rough: bool) -> sc.Mesh {
+    let d = Draft {}
+    let ring = circle(sc.v2(0.0, 0.0), r, n)
+    for i in 0..outline.len() {
+        let p = outline[i]
+        let q = outline[(i + 1) % outline.len()]
+        let on: Option<sc.SurfaceRef> = if rough { .None } else { d.on(sc.Surface.plane(sc.v3(p.x, p.y, 0.0), sc.v3(q.y - p.y, p.x - q.x, 0.0)), true) }
+        d.face([sc.v3(p.x, p.y, 0.0), sc.v3(q.x, q.y, 0.0), sc.v3(q.x, q.y, h), sc.v3(p.x, p.y, h)], on)
+    }
+    let top: Option<sc.SurfaceRef> = if rough { .None } else { d.on(sc.Surface.plane(sc.v3(0.0, 0.0, h), sc.AXIS_Z), true) }
+    let below: Option<sc.SurfaceRef> = if rough { .None } else { d.on(sc.Surface.plane(sc.ZERO, sc.AXIS_Z.neg()), true) }
+    d.between(outline, ring, top, false, { p => sc.v3(p.x, p.y, h) })
+    let wall = d.on(sc.Surface.cylinder(sc.ZERO, sc.AXIS_Z, r), boss.is_some())
+    let high = [sc.v3(p.x, p.y, h) for p in ring]
+    if boss is .Some(up) {
+        let tip = [sc.v3(p.x, p.y, h + up) for p in ring]
+        d.wall(high, tip, wall, false)
+        d.face(tip, d.on(sc.Surface.plane(sc.v3(0.0, 0.0, h + up), sc.AXIS_Z), true))
+        let foot = [sc.v3(p.x, p.y, 0.0) for p in outline]
+        foot.reverse()
+        d.face(foot, below)
+    } else {
+        d.wall([sc.v3(p.x, p.y, 0.0) for p in ring], high, wall, true)
+        d.between(outline, ring, below, true, { p => sc.v3(p.x, p.y, 0.0) })
+    }
+    d.m
+}

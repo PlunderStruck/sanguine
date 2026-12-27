@@ -1,0 +1,168 @@
+namespace sc.ops
+
+/// A face, or a patch cut out of one, with what it will be.
+priv struct Piece {
+    face: u64
+    /// The triangles with vertices of the mesh as corners. A face that no curve enters has none and stays whole.
+    patch: Option<Patch>
+    marked: bool
+    area: f64
+    /// Whether a curve runs in it or along it.
+    hit: bool
+    tags: sc.Tags
+    surface: Option<sc.SurfaceRef>
+    /// Its sides on the outline of the face, and whether each is free of curves.
+    sides: Vec<(u64, u64, bool)>
+}
+
+/// Draw on every face of a canvas. Tells whether any curve met one.
+priv fn draw_on(m: sc.Mesh, c: Canvas, splits: Splits, mut verts: Vec<sc.V3>, mut pieces: Vec<Piece>) -> bool fails { sc.Error } {
+    let is_hit = false
+    for fi in c.faces {
+        let f = m.faces[fi]
+        let loop_ids = with_splits(m, fi, splits).ring.view().to_vec()
+        let ring = [on_sheet(c.sheet, verts[v]) for v in loop_ids]
+        let .Some(d) = drawing_of(ring, c.strokes, c.near) else {
+            fail sc.err("imprint: the curve runs too close to itself to be drawn on face $fi (simplify it or leave more room)")
+        }
+        let n = m.face_normal(fi)
+        let ids = loop_ids.clone()
+        for q in d.extra {
+            ids.push(verts.len())
+            verts.push(off_sheet(c.sheet, q, m.verts[f.ring.at(0)], n))
+        }
+        if d.along.len() > 0 || d.patches.len() > 0 { is_hit = true }
+        let made = Piece { face: fi, patch: .None, marked: false, area: sc.sketch.signed_area(ring), hit: d.along.len() > 0, tags: f.tags.clone(), surface: f.surface, sides: [] }
+        let side: fn([u64], [u64], u64) -> (u64, u64, bool) = { ids, along, i => (ids[i], ids[(i + 1) % ids.len()], !(along.any { x => x == i })) }
+        if d.patches.is_empty() {
+            made.sides = [side(loop_ids, d.along, i) for i in 0..ring.len()]
+            made.marked = is_enclosed(heart_of(m, fi, c.sheet), c.strokes)
+            pieces.push(move made)
+            continue
+        }
+        for p in d.patches {
+            let g = made.clone()
+            g.patch = .Some(Patch { tris: [[ids[t[0]], ids[t[1]], ids[t[2]]] for t in p.tris], area: p.area, marked: p.marked, touched: p.touched.clone() })
+            g.marked = p.marked
+            g.area = p.area
+            g.hit = true
+            for t in p.tris {
+                for k in 0..3u64 { if t[k] < ring.len() && t[(k + 1) % 3] == (t[k] + 1) % ring.len() { g.sides.push(side(loop_ids, d.along, t[k])) } }
+            }
+            pieces.push(move g)
+        }
+    }
+    is_hit
+}
+/// A point well inside a face.
+priv fn heart_of(m: sc.Mesh, fi: u64, sheet: Sheet) -> sc.V2 {
+    let best = -1.0
+    let out = sc.v2(0.0, 0.0)
+    let ring = m.faces[fi].ring.view()
+    for t in m.triangulate_face(fi) {
+        let (a, b, c) = (on_sheet(sheet, m.verts[t[0]]), on_sheet(sheet, m.verts[t[1]]), on_sheet(sheet, m.verts[t[2]]))
+        let twice = sc.sketch.turn(a, b, c)
+        if twice > best {
+            best = twice
+            out = a.add(b).add(c).scale(1.0 / 3.0)
+        }
+    }
+    if best > 0.0 { out } else { on_sheet(sheet, m.verts[ring[0]]) }
+}
+
+/// Groups that grow together. Each is known by one of its members.
+priv struct Groups { parent: Vec<u64> }
+priv fn Groups.root(g: Groups, i: u64) -> u64 {
+    let r = i
+    while g.parent[r] != r { r = g.parent[r] }
+    r
+}
+priv fn Groups.join(mut g: Groups, a: u64, b: u64) {
+    let (a, b) = (g.root(a), g.root(b))
+    if a < b { g.parent[b] = a } else { g.parent[a] = b }
+}
+
+/// Decide which pieces of a canvas belong together, and give those that curves cut off their own name and surface.
+priv fn settle_pieces(m: sc.Mesh, c: Canvas, start: u64, tag: str, mut pieces: Vec<Piece>, mut surfaces: Vec<sc.Surface>) {
+    let count = pieces.len() - start
+    // `areas` ends at curves. `whole` is what was one area before.
+    let areas = Groups { parent: [i for i in 0..count] }
+    let whole = Groups { parent: [i for i in 0..count] }
+    let sides: Map<(u64, u64), (u64, bool)> = Map.new()
+    for i in 0..count {
+        let p = pieces[start + i]
+        if i > 0 && pieces[start + i - 1].face == p.face { whole.join(i - 1, i) }
+        for (a, b, is_open) in p.sides {
+            sides.insert((a, b), (i, is_open))
+            let other = sides.get((b, a)) ?? { continue }
+            let q = pieces[start + other.0]
+            let f = m.faces[p.face]
+            let g = m.faces[q.face]
+            if p.face != q.face && (f.surface != g.surface || f.mat_id != g.mat_id || f.tags != g.tags) { continue }
+            whole.join(i, other.0)
+            if is_open && other.1 && p.marked == q.marked { areas.join(i, other.0) }
+        }
+    }
+    let size = Vec.filled(count, 0.0f64)
+    let hit = Vec.filled(count, false)
+    for i in 0..count {
+        size[areas.root(i)] += pieces[start + i].area
+        if pieces[start + i].hit { hit[areas.root(i)] = true }
+    }
+    // The largest part outside the curves goes on as the face that was there.
+    let heir: Vec<Option<u64>> = Vec.filled(count, .None)
+    let parts = Vec.filled(count, 0u64)
+    for i in 0..count {
+        if areas.root(i) != i { continue }
+        let w = whole.root(i)
+        parts[w] += 1
+        if pieces[start + i].marked { continue }
+        if heir[w] is .Some(h) { if size[h] >= size[i] { continue } }
+        heir[w] = .Some(i)
+    }
+    let is_closed = c.strokes.any { s => s.closed }
+    let new: Map<u64, u32> = Map.new()
+    for i in 0..count {
+        let (a, w) = (areas.root(i), whole.root(i))
+        let marked = pieces[start + i].marked
+        if !marked && (heir[w] == .Some(a) || !hit[a]) { continue }
+        if !new.contains(a) {
+            new.insert(a, surfaces.len().to_u32())
+            let old = pieces[start + i].surface
+            surfaces.push(if old is .Some(r) { m.surfaces[r.id.to_u64()] } else { sc.Surface.plane(c.sheet.mid, c.sheet.u.cross(c.sheet.v)) })
+        }
+        let cut = pieces[start + i].clone()
+        cut.surface = .Some(sc.SurfaceRef { id: new.get(a) ?? 0, same_sense: if cut.surface is .Some(r) { r.same_sense } else { true } })
+        if marked { mark(mut cut.tags, tag) } else { cut.tags.add("imprint_split") }
+        pieces[start + i] = move cut
+    }
+    // An open curve that ends inside cuts nothing off. The triangles along it carry its name.
+    for i in 0..count {
+        if is_closed || parts[whole.root(i)] > 1 { continue }
+        let p = pieces[start + i].clone()
+        let patch = p.patch ?? { continue }
+        let rest = p.clone()
+        rest.patch = .Some(part_of(patch, false))
+        mark(mut p.tags, tag)
+        p.patch = .Some(part_of(patch, true))
+        pieces[start + i] = move rest
+        pieces.push(move p)
+    }
+}
+/// Add the triangles of a patch. New corners take their colour and texture place from the face around them.
+priv fn add_patch(mut out: sc.Mesh, m: sc.Mesh, from: Piece, patch: Patch, op_id: u32) {
+    let old = m.faces[from.face]
+    let paint = paint_of(m, [from.face], sc.EdgeAdjacency.from_loops([old.ring.clone()]))
+    for t in patch.tris {
+        let f = sc.Face { ring: sc.Ring.tri(t[0], t[1], t[2]), lineage: old.lineage, op_id, tags: from.tags.clone(), mat_id: old.mat_id, surface: from.surface }
+        if paint.tris.len() > 0 { for v in t { paint_corner(paint, m, out.verts[v], mut f) } }
+        out.faces.push(move f)
+    }
+}
+priv fn mark(mut tags: sc.Tags, tag: str) {
+    tags.add("imprint")
+    if tag != "" && tag != "imprint" { tags.add(tag) }
+}
+priv fn part_of(p: Patch, touched: bool) -> Patch {
+    Patch { tris: [p.tris[k] for k in 0..p.tris.len() if p.touched[k] == touched], area: p.area, marked: p.marked, touched: [] }
+}

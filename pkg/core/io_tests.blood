@@ -1,0 +1,229 @@
+namespace sc.io
+
+/// Every format that is both written and read with its exact shape, and whether it keeps names, the unit, and the up direction.
+priv const TRIPS: [(str, bool, bool, bool); 13] = [
+    ("glb", true, false, true),
+    ("gltf", true, false, true),
+    ("obj", true, false, false),
+    ("stl", false, false, false),
+    ("3mf", true, true, false),
+    ("ply", false, false, false),
+    ("off", false, false, false),
+    ("usda", true, true, true),
+    ("usdz", true, true, true),
+    ("dae", true, true, true),
+    ("amf", true, true, false),
+    ("x3d", true, false, false),
+    ("wrl", true, false, false),
+]
+/// The triangles of a mesh in steps of 1/64, each from its first corner on, sorted.
+pub fn shape_of(m: sc.Mesh, scale: f64 = 64.0) -> Vec<((i64, i64, i64), (i64, i64, i64), (i64, i64, i64))> {
+    let out: Vec<((i64, i64, i64), (i64, i64, i64), (i64, i64, i64))> = []
+    let step: fn(sc.V3, f64) -> (i64, i64, i64) = { p, k => (std.f64.round(p.x * k).to_i64(), std.f64.round(p.y * k).to_i64(), std.f64.round(p.z * k).to_i64()) }
+    for fi in 0..m.faces.len() { for t in m.triangulate_face(fi) {
+        let c = [step(m.verts[t[0]], scale), step(m.verts[t[1]], scale), step(m.verts[t[2]], scale)]
+        let at: u64 = if c[1] < c[0] && c[1] < c[2] { 1 } else if c[2] < c[0] && c[2] < c[1] { 2 } else { 0 }
+        out.push((c[at], c[(at + 1) % 3], c[(at + 2) % 3]))
+    } }
+    out.sort()
+    out
+}
+fn why(r: Result<Vec<u8>, sc.Error>) -> str { match r { .Ok(_) => "fine", .Err(e) => e.msg.clone() } }
+fn slab() -> sc.Mesh { sc.test_box(sc.ZERO, sc.v3(100.0, 50.0, 20.0)) }
+
+test "parts keep their shape, name, unit and up direction in every format" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 91, trials: 150) { mut t =>
+            let (ext, has_names, has_unit, says_up) = TRIPS[t.pick(TRIPS.len())]
+            let parts = [sc.fmt.unpainted(p) for p in sc.fmt.any_parts(mut t)]
+            let unit = if has_unit { sc.fmt.UNITS[t.pick(6)] } else { sc.units.Unit.Meter }
+            // AMF is always in millimetres, which has a test beside its writer.
+            if ext == "amf" { unit = .Millimeter }
+            let y_up = t.bool()
+            // OBJ ends a name at a blank, and a VRML name is one plain word.
+            let apart = sc.fmt.Names.new()
+            let names = [if ext == "obj" { p.name.replace(" ", "_") } else if ext == "wrl" { apart.unique(sc.fmt.ident(p.name)) } else { p.name.clone() } for p in parts]
+            t.show("format", ext)
+            let done: Result<bool, sc.Error> = try {
+                let .Some(format) = Format.of(ext) else { return false }
+                let bytes = write_parts(sc.fmt.views(parts), format, .{ unit: unit, yup: .Some(y_up), ascii: t.bool() })?
+                let back = read_parts(bytes, format, .{ yup: if says_up { .None } else { .Some(y_up) }, quads: false })?
+                let whole = read_mesh(bytes, ext, .{ yup: .Some(y_up) })?
+                let all = sc.fmt.merge(parts)
+                for p in back.parts { sc.fmt.assert_sound(p.mesh) }
+                back.y_up == y_up && (!has_unit || back.unit == .Some(unit)) && (!has_names || sc.fmt.part_names(back.parts) == names)
+                    && shape_of(whole) == shape_of(all) && (!has_names || [shape_of(p.mesh) for p in back.parts] == [shape_of(p.mesh) for p in parts])
+            }
+            match done { .Ok(ok) => ok, .Err(e) => { t.show("refused", e.msg); false } }
+        }
+    }
+}
+test "a unit is written where the format has one, and is metres by default" {
+    provide { std.tasks.PoolTasks } {
+        assert sc.export.model_of(write_mesh(slab(), "3mf", .{})?)?.contains("<model unit=\"meter\"")
+        assert std.text.from_utf8(write_mesh(slab(), "step", .{})?)?.contains("SI_UNIT($,.METRE.)")
+        assert std.text.from_utf8(write_mesh(slab(), "x3d", .{ unit: .Millimeter })?)?.contains("<unit category=\"length\" name=\"millimeter\" conversionFactor=\"0.001\"/>")
+        assert std.text.from_utf8(write_mesh(slab(), "dxf", .{ unit: .Millimeter })?)?.contains("$$INSUNITS\n70\n4\n")
+        for ext in sc.export.MESH_FORMATS { if ext != "blend" { assert write_mesh(slab(), ext, .{})? == write_mesh(slab(), ext, .{ unit: .Meter })? } }
+        for ext in ["stl", "obj", "ply", "off", "wrl", "vox"] { assert write_mesh(slab(), ext, .{ unit: .Millimeter })? == write_mesh(slab(), ext, .{})? }
+        for ext in ["stl", "obj"] { assert read_mesh(write_mesh(slab(), ext, .{ unit: .Millimeter })?, ext, .{})?.aabb().size() == sc.v3(100.0, 50.0, 20.0) }
+        assert std.text.from_utf8(write_mesh(slab(), "obj", .{ unit: .Millimeter })?)?.contains("v 100.000000 ")
+        let small = read_mesh(write_mesh(slab(), "glb", .{ unit: .Millimeter })?, "glb", .{})?.aabb().size()
+        assert small.sub(sc.v3(0.1, 0.05, 0.02)).len() < 1e-6
+    }
+}
+test "a file that names its maker gives the name and version of this program" {
+    provide { std.tasks.PoolTasks } {
+        assert sc.fmt.PRODUCER == "sanguine ${sc.export.VERSION}"
+        for ext in ["glb", "gltf", "obj", "stl", "ply", "usda", "usdz", "dae", "amf", "x3d", "wrl"] {
+            let one = std.text.from_utf8_lossy(write_mesh(slab(), ext, .{})?)
+            let many = std.text.from_utf8_lossy(write_parts([sc.fmt.PartView { name: "a", mesh: slab(), group: "" }, sc.fmt.PartView { name: "b", mesh: slab(), group: "" }], Format.of(ext) ?? .Glb, .{})?)
+            for text in [one, many] { std.test.assert_eq(ext, text.contains(sc.fmt.PRODUCER) && !text.contains("sanguine-core"), true) }
+        }
+        // A program that finds "solid" at the start takes an STL file for text.
+        assert std.text.from_utf8_lossy(write_mesh(slab(), "stl", .{})?).starts_with("${sc.fmt.PRODUCER} binary STL")
+    }
+}
+// The accuracy goes with the size. Other programs draw curves again as loosely as the file says, and with one micrometre
+// at any size the narrow strips of small parts would cross.
+test "a STEP file names the unit, keeps the numbers, and tells how exact it is" {
+    provide { std.tasks.PoolTasks } {
+        // A ten millionth of the size, told in the unit, but between a micrometre and a ten thousandth of one.
+        for (unit, name, exact) in [
+            (sc.units.Unit.Millimeter, "SI_UNIT(.MILLI.,.METRE.)", "1.0E-5"), (.Centimeter, "SI_UNIT(.CENTI.,.METRE.)", "1.0E-5"), (.Micrometer, "SI_UNIT(.MICRO.,.METRE.)", "1.0E-4")
+            (.Meter, "SI_UNIT($,.METRE.)", "1.0E-6"), (.Inch, "CONVERSION_BASED_UNIT('INCH'", "1.0E-5"), (.Foot, "CONVERSION_BASED_UNIT('FOOT'", "3.3E-6")
+        ] {
+            let text = std.text.from_utf8(write_mesh(slab(), "step", .{ unit: unit })?)?
+            assert text.contains(name) && text.contains("LENGTH_MEASURE($exact),")
+            assert text.contains("100.") && text.contains("50.") && !text.contains("2540.") && !text.contains("1000.")
+        }
+        assert std.text.from_utf8(write_mesh(slab(), "step", .{ unit: .Inch })?)?.contains("LENGTH_MEASURE(25.4)") && std.text.from_utf8(write_mesh(slab(), "step", .{ unit: .Foot })?)?.contains("LENGTH_MEASURE(304.8)")
+    }
+}
+test "every reader tags its faces and turns a solid right side out" {
+    provide { std.tasks.PoolTasks } {
+        let m = sc.test_box(sc.ZERO, sc.v3(2.0, 1.5, 1.0))
+        m.flip_winding()
+        for (ext, _, _, _) in TRIPS {
+            // AMF is always in millimetres.
+            let unit = if ext == "amf" { sc.units.Unit.Millimeter } else { sc.units.Unit.Meter }
+            let back = read_mesh(write_mesh(m, ext, .{ unit: unit })?, ".${std.text.ascii_upper_str(ext)}", .{})?
+            assert back.faces.len() >= 6 && back.faces.all { f => f.tags.has("imported") } && back.is_closed()
+            assert std.f64.abs(back.signed_volume() - 3.0) < 1e-6
+        }
+    }
+}
+test "a drawing keeps its outline and a voxel model its size" {
+    provide { std.tasks.PoolTasks } {
+        let ring = sc.test_cylinder(8.0, 4.0, 48)
+        for ext in ["dxf", "svg"] {
+            let .Some(format) = Format.of(ext) else { assert false; return }
+            let file = write_parts([sc.fmt.PartView { name: "a", mesh: ring, group: "" }], format, .{ section_z: .Some(ring.aabb().center().z) })?
+            let back = read_mesh(file, ext, .{ depth: 4.0 })?
+            assert back.is_closed() && std.f64.abs(back.signed_volume() - ring.signed_volume()) < 0.01 * ring.signed_volume()
+        }
+        let blocks = read_mesh(write_mesh(slab(), "vox", .{ voxel_res: 50 })?, "vox", .{})?.aabb().size()
+        assert blocks == sc.v3(50.0, 25.0, 10.0)
+    }
+}
+test "smoothing reaches the files that hold normals" {
+    provide { std.tasks.PoolTasks } {
+        let bar = sc.test_cylinder(2.0, 5.0, 24)
+        for ext in ["glb", "obj"] {
+            let flat = write_mesh(bar, ext, .{ settings: .{ smooth_deg: .Some(0.0) } })?
+            assert flat != write_mesh(bar, ext, .{ settings: .{ smooth_deg: .Some(40.0) } })?
+        }
+    }
+}
+priv fn refused(ext: str) -> str needs { std.tasks.Tasks } { if (try { read_mesh([], ext, .{})? }) is .Err(e) { e.msg.clone() } else { "fine" } }
+test "what cannot be written or read is named" {
+    provide { std.tasks.PoolTasks } {
+        let m = slab()
+        assert Format.of("..STP") == .Some(.Step) && Format.of("vrml") == .Some(.Wrl) && Format.of("") == .None && Format.Step.extension() == "step"
+        for ext in ["glb", "GLB", "obj", ".Obj", "..stl", "3mf"] { assert write_mesh(m, ext, .{})?.len() > 0 }
+        assert why(try { write_mesh(m, "stpp", .{})? }) == "unsupported export extension '.stpp' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .pdf, .step, .stp)"
+        assert why(try { write_mesh(m, "blend", .{})? }).starts_with("unsupported export extension '.blend' (supported: .glb, .gltf, .obj")
+        assert why(try { write_mesh(m, "png", .{})? }).starts_with("unsupported export extension '.png'")
+        assert why(try { write_parts([sc.fmt.PartView { name: "a", mesh: m, group: "" }], .Fbx, .{})? }) == "a .fbx file can only be written to a path, through Blender"
+        for f in [Format.Stl, .Ply, .Off, .Vox] { assert why(try { write_parts([], f, .{})? }) == "scene has no parts to export" }
+        assert refused("iges").starts_with("unsupported import extension '.iges' (supported: .glb") && refused("step").contains("sanguine-cad import-step part.step")
+        assert refused("blend").starts_with("unsupported import extension '.blend'") && refused("png").starts_with("unsupported import extension '.png'")
+        let far = sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1e300))
+        for (ext, name) in [("glb", "GLB"), ("obj", "OBJ"), ("stl", "STL"), ("3mf", "3MF")] { assert why(try { write_mesh(far, ext, .{})? }).starts_with("cannot export to $name: vertex ") }
+    }
+}
+test "files are written whole to a path of any format" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/out")?
+        for ext in ["glb", "3MF", "pdf", "gltf"] {
+            write_mesh_file(slab(), "/out/part.$ext", .{}, .{})?
+            assert std.sys.Fs.read("/out/part.$ext")? == write_mesh(slab(), ext, .{})?
+        }
+        let said = try { write_mesh_file(slab(), "/out/part.glbb", .{}, .{})?; "fine" } catch { sc.Error { msg } => msg }
+        assert said.starts_with("unsupported export extension '.glbb'") && said.ends_with("Closest supported format is .glb.")
+    }
+}
+test "damaged files of every format give parts or an error" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let all: Vec<Format> = [.Glb, .Gltf, .Obj, .Stl, .ThreeMf, .Ply, .Off, .Usda, .Usdz, .Dae, .Amf, .X3d, .Wrl, .Vox, .Dxf, .Svg]
+        let format = all[t.pick(all.len())]
+        // Small parts, because the fuzz runner has little memory.
+        let small: Vec<sc.fmt.Part> = [sc.fmt.Part { name: "a b", mesh: sc.test_box(sc.ZERO, sc.v3(1.0, 1.0, 1.0)), group: "g" } for _ in 0..1 + t.pick(2)]
+        small[0].mesh.materials = [sc.Material.standard()]
+        let good = write_parts(sc.fmt.views(small), format, .{ ascii: t.bool(), voxel_res: 6, section_z: if format == .Svg || t.bool() { .Some(0.5) } else { .None } }) catch { sc.Error { .. } => [] }
+        // Reading a file as another kind than it is must be just as harmless.
+        let as_format = if t.pick(6) == 0 { all[t.pick(all.len())] } else { format }
+        let o = sc.import.Options { yup: if t.bool() { .None } else { .Some(t.bool()) }, max_faces: [200000u64, 20][t.pick(2)], frames: t.bool(), depth: [1.0f64, -2.0][t.pick(2)] }
+        for whole in [true, false] {
+            let l = read_parts(sc.fmt.damaged(good, mut t), as_format, o, whole) catch { sc.Error { .. } => continue }
+            assert !whole || l.parts.len() == 1
+            for p in l.parts { for v in p.mesh.verts { assert v.is_finite() } }
+        }
+    }
+}
+
+priv fn fill(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_file(path, std.bytes.of_str(text))? }
+test "a file is replaced as a whole, and a link to it is still a link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/sub")?
+        fill("/a/new", "one")?
+        std.sys.Fs.symlink("/a/new", "/a/link")?
+        std.sys.Fs.symlink("/a/later", "/a/dangling")?
+        fill("/a/link", "two")?
+        fill("/a/dangling", "three")?
+        fill("/a/new", "four, and longer")?
+        assert std.sys.Fs.read_text("/a/new")? == "four, and longer" && std.sys.Fs.read_text("/a/link")? == "four, and longer" && std.sys.Fs.read_text("/a/later")? == "three"
+        assert std.sys.Fs.read_link("/a/link")? == "/a/new" && std.sys.Fs.read_link("/a/dangling")? == "/a/later"
+        for (path, kind) in [("/a/sub", std.sys.IoKind.IsDir), ("/no/such/file", .NotFound)] { assert (try fill(path, "x")) is .Err(e) && e.kind == kind && e.path == path }
+        assert std.sys.Fs.list("/a")?.len() == 5
+    }
+}
+test "a file keeps its rights and its other names, and a device stays one" {
+    provide { std.sys.SystemFs } {
+        let dir = std.test.TempDir.new_in("/tmp", "sanguine-files")?
+        defer dir.close_quiet()
+        for rights in [0o600u32, 0o644, 0o664, 0o755] {
+            let path = dir.join("file-$rights")?
+            std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, rights)?)?
+            let before = std.sys.Fs.stat(path)?.mode
+            fill(path, "one")?
+            fill(path, "three")?
+            assert std.sys.Fs.stat(path)?.mode == before && std.sys.Fs.read_text(path)? == "three"
+        }
+        let (path, other) = (dir.join("path")?, dir.join("other")?)
+        fill(path, "one")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(other))?
+        fill(path, "two")?
+        assert std.sys.Fs.read_text(other)? == "two" && std.sys.Fs.list(dir.path())?.len() == 6
+        fill("/dev/null", "gone")?
+        assert !(std.sys.Fs.stat("/dev/null")?.kind is .File)
+    }
+}
+test "a file with a point too far away to calculate with is refused" {
+    provide { std.tasks.PoolTasks } {
+        for (far, fine) in [("1e49", true), ("-3e60", false)] {
+            let got = try read_mesh(sc.fmt.bytes_of("v 0 0 0\nv $far 0 0\nv 0 1 0\nf 1 2 3\n"), "obj", .{})
+            match got { .Ok(m) => { assert fine && m.verts.len() == 3 }, .Err(e) => { assert !fine && e.msg == "a point lies at 3e60, and nothing past 1e50 can be calculated with" } }
+        }
+    }
+}

@@ -1,0 +1,152 @@
+namespace sc.wasm
+
+// What each call does to a session. The names and texts are those that `lib/edge.mjs` knows.
+
+fn told<T>(move r: std.Result<T, sc.scene.Error>) -> T fails { sc.Error } { match move r { .Ok(v) => move v, .Err(e) => fail sc.err(e.text()) } }
+/// The same where the reason alone is told.
+fn plain<T>(move r: std.Result<T, sc.scene.Error>) -> T fails { sc.Error } { match move r { .Ok(v) => move v, .Err(.OpFailed { why }) => fail sc.err(why), .Err(e) => fail sc.err(e.text()) } }
+/// JSON with the names in order.
+priv fn json<T: std.Json>(v: T) -> Vec<u8> { std.bytes.of_str(sc.stdio.sorted(std.json.encode(v))) }
+fn pick(part: Option<str>) -> sc.scene.Pick { if part is .Some(name) { .One { name: name.clone() } } else { .Newest } }
+
+fn spec(table: sc.lang.Table, dialect: u32, gbnf: bool) -> Vec<u8> {
+    if gbnf { return std.bytes.of_str(sc.lang.grammar(table)) }
+    std.bytes.of_str(if dialect == 1 { sc.lang.SPEC_COMPACT } else { sc.lang.SPEC_PIPE })
+}
+fn topic(name: str) -> Vec<u8> fails { sc.Error } { std.bytes.of_str(sc.lang.spec_topic(name) catch { e => fail sc.err(e.text()) }) }
+
+fn eval(mut st: sc.script.Stage, table: sc.lang.Table, code: str, dialect: u32, strict: bool, unit: Option<sc.units.Unit>) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    st.scene.strict_manifold = strict
+    let seen = st.eval(table, if dialect == 1 { .Compact } else { .Pipe }, code, unit) catch { e => fail sc.err(e.text()) }
+    std.bytes.of_str(std.json.encode(seen))
+}
+fn inspect(mut st: sc.script.Stage) -> Vec<u8> needs { std.tasks.Tasks } {
+    let seen = st.scene.observe(0.0)
+    if !seen.text.contains("\nsync: ") && st.scene.sync_status() is .Some(sync) { seen.text.push("\n$sync") }
+    std.bytes.of_str(std.json.encode(seen))
+}
+fn inspect_part(st: sc.script.Stage, part: str) -> Vec<u8> fails { sc.Error } { std.bytes.of_str(told(try st.scene.observe_part(part))?) }
+
+@derive(std.Json) priv struct Sync {
+    rev: u64
+    stale_render: bool
+    stale_export: bool
+    parts: u64
+    instances: u64
+    last_part: Option<str>
+    omitted_parts: Vec<str>
+    omitted_count: u64
+    text: str
+    consumed_helpers: Vec<str>
+}
+/// Whether the last picture and file still show the scene, and what a file of one part leaves out.
+fn sync_status(st: sc.script.Stage) -> Vec<u8> {
+    let s: view sc.scene.Scene = st.scene
+    let (_, omitted_parts, omitted_count) = s.implicit_single_export_omitted() ?? ("", [], 0)
+    json(Sync {
+        rev: s.revision(), stale_render: s.is_stale_since_render(), stale_export: s.is_stale_since_export(), parts: s.part_names().len(), instances: s.total_instance_count(),
+        last_part: s.last_part_name(), omitted_parts, omitted_count, text: s.sync_status() ?? "", consumed_helpers: s.consumed_helper_names(),
+    })
+}
+
+@derive(std.Json) priv struct Linted { clean: bool, findings: Vec<sc.check.LintFinding>, contacts: Vec<sc.spatial.PartContact>, text: str, critique: Option<str> }
+fn lint(mut st: sc.script.Stage, raw_box: bool, profile: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let limits = sc.check.lint_options(match profile {
+        0 => .General
+        1 => .Mechanical
+        2 => .Print
+        3 => .Visual
+        other => fail sc.err("unknown lint profile code $other (expected 0=general, 1=mechanical, 2=print, 3=visual)")
+    })
+    limits.include_raw_box = raw_box
+    let r = st.scene.lint(limits)
+    json(Linted { clean: r.clean, findings: r.findings.clone(), contacts: r.contacts.clone(), text: r.full_text(), critique: r.critique_text() })
+}
+
+/// Go back to an earlier moment, or remember this one.
+fn turn(mut st: sc.script.Stage, action: str, tag: Option<str>) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    std.bytes.of_str(match action {
+        "checkpoint" => {
+            let name = tag ?? "default"
+            st.scene.checkpoint(name)
+            "OK checkpoint '$name' saved (parts=${st.scene.part_names().len()}, rev=r${st.scene.revision()})"
+        }
+        "rollback" => {
+            let name = if tag is .Some(t) {
+                told(try st.scene.rollback(t))?
+                t.clone()
+            } else { told(try st.scene.rollback_latest())? }
+            "OK rolled back to '$name'\n${st.scene.observe(0.0).text}"
+        }
+        "undo" => {
+            told(try st.scene.undo())?
+            "OK undo\n${st.scene.observe(0.0).text}"
+        }
+        "reset" => {
+            st = fresh()
+            "OK scene reset"
+        }
+        _ => fail sc.err("unknown tx action '$action' (valid: checkpoint, rollback, undo, reset)")
+    })
+}
+
+/// What a picture shows and how.
+struct Shot { what: sc.scene.Pick, view: str = "quad", size: u32, options: sc.render.Options = sc.render.Options {}, marks: bool }
+fn picture(mut st: sc.script.Stage, s: Shot) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.scene.Error } {
+    let options = s.options.clone()
+    options.size = if s.size == 0 { 512 } else { s.size.to_u64() }
+    let png = st.scene.preview(s.what, s.view, options)?
+    if s.marks { st.scene.mark_rendered() }
+    png
+}
+/// The one part, or everything. Not both.
+fn chosen(part: Option<str>, all: bool) -> sc.scene.Pick fails { sc.Error } {
+    if !all { return pick(part) }
+    if part.is_some() { fail sc.err("Choose 'part' or 'scene=true' for export, not both") }
+    .All
+}
+
+/// A file of one part. A picture counts as looked at, everything else as written.
+fn export(mut st: sc.script.Stage, ext: str, part: Option<str>, size: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if ext == "png" { return plain(try picture(mut st, Shot { what: pick(part), size, marks: true }))? }
+    let file = if ext == "glb" { told(try st.scene.export_part(part, ext))? } else {
+        let mesh = told(try st.scene.mesh(pick(part)))?
+        if ext == "svg" { std.bytes.of_str(sc.render.blueprint_svg([mesh], part ?? "SANGUINE PART", unit: st.scene.now.unit.symbol())?) } else { plain(try st.scene.export_mesh(mesh, ext))? }
+    }
+    st.scene.mark_exported()
+    file
+}
+/// A file of the whole scene.
+fn export_scene(mut st: sc.script.Stage, ext: str) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let file = told(try st.scene.export_scene(ext))?
+    if ext == "png" { st.scene.mark_rendered() } else { st.scene.mark_exported() }
+    file
+}
+fn drawing(mut st: sc.script.Stage) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let svg = told(try st.scene.blueprint_svg(.All))?
+    st.scene.mark_exported()
+    std.bytes.of_str(svg)
+}
+
+fn invariants(st: sc.script.Stage, part: Option<str>) -> Vec<u8> fails { sc.Error } { std.bytes.of_str(std.json.encode(told(try st.scene.measured(pick(part)))?)) }
+@derive(std.Json) priv struct Features { part: str, unit: str, text: str, features: sc.feat.MeshFeatures }
+fn features(mut st: sc.script.Stage, part: Option<str>) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let (name, found) = told(try st.scene.features(part))?
+    let unit = st.scene.now.unit
+    json(Features { text: found.summary(name, unit), part: name, unit: unit.symbol(), features: found })
+}
+/// The triangles of a part for a viewer. `fit` brings them into a box of size 1 round the origin.
+fn triangles(st: sc.script.Stage, part: Option<str>, fit: bool) -> Vec<u8> fails { sc.Error } {
+    let m = told(try st.scene.mesh(pick(part)))?
+    let box = m.aabb()
+    let extent = box.size().largest()
+    if !fit || !std.f64.is_finite(extent) || extent <= 0.0 { return sc.export.indexed_triangles(m, { p => p }).to_bytes()? }
+    let centre = box.center()
+    sc.export.indexed_triangles(m, { p => p.sub(centre).scale(1.0 / extent) }).to_bytes()?
+}
+/// Whether any of the pairs of faces pass through each other. `pairs` holds two u32 for each.
+fn pairs_meet(st: sc.script.Stage, part: Option<str>, pairs: [u8]) -> Vec<u8> fails { sc.Error } {
+    let m = told(try st.scene.mesh(pick(part)))?
+    let faces = [(std.bytes.load_u32_le(pairs, i * 8).to_u64(), std.bytes.load_u32_le(pairs, i * 8 + 4).to_u64()) for i in 0..pairs.len() / 8]
+    std.bytes.of_str("${sc.check.face_pairs_self_intersect(m, faces)}")
+}

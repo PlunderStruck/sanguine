@@ -1,0 +1,398 @@
+namespace sc.render
+
+/// What a picture shows.
+@derive(Copy, Eq, Show) pub enum Mode {
+    /// Lit surfaces with dark feature edges.
+    Shaded
+    /// Lit surfaces of a model that was already cut open; faces tagged `bisect_cap` are hatched.
+    Section
+    /// Plain clay with every polygon edge drawn.
+    Wire
+    /// Shaded, with rulers, a grid and the model's size.
+    Scale
+    /// Lit as in a photo studio by following light: soft shadows, true reflections and glass. Takes seconds.
+    Photo
+}
+pub fn Mode.parse(name: str) -> sc.render.Mode fails { sc.Error } {
+    let key = std.text.ascii_lower_str(name.trim())
+    match key {
+        "shaded" | "default" | "studio" => .Shaded
+        "section" | "cutaway" | "cross" => .Section
+        "wire" | "wireframe" | "clay" => .Wire
+        "scale" | "ruler" | "dim" | "dimensioned" => .Scale
+        "photo" => .Photo
+        _ => fail sc.err("unknown render mode '$key' (expected shaded|section|wire|scale|photo)")
+    }
+}
+pub fn Mode.name(m: sc.render.Mode) -> str {
+    match m {
+        .Shaded => "shaded"
+        .Section => "section"
+        .Wire => "wire"
+        .Scale => "scale"
+        .Photo => "photo"
+    }
+}
+
+/// How to draw a picture.
+@derive(Eq, Show) pub struct Options {
+    /// Width in pixels, held to 128..2048. Cameras bring their own size.
+    pub size: u64 = 512
+    /// Height, held to the same; 0 for a square picture.
+    pub height: u64 = 0
+    /// Leave the background out (PNG only).
+    pub transparent: bool = false
+    /// Leave out view names and the lines between views, and centre each view.
+    pub hide_labels: bool = false
+    pub mode: sc.render.Mode = .Shaded
+    /// Unit written after sizes in `Scale` mode, e.g. `mm`.
+    pub unit: str = ""
+    /// Draw at twice the size and shrink, for smooth edges.
+    pub aa: bool = false
+    /// How many paths of light a photo follows for each pixel. The grain that is left is taken out at the end.
+    pub paths: u64 = 64
+    /// Draw an edge where faces bend by at least this much. `.None` follows each part's smoothing.
+    pub crease_deg: Option<f64> = .None
+}
+
+/// A surface finish as the pictures use it.
+@derive(Copy) priv struct Look {
+    base: [f32; 3] = [0.66, 0.75, 0.86]
+    emissive: [f32; 3] = [0.0, 0.0, 0.0]
+    metallic: f32 = 0.15
+    roughness: f32 = 0.42
+    opacity: f32 = 1.0
+    double_sided: bool = false
+    /// How dark a ground shadow it casts.
+    shadow: f32 = 1.0
+    /// Vertex colours tint a real material but replace the bare default.
+    coated: bool = false
+}
+priv const CLAY: Look = Look { base: [0.84, 0.85, 0.87], metallic: 0.0, roughness: 0.90 }
+
+priv fn look_of(m: sc.Material) -> Look {
+    let raw = clamp01(m.color[3])
+    let through = clamp01(m.transmission)
+    let glow = std.f32.max(m.emissive_strength, 0.0)
+    Look {
+        base: [m.color[0], m.color[1], m.color[2]]
+        emissive: [m.emissive[0] * glow, m.emissive[1] * glow, m.emissive[2] * glow]
+        metallic: clamp01(m.metallic)
+        roughness: std.f32.clamp(m.roughness, 0.08, 1.0)
+        // Glass is see-through even when its colour says opaque.
+        opacity: if through > 1e-4 && raw >= 0.995 { std.f32.clamp(1.0 - 0.72 * through, 0.12, 0.95) } else { raw }
+        double_sided: m.double_sided
+        shadow: m.color[3] * (1.0 - m.transmission * 0.65)
+        coated: true
+    }
+}
+
+/// One face, as far as pictures care.
+@derive(Copy) priv struct Side { normal: sc.V3, look: u32, opacity: f32, cap: bool }
+priv const NONE: u32 = 0xFFFF_FFFF
+/// `smooth` and `tint` index per-corner normals and colours (in linear light), or are `NONE`.
+@derive(Copy) priv struct Tri { at: [u32; 3], side: u32, smooth: u32, tint: u32 }
+
+/// Below this a face counts as see-through.
+priv const CLEAR: f32 = 0.995
+
+/// Every part to be drawn, flattened into plain lists. Vertex, face and look numbers run over all parts.
+priv struct Stage {
+    mode: sc.render.Mode
+    crease_deg: Option<f64>
+    points: Vec<sc.V3> = []
+    sides: Vec<Side> = []
+    tris: Vec<Tri> = []
+    smooth: Vec<[[f32; 3]; 3]> = []
+    tints: Vec<[[f32; 3]; 3]> = []
+    /// Look 0 is for faces without a material.
+    looks: Vec<Look> = []
+    finishes: Vec<Finish> = []
+    edges: Vec<[u32; 2]> = []
+    panes: Vec<Pane> = []
+    /// Bounds of the parts that have faces.
+    solid: sc.Aabb = sc.Aabb.empty()
+}
+
+priv fn stage(parts: [view sc.Mesh], mode: sc.render.Mode, crease_deg: Option<f64>) -> Stage needs { std.tasks.Tasks } {
+    // As when parts are joined into one mesh: one real material anywhere gives bare parts the standard one.
+    let coated = parts.len() > 1 && parts.any { p => p.materials.len() > 0 }
+    let bare = if mode == .Wire { CLAY } else if coated { look_of(sc.Material.standard()) } else { Look {} }
+    let out = Stage { mode, crease_deg, looks: [move bare] }
+    let points: u64 = 0
+    let faces: u64 = 0
+    for p in parts {
+        points += p.verts.len()
+        faces += p.faces.len()
+    }
+    out.points.reserve(points)
+    out.sides.reserve(faces)
+    out.tris.reserve(faces * 2)
+    for p in parts { out.add(p) }
+    out.finishes = [finish(l) for l in out.looks]
+    out
+}
+
+/// The drawable form of a run of faces. `smooth` and `tint` numbers in `tris` count from the start of the run.
+priv struct Piece { sides: Vec<Side>, tris: Vec<Tri>, smooth: Vec<[[f32; 3]; 3]>, tints: Vec<[[f32; 3]; 3]> }
+
+priv fn Stage.add(mut s: Stage, m: sc.Mesh) needs { std.tasks.Tasks } {
+    let first_point = s.points.len().to_u32()
+    let first_side = s.sides.len()
+    let first_look = s.looks.len()
+    s.points.append_copy(m.verts)
+    if m.faces.is_empty() { return }
+    s.solid = s.solid.join(m.aabb())
+    for mat in m.materials {
+        let l = look_of(mat)
+        s.looks.push(if s.mode == .Wire { Look { shadow: l.shadow, ..CLAY } } else { move l })
+    }
+    let corners = if m.has_any_smooth() { Option.Some(m.corner_normals_parallel()) } else { Option<sc.CornerNormals>.None }
+    let looks = s.looks.view_of()
+    let mode = s.mode
+    let pieces = std.tasks.par_map_dynamic(sc.shares(m.faces.len(), CHUNK), 1) { r => piece(m, corners, looks, first_look, mode, r) }
+    for p in pieces {
+        let at = s.sides.len().to_u32()
+        let smooth = s.smooth.len().to_u32()
+        let tint = s.tints.len().to_u32()
+        for t in p.tris {
+            s.tris.push(Tri {
+                at: [t.at[0] + first_point, t.at[1] + first_point, t.at[2] + first_point], side: t.side + at
+                smooth: if t.smooth == NONE { NONE } else { t.smooth + smooth }, tint: if t.tint == NONE { NONE } else { t.tint + tint }
+            })
+        }
+        s.sides.append_copy(p.sides)
+        s.smooth.append_copy(p.smooth)
+        s.tints.append_copy(p.tints)
+    }
+    add_sharp_edges(mut s, m, if m.has_exact_normals() { corners } else { .None }, first_point, first_side)
+    add_panes(mut s, m, first_point, first_side)
+}
+
+priv fn piece(m: sc.Mesh, corners: Option<sc.CornerNormals>, looks: [Look], first_look: u64, mode: sc.render.Mode, faces: (u64, u64)) -> Piece {
+    let n = faces.1 - faces.0
+    let out = Piece { sides: Vec.with_capacity(n), tris: Vec.with_capacity(n * 2), smooth: [], tints: [] }
+    let cuts: Vec<[u64; 3]> = []
+    for fi in faces.0..faces.1 {
+        let f = m.faces[fi]
+        let normal = m.face_normal(fi)
+        let slot = if f.mat_id.to_u64() < m.materials.len() { first_look + f.mat_id.to_u64() } else { 0 }
+        let look = looks[slot]
+        let coloured = mode != .Wire && f.has_colors()
+        let opacity = look.opacity
+        if coloured {
+            let sum: f32 = 0.0
+            for c in f.colors { sum += clamp01(c[3]) }
+            let mean = sum / f.colors.len().to_f32()
+            opacity = if look.coated { clamp01(opacity * mean) } else { mean }
+        }
+        let side = out.sides.len().to_u32()
+        out.sides.push(Side { normal, look: slot.to_u32(), opacity, cap: mode == .Section && f.tags.has("bisect_cap") })
+        if normal.len_sq() <= 1e-18 { continue }
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        for t in cuts {
+            let tri = Tri { at: [f.ring.at(t[0]).to_u32(), f.ring.at(t[1]).to_u32(), f.ring.at(t[2]).to_u32()], side, smooth: NONE, tint: NONE }
+            if corners is .Some(c) {
+                let n = c.of(fi)
+                let a = n[t[0]]
+                if a.sub(n[t[1]]).len_sq() > 1e-6 || a.sub(n[t[2]]).len_sq() > 1e-6 || a.sub(normal).len_sq() > 1e-6 {
+                    tri.smooth = out.smooth.len().to_u32()
+                    out.smooth.push([unit_f32(a), unit_f32(n[t[1]]), unit_f32(n[t[2]])])
+                }
+            }
+            if coloured {
+                let rgb: [[f32; 3]; 3] = [[0.0; 3]; 3]
+                for k in 0..3 {
+                    for j in 0..3 {
+                        let v = clamp01(f.colors[t[k]][j])
+                        rgb[k][j] = srgb_to_linear(if look.coated { look.base[j] * v } else { v })
+                    }
+                }
+                tri.tint = out.tints.len().to_u32()
+                out.tints.push(rgb)
+            }
+            out.tris.push(tri)
+        }
+    }
+    out
+}
+
+/// A face beside an edge, and whether it runs along it from the lower vertex to the higher.
+@derive(Copy, Eq) priv struct Beside { face: u64, up: bool }
+
+/// Calls `visit(lo, hi, beside)` for every edge of `m`, in vertex order, with the faces that use it.
+/// Faces that `skip` names are left out, and so are edges to vertices that are not there.
+priv fn each_edge(m: sc.Mesh, skip: u64 -> bool, visit: (u64, u64, [Beside]) -> ()) { edges_from(uses_of(m, skip), 0, m.verts.len(), visit) }
+
+/// The sides of all faces, grouped by their lower vertex: those of vertex `v` are `all[starts[v]..starts[v + 1]]`, each
+/// the other vertex and face * 2 + direction.
+priv struct Uses { starts: Vec<u32>, all: Vec<(u32, u32)> }
+priv fn uses_of(m: sc.Mesh, skip: u64 -> bool) -> Uses {
+    let nv = m.verts.len()
+    let starts: Vec<u32> = Vec.filled(nv + 2, 0)
+    for fi in 0..m.faces.len() {
+        if skip(fi) { continue }
+        let ids = m.faces[fi].ring.view()
+        for i in 0..ids.len() {
+            let a = ids[i]
+            let b = ids[if i + 1 < ids.len() { i + 1 } else { 0 }]
+            if a != b && std.num.max(a, b) < nv { starts[std.num.min(a, b) + 2] += 1 }
+        }
+    }
+    for v in 2..nv + 2 { starts[v] += starts[v - 1] }
+    let uses: Vec<(u32, u32)> = Vec.filled(starts[nv + 1].to_u64(), (0, 0))
+    for fi in 0..m.faces.len() {
+        if skip(fi) { continue }
+        let ids = m.faces[fi].ring.view()
+        for i in 0..ids.len() {
+            let a = ids[i]
+            let b = ids[if i + 1 < ids.len() { i + 1 } else { 0 }]
+            if a == b || std.num.max(a, b) >= nv { continue }
+            let lo = std.num.min(a, b)
+            uses[starts[lo + 1].to_u64()] = (std.num.max(a, b).to_u32(), fi.to_u32() * 2 + (if a == lo { 1 } else { 0 }))
+            starts[lo + 1] += 1
+        }
+    }
+    Uses { starts: move starts, all: move uses }
+}
+/// The edges whose lower vertex is one of `first..end`, for [`each_edge`].
+priv fn edges_from(u: Uses, first: u64, end: u64, visit: (u64, u64, [Beside]) -> ()) {
+    let beside: Vec<Beside> = []
+    let here: Vec<(u32, u32)> = []
+    for lo in first..end {
+        here.clear()
+        for x in u.all[u.starts[lo].to_u64()..u.starts[lo + 1].to_u64()] { here.push(x) }
+        sort_small(mut here)
+        let i: u64 = 0
+        while i < here.len() {
+            let hi = here[i].0
+            beside.clear()
+            while i < here.len() && here[i].0 == hi {
+                beside.push(Beside { face: (here[i].1 / 2).to_u64(), up: here[i].1 % 2 == 1 })
+                i += 1
+            }
+            visit(lo, hi.to_u64(), beside)
+        }
+    }
+}
+/// Most vertices have a handful of edges, where insertion beats a general sort.
+priv fn sort_small(mut xs: [(u32, u32)]) {
+    if xs.len() > 24 {
+        xs.sort()
+        return
+    }
+    for i in 1..xs.len() {
+        let cur = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > cur {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = cur
+    }
+}
+
+/// Cosine of the bend from which an edge is drawn. Faces of one curved surface keep the 35 degree
+/// smoothing default; between other faces 25 degrees keeps the seams of small bevels crisp.
+priv fn bend_limit(crease_deg: Option<f64>, rule: sc.Smooth, same_curve: bool) -> f64 {
+    let default = sc.Smooth {}.angle_deg ?? 35.0
+    let chosen = crease_deg
+    if chosen.is_none() {
+        if rule.angle_deg is .Some(a) { if std.f64.abs(a - default) > 1e-6 { chosen = .Some(a) } }
+    }
+    let deg = if chosen is .Some(a) { std.f64.clamp(a, 0.0, 180.0) } else if same_curve { default } else { 25.0 }
+    std.f64.cos(sc.radians(deg))
+}
+
+/// The direction of face `f` at vertex `v`.
+priv fn turned_at(m: sc.Mesh, c: sc.CornerNormals, f: u64, v: u64) -> sc.V3 { c.of(f)[m.faces[f].ring.view().find_index { i => i == v } ?? 0] }
+/// `exact` holds the directions of the true shape. Its triangles may bend sharply where it does not, so only these decide then.
+priv fn add_sharp_edges(mut s: Stage, m: sc.Mesh, exact: Option<sc.CornerNormals>, first_point: u32, first_side: u64) {
+    let found: Vec<[u32; 2]> = []
+    let crease = s.crease_deg
+    let wire = s.mode == .Wire
+    let sides = s.sides.view_of()[first_side..]
+    let flat = bend_limit(crease, m.smooth, false)
+    let curved = bend_limit(crease, m.smooth, true)
+    let mixed = m.smooth_spans.len() > 0
+    each_edge(m, { fi => sides[fi].opacity < CLEAR }) { lo, hi, beside =>
+        let sharp = true
+        if !wire && beside.len() == 2 {
+            let f0 = beside[0].face
+            let f1 = beside[1].face
+            let n0 = sides[f0].normal
+            let n1 = sides[f1].normal
+            let same_curve = on_same_curve(m, f0, f1)
+            let limit = if mixed {
+                std.f64.max(bend_limit(crease, m.face_smooth(f0), same_curve), bend_limit(crease, m.face_smooth(f1), same_curve))
+            } else if same_curve { curved } else { flat }
+            sharp = n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < limit
+            if exact is .Some(c) { if sharp { sharp = [lo, hi].any { v => turned_at(m, c, f0, v).dot(turned_at(m, c, f1, v)) < limit } } }
+        }
+        if sharp { found.push([first_point + lo.to_u32(), first_point + hi.to_u32()]) }
+    }
+    s.edges.append_copy(found)
+}
+priv fn on_same_curve(m: sc.Mesh, f0: u64, f1: u64) -> bool {
+    let .Some(a) = m.faces[f0].surface else { return false }
+    let .Some(b) = m.faces[f1].surface else { return false }
+    a.id == b.id && a.id.to_u64() < m.surfaces.len() && !(m.surfaces[a.id.to_u64()].shape is .Plane)
+}
+
+/// A see-through face and the flat patch it belongs to. Patches are drawn back to front.
+priv struct Pane { side: u32, ring: sc.Ring, group: u64, weight: f64 }
+
+/// Triangles that continue each other across an edge form one patch, so a polygon split into
+/// triangles is still sorted as a whole. Separate parts in one plane stay separate.
+priv fn add_panes(mut s: Stage, m: sc.Mesh, first_point: u32, first_side: u64) {
+    let sides = s.sides.view_of()[first_side..]
+    let clear = [fi for fi in 0..m.faces.len() if sides[fi].opacity < CLEAR && sides[fi].normal.len_sq() > 1e-18]
+    if clear.is_empty() { return }
+    let slot_of: Map<u64, u64> = Map.new()
+    for i in 0..clear.len() { slot_of.insert(clear[i], i) }
+    let parent = [i for i in 0..clear.len()]
+    each_edge(m, { fi => sides[fi].opacity >= CLEAR || m.faces[fi].ring.len() != 3 }) { _, _, beside =>
+        if beside.len() == 2 {
+            let f0 = beside[0].face
+            let f1 = beside[1].face
+            let level = sides[f0].normal.sub(sides[f1].normal).len_sq() <= 1e-10
+            if level && m.faces[f0].mat_id == m.faces[f1].mat_id && beside[0].up != beside[1].up {
+                let i = slot_of.get(f0) ?? clear.len()
+                let j = slot_of.get(f1) ?? clear.len()
+                if i < clear.len() && j < clear.len() {
+                    let a = root(mut parent, i)
+                    let b = root(mut parent, j)
+                    // The patch keeps its first face's number, which breaks ties in depth.
+                    parent[std.num.max(a, b)] = std.num.min(a, b)
+                }
+            }
+        }
+    }
+    let first_pane = s.panes.len()
+    let total: Vec<f64> = Vec.filled(clear.len(), 0.0)
+    let made: Vec<Pane> = []
+    for i in 0..clear.len() {
+        let fi = clear[i]
+        let group = root(mut parent, i)
+        let weight = if m.faces[fi].ring.len() == 3 { m.face_area(fi) } else { 1.0 }
+        total[group] += weight
+        let ring = m.faces[fi].ring.clone()
+        for k in 0..ring.len() { ring.set(k, ring.at(k) + first_point.to_u64()) }
+        made.push(Pane { side: (first_side + fi).to_u32(), ring: move ring, group, weight })
+    }
+    for i in 0..made.len() {
+        let sum = total[made[i].group]
+        if sum > 0.0 { made[i].weight /= sum } else { made[i].weight = 1.0; made[i].group = i }
+        made[i].group += first_pane
+    }
+    for p in move made { s.panes.push(move p) }
+}
+priv fn root(mut parent: [u64], i: u64) -> u64 {
+    let r = i
+    while parent[r] != r {
+        parent[r] = parent[parent[r]]
+        r = parent[r]
+    }
+    r
+}

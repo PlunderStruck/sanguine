@@ -1,0 +1,167 @@
+namespace sc.sheet
+
+priv fn real(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.pick(10_001).to_f64() / 1e4 }
+/// A part of any size with up to four flanges and three holes. Some cannot be made.
+priv fn any_part(mut t: std.Tape) -> sc.sheet.Part {
+    let p = sc.sheet.Part { name: "p", width: real(mut t, 25.0, 200.0), depth: real(mut t, 25.0, 200.0), thickness: real(mut t, 0.5, 4.0), bend_radius: real(mut t, 0.3, 6.0), k_factor: .Some(real(mut t, 0.3, 0.5)) }
+    for edge in [sc.sheet.FlangeEdge.North, .East, .South, .West] {
+        if t.pick(2) == 0 { continue }
+        let angle = real(mut t, 15.0, 125.0)
+        let own: Option<f64> = if t.pick(3) == 0 { .Some(real(mut t, 0.3, 6.0)) } else { .None }
+        let setback = ((own ?? p.bend_radius) + p.thickness) * std.f64.tan(angle * std.f64.PI / 360.0)
+        p.flanges.push(sc.sheet.BendFlange { edge, length: setback + real(mut t, 0.1, 40.0), angle_deg: if t.pick(2) == 0 { angle } else { -angle }, bend_radius: own })
+    }
+    for _ in 0..t.pick(4) { p.holes.push(sc.sheet.Hole { x: real(mut t, -60.0, 60.0), y: real(mut t, -60.0, 60.0), diameter: real(mut t, 1.0, 12.0) }) }
+    p
+}
+priv fn made(p: sc.sheet.Part) -> Option<(sc.sheet.FlatPattern, sc.sheet.Folded)> needs { std.tasks.Tasks } {
+    let .Ok(flat) = (try sc.sheet.unfold(p)) else { return .None }
+    let .Ok(folded) = (try sc.sheet.fold(p)) else { return .None }
+    .Some((move flat, move folded))
+}
+
+test "every part that folds is one closed solid with the volume of its sheet" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 11, trials: 60) { mut t =>
+            let p = any_part(mut t)
+            if made(p) is .Some((flat, folded)) {
+                assert folded.watertight
+                assert !sc.check.has_self_intersections(folded.mesh)
+                assert sc.check.shells(folded.mesh).len() == 1
+                // The folded mesh rounds a bend off with 16 flat strips and a hole with 24, which take off a known amount.
+                let area = sc.sketch.signed_area([sc.v2(q.x, q.y) for q in flat.outer_contour])
+                let volume = area * p.thickness
+                for b in flat.bend_lines {
+                    let wide = std.f64.hypot(b.end.x - b.start.x, b.end.y - b.start.y)
+                    let outer = b.radius + p.thickness
+                    let turn = b.angle_deg * std.f64.PI / 180.0
+                    volume += wide * (8.0 * (outer * outer - b.radius * b.radius) * std.f64.sin(turn / 16.0) - b.bend_allowance * p.thickness)
+                }
+                for h in flat.holes { volume -= p.thickness * 3.0 * h.diameter * h.diameter * std.f64.sin(std.f64.TAU / 24.0) }
+                assert near(folded.volume_mm3, volume, 1e-9 * volume)
+                assert folded.analytic_cylinders == 2 * p.flanges.len() + p.holes.len()
+            }
+            true
+        }
+    }
+}
+
+/// Where a point of the flat sheet ends up once every bend of the drawing is made, on the layer that keeps its
+/// length. `.None` for a point part of the way along a flange. Only what is on the drawing is used.
+priv fn bent(flat: sc.sheet.FlatPattern, q: sc.V2) -> Option<sc.V3> {
+    for b in flat.bend_lines {
+        let out = match b.edge { .East => sc.v2(1.0, 0.0), .West => sc.v2(-1.0, 0.0), .North => sc.v2(0.0, 1.0), .South => sc.v2(0.0, -1.0) }
+        let past: fn(sc.V2, sc.sheet.FlatBendLine, sc.V2) -> f64 = { p, b, out => (p.x - b.start.x) * out.x + (p.y - b.start.y) * out.y + 0.5 * b.bend_allowance }
+        let d = past(q, b, out)
+        if d <= 1e-7 { continue }
+        let end = 0.0
+        for c in flat.outer_contour { end = std.f64.max(end, past(sc.v2(c.x, c.y), b, out)) }
+        if d < end - 1e-7 { return .None }
+        let up = if b.direction == .Up { 1.0 } else { -1.0 }
+        let inside = if b.direction == .Up { flat.thickness } else { 0.0 }
+        let r = b.radius + flat.k_factor * flat.thickness
+        let turn = b.angle_deg * std.f64.PI / 180.0
+        let leg = d - turn * r
+        let far = r * std.f64.sin(turn) + leg * std.f64.cos(turn)
+        let high = b.radius - r * std.f64.cos(turn) + leg * std.f64.sin(turn)
+        return .Some(sc.v3(q.x + out.x * (far - d), q.y + out.y * (far - d), inside + up * high))
+    }
+    .None
+}
+test "bending the drawing along its lines gives the folded part" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 12, trials: 60) { mut t =>
+            let p = any_part(mut t)
+            if made(p) is .Some((flat, folded)) {
+                let m = folded.mesh
+                let tips: u64 = 0
+                for c in flat.outer_contour {
+                    let .Some(want) = bent(flat, sc.v2(c.x, c.y)) else { continue }
+                    tips += 1
+                    let least = std.f64.INFINITY
+                    for f in m.faces {
+                        for i in 0..f.ring.len() {
+                            let a = m.verts[f.ring.at(i)]
+                            let b = m.verts[f.ring.at((i + 1) % f.ring.len())]
+                            least = std.f64.min(least, a.lerp(b, flat.k_factor).sub(want).len())
+                        }
+                    }
+                    assert least < 1e-6
+                }
+                assert tips == 2 * p.flanges.len()
+            }
+            true
+        }
+    }
+}
+
+test "the outline of the drawing never crosses itself and its sizes add up" {
+    verify.property(seed: 13, trials: 200) { mut t =>
+        if (try sc.sheet.unfold(any_part(mut t))) is .Ok(flat) {
+            let line = [sc.v2(q.x, q.y) for q in flat.outer_contour]
+            let n = line.len()
+            let cut = 0.0
+            let lo = line[0]
+            let hi = line[0]
+            for i in 0..n {
+                let (a, b) = (line[i], line[(i + 1) % n])
+                assert std.f64.hypot(b.x - a.x, b.y - a.y) > 1e-9
+                cut += std.f64.hypot(b.x - a.x, b.y - a.y)
+                lo = sc.v2(std.f64.min(lo.x, a.x), std.f64.min(lo.y, a.y))
+                hi = sc.v2(std.f64.max(hi.x, a.x), std.f64.max(hi.y, a.y))
+                for j in 0..i { assert !sc.sketch.segments_cross(a, b, line[j], line[(j + 1) % n]) }
+            }
+            for h in flat.holes { cut += std.f64.PI * h.diameter }
+            assert near(cut, flat.cut_perimeter, 1e-9 * cut)
+            assert sc.sketch.signed_area(line) > 0.0
+            assert near(hi.x - lo.x, flat.flat_width, 1e-9) && near(hi.y - lo.y, flat.flat_depth, 1e-9)
+        }
+        true
+    }
+}
+
+test "bending every flange the other way mirrors the part" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 14, trials: 40) { mut t =>
+            let p = any_part(mut t)
+            let q = p.clone()
+            for i in 0..q.flanges.len() { q.flanges[i].angle_deg = -q.flanges[i].angle_deg }
+            assert made(p).is_some() == made(q).is_some()
+            if made(p) is .Some((flat, folded)) {
+                if made(q) is .Some((flat2, folded2)) {
+                    assert flat.outer_contour == flat2.outer_contour
+                    assert near(folded.volume_mm3, folded2.volume_mm3, 1e-9 * folded.volume_mm3)
+                    let (a, b) = (folded.mesh.aabb(), folded2.mesh.aabb())
+                    assert near(a.min.z, p.thickness - b.max.z, 1e-9) && near(a.max.z, p.thickness - b.min.z, 1e-9)
+                }
+            }
+            true
+        }
+    }
+}
+
+test "the slit at a corner is in the drawing and in the folded part" {
+    provide { std.tasks.PoolTasks } {
+        let p = sc.sheet.Part { name: "box", width: 80.0, depth: 50.0, thickness: 1.5, bend_radius: 2.0, material: .Some("mild_steel") }
+        for edge in [sc.sheet.FlangeEdge.South, .East, .North, .West] { p.flanges.push(sc.sheet.BendFlange { edge, length: 14.0 }) }
+        let flat = sc.sheet.unfold(p)?
+        assert flat.outer_contour.len() == 20
+        // The setback of each bend is 3.5, so the flat part of the plate is 73 by 43 and each flange 0.5 shorter.
+        assert near(flat.bend_lines[0].end.x - flat.bend_lines[0].start.x, 72.5, 1e-9)
+        assert near(flat.bend_lines[1].end.y - flat.bend_lines[1].start.y, 42.5, 1e-9)
+        let folded = sc.sheet.fold(p)?
+        assert folded.watertight
+        let size = folded.mesh.aabb().size()
+        assert near(size.x, 80.0, 1e-9) && near(size.y, 50.0, 1e-9) && near(size.z, 14.0, 1e-9)
+    }
+}
+
+test "flanges that would run into each other are refused" {
+    provide { std.tasks.PoolTasks } {
+        let p = sc.sheet.Part { name: "clash", width: 40.0, depth: 40.0, thickness: 1.0, bend_radius: 1.0 }
+        p.flanges = [sc.sheet.BendFlange { edge: .East, length: 60.0, angle_deg: 140.0 }, sc.sheet.BendFlange { edge: .West, length: 60.0, angle_deg: 140.0 }]
+        assert said(try sc.sheet.fold(p)) == "geometry error: the flanges run into each other or the plate once they are bent"
+        p.flanges[1].angle_deg = -140.0
+        assert sc.sheet.fold(p)?.watertight
+    }
+}

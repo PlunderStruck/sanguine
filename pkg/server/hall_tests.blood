@@ -1,0 +1,190 @@
+namespace sc.server
+
+/// Does the work right here.
+priv layer Here: Bench needs { std.tasks.Tasks } { fn work(path: str, body: Vec<u8>) -> Answer { sc.server.work(path, body, sc.lang.Table.new()) } }
+/// Says that it has begun, and does nothing until it is let.
+priv layer Held(begun: std.sync.Channel<u64>, gate: std.sync.Channel<u64>): Bench {
+    fn work(path: str, body: Vec<u8>) -> Answer {
+        let _ = begun.send(body.len())
+        let _ = gate.recv() ?? 0
+        Answer.text("$path ${body.len()}")
+    }
+}
+
+/// Run a server on 127.0.0.1 with one worker, and `talk` to it at its port.
+@inline priv fn served(limits: Limits, talk: |u16| -> ()) needs { Bench, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: WAKER })?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
+        e => { waker.release(); fail e }
+    }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(8)
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    let desk = Desk.new(1, sc.lang.Table.new())
+    // A task cannot take the poller along, but it can be sent one.
+    let post: std.sync.Channel<std.sys.Poller> = std.sync.Channel.new(1)
+    let _ = post.send(move poller)
+    let over = scope {
+        let worker = fork { labour(jobs, done, waker) }
+        let hall = fork { hosted(listener, post, desk, limits, jobs, done) }
+        talk(port)
+        done.close()
+        waker.wake()
+        jobs.close()
+        worker.join_ok()
+        hall.join_ok()
+    }
+    waker.release()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move post)
+    std.sys.Net.close_quiet(move listener)
+    over?
+}
+priv fn hosted(listener: std.os.Fd, post: std.sync.Channel<std.sys.Poller>, desk: Desk, limits: Limits, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> std.Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    match move try post.recv() { .Ok(poller) => try serve(listener, move poller, desk, limits, jobs, done), .Err(_) => .Ok(()) }
+}
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } {
+    loop {
+        match move try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) { .Ok(fd) => return move fd, .Err(_) => {} }
+    }
+}
+priv fn say(fd: std.os.Fd, text: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(fd, text) }
+/// Everything the server says until it hangs up.
+priv fn hear_out(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv(fd, mut got)) is .Ok(n) && n > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got.view_of())
+}
+priv fn tell_all(port: u16, text: str) -> str needs { std.sys.Net } {
+    let fd = connect(port)
+    say(fd, text)
+    hear_out(move fd)
+}
+priv const HEALTH: str = "GET /health HTTP/1.1\r\n\r\n"
+
+test "a client is told to go on, or what is wrong" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Stdio.Capture } { provide { Here } {
+        served(Limits {}) { port =>
+            let c = connect(port)
+            let body = "{\"code\":\"p = box(1,1,1)\"}"
+            say(c, "POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\n\r\n")
+            let first = std.bytes.Bytes.new()
+            while first.len() < 25 && (try std.sys.Net.recv_upto(c, mut first, 25 - first.len())) is .Ok(n) && n > 0 {}
+            assert std.text.from_utf8_lossy(first.view_of()) == "HTTP/1.1 100 Continue\r\n\r\n"
+            say(c, body)
+            assert hear_out(move c).starts_with("HTTP/1.1 200 OK\r\n")
+            assert tell_all(port, "POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n") == "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"error\":\"invalid Content-Length header\"}"
+        }?
+    } }
+}
+
+test "health, the language and wrong addresses are answered without a worker" {
+    let begun: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let gate: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
+        let over = try held_up(begun, gate)
+        std.sync.Channel.release(move begun)
+        std.sync.Channel.release(move gate)
+        over?
+    }
+}
+priv fn held_up(begun: std.sync.Channel<u64>, gate: std.sync.Channel<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } { provide { Held(begun, gate) } {
+        served(Limits {}) { port =>
+            let crowd = Vec.new_linear()
+            for i in 0..11 {
+                let c = connect(port)
+                say(c, "POST /v1/eval HTTP/1.1\r\nContent-Length: $i\r\n\r\n${"x".repeat(i)}")
+                crowd.push_linear(move c)
+                // The worker takes the first before the others fill the queue, and each is heard before the next one speaks.
+                if i == 0 { assert (begun.recv() ?? 1) == 0 } else { assert tell_all(port, HEALTH).starts_with("HTTP/1.1 200 ") }
+            }
+            assert tell_all(port, HEALTH).ends_with("{\"status\":\"ok\",\"version\":\"$VERSION\",\"workers\":1}")
+            assert tell_all(port, "GET /spec?topic=limits HTTP/1.1\r\n\r\n").contains("\r\nContent-Type: text/plain; charset=utf-8\r\n") && tell_all(port, "GET /spec?gbnf=1 HTTP/1.1\r\n\r\n").contains("::=")
+            assert tell_all(port, "GET /spec?topic=x HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 400 ") && tell_all(port, "GET /spec HTTP/1.1\r\n\r\n").ends_with(sc.lang.SPEC_PIPE) && tell_all(port, "GET /spec?dialect=compact HTTP/1.1\r\n\r\n").ends_with(sc.lang.SPEC_COMPACT)
+            assert tell_all(port, "PUT /x?y HTTP/1.1\r\n\r\n").ends_with("{\"error\":\"unknown route PUT /x?y; valid endpoints: GET /health, GET /spec, POST /v1/eval, POST /v1/process\",\"ok\":false}")
+            gate.close()
+            // One is worked on and eight wait, so the last two are turned away. Everybody else gets the answer to its own request.
+            let said = crowd_says(move crowd)
+            for i in 0..9 { assert said[10 - i].ends_with("\r\n\r\n/v1/eval $i") }
+            for i in 0..2 { assert said[i].starts_with("HTTP/1.1 503 Service Unavailable\r\n") && said[i].contains("\r\nRetry-After: 1\r\n") && said[i].ends_with("{\"error\":\"worker queue saturated\",\"ok\":false}") }
+        }?
+    } }
+}
+/// What each client hears, the last one first.
+priv fn crowd_says(move crowd: Vec<std.os.Fd>) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    crowd.reverse()
+    crowd.drain_with { move c => out.push(hear_out(move c)) }
+    out
+}
+
+test "a client that is too slow is told so, and makes room for others" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Stdio.Capture } { provide { Here } {
+        served(Limits { read_ns: 100_000_000 }) { port =>
+            for (text, says) in [("", "request read timeout"), ("GET /health HTTP/1.1\r\nX: 1", "request read timeout"), ("POST /v1/eval HTTP/1.1\r\nContent-Length: 9\r\n\r\n{", "request body read timeout")] {
+                assert tell_all(port, text).starts_with("HTTP/1.1 408 Request Timeout\r\n") && tell_all(port, text).ends_with("{\"error\":\"$says\"}")
+            }
+        }?
+        // With all places taken, whoever has kept the server waiting longest goes.
+        served(Limits { guests: 3 }) { port =>
+            let crowd = Vec.new_linear()
+            for _ in 0..5 {
+                let c = connect(port)
+                say(c, "GET /health HTTP/1.1\r\n")
+                crowd.push_linear(move c)
+            }
+            assert tell_all(port, HEALTH).starts_with("HTTP/1.1 200 ")
+            for i in 0..5 { if i >= 3 { say(crowd[i], "\r\n") } }
+            let said = crowd_says(move crowd)
+            for i in 0..5 { assert said[4 - i].starts_with(if i >= 3 { "HTTP/1.1 200 " } else { "HTTP/1.1 503 " }) }
+        }?
+        // And when all requests together are too large.
+        served(Limits { held: 100_000 }) { port =>
+            let slow = connect(port)
+            say(slow, "POST /v1/eval HTTP/1.1\r\nContent-Length: 70000\r\n\r\n${"x".repeat(60_000)}")
+            // The server takes what is there in two steps, one for each of these.
+            for _ in 0..2 { assert tell_all(port, HEALTH).starts_with("HTTP/1.1 200 ") }
+            assert tell_all(port, "POST /v1/eval HTTP/1.1\r\nContent-Length: 70000\r\n\r\n${"x".repeat(70_000)}").contains("invalid JSON")
+            assert hear_out(move slow).contains("too many requests at once")
+        }?
+    } }
+}
+
+test "clients of every kind leave the server standing" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Stdio.Capture } { provide { Here } {
+        served(Limits { read_ns: 300_000_000, guests: 20 }) { port =>
+            verify.property(seed: 8301, trials: 150) { mut t =>
+                let c = connect(port)
+                for piece in torn(mut t, scraps(mut t)) { let _ = try std.sys.Net.send(c, piece) }
+                if t.pick(3) == 0 { std.sys.Net.close_quiet(move c) } else {
+                    let _ = try std.sys.Net.shutdown_write(c)
+                    let said = hear_out(move c)
+                    assert said.is_empty() || said.starts_with("HTTP/1.1 ")
+                }
+                tell_all(port, HEALTH).starts_with("HTTP/1.1 200 ")
+            }
+        }?
+    } }
+}
+
+test "the arguments and the environment say how to serve" {
+    for (text, n) in [("0", 1u64), ("999999", 64), ("abc", 4), ("", 4), ("8", 8), ("-1", 4)] { assert read("--workers $text", "")?.workers == n && read("", text)?.workers == n }
+    let s = read("-b [::1]:9 -w 2 --timeout 0", "5")?
+    assert s == Setup { bind: "[::1]:9", workers: 2, limit_secs: 7 } && read("--timeout 30", "")? == Setup { bind: "127.0.0.1:8080", workers: 4, limit_secs: 30 }
+    assert with_env([], [("SANGUINE_BIND", "0.0.0.0:80")])?.bind == "0.0.0.0:80"
+}
+test "an argument that the server does not know, or a value that is missing, is refused" {
+    for (text, why) in [("-x", "unknown argument '-x'"), ("--binds [::1]:9", "unknown argument '--binds'"), ("-w 2 8080", "unknown argument '8080'"), ("--workers=2", "unknown argument '--workers=2'"), ("-w 2 --bind", "--bind requires a value")] {
+        let said = match try with_env([a.clone() for a in text.split(" ")], []) { .Ok(_) => "taken", .Err(e) => e.msg.clone() }
+        std.test.assert_eq(text, said, "$why (run `sanguine-server --help`)")
+    }
+}
+test "the help names every topic of the language" { assert HELP.contains("topic=${std.text.join(sc.lang.TOPICS.to_vec(), "|")}]") }
+priv fn read(args: str, workers: str) -> Setup fails { sc.Error } {
+    with_env([a.clone() for a in args.split(" ") if !args.is_empty()], [("SANGUINE_WORKERS", workers.clone()), ("SANGUINE_TIMEOUT_SECS", "7")])?
+}
+priv fn with_env(args: Vec<str>, env: [(str, str)]) -> Setup fails { sc.Error } { provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env) ?? std.sys.EnvMap.empty()) } { Setup.read(args, 4)? } }

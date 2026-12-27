@@ -1,0 +1,414 @@
+namespace sc.cdt
+
+/// No triangle.
+pub const NONE: u32 = 0xFFFFFFFF
+
+/// A flat triangulation that grows point by point and can be made to follow given edges.
+///
+/// Every decision about which side a point is on is exact, so no triangle ever turns over, however
+/// thin. Edges that were asked for carry a mark and are never swapped away.
+pub struct Cdt {
+    pub p: Vec<sc.V2>
+    /// Corners of each triangle, counter-clockwise.
+    pub t: Vec<[u32; 3]>
+    /// `nb[i][k]` is the triangle beyond the edge opposite corner `k` of triangle `i`, or `NONE`.
+    pub nb: Vec<[u32; 3]>
+    /// `mark[i][k]` names the fixed edge opposite corner `k`, zero for a free edge.
+    pub mark: Vec<[u32; 3]>
+    /// Some triangle at each point.
+    priv at: Vec<u32>
+    priv last: u32
+}
+
+/// The fixed edge that stands in the way of a new one.
+@derive(Copy, Eq, Show) pub struct Crossing { pub a: u32, pub b: u32, pub mark: u32 }
+
+@derive(Copy) priv enum Place { Corner(u32), Edge(u32), Inside, Outside }
+
+@inline priv fn next(k: u64) -> u64 { if k == 2 { 0 } else { k + 1 } }
+@inline priv fn prev(k: u64) -> u64 { if k == 0 { 2 } else { k - 1 } }
+
+/// Start from one counter-clockwise triangle that everything else must lie in.
+pub fn Cdt.new(a: sc.V2, b: sc.V2, c: sc.V2) -> sc.cdt.Cdt {
+    let d = sc.cdt.Cdt { p: [], t: [], nb: [], mark: [], at: [], last: 0 }
+    d.reset(a, b, c)
+    d
+}
+/// Start over, keeping the memory.
+pub fn Cdt.reset(mut d: sc.cdt.Cdt, a: sc.V2, b: sc.V2, c: sc.V2) {
+    d.p.clear()
+    d.t.clear()
+    d.nb.clear()
+    d.mark.clear()
+    d.at.clear()
+    d.p.push(a)
+    d.p.push(b)
+    d.p.push(c)
+    d.at.push(0)
+    d.at.push(0)
+    d.at.push(0)
+    d.t.push([0, 1, 2])
+    d.nb.push([sc.cdt.NONE, sc.cdt.NONE, sc.cdt.NONE])
+    d.mark.push([0, 0, 0])
+    d.last = 0
+}
+/// Start over with a triangle well clear of the box from `lo` to `hi`. Its corners are points 0, 1 and 2.
+pub fn Cdt.reset_around(mut d: sc.cdt.Cdt, lo: sc.V2, hi: sc.V2) {
+    let mid = lo.lerp(hi, 0.5)
+    let r = std.f64.max(hi.x - lo.x, hi.y - lo.y)
+    let far = 16.0 * (if r > 0.0 { r } else { std.f64.max(1.0, std.f64.max(std.f64.abs(mid.x), std.f64.abs(mid.y))) })
+    d.reset(sc.v2(mid.x - 2.0 * far, mid.y - far), sc.v2(mid.x + 2.0 * far, mid.y - far), sc.v2(mid.x, mid.y + 2.0 * far))
+}
+
+@inline priv fn Cdt.pt(d: sc.cdt.Cdt, v: u32) -> sc.V2 { d.p[v.to_u64()] }
+@inline priv fn Cdt.turn(d: sc.cdt.Cdt, a: u32, b: u32, c: u32) -> f64 { sc.cdt.orient2d(d.pt(a), d.pt(b), d.pt(c)) }
+/// Which corner of triangle `t` faces triangle `other`.
+@inline priv fn Cdt.facing(d: sc.cdt.Cdt, t: u32, other: u32) -> u64 {
+    let n = d.nb[t.to_u64()]
+    if n[0] == other { 0 } else if n[1] == other { 1 } else { 2 }
+}
+@inline priv fn Cdt.corner_of(d: sc.cdt.Cdt, t: u32, v: u32) -> u64 {
+    let c = d.t[t.to_u64()]
+    if c[0] == v { 0 } else if c[1] == v { 1 } else { 2 }
+}
+/// Tell the triangle beyond an edge that its neighbour there changed name.
+@inline priv fn Cdt.relink(mut d: sc.cdt.Cdt, t: u32, was: u32, now: u32) {
+    if t == sc.cdt.NONE { return }
+    let k = d.facing(t, was)
+    d.nb[t.to_u64()][k] = now
+}
+priv fn Cdt.set(mut d: sc.cdt.Cdt, t: u32, corners: [u32; 3], nb: [u32; 3], mark: [u32; 3]) {
+    let i = t.to_u64()
+    if i == d.t.len() {
+        d.t.push(corners)
+        d.nb.push(nb)
+        d.mark.push(mark)
+    } else {
+        d.t[i] = corners
+        d.nb[i] = nb
+        d.mark[i] = mark
+    }
+    for v in corners { d.at[v.to_u64()] = t }
+}
+
+/// Walk towards `q` and answer the triangle that holds it.
+priv fn Cdt.locate(d: sc.cdt.Cdt, q: sc.V2) -> (u32, Place) {
+    let t = d.last
+    let from = sc.cdt.NONE
+    let steps: u64 = 0
+    while steps < d.t.len() + 4 {
+        steps += 1
+        let (go, place) = d.look(t, from, q)
+        if go == t { return (t, place) }
+        // Outside the hull of a convex start only when the first triangle ends here.
+        if go == sc.cdt.NONE { return (t, .Outside) }
+        from = t
+        t = go
+    }
+    // Fixed edges can send a walk in circles; then look everywhere.
+    for i in 0..d.t.len() {
+        let (go, place) = d.look(i.to_u32(), sc.cdt.NONE, q)
+        if go == i.to_u32() { return (go, place) }
+    }
+    (0, .Outside)
+}
+/// Where `q` lies in triangle `t`, or the neighbour to look in next.
+priv fn Cdt.look(d: sc.cdt.Cdt, t: u32, from: u32, q: sc.V2) -> (u32, Place) {
+    let c = d.t[t.to_u64()]
+    let n = d.nb[t.to_u64()]
+    let zero: u64 = 0
+    let zeros: [u32; 2] = [0, 0]
+    for k in 0..3u64 {
+        // The edge just crossed cannot send the walk back.
+        if from != sc.cdt.NONE && n[k] == from { continue }
+        let s = sc.cdt.orient2d(d.pt(c[next(k)]), d.pt(c[prev(k)]), q)
+        if s < 0.0 { return (n[k], .Outside) }
+        if s == 0.0 {
+            if zero < 2 { zeros[zero] = k.to_u32() }
+            zero += 1
+        }
+    }
+    if zero == 0 { return (t, .Inside) }
+    if zero == 1 {
+        for v in c { if d.pt(v) == q { return (t, .Corner(v)) } }
+        return (t, .Edge(zeros[0]))
+    }
+    (t, .Corner(c[(3 - zeros[0] - zeros[1]).to_u64()]))
+}
+
+/// Add a point and return its number, or the number of a point already there. `.None` when it lies outside the start triangle.
+pub fn Cdt.insert(mut d: sc.cdt.Cdt, q: sc.V2) -> Option<u32> {
+    let (t, place) = d.locate(q)
+    match place {
+        .Outside => .None
+        .Corner(v) => .Some(v)
+        .Inside => {
+            let v = d.add_point(q)
+            d.split_inside(t, v)
+            .Some(v)
+        }
+        .Edge(k) => {
+            let v = d.add_point(q)
+            d.split_edge(t, k.to_u64(), v)
+            .Some(v)
+        }
+    }
+}
+priv fn Cdt.add_point(mut d: sc.cdt.Cdt, q: sc.V2) -> u32 {
+    d.p.push(q)
+    d.at.push(0)
+    (d.p.len() - 1).to_u32()
+}
+priv fn Cdt.split_inside(mut d: sc.cdt.Cdt, t: u32, v: u32) {
+    let c = d.t[t.to_u64()]
+    let n = d.nb[t.to_u64()]
+    let m = d.mark[t.to_u64()]
+    let u = d.t.len().to_u32()
+    let w = u + 1
+    d.set(t, [v, c[0], c[1]], [n[2], u, w], [m[2], 0, 0])
+    d.set(u, [v, c[1], c[2]], [n[0], w, t], [m[0], 0, 0])
+    d.set(w, [v, c[2], c[0]], [n[1], t, u], [m[1], 0, 0])
+    d.relink(n[0], t, u)
+    d.relink(n[1], t, w)
+    d.last = t
+    d.settle([(t, 0u32), (u, 0u32), (w, 0u32)])
+}
+priv fn Cdt.split_edge(mut d: sc.cdt.Cdt, t: u32, k: u64, v: u32) {
+    let c = d.t[t.to_u64()]
+    let n = d.nb[t.to_u64()]
+    let m = d.mark[t.to_u64()]
+    let a = c[next(k)]
+    let b = c[prev(k)]
+    let top = c[k]
+    let beyond = n[k]
+    let fixed = m[k]
+    let u = d.t.len().to_u32()
+    // t keeps the half at `a`, u takes the half at `b`.
+    if beyond == sc.cdt.NONE {
+        d.set(t, [v, top, a], [n[prev(k)], sc.cdt.NONE, u], [m[prev(k)], fixed, 0])
+        d.set(u, [v, b, top], [n[next(k)], t, sc.cdt.NONE], [m[next(k)], 0, fixed])
+        d.relink(n[next(k)], t, u)
+        d.last = t
+        d.settle([(t, 0u32), (u, 0u32)])
+        return
+    }
+    let j = d.facing(beyond, t)
+    let c2 = d.t[beyond.to_u64()]
+    let n2 = d.nb[beyond.to_u64()]
+    let m2 = d.mark[beyond.to_u64()]
+    let low = c2[j]
+    let w = u + 1
+    d.set(t, [v, top, a], [n[prev(k)], beyond, u], [m[prev(k)], fixed, 0])
+    d.set(u, [v, b, top], [n[next(k)], t, w], [m[next(k)], 0, fixed])
+    // Seen from the far side the edge runs from b to a.
+    d.set(beyond, [v, a, low], [n2[next(j)], w, t], [m2[next(j)], 0, fixed])
+    d.set(w, [v, low, b], [n2[prev(j)], u, beyond], [m2[prev(j)], fixed, 0])
+    d.relink(n[next(k)], t, u)
+    d.relink(n2[prev(j)], beyond, w)
+    d.last = t
+    d.settle([(t, 0u32), (u, 0u32), (beyond, 0u32), (w, 0u32)])
+}
+
+/// Swap the edge opposite corner `k` of `t` for the other diagonal of the two triangles beside it.
+/// Afterwards `t` and its old neighbour both hold the old corner `k` as their first corner.
+priv fn Cdt.flip(mut d: sc.cdt.Cdt, t: u32, k: u64) -> u32 {
+    let u = d.nb[t.to_u64()][k]
+    let j = d.facing(u, t)
+    let c = d.t[t.to_u64()]
+    let n = d.nb[t.to_u64()]
+    let m = d.mark[t.to_u64()]
+    let n2 = d.nb[u.to_u64()]
+    let m2 = d.mark[u.to_u64()]
+    let v = c[k]
+    let a = c[next(k)]
+    let b = c[prev(k)]
+    let far = d.t[u.to_u64()][j]
+    // In u the corner after `far` is b, the one before it is a.
+    d.set(t, [v, a, far], [n2[next(j)], u, n[prev(k)]], [m2[next(j)], 0, m[prev(k)]])
+    d.set(u, [v, far, b], [n2[prev(j)], n[next(k)], t], [m2[prev(j)], m[next(k)], 0])
+    d.relink(n2[next(j)], u, t)
+    d.relink(n[next(k)], t, u)
+    u
+}
+/// Can the edge opposite corner `k` of `t` be swapped without turning a triangle over?
+priv fn Cdt.can_flip(d: sc.cdt.Cdt, t: u32, k: u64) -> bool {
+    let u = d.nb[t.to_u64()][k]
+    if u == sc.cdt.NONE || d.mark[t.to_u64()][k] != 0 { return false }
+    let c = d.t[t.to_u64()]
+    let far = d.t[u.to_u64()][d.facing(u, t)]
+    d.turn(c[k], c[next(k)], far) > 0.0 && d.turn(c[k], far, c[prev(k)]) > 0.0
+}
+/// Swap edges outwards from the given ones until every free edge has the rounder pair of triangles.
+priv fn Cdt.settle(mut d: sc.cdt.Cdt, start: [(u32, u32)]) {
+    let todo: Vec<(u32, u32)> = start.to_vec()
+    while todo.try_pop() is .Some(e) {
+        let t = e.0
+        let k = e.1.to_u64()
+        let u = d.nb[t.to_u64()][k]
+        if u == sc.cdt.NONE || d.mark[t.to_u64()][k] != 0 { continue }
+        let c = d.t[t.to_u64()]
+        let far = d.t[u.to_u64()][d.facing(u, t)]
+        if !in_circle(d.pt(c[0]), d.pt(c[1]), d.pt(c[2]), d.pt(far)) || !d.can_flip(t, k) { continue }
+        let other = d.flip(t, k)
+        todo.push((t, 0))
+        todo.push((other, 0))
+    }
+}
+
+/// The triangle that has the edge from `a` to `b` in its own direction, and the corner opposite it.
+pub fn Cdt.find_edge(d: sc.cdt.Cdt, a: u32, b: u32) -> Option<(u32, u32)> {
+    let start = d.at[a.to_u64()]
+    let t = start
+    loop {
+        let k = d.corner_of(t, a)
+        if d.t[t.to_u64()][next(k)] == b { return .Some((t, prev(k).to_u32())) }
+        t = d.nb[t.to_u64()][next(k)]
+        if t == start { return .None }
+        if t == sc.cdt.NONE { break }
+    }
+    // Hit the rim: go round the other way.
+    t = d.nb[start.to_u64()][prev(d.corner_of(start, a))]
+    while t != sc.cdt.NONE {
+        let k = d.corner_of(t, a)
+        if d.t[t.to_u64()][next(k)] == b { return .Some((t, prev(k).to_u32())) }
+        t = d.nb[t.to_u64()][prev(k)]
+    }
+    .None
+}
+priv fn Cdt.fix(mut d: sc.cdt.Cdt, a: u32, b: u32, mark: u32) -> bool {
+    for (x, y) in [(a, b), (b, a)] {
+        if d.find_edge(x, y) is .Some(e) {
+            let t = e.0
+            let k = e.1.to_u64()
+            d.mark[t.to_u64()][k] = mark
+            let u = d.nb[t.to_u64()][k]
+            if u != sc.cdt.NONE { d.mark[u.to_u64()][d.facing(u, t)] = mark }
+            return true
+        }
+    }
+    false
+}
+
+/// Make the straight line from `a` to `b` run along edges and give them `mark`, which must not be zero.
+/// A point exactly on the line splits it. Fails when an edge fixed earlier stands in the way.
+pub fn Cdt.constrain(mut d: sc.cdt.Cdt, a: u32, b: u32, mark: u32) fails { sc.cdt.Crossing } {
+    let from = a
+    while from != b {
+        if d.fix(from, b, mark) { return }
+        let crossed: Vec<(u32, u32)> = []
+        let to = d.trace(from, b, mut crossed)?
+        d.clear_way(from, to, move crossed)
+        let _ = d.fix(from, to, mark)
+        from = to
+    }
+}
+/// List the edges between `from` and the first point met on the way to `b`, and answer that point.
+priv fn Cdt.trace(d: sc.cdt.Cdt, from: u32, b: u32, mut crossed: Vec<(u32, u32)>) -> u32 fails { sc.cdt.Crossing } {
+    let (t, k) = d.first_towards(from, b)
+    let c = d.t[t.to_u64()]
+    let right = c[next(k)]
+    let left = c[prev(k)]
+    if d.turn(from, b, right) == 0.0 { return right }
+    if d.turn(from, b, left) == 0.0 { return left }
+    let facing = k
+    loop {
+        let m = d.mark[t.to_u64()][facing]
+        if m != 0 { fail sc.cdt.Crossing { a: right, b: left, mark: m } }
+        crossed.push((right, left))
+        let u = d.nb[t.to_u64()][facing]
+        let j = d.facing(u, t)
+        let far = d.t[u.to_u64()][j]
+        if far == b { return b }
+        let s = d.turn(from, b, far)
+        if s == 0.0 { return far }
+        // Leave through the edge that the line crosses next.
+        if s > 0.0 {
+            left = far
+            facing = d.corner_of(u, crossed[crossed.len() - 1].1)
+        } else {
+            right = far
+            facing = d.corner_of(u, crossed[crossed.len() - 1].0)
+        }
+        t = u
+    }
+}
+/// The triangle at `from` that the line to `b` enters, or one with a corner on that line ahead of `from`.
+priv fn Cdt.first_towards(d: sc.cdt.Cdt, from: u32, b: u32) -> (u32, u64) {
+    let start = d.at[from.to_u64()]
+    let t = start
+    let back = false
+    loop {
+        let k = d.corner_of(t, from)
+        let c = d.t[t.to_u64()]
+        // The triangle is less than a half turn wide, so the line lies in it exactly when neither side says no.
+        if d.turn(from, c[next(k)], b) >= 0.0 && d.turn(from, c[prev(k)], b) <= 0.0 { return (t, k) }
+        t = d.nb[t.to_u64()][if back { prev(k) } else { next(k) }]
+        if t == sc.cdt.NONE && !back {
+            back = true
+            t = d.nb[start.to_u64()][prev(d.corner_of(start, from))]
+        }
+        if t == sc.cdt.NONE || (t == start && !back) { return (start, d.corner_of(start, from)) }
+    }
+}
+/// Swap edges until none of `crossed` lies between `from` and `to`, then round off the new triangles.
+priv fn Cdt.clear_way(mut d: sc.cdt.Cdt, from: u32, to: u32, move crossed: Vec<(u32, u32)>) {
+    let made: Vec<(u32, u32)> = []
+    let head: u64 = 0
+    while head < crossed.len() {
+        let (a, b) = crossed[head]
+        head += 1
+        let .Some(e) = d.find_edge(a, b) else { continue }
+        if !d.can_flip(e.0, e.1.to_u64()) {
+            crossed.push((a, b))
+            continue
+        }
+        let v = d.t[e.0.to_u64()][e.1.to_u64()]
+        let u = d.flip(e.0, e.1.to_u64())
+        let far = d.t[u.to_u64()][1]
+        let across = v != from && v != to && far != from && far != to && (d.turn(from, to, v) > 0.0) != (d.turn(from, to, far) > 0.0)
+        if across { crossed.push((v, far)) } else { made.push((v, far)) }
+    }
+    let _ = d.fix(from, to, 1)
+    // The new edge splits the swept strip, so each side settles on its own.
+    let changed = true
+    while changed {
+        changed = false
+        for e in mut made {
+            let .Some(at) = d.find_edge(e.0, e.1) else { continue }
+            let t = at.0
+            let k = at.1.to_u64()
+            let u = d.nb[t.to_u64()][k]
+            if u == sc.cdt.NONE || !d.can_flip(t, k) { continue }
+            let c = d.t[t.to_u64()]
+            let far = d.t[u.to_u64()][d.facing(u, t)]
+            if !in_circle(d.pt(c[0]), d.pt(c[1]), d.pt(c[2]), d.pt(far)) { continue }
+            let v = c[k]
+            let _ = d.flip(t, k)
+            e = (v, far)
+            changed = true
+        }
+    }
+}
+
+/// Number the patches that fixed edges cut the drawing into. Answers the patch of each triangle and how many there are.
+pub fn Cdt.regions(d: sc.cdt.Cdt) -> (Vec<u32>, u64) {
+    let out = Vec.filled(d.t.len(), sc.cdt.NONE)
+    let count: u64 = 0
+    let todo: Vec<u32> = []
+    for i in 0..d.t.len() {
+        if out[i] != sc.cdt.NONE { continue }
+        let id = count.to_u32()
+        count += 1
+        out[i] = id
+        todo.push(i.to_u32())
+        while todo.try_pop() is .Some(t) {
+            for k in 0..3u64 {
+                let u = d.nb[t.to_u64()][k]
+                if u == sc.cdt.NONE || d.mark[t.to_u64()][k] != 0 || out[u.to_u64()] != sc.cdt.NONE { continue }
+                out[u.to_u64()] = id
+                todo.push(u)
+            }
+        }
+    }
+    (move out, count)
+}

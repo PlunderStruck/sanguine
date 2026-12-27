@@ -1,0 +1,216 @@
+namespace sc.step
+
+/// How long one model unit is. 0.001 writes millimetres, 0.0254 inches.
+@derive(Copy) pub struct Options { pub meters_per_unit: f64 = 1.0 }
+/// One body of a scene. `group` places it in nested assemblies, as in `gearbox/shafts`.
+pub struct Part { pub name: view str, pub mesh: view sc.Mesh, pub group: str = "" }
+
+/// A written body: its entity, and the faces with their materials.
+struct Written { id: u64, faces: Vec<(u64, u16)>, solid: bool }
+
+/// Write a mesh as an exact solid: its curved faces become real cylinders, cones, spheres and
+/// tori with true edges, and everything else flat faces.
+pub fn write(m: sc.Mesh, o: sc.step.Options = sc.step.Options {}) -> str needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("cannot export empty mesh to STEP") }
+    sc.step.write_scene([sc.step.Part { name: "sanguine_solid", mesh: m }], o)?
+}
+/// The same as `write`, as the bytes of a file.
+pub fn write_bytes(m: sc.Mesh, o: sc.step.Options = sc.step.Options {}) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.verts.is_empty() || m.faces.is_empty() { fail sc.err("cannot export empty mesh to STEP") }
+    sc.step.scene_bytes([sc.step.Part { name: "sanguine_solid", mesh: m }], o)?
+}
+
+/// Write several bodies to one file. More than one, or any group, makes an assembly.
+pub fn write_scene(parts: [sc.step.Part], o: sc.step.Options = sc.step.Options {}) -> str needs { std.tasks.Tasks } fails { sc.Error } {
+    std.text.from_utf8(sc.step.scene_bytes(parts, o)?) ?? { fail sc.err("STEP text is not valid text") }
+}
+/// The same as `write_scene`, as the bytes of a file.
+pub fn scene_bytes(parts: [sc.step.Part], o: sc.step.Options = sc.step.Options {}) -> Vec<u8> needs { std.tasks.Tasks } fails { sc.Error } {
+    let full = [i for i in 0..parts.len() if parts[i].mesh.verts.len() > 0 && parts[i].mesh.faces.len() > 0]
+    if full.is_empty() { fail sc.err("cannot export empty scene to STEP") }
+    let grouped = full.any { i => path_of(parts[i].group).len() > 0 }
+    let name = if full.len() > 1 || grouped { "sanguine_scene" } else { "sanguine_part" }
+    let out = Out { text: std.bytes.Bytes.new() }
+    let all = sc.Aabb.empty()
+    for i in full { all = all.join(parts[i].mesh.aabb()) }
+    let size = all.size()
+    heading(mut out, name, o.meters_per_unit, std.f64.max(size.x, std.f64.max(size.y, size.z)))
+    let exact = std.tasks.par_map_dynamic(full, 1) { i => try bodies(parts[i].mesh, parts[i].name) }
+    let written: Vec<Vec<Written>> = []
+    for r in move exact {
+        let all = (move r)?
+        let part = parts[full[written.len()]]
+        written.push(write_body(mut out, part.name, part.mesh, all)?)
+    }
+    if name == "sanguine_part" {
+        let rep = write_shape(mut out, name, written[0], .None)
+        let _ = out.begin("SHAPE_DEFINITION_REPRESENTATION(#8,")
+        out.ref_to(rep)
+        out.end()
+        let _ = out.begin("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#4)")
+        out.end()
+    } else { assemble(mut out, name, parts, full, written) }
+    paint(mut out, parts, full, written)
+    out.say("ENDSEC;\nEND-ISO-10303-21;\n")
+    out.text.into_vec()
+}
+priv fn path_of(group: str) -> Vec<str> { [s.trim().clone() for s in group.split("/") if !s.trim().is_empty()] }
+
+/// The file tells how exact it is. Other programs draw curves again that loosely, so it must not claim less than is true:
+/// a thousandth of a millimetre is wide enough for the narrow strips of a small part to cross. No program works finer
+/// than a ten millionth.
+priv fn accuracy(size: f64, unit: f64) -> f64 { std.f64.clamp(1e-7 * size * unit, 1e-10, 1e-6) / unit }
+priv fn heading(mut o: Out, name: str, unit: f64, size: f64) {
+    o.say("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Sanguine Manifold Solid B-Rep'),'2;1');\nFILE_NAME('$name.step','2026-12-03T00:00:00',('sanguine'),('${sc.fmt.PRODUCER}'),'sanguine','sanguine','');\n")
+    o.say("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
+    o.say("#1=APPLICATION_CONTEXT('automotive design');\n#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n")
+    o.say("#4=PRODUCT('$name','$name','',(#3));\n#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
+    o.say(length_unit(unit))
+    let accuracy = std.text.fmt_f64_sci(accuracy(size, unit), 1).replace("e-0", "E-").replace("e+0", "E").replace("e", "E")
+    o.say("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($$,.RADIAN.));\n#11=(NAMED_UNIT(*)SI_UNIT($$,.STERADIAN.)SOLID_ANGLE_UNIT());\n#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE($accuracy),#9,'distance_accuracy_value','');\n")
+    o.say("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n")
+}
+/// Metric units have names of their own in the format. Any other is defined by its millimetres.
+priv fn length_unit(unit: f64) -> str {
+    for (size, prefix) in [(1.0f64, "$$"), (1e-2, ".CENTI."), (1e-3, ".MILLI."), (1e-6, ".MICRO.")] {
+        if std.f64.abs(unit - size) <= 1e-9 * size { return "#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($prefix,.METRE.));\n" }
+    }
+    let name = if std.f64.abs(unit - 0.0254) < 1e-9 { "INCH" } else if std.f64.abs(unit - 0.3048) < 1e-9 { "FOOT" } else { "MODEL_UNIT" }
+    let mm = sc.num(std.f64.round(unit * 1e12) / 1e9)
+    if !mm.contains(".") { mm.push(".") }
+    "#9=(CONVERSION_BASED_UNIT('$name',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE($mm),#16);\n#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+}
+
+/// The representation that holds a part's bodies, and its own frame inside an assembly.
+priv fn write_shape(mut o: Out, name: str, bodies: [Written], frame: Option<u64>) -> u64 {
+    // The format has separate kinds of representation for solids and for open sheets.
+    let kind = if bodies.all({ b => b.solid }) { "ADVANCED_BREP_SHAPE_REPRESENTATION" }
+        else if bodies.any({ b => b.solid }) { "SHAPE_REPRESENTATION" }
+        else { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" }
+    let items = [b.id for b in bodies]
+    if frame is .Some(f) { items.push(f) }
+    let id = o.begin("$kind('$name',(")
+    o.refs(items)
+    o.say("),#13")
+    o.end()
+    id
+}
+
+/// A product inside an assembly: its definition, representation and frame.
+@derive(Copy) priv struct Seat { product: u64, definition: u64, shape: u64, frame: u64 }
+
+/// Hang every part under the scene, inside a sub-assembly for each step of its group path.
+priv fn assemble(mut o: Out, name: str, parts: [sc.step.Part], full: [u64], written: [Vec<Written>]) {
+    let axes = [o.point(sc.ZERO), o.direction(sc.AXIS_Z), o.direction(sc.AXIS_X)]
+    let top = Seat { product: 4, definition: 7, frame: frame_of(mut o, "world", axes), shape: 0 }
+    top.shape = write_shape(mut o, name, [], .Some(top.frame))
+    let _ = o.begin("SHAPE_DEFINITION_REPRESENTATION(#8,")
+    o.ref_to(top.shape)
+    o.end()
+    let products: Vec<u64> = [top.product]
+    let groups: Map<str, Seat> = Map.new()
+    for k in 0..full.len() {
+        let part = parts[full[k]]
+        let parent = top
+        let path = ""
+        for step in path_of(part.group) {
+            path.push("/")
+            path.push(step)
+            parent = groups.get(path) ?? {
+                let seat = seat_in(mut o, parent, quoted(step), axes, [])
+                products.push(seat.product)
+                groups.insert(path.clone(), seat)
+                seat
+            }
+        }
+        products.push(seat_in(mut o, parent, quoted(part.name), axes, written[k]).product)
+    }
+    let _ = o.begin("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(")
+    o.refs(products)
+    o.say(")")
+    o.end()
+}
+priv fn frame_of(mut o: Out, name: str, axes: [u64]) -> u64 {
+    let id = o.begin("AXIS2_PLACEMENT_3D('$name',")
+    o.refs(axes)
+    o.end()
+    id
+}
+/// Define a product and place it in its parent. Every frame is the world's, since parts are
+/// written where they stand.
+priv fn seat_in(mut o: Out, parent: Seat, name: str, axes: [u64], bodies: [Written]) -> Seat {
+    let product = o.begin("PRODUCT('$name','$name','',(#3)")
+    o.end()
+    let formation = o.begin("PRODUCT_DEFINITION_FORMATION('','',#$product")
+    o.end()
+    let definition = o.begin("PRODUCT_DEFINITION('design','',#$formation,#6")
+    o.end()
+    let own = o.begin("PRODUCT_DEFINITION_SHAPE('','',#$definition")
+    o.end()
+    let frame = frame_of(mut o, name, axes)
+    let shape = if bodies.is_empty() {
+        let id = o.begin("SHAPE_REPRESENTATION('$name',(#$frame),#13")
+        o.end()
+        id
+    } else { write_shape(mut o, name, bodies, .Some(frame)) }
+    let _ = o.begin("SHAPE_DEFINITION_REPRESENTATION(#$own,#$shape")
+    o.end()
+    let move_in = o.begin("ITEM_DEFINED_TRANSFORMATION('','',#${parent.frame},#$frame")
+    o.end()
+    let relation = o.begin("(REPRESENTATION_RELATIONSHIP('','',#$shape,#${parent.shape})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$move_in)SHAPE_REPRESENTATION_RELATIONSHIP()")
+    o.end()
+    let use_of = o.begin("NEXT_ASSEMBLY_USAGE_OCCURRENCE('$name','$name','',#${parent.definition},#$definition,$$")
+    o.end()
+    let placed = o.begin("PRODUCT_DEFINITION_SHAPE('','',#$use_of")
+    o.end()
+    let _ = o.begin("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$relation,#$placed")
+    o.end()
+    Seat { product, definition, shape, frame }
+}
+
+/// Colour the bodies whose meshes have materials: a body of one material as a whole, any other
+/// face by face.
+priv fn paint(mut o: Out, parts: [sc.step.Part], full: [u64], written: [Vec<Written>]) {
+    let styles: Map<str, u64> = Map.new()
+    let items: Vec<u64> = []
+    for k in 0..full.len() {
+        let mats = parts[full[k]].mesh.materials
+        if mats.is_empty() { continue }
+        for b in written[k] {
+            let one = b.faces.all { f => f.1 == b.faces[0].1 }
+            let painted: Vec<(u64, u16)> = if one { [(b.id, b.faces[0].1)] } else { b.faces.clone() }
+            for (id, mat) in painted {
+                let m = mats[std.num.min(mat.to_u64(), mats.len() - 1)]
+                let name = quoted(m.name)
+                let style = style_of(mut o, name, m.color, mut styles)
+                items.push(o.begin("STYLED_ITEM('$name',(#$style),#$id"))
+                o.end()
+            }
+        }
+    }
+    if items.is_empty() { return }
+    let _ = o.begin("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(")
+    o.refs(items)
+    o.say("),#13")
+    o.end()
+}
+priv fn style_of(mut o: Out, name: str, rgba: [f32; 4], mut styles: Map<str, u64>) -> u64 {
+    let color = "'$name'"
+    for i in 0..3u64 {
+        color.push(",")
+        color.push(sc.fixed(rgba[i].to_f64(), 6))
+    }
+    if styles.lookup(color) is .Some(known) { return known }
+    let id = o.begin("COLOUR_RGB($color")
+    o.end()
+    for start in ["FILL_AREA_STYLE_COLOUR('',", "FILL_AREA_STYLE('',(", "SURFACE_STYLE_FILL_AREA(", "SURFACE_SIDE_STYLE('',(",
+        "SURFACE_STYLE_USAGE(.BOTH.,", "PRESENTATION_STYLE_ASSIGNMENT(("] {
+        let next = o.begin(start)
+        o.ref_to(id)
+        if start.ends_with("((") || start.ends_with(",(") { o.say(")") }
+        o.end()
+        id = next
+    }
+    styles.insert(color, id)
+    id
+}
