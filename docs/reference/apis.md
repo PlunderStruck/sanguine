@@ -6,7 +6,7 @@ All interfaces run the same language and give the same report. [Language, units 
 
 `sanguine-mcp [--root DIR]... [--log FILE] [--max-faces N] [--max-import-bytes N]` speaks JSON-RPC 2.0 on standard input and output, one message on each line.
 
-- **Name and version:** `sanguine-mcp`, `0.7.1`.
+- **Name and version:** `sanguine-mcp`, `0.7.2`.
 - **Protocol versions:** `2024-11-05`, `2025-06-18` and `2025-11-25`. The server answers with the one the client asks for. For any other it answers `2024-11-05`.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`. `notifications/cancelled` stops a running script. The scene is then as it was before.
 - **Prompts:** `print-ready-part`, `visual-review`, `assembly-check`.
@@ -156,7 +156,7 @@ After a crash inside the engine (`WebAssembly.RuntimeError`) its sessions are go
 
 | Request | Answer |
 | --- | --- |
-| `GET /health` | `{"status":"ok","version":"0.7.1","workers":4}` |
+| `GET /health` | `{"status":"ok","version":"0.7.2","workers":4}` |
 | `GET /spec` | the language description. `?topic=NAME` gives a chapter, `?gbnf=1` the grammar, `?dialect=compact` the short dialect |
 | `POST /v1/eval` | runs a script |
 | `POST /v1/process` | converts one mesh |
