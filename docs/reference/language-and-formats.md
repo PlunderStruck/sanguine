@@ -47,6 +47,9 @@ ERR: line 1: cube(): unknown function 'cube' (did you mean 'box'?); note: box is
 | `len(list)`, `sum(list)` | count and add |
 | `rand(i, seed=0)` | a number from 0 up to 1. The same whole numbers give the same result every time |
 | `noise(x, y=0, z=0, seed=0)` | smooth noise |
+| `p[0]`, `p[-1]`, `p[1:]`, `p[::-1]` | one item, the last, all but the first, and the list backwards |
+| `vadd(a, b)`, `vsub(a, b)`, `vmul(a, k)` | points and lists of numbers, number by number |
+| `dot(a, b)`, `cross(a, b)`, `vunit(a)`, `dist(a, b)`, `lerp(a, b, t)` | products, direction with length 1, distance, and the point between |
 | `"tile_" + i` | joins text and numbers |
 | `pi` | 3.14159... |
 
@@ -56,6 +59,7 @@ assert -1 % 3 == 2
 assert round(2.5) == 3
 assert abs(sin(rad(30)) - 0.5) < 0.000001
 assert sum([1, 2, 3]) == len([4, 5, 6]) * 2
+assert vadd((1, 2, 3), [3, 2, 1]) == [4, 4, 4] and dist((0, 0, 0), (3, 4, 0)) == 5
 tiles = box(0.9, 0.9, 0.1, at=[(i % 3, i // 3, 0) for i in range(12)])
 ```
 
@@ -75,7 +79,8 @@ A mesh is made of flat faces. All of these take `at=(x, y, z)` or a list of plac
 | `revolve([(r, z), ...], segs=32)` | turns an outline around Z. It closes itself at the axis. Repeat the first point to get a ring |
 | `extrude2d([(x, y), ...], d0, d1, holes=, plane="xy")` | an outline with thickness. `plane` can be `"xz"` or `"yz"` |
 | `loft([(z, [(x, y), ...]), ...])` | a skin over outlines at several heights |
-| `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness |
+| `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals |
+| `beam(points, dir=(0, 1, 0), before=, behind=)` | a solid that covers an outline as it is seen from one side, to cut lamps and windows. `width=` takes a line. `eye=` or `camera=` see it with perspective |
 | `facets(points, faces, t=)` | a solid from corners and faces |
 | `tube([(x, y, z), ...], r=)` | a round tube along points |
 | `arc_tube(center=, rx=, rz=, start=-90, end=90, r=)` | a tube along part of an ellipse |
@@ -118,7 +123,8 @@ Two gears fit together when they have the same `module` and stand `module * (z1 
 | `rect2d(w, h, r=0)`, `circle2d(r)`, `ellipse2d(rx, ry)`, `slot2d(length, width)`, `regpoly2d(n, r)` | an outline. All take `at=(x, y)` |
 | `fillet2d(r)`, `chamfer2d(d)`, `offset2d(d, join="miter")` | the outline with round or cut corners, or larger. `fillet2d([(x, y, r), ...])` rounds each corner on its own |
 | `union2d(b)`, `cut2d(b)`, `intersect2d(b)` | two outlines together |
-| `bezier(points, segs=24)`, `nurbs(points, degree=3, segs=32, weights=)` | a smooth path in space |
+| `bezier(points, segs=24)`, `nurbs(points, degree=3, segs=32, weights=)` | a smooth path in space, drawn towards the points |
+| `spline(points, segs=12, closed=false)` | a smooth path through all the points, flat or in space |
 
 ```sanguine
 units("mm")
@@ -244,7 +250,7 @@ assert clearance(case, door) < 0.001, "the door touches the case"
 | `group("a/b")`, `pivot=` | puts the part under parents in GLB files. `pivot` is `"origin"`, `"center"`, `"base"` or a point, such as a hinge |
 | `inst(mesh, at=[...], rot=, scale=, group=, name=)` | many copies that share one mesh. Without `name=` they are named after the part (`bolt`), and a second set in the same script gets a number (`bolt2`) |
 | `pivot("base")` | origin of the parts in GLB files, for all parts or after `\|` for one |
-| `camera(eye, target, fov=35, name="front")` | a view for `--view camera:front` |
+| `camera(eye, target, fov=35, name="front")` | a view for `--view camera:front`. `size=(w, h)` is that of the photo it belongs to, for `beam(camera=)` |
 | `intent("seated")` | says that a contact is meant, so `lint` does not warn. Also `"reveal"`, `"display"` and `"sheet"` |
 | `checkpoint("a")`, `rollback("a")`, `undo()` | go back within a script or a session |
 | `load_scene("file.glb")` | loads parts, names and groups. `frames=true` keeps the turned frames of the groups |
@@ -306,10 +312,10 @@ A GLB file of the whole scene then holds the skeleton and the movements. In ever
 | --- | --- |
 | Statements in one script | 4096, on the HTTP server 1024 |
 | Faces of one part | 200000, more with `--max-faces` |
-| Numbers in one `range()`, steps in all lists | 2048 and 32768 |
+| Items in one list, steps in all lists | 16384 and 1048576 |
 | Places in one `at=[...]`, or tools times places in one `cut` | 512 |
 | Copies in `array` and `radial` | 256, or 64 when they overlap. Use `inst` for more |
-| Functions inside functions, all calls | 16 and 8192 |
+| Functions inside functions, all calls | 16 and 262144 |
 | `subsurf` levels, `icosphere` subdiv, `bevel` segs | 4, 5 and 8 |
 | Size and faces of a loaded file | 32 MB and 200000, more with options |
 

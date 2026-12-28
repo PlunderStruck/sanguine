@@ -1,0 +1,91 @@
+namespace sc.prim
+
+/// Where a beam is seen from: from far away, looking along a direction, or from one point.
+@derive(Copy, Eq, Show) pub enum Seen { Along(sc.V3), From(sc.V3) }
+/// How far a beam reaches from what it was drawn on: towards the viewer and away from them. Without a number it is as
+/// much as the outline is large.
+@derive(Copy) pub struct Reach { pub before: Option<f64> = .None, pub behind: Option<f64> = .None }
+
+/// The way from one place to another, of length 1.
+priv fn along(a: sc.V2, b: sc.V2) -> sc.V2 { let d = b.sub(a); d.scale(1.0 / d.len()) }
+/// A line with a width, as an outline. Its corners are mitred, but no farther out than twice the width.
+priv fn band(line: [sc.V2], width: f64) -> Vec<Vec<sc.V2>> fails { sc.Error } {
+    let at: Vec<sc.V2> = []
+    for p in line { if at.is_empty() || p.sub(at[at.len() - 1]).len() > 1e-9 * width { at.push(p) } }
+    let n = at.len()
+    if n < 2 { fail sc.err("beam: a line needs at least 2 places") }
+    let half = 0.5 * width
+    let (left, right): (Vec<sc.V2>, Vec<sc.V2>) = ([], [])
+    for i in 0..n {
+        let a = if i > 0 { along(at[i - 1], at[i]) } else { along(at[0], at[1]) }
+        let b = if i + 1 < n { along(at[i], at[i + 1]) } else { a }
+        let (p, q) = (sc.v2(-a.y, a.x), sc.v2(-b.y, b.x))
+        let mid = p.add(q)
+        let turn = mid.len()
+        if turn < 1.0 {
+            // A sharp turn: two flat corners rather than one long spike.
+            for s in [p, q] { left.push(at[i].add(s.scale(half))); right.push(at[i].sub(s.scale(half))) }
+            continue
+        }
+        let out = mid.scale(2.0 * half / (turn * turn))
+        left.push(at[i].add(out))
+        right.push(at[i].sub(out))
+    }
+    right.reverse()
+    left.append_move(move right)
+    sc.sketch.filled([left])?
+}
+
+/// A solid that covers an outline when seen from `seen`, and nothing else: along a direction a prism, from a point a
+/// pyramid without its tip. `at` are the places of the outline in space, whose own depths only say where the solid lies.
+/// With a `width`, `at` is an open line that the solid follows.
+pub fn beam(at: [sc.V3], seen: sc.prim.Seen, width: Option<f64>, reach: sc.prim.Reach, op_id: u32) -> sc.Mesh fails { sc.Error } {
+    if at.len() < (if width.is_some() { 2 } else { 3 }) { fail sc.err(if width.is_some() { "beam: a line needs at least 2 places" } else { "beam: an outline needs at least 3 places. For an open line give its width=" }) }
+    for p in at { if !p.is_finite() { fail sc.err("beam: the places must be finite") } }
+    let size = sc.Aabb.of(at).size().len()
+    let (before, behind) = (reach.before ?? size, reach.behind ?? size)
+    for x in [before, behind] { if !std.f64.is_finite(x) || x < 0.0 { fail sc.err("beam: before and behind must be 0 or more") } }
+    if width is .Some(w) && !(w > 0.0 && std.f64.is_finite(w)) { fail sc.err("beam: width must be above 0") }
+    let middle = sc.ZERO
+    for p in at { middle = middle.add_scaled(p, 1.0 / at.len().to_f64()) }
+    let (ahead, eye) = match seen { .Along(d) => (d, sc.ZERO), .From(e) => (middle.sub(e), e) }
+    if ahead.len_sq() < 1e-24 || !ahead.is_finite() { fail sc.err("beam: it needs a direction to look in") }
+    ahead = ahead.normalized()
+    let side = (if std.f64.abs(ahead.z) < 0.9 { ahead.cross(sc.AXIS_Z) } else { ahead.cross(sc.AXIS_X) }).normalized()
+    let up = ahead.cross(side)
+    let deep = [p.sub(eye).dot(ahead) for p in at]
+    let (near, far, sum) = (std.f64.INFINITY, std.f64.NEG_INFINITY, 0.0f64)
+    for d in deep { near = sc.lesser(near, d); far = sc.greater(far, d); sum += d }
+    let mean = sum / at.len().to_f64()
+    let wide = seen is .From(_)
+    if wide && near <= 1e-6 * mean { fail sc.err("beam: a place lies beside or behind the eye") }
+    let flat = [if wide { sc.v2(at[i].sub(eye).dot(side) / deep[i], at[i].sub(eye).dot(up) / deep[i]) } else { sc.v2(at[i].dot(side), at[i].dot(up)) } for i in 0..at.len()]
+    // From a point the outline is held in slopes, which are small numbers for a far one: measure it at its own distance.
+    let k = if wide { mean } else { 1.0 }
+    for p in mut flat { p = p.scale(k) }
+    let (from, to) = (near - before, far + behind)
+    if wide { from = sc.greater(from, 0.02 * near) }
+    if to - from <= 1e-9 * sc.greater(size, 1e-9) { fail sc.err("beam: before and behind leave it no depth") }
+    let loops: Vec<Vec<sc.V2>> = if width is .Some(w) { band(flat, w)? } else { [flat.clone()] }
+    let m = sc.sketch.extrude_region(loops, 0.0, 1.0, op_id) catch { e => fail sc.err(e.msg.replace("extrude2d:", "beam:")) }
+    for v in mut m.verts {
+        let z = if v.z < 0.5 { from } else { to }
+        let s = if wide { z / k } else { 1.0 }
+        v = eye.add_scaled(ahead, z).add_scaled(side, v.x * s).add_scaled(up, v.y * s)
+    }
+    // A pyramid has flat sides only, and what was a round wall no longer is one.
+    m.surfaces = []
+    for f in mut m.faces { f.surface = .None }
+    m.ensure_outward_winding()
+    m
+}
+
+/// Where the lines of sight through pixels of a picture first meet one of the meshes. Those that pass it are left out.
+pub fn places_seen(all: [view sc.Mesh], eye: sc.V3, ways: [sc.V3]) -> Vec<sc.V3> {
+    let tris: Vec<[sc.V3; 3]> = []
+    for m in all { for f in m.faces { for i in 1..f.ring.len() - 1 { tris.push([m.verts[f.ring.at(0)], m.verts[f.ring.at(i)], m.verts[f.ring.at(i + 1)]]) } } }
+    let rays = sc.bvh.rays(tris)
+    let out: Vec<sc.V3> = []
+    for w in ways { if rays.first(eye, w, 0.0, std.f64.INFINITY) is .Some(l) { out.push(eye.add_scaled(w, l.t)) } }
+    out
+}

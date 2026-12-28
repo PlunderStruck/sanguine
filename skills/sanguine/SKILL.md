@@ -11,7 +11,7 @@ Sanguine runs a short script and gives back 3D parts. Every part is checked: it 
 
 - **MCP, if you have its tools:** `eval`, `look`, `inspect`, `check`, `tx` and `export` of the server `sanguine`. They do everything on this page. The description of `eval` has the whole language in short, and the scene stays between calls.
 - **Shell, if you do not:** the same with `sanguine eval`, `sanguine look`, `sanguine inspect` and so on. `sanguine spec` prints the language on one page. Read it before your first script.
-- **More on one subject:** `sanguine spec TOPIC` or `inspect` with `topic`: `look`, `forms`, `hair`, `rig`, `patterns`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib`, `limits`.
+- **More on one subject:** `sanguine spec TOPIC` or `inspect` with `topic`: `look`, `forms`, `hair`, `rig`, `patterns`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib`, `limits`. `functions` lists every operation, and the name of an operation, such as `sweep`, tells all about it.
 
 If both are missing, [the documentation](https://github.com/PlunderStruck/sanguine/blob/HEAD/docs/README.md#install) says how to install them. `sanguine setup` connects the MCP server to the agents on a computer.
 
@@ -33,7 +33,9 @@ A form is an exact recipe. It shows up in pictures and files only after `mesh()`
 5. Make cutters longer than the part, let joined shapes overlap a little, and use `bevel()` before `shell()`.
 6. When the size is given, check it in the script with `assert abs(size_x(part) - 40) < 0.02`.
 7. `mesh()` costs time. Write `tol=0.02*fine, smallest=0.4*fine` with `fine = 3` while you work, and `fine = 1` at the end. Half of `smallest` is four times the faces.
-8. Most problems are visible. Look at a picture after each larger change, and fix single lines instead of writing the script anew.
+8. A form that did not change is not drawn again, also in the next run. So make forms that you change often parts of their own.
+9. Curved shells, such as car bodies and hulls, are `sheet(rows, t=, smooth=true)` through a coarse grid of points. Openings in them are `cut(beam(...))`.
+10. Most problems are visible. Look at a picture after each larger change, and fix single lines instead of writing the script anew.
 
 ## Two ways to work
 
@@ -104,6 +106,7 @@ Find every row that fits the job, and run its check on the final model. Fix what
 | is bent from sheet metal | `check` with `"unfold"` instead of a drawing by hand | `sanguine-sheet unfold spec.json flat.dxf` |
 | has to carry a load | `check` with `"stress"`, the material, the side that is held and the force | `sanguine-fem check part.stl MATERIAL FIXED_SIDE LOAD_SIDE FX FY FZ` |
 | goes out as STEP | read how many faces are flat and round, and why some are flat where round ones belong | `sanguine-cad inspect-step part.step` |
+| copies a real thing in a photo | lay it over the photo with `match`, 6 places or more, then hold all its edges against the photo with `line`, from two sides or more, and correct what is flagged. At the end compare the finished picture: `export` with `"mode": "photo", "options": {"beside": "ref.jpg"}` | `sanguine look --photo ref.jpg --match .. --line '..'`, `sanguine render --mode photo --beside ref.jpg --camera FILE` |
 | starts from a loaded file | look at it and `inspect` it before you change it, and `repair()` when it is not closed | `sanguine inspect file.glb` |
 | is for a game | `game()` in the script, `look {"game": true}`, then `export` with `"game": true` | `sanguine look --game`, `sanguine eval --scene --game --out a.glb` |
 | has bones | look at every pose and movement, and put right what the answers name | `sanguine look --pose NAME` |

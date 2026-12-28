@@ -36,6 +36,7 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--dialect`, `-d NAME` | `pipe` | `pipe` or `compact`, see [dialects](language-and-formats.md#dialects) |
 | `--chord-tol LEN` | fixed numbers of corners | Furthest distance between a circle and its corners |
 | `--json` | text | Print the report as JSON |
+| `--brief` | the whole report | Only parts that are new, changed or faulty, and the warnings |
 | `--critique` | off | Add the warnings of `lint` to the report |
 | `--profile NAME` | `general` | Limits for the warnings: `general`, `mechanical`, `print` or `visual` |
 | `--raw-box` | off | Also mention a scene that is one plain box |
@@ -63,6 +64,8 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--pose POSE` | at rest | The model in a pose, or at one moment of a movement such as `walk@0.4` |
 | `--aa` | off | Smoother edges in the modes other than `photo` |
 | `--camera FILE` | none | Only `render`: a camera from a JSON file |
+| `--beside PHOTO` | none | Only `render`: the photo next to the picture that the same camera takes of the model. Needs `--camera FILE` or `--view camera:NAME`. `--size` is the width of each of the two |
+| `--crop X0,Y0,X1,Y1` | the whole photo | Goes with `--beside`: only this box, in pixels of the photo. Repeat it for more boxes, one below the other |
 | `--turntable N` | none | Only `render`: N pictures around the model, into the folder `--out` |
 
 | Mode | Shows |
@@ -104,15 +107,17 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 
 | Option | Meaning |
 | --- | --- |
-| `--from SIDE` | `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, `TURN,TILT` in degrees, or the name of a `camera()`. Up to six views, side by side |
+| `--from SIDE` | `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, `TURN,TILT` in degrees, or the name of a `camera()`. Up to six views. Four stand two by two |
 | `--zoom X0,Y0,X1,Y1` | A close-up of this box of the picture that the same options draw without `--zoom` |
 | `--at X,Y,Z`, `--span LEN` | The middle of the picture, and how much it shows |
 | `--pick X,Y` | Which part is at this pixel, where, and the way its skin looks. May be given more than once |
 | `--before OLD.sang` | Three rows: before, after, and what moved, red out and blue in |
 | `--photo FILE` | A PNG or JPEG of the real thing: the photo, the model seen the same way, and both in one with the model's edges in red. Takes one `--from`. All pixels, also those of `--zoom` and `--pick`, are then pixels of the photo |
-| `--match PX,PY,X,Y,Z` | The same place in the photo and on the model. Two or more lay the model over the photo. The answer says how far off each is, and the `by=` that moves it there |
-| `--line PX,PY` | A place on a line drawn along an edge in the photo, such as a jaw or a roof. Give it once for each place, in order. The answer says how far the model's edge is from the line at each, where that is on the model, and the `by=` that closes the gap |
-| `--lay SCALE,ROLL,X,Y` | Lays the model over the photo as an earlier answer did, without `--match` |
+| `--match PX,PY,X,Y,Z` | The same place in the photo and on the model. Two or more lay the model flat over the photo. With six or more, near and far ones, the camera of a photo with perspective is found: where it stood, how it was held, and its lens. The photo must not be cropped then. The answer says how far off each place is, and the `by=` that moves it there |
+| `--line 'PX,PY PX,PY ..'` | A whole curve along an edge in the photo, such as a jaw or a roof: 8 to 20 pixels in order, nearer to each other where it bends. A corner of more than 40 degrees stays sharp. All of the curve is checked, not only these places. The answer says how far the model's edge is from it, and for each stretch that is off, points along the model's edge there and the `by=` that closes the gap. In the picture these stretches are magenta and have the letters of the answer. Give it once for each curve to check many in one call |
+| `--line outline` | The same for the whole outline, which is found by itself when the thing stands before a plain ground |
+| `--lay SCALE,ROLL,X,Y[,LENS]` | Lays the model over the photo as an earlier answer did, without `--match` |
+| `--camera FILE` | Lays the model over the photo with a known camera, the JSON file of `render --camera`. The answer to `--match` ends with this JSON when it found one, and with the same as a `camera()` line for the script |
 | `--pose NAMES` | Poses, movements (four moments each) or single moments such as `walk@0.4`, one beside the other. Says what is wrong in them |
 | `--bones`, `--weights BONE`, `--strain` | Paints which skin follows which bone, how much of it follows this one, or where it is stretched. Goes with `--pose` |
 | `--game` | The full model beside the light versions that `game()` describes, and their triangles |
@@ -143,6 +148,8 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 `sanguine inspect [--unit UNIT] [--yup|--no-yup] [--json] FILE`. It never fails on a broken mesh, it reports it. Sizes are in metres unless you give `--unit`.
 
 ## `spec`
+
+`sanguine spec functions` lists every operation, one line each. `sanguine spec NAME` tells all about one, such as `sanguine spec sweep`.
 
 `sanguine spec` prints the language on one page. `sanguine spec TOPIC` or `--topic TOPIC` prints a chapter: `patterns`, `look`, `deform`, `curves`, `forms`, `hair`, `rig`, `uv`, `remesh`, `scene`, `stdlib` or `limits`. `--dialect compact` prints the short dialect, and `--gbnf` a grammar for [language models whose output can be held to one](../how-to/connect-ai-agents.md#hold-a-local-model-to-the-grammar).
 
@@ -199,10 +206,17 @@ A clean report does not mean that a part can be printed. Use `sanguine-print che
 | --- | --- | --- |
 | `SANGUINE_MAX_FACES` | `sanguine`, `sanguine-mcp` | As `--max-faces` |
 | `SANGUINE_MAX_IMPORT_BYTES` | `sanguine`, `sanguine-mcp` | As `--max-import-bytes` |
+| `SANGUINE_CACHE` | `sanguine`, `sanguine-mcp` | Folder for [drawings that are kept](#drawings-that-are-kept), or `off` |
 | `SANGUINE_MCP_ROOT` | the MCP servers | Folders they may use, with `:` between them |
 | `SANGUINE_MCP_LOG` | the same servers | File for the log, as `--log` |
 | `SANGUINE_BIND`, `SANGUINE_WORKERS`, `SANGUINE_TIMEOUT_SECS` | `sanguine-server` | As its options |
 | `BLENDER_BIN`, `BLENDER_TIMEOUT_SECS` | `sanguine`, `sanguine-mcp` | Blender for `.blend` files and for writing `.fbx` |
+
+## Drawings that are kept
+
+`mesh()` takes most of the time of a script with forms. A drawing that took more than a quarter of a second is kept in `~/.cache/sanguine/forms`, on a Mac in `~/Library/Caches/sanguine/forms`. The next run takes it from there when nothing about the form has changed, so only what you change is drawn again. The model is the same to the last digit either way.
+
+The folder keeps 512 MB and drops the oldest first. You may delete it at any time. `SANGUINE_CACHE=off` keeps nothing, and neither do `--no-fs` and `sanguine-server`.
 
 ## Scripts from people you do not trust
 

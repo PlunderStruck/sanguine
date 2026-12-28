@@ -145,6 +145,8 @@ sanguine eval --scene --out dragon.glb examples/dragon.sang
 
 **STEP that stays CAD.** Planes, cylinders, cones, rings and rolling-ball fillets are written as what they are. Files are checked with OpenCASCADE, the kernel inside FreeCAD.
 
+**Copies of real things.** Name a few places in a photo, and `look` finds the camera that took it, lays the model over the photo and flags every stretch of the outline that is off, with the correction to make. `beam` cuts lamps and windows by the pixels of the photo.
+
 **Photos without a GPU.** `--mode photo` follows light through the scene: soft shadows, metal, gloss, and skin and wax that let light in. The grain that this leaves is taken out at the end.
 
 **Characters that move.** Bones, poses and movements are lines of the script. The skin follows by itself, and `look` says what is wrong in a pose: a wrist bent too far, a foot in the ground, a coat that tears. `--game` turns the model into one light mesh with all fine detail in its textures, as a GLB file for game engines. Tested in Godot.

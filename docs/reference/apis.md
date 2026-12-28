@@ -19,9 +19,9 @@ The scene lives in a second process. When a script brings that process down, the
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `eval` | `code`, `strict`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it |
+| `eval` | `code`, `strict`, `brief`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it |
 | `look` | `from`, `zoom`, `pick`, `at`, `span`, `photo`, `match`, `line`, `before`, `pose`, `game`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or in poses and movements, tells what is at a pixel of the last picture, or lays the scene over a photo |
-| `inspect` | `part`, `lint`, `profile`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts, by the rules of `profile`. `topic`: a chapter of the language description |
+| `inspect` | `part`, `lint`, `profile`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts, by the rules of `profile`. `topic`: a chapter of the language description, `functions` for a list of all operations, or the name of one |
 | `check` | `kind`, `part`, `with` | The work of the four programs below, on the open scene. Without arguments it lists the kinds and what each takes in `with` |
 | `tx` | `action`, `tag` | `checkpoint`, `rollback`, `undo` or `reset`. `tag` is `default` when you give none |
 | `export` | `path` or `paths`, `game`, `part`, `scene`, `size`, `view`, `mode`, `inline`, `options` | Writes files or pictures of the scene as it is |
@@ -30,6 +30,7 @@ The scene lives in a second process. When a script brings that process down, the
 | --- | --- | --- |
 | `code` | text | the script. Needed for `eval` |
 | `strict` | yes or no | refuse parts that are not closed solids. On when not given |
+| `brief` | yes or no | report only parts that are new, changed or faulty |
 | `out`, `paths` | list of texts | files to write. The ending of the name chooses the format |
 | `part` | text | only this part. Not together with `scene` |
 | `scene` | yes or no | all named parts together |
@@ -37,7 +38,7 @@ The scene lives in a second process. When a script brings that process down, the
 | `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene. `export` also takes `camera:NAME` |
 | `mode` | text | `shaded`, `section`, `wire`, `scale` or `photo` |
 | `inline` | yes or no | send pictures along with the answer. On when not given |
-| `options` | object | pictures: `paths` of light for a photo, `light` (`studio` or `portrait`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
+| `options` | object | pictures: `paths` of light for a photo, `light` (`studio` or `portrait`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
 | `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
 | `zoom` | 4 numbers | the box of the last picture that is to fill the new one: left, top, right, bottom |
 | `pick` | list of points | pixels of the last picture. The answer has the part, the point on its skin and the way it looks |

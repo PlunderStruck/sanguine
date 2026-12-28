@@ -1,0 +1,192 @@
+/// Whole curves drawn along edges of a photo, held against the edges of the model.
+namespace sc.render
+
+/// How much deeper, in pixels, the next pixel must lie to count as behind an edge.
+priv const EDGE_JUMP: f64 = 8.0
+/// A curve is looked at every two pixels, or at this many places when it is longer.
+priv const PLACES: u64 = 1000
+/// Where a drawn line turns by more than this it has a corner. Elsewhere it is round.
+priv const CORNER: f64 = 40.0
+/// How many stretches of a curve are told, the worst of them.
+priv const TOLD: u64 = 8
+priv const FLAG: [u8; 3] = [220, 0, 190]
+
+/// A stretch where the model leaves the curve: its name, the curve there, and some ways from the model's edge to it.
+struct Flag { name: str, on: Vec<(f64, f64)>, ways: Vec<((f64, f64), (f64, f64))> }
+/// What there is to say about a curve, and what to paint.
+struct Held { lines: Vec<str>, flags: Vec<Flag> }
+
+/// The curve through the places of a drawn line, as points close together: round, with its sharp corners kept.
+fn drawn_curve(line: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let at: Vec<(f64, f64)> = []
+    for p in line { if at.is_empty() || std.f64.hypot(p.0 - at[at.len() - 1].0, p.1 - at[at.len() - 1].1) > 1e-9 { at.push(p) } }
+    let n = at.len()
+    if n < 2 { return at }
+    let ring = n > 3 && std.f64.hypot(at[0].0 - at[n - 1].0, at[0].1 - at[n - 1].1) < 1.0
+    let way: fn((f64, f64), (f64, f64)) -> (f64, f64, f64) = { a, b => let l = std.f64.hypot(b.0 - a.0, b.1 - a.1); ((b.0 - a.0) / l, (b.1 - a.1) / l, l) }
+    // Which way the curve runs at each place, coming in and going out. They differ only at a corner.
+    let runs: Vec<((f64, f64), (f64, f64))> = []
+    for i in 0..n {
+        let before: Option<(f64, f64, f64)> = if i > 0 { .Some(way(at[i - 1], at[i])) } else if ring { .Some(way(at[n - 2], at[n - 1])) } else { .None }
+        let after: Option<(f64, f64, f64)> = if i + 1 < n { .Some(way(at[i], at[i + 1])) } else if ring { .Some(way(at[0], at[1])) } else { .None }
+        let a = before ?? after ?? (1.0, 0.0, 1.0)
+        let b = after ?? before ?? (1.0, 0.0, 1.0)
+        if a.0 * b.0 + a.1 * b.1 < std.f64.cos(sc.radians(CORNER)) { runs.push(((a.0, a.1), (b.0, b.1))); continue }
+        // The nearer neighbour counts for more, so that uneven places give no waves.
+        let (u, v) = (a.0 * b.2 + b.0 * a.2, a.1 * b.2 + b.1 * a.2)
+        let l = std.f64.hypot(u, v)
+        runs.push(((u / l, v / l), (u / l, v / l)))
+    }
+    let out: Vec<(f64, f64)> = [at[0]]
+    for i in 1..n {
+        let (a, b, from, to) = (at[i - 1], at[i], runs[i - 1].1, runs[i].0)
+        let long = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+        let steps = std.num.clamp(std.f64.ceil(long).to_u64(), 1, 2000)
+        for j in 1..steps + 1 {
+            let t = j.to_f64() / steps.to_f64()
+            let (t2, t3) = (t * t, t * t * t)
+            let (h0, h1, h2, h3) = (2.0 * t3 - 3.0 * t2 + 1.0, (t3 - 2.0 * t2 + t) * long, 3.0 * t2 - 2.0 * t3, (t3 - t2) * long)
+            out.push((h0 * a.0 + h1 * from.0 + h2 * b.0 + h3 * to.0, h0 * a.1 + h1 * from.1 + h2 * b.1 + h3 * to.1))
+        }
+    }
+    out
+}
+/// A place on a curve, the way across it, and how far along that way the nearest edge of the model is and how deep.
+@derive(Copy) priv struct Station { x: f64, y: f64, nx: f64, ny: f64, edge: Option<(f64, f64)> }
+/// What the model does at a place of a curve.
+@derive(Copy, Eq) priv enum Leaning { None, On, Left, Right }
+/// Neighbouring places where it does the same by about as much.
+@derive(Copy) priv struct Stretch { from: u64, to: u64, sum: f64, how: Leaning }
+
+priv fn stations(curve: [(f64, f64)]) -> Vec<Station> {
+    let along: Vec<f64> = [0.0]
+    for i in 1..curve.len() { along.push(along[i - 1] + std.f64.hypot(curve[i].0 - curve[i - 1].0, curve[i].1 - curve[i - 1].1)) }
+    let long = along[along.len() - 1]
+    let n = std.num.clamp(std.f64.ceil(0.5 * long).to_u64(), 2, PLACES)
+    let out: Vec<Station> = []
+    let k = 0u64
+    for i in 0..n + 1 {
+        let to = long * i.to_f64() / n.to_f64()
+        while k + 2 < curve.len() && along[k + 1] < to { k += 1 }
+        let (a, b) = (curve[k], curve[k + 1])
+        let l = along[k + 1] - along[k]
+        let t = sc.within((to - along[k]) / l, 0.0, 1.0)
+        out.push(Station { x: a.0 + (b.0 - a.0) * t, y: a.1 + (b.1 - a.1) * t, nx: (a.1 - b.1) / l, ny: (b.0 - a.0) / l, edge: .None })
+    }
+    out
+}
+/// The nearest edge of the model within `reach` pixels, looked for from the curve outwards to both sides. `rim` takes only
+/// the outline, where the model ends.
+priv fn nearest(s: Depth, at: Station, reach: f64, rim: bool) -> Option<(f64, f64)> {
+    let fine = 0.5
+    let last = [deep_at(s, at.x, at.y); 2]
+    for j in 1..std.f64.ceil(reach / fine).to_u64() + 1 {
+        for (i, side) in [(0u64, 1.0f64), (1, -1.0)] {
+            let off = side * j.to_f64() * fine
+            let now = deep_at(s, at.x + at.nx * off, at.y + at.ny * off)
+            let (was, front) = (last[i], std.f64.min(now, last[i]))
+            let ends = !std.f64.is_finite(now) || !std.f64.is_finite(was)
+            if was != now && (ends || !rim) && std.f64.abs(now - was) > length_at(s, EDGE_JUMP, front) {
+                // Between the two places the edge is halved in.
+                let (a, b) = (off - side * fine, off)
+                for _ in 0..5 {
+                    let mid = 0.5 * (a + b)
+                    let d = deep_at(s, at.x + at.nx * mid, at.y + at.ny * mid)
+                    if d == was || std.f64.abs(d - was) < std.f64.abs(d - now) { a = mid } else { b = mid }
+                }
+                return .Some((0.5 * (a + b), front))
+            }
+            last[i] = now
+        }
+    }
+    .None
+}
+priv fn stretches(at: [Station]) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    // Shorter pieces are not cut, so that a small bump is one stretch from end to end.
+    let least = std.num.max(6u64, at.len() / 25)
+    for i in 0..at.len() {
+        let off = if at[i].edge is .Some(e) { e.0 } else { 0.0 }
+        let how: Leaning = if at[i].edge.is_none() { .None } else if std.f64.abs(off) < 1.0 { .On } else if off < 0.0 { .Left } else { .Right }
+        if out.len() > 0 {
+            let r = out[out.len() - 1]
+            let long = r.to - r.from + 1
+            let mean = r.sum / long.to_f64()
+            // One step has to do for all of a stretch, so a long one ends where the curve turns or the gap changes.
+            let turned = at[i].nx * at[r.from].nx + at[i].ny * at[r.from].ny < 0.7
+            let steady = !turned && std.f64.abs(off - mean) <= std.f64.max(1.0, 0.35 * std.f64.abs(mean))
+            if r.how == how && (how == .None || how == .On || long < least || steady) {
+                out[out.len() - 1] = Stretch { to: i, sum: r.sum + off, ..r }
+                continue
+            }
+        }
+        out.push(Stretch { from: i, to: i, sum: off, how })
+    }
+    out
+}
+priv fn Station.text(s: Station) -> str { "${sc.fixed(s.x, 0)},${sc.fixed(s.y, 0)}" }
+priv fn size_text(s: Depth, unit: str, px: f64, long: f64) -> str { "${sc.fixed(px, 1)} px (${sc.render.length_text(long, 0.1 / s.pose.scale)} $unit)" }
+/// How much there is wrong in a stretch.
+priv fn weight(r: Stretch, reach: f64) -> f64 { if r.how != .None { std.f64.abs(r.sum) } else { reach * (r.to - r.from + 1).to_f64() } }
+/// Hold the model's edges against a whole curve on the photo: how far off it is, and for each stretch that is off, points
+/// along the model's edge there and the step that would bring them to the curve. `rim` is the size of the photo when the
+/// curve is an outline: only the model's outline counts then, and not where the photo ends before the thing does.
+fn held_against(s: Depth, curve: [(f64, f64)], name: str, tag: str, rim: Option<(f64, f64)>, unit: str) -> Held needs { std.tasks.Tasks } {
+    let (lo, hi) = ((std.f64.INFINITY, std.f64.INFINITY), (-std.f64.INFINITY, -std.f64.INFINITY))
+    for (x, y) in curve { lo = (std.f64.min(lo.0, x), std.f64.min(lo.1, y)); hi = (std.f64.max(hi.0, x), std.f64.max(hi.1, y)) }
+    let reach = std.f64.max(15.0, 0.15 * std.f64.max(hi.0 - lo.0, hi.1 - lo.1))
+    let places = [q for q in stations(curve) if rim is .None || (rim is .Some(e) && q.x > 6.0 && q.y > 6.0 && q.x < e.0 - 6.0 && q.y < e.1 - 6.0)]
+    let at = std.tasks.par_map_dynamic(places, 8) { q => Station { edge: nearest(s, q, reach, rim.is_some()), ..q } }
+    let held = Held { lines: [], flags: [] }
+    let (sum, long, worst, n, near) = (0.0f64, 0.0f64, (0.0f64, 0.0f64, 0u64), 0u64, 0u64)
+    for i in 0..at.len() { if at[i].edge is .Some(e) {
+        let gap = std.f64.abs(e.0)
+        sum += gap
+        long += length_at(s, gap, e.1)
+        n += 1
+        if gap < 1.0 { near += 1 }
+        if gap > worst.0 { worst = (gap, length_at(s, gap, e.1), i) }
+    } }
+    if n == 0 { held.lines.push("$name: no edge of the model within ${sc.fixed(reach, 0)} px anywhere along it"); return held }
+    held.lines.push("$name: ${size_text(s, unit, sum / n.to_f64(), long / n.to_f64())} off on average, at worst ${size_text(s, unit, worst.0, worst.1)} at ${at[worst.2].text()}; ${100 * near / at.len()}% of it lies within 1 px (checked at ${at.len()} places)")
+    let off: Vec<Stretch> = []
+    let small = 0u64
+    for r in stretches(at) {
+        let count = r.to - r.from + 1
+        if r.how == .On { continue }
+        if count < 3 || 100 * count < at.len() { continue }
+        off.push(r)
+    }
+    // The worst are kept, and told in the order of the curve.
+    while off.len() > TOLD {
+        let least = 0u64
+        for i in 1..off.len() { if weight(off[i], reach) < weight(off[least], reach) { least = i } }
+        off = [off[i] for i in 0..off.len() if i != least]
+        small += 1
+    }
+    for k in 0..off.len() {
+        let r = off[k]
+        let letter = "$tag${["A", "B", "C", "D", "E", "F", "G", "H"][k]}"
+        let flag = Flag { name: letter.clone(), on: [(at[i].x, at[i].y) for i in r.from..r.to + 1], ways: [] }
+        let where = "  $letter ${at[r.from].text()} to ${at[r.to].text()}"
+        if r.how == .None { held.lines.push("$where: no edge of the model within ${sc.fixed(reach, 0)} px"); held.flags.push(move flag); continue }
+        let mean = r.sum / (r.to - r.from + 1).to_f64()
+        let count = std.num.clamp((r.to - r.from) / 8 + 1, 2, 5)
+        let points: Vec<str> = []
+        let (step, gap) = (sc.ZERO, 0.0f64)
+        for i in 0..count {
+            let q = at[r.from + (r.to - r.from) * i / (count - 1)]
+            let .Some(e) = q.edge else { continue }
+            let (x, y) = (q.x + q.nx * e.0, q.y + q.ny * e.0)
+            let there = point_at(s, x, y, e.1)
+            points.push(sc.render.point_text(there, 0.5 / s.pose.scale))
+            step = step.add_scaled(s.pose.step(-q.nx * mean, -q.ny * mean, there), 1.0 / count.to_f64())
+            gap += length_at(s, std.f64.abs(mean), e.1) / count.to_f64()
+            flag.ways.push(((x, y), (q.x, q.y)))
+        }
+        held.lines.push("$where: ${size_text(s, unit, std.f64.abs(mean), gap)} off; at=[${std.text.join(points, ", ")}] by=${sc.render.point_text(step, 0.2 / s.pose.scale)}")
+        held.flags.push(move flag)
+    }
+    if small > 0 { held.lines.push("  and $small smaller ${if small == 1 { "stretch" } else { "stretches" }}") }
+    held
+}

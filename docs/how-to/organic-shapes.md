@@ -58,6 +58,19 @@ sanguine look rounder.sang --before duck.sang --from front -o c.png
 
 The second command prints which part is at that pixel, and the point on its skin. `nudge` then pushes the cheeks 1.2 mm out. The last picture shows before, after, and what moved.
 
+## Skins drawn through points
+
+For a shell, a hull or a car body, give a coarse grid of points and let `smooth=true` curve the surface through them:
+
+```sanguine
+units("mm")
+def arch(x, w, h) = [(x, w * cos(rad(a)), h * sin(rad(a))) for a in [0, 45, 90, 135, 180]]
+shell = sheet([arch(-60, 18, 10), arch(-30, 30, 26), arch(10, 34, 30), arch(60, 20, 12)], t=1.5, smooth=true)
+  | cut(beam([(-20, -60, 14), (10, -60, 16), (12, -60, 22), (-16, -60, 21)], dir=(0, 1, 0), before=5, behind=40))
+```
+
+The four arches have five points each. `beam` cuts the window as it is seen from the front. `shift=-3` makes the same surface 3 mm further in, for a lining.
+
 ## Limbs, stems and feelers
 
 - `form_cord(points, r)` is a round cord along a curve. Give one radius for each point to make it thinner at the end: `form_cord([(0,0,0), (0,-6,8), (0,-14,10)], [3, 2, 1])`.

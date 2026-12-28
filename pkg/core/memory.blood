@@ -1,0 +1,262 @@
+/// What took long to work out, kept on the disk between runs: the drawings of forms. A drawing is found again by all that it
+/// was made from and by the program that made it, so it is the same as a new one. Nothing here ever fails a run: a file that
+/// cannot be read or written, or that is not whole, only means that the work is done again.
+namespace sc.memory
+
+/// Where drawings are kept, and the program that keeps them. Without a folder nothing is.
+@derive(Eq, Show, std.Json) pub struct Shelf { pub folder: str = "", pub maker: str = "" }
+
+/// What drawing a form came to: its mesh with a remark on how it was drawn, or why it cannot be.
+pub struct Drawing { pub mesh: Result<sc.Mesh, str>, pub note: str = "" }
+
+/// Drawings that took less than this are quicker made again than looked after.
+priv const WORTH_NS: u64 = 250_000_000
+/// The oldest go when all take more room than this.
+priv const MOST_BYTES: u64 = 536_870_912
+priv const MARK: u64 = 0x3130_4d52_4f46_4753
+
+pub fn Shelf.is_on(s: sc.memory.Shelf) -> bool { !s.folder.is_empty() }
+fn Shelf.path_of(s: sc.memory.Shelf, key: sc.Print) -> str { "${s.folder}/${hex(key.hi)}${hex(key.lo)}.form" }
+priv fn hex(x: u64) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        let d = ((x >> (60 - 4 * i)) & 15).to_u8()
+        out.push_byte(if d < 10 { 48 + d } else { 87 + d })
+    }
+    out
+}
+
+/// The drawing with this key, or a new one, which is kept when it took long.
+pub fn Shelf.drawing(s: sc.memory.Shelf, key: sc.Print, draw: () -> Drawing) -> Drawing needs { std.sys.Fs } {
+    if !s.is_on() { return draw() }
+    let path = s.path_of(key)
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) { if read(bytes.view_of(), key) is .Some(d) { return d } }
+    let started = std.perf.now_ns()
+    let d = draw()
+    if std.perf.now_ns() - started < WORTH_NS { return d }
+    // Only what reads back as exactly the same is kept.
+    if written(d, key) is .Some(bytes) && read(bytes, key) is .Some(again) && same(again, d) { s.keep(path, bytes) }
+    d
+}
+priv fn same(a: Drawing, b: Drawing) -> bool {
+    if a.note != b.note { return false }
+    match (a.mesh, b.mesh) {
+        (.Ok(x), .Ok(y)) => bare(x) == bare(y)
+        (.Err(x), .Err(y)) => x == y
+        _ => false
+    }
+}
+/// Without its materials: whoever asks for a drawing has them.
+priv fn bare(m: sc.Mesh) -> sc.Mesh {
+    let out = m.clone()
+    out.materials = []
+    out
+}
+priv fn Shelf.keep(s: sc.memory.Shelf, path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let done = try {
+        std.sys.Fs.make_dir_all(s.folder)?
+        sc.io.write_file(path, bytes)?
+        s.tidy()?
+    }
+    // A full or closed disk is no reason to stop.
+    let _ = done.is_ok()
+}
+/// Drop the oldest drawings until the rest fit. Other files in the folder are left alone.
+priv fn Shelf.tidy(s: sc.memory.Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held: Vec<(i64, u64, str)> = []
+    let total: u64 = 0
+    for e in std.sys.Fs.list(s.folder)? {
+        if !(e.kind is .File) || !(e.name.ends_with(".form") || e.name.contains(".form.") && e.name.ends_with(".part")) { continue }
+        let path = "${s.folder}/${e.name}"
+        // Another run may have dropped it meanwhile.
+        let .Ok(is) = (try std.sys.Fs.stat(path)) else { continue }
+        held.push((is.modified.ns, is.len, path))
+        total += is.len
+    }
+    if total <= MOST_BYTES { return }
+    held.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, len, path) in held {
+        if total <= MOST_BYTES { break }
+        if (try std.sys.Fs.remove(path)).is_ok() { total -= len }
+    }
+}
+
+// A drawing as whole numbers of 64 bits.
+
+priv const NONE: u32 = 0xFFFFFFFF
+priv struct Ink { words: Vec<u64> }
+@inline priv fn Ink.word(mut k: Ink, x: u64) { k.words.push(x) }
+@inline priv fn Ink.pair(mut k: Ink, a: u32, b: u32) { k.words.push(a.to_u64() | (b.to_u64() << 32)) }
+@inline priv fn Ink.point(mut k: Ink, p: sc.V3) {
+    k.words.push(p.x.to_bits())
+    k.words.push(p.y.to_bits())
+    k.words.push(p.z.to_bits())
+}
+priv fn Ink.text(mut k: Ink, s: str) {
+    k.word(s.len())
+    for i in 0..s.len() { k.word(s.byte(i).to_u64()) }
+}
+priv fn Ink.guide(mut k: Ink, g: sc.Guide) {
+    k.point(g.at)
+    k.point(g.axis)
+    let (kind, a, b) = match g.form {
+        .Plane => (0u64, 0.0f64, 0.0f64)
+        .Cylinder { radius } => (1u64, radius, 0.0f64)
+        .Cone { base_radius, semi_angle } => (2u64, base_radius, semi_angle)
+        .Sphere { radius } => (3u64, radius, 0.0f64)
+        .Torus { major, minor } => (4u64, major, minor)
+    }
+    k.word(kind)
+    k.word(a.to_bits())
+    k.word(b.to_bits())
+}
+priv fn Ink.surface(mut k: Ink, s: sc.Surface) {
+    k.point(s.origin)
+    k.point(s.axis)
+    k.point(s.ref_dir)
+    let (kind, a, b) = match s.shape {
+        .Plane => (0u64, 0.0f64, 0.0f64)
+        .Cylinder { radius } => (1u64, radius, 0.0f64)
+        .Cone { base_radius, semi_angle } => (2u64, base_radius, semi_angle)
+        .Sphere { radius } => (3u64, radius, 0.0f64)
+        .Torus { major, minor } => (4u64, major, minor)
+        .Rolled { radius, .. } => (5u64, radius, 0.0f64)
+    }
+    k.word(kind)
+    k.word(a.to_bits())
+    k.word(b.to_bits())
+    if s.shape is .Rolled { a: x, b: y, .. } {
+        k.guide(x)
+        k.guide(y)
+    }
+}
+priv fn sum_of(words: [u64], key: sc.Print) -> sc.Print {
+    let k = sc.KeyBuilder.new()
+    k.word(key.hi)
+    k.word(key.lo)
+    for w in words { k.word(w) }
+    k.print()
+}
+/// The bytes of a file for `d`. A mesh with any face but triangles is no drawing and gets none.
+priv fn written(d: Drawing, key: sc.Print) -> Option<Vec<u8>> {
+    let k = Ink { words: [] }
+    k.text(d.note)
+    match d.mesh {
+        .Err(why) => { k.word(0); k.text(why) }
+        .Ok(m) => {
+            k.word(1)
+            k.word(m.verts.len())
+            for p in m.verts { k.point(p) }
+            k.word(m.faces.len())
+            for f in m.faces {
+                if f.ring.len() != 3 { return .None }
+                k.pair(f.ring.at(0).to_u32(), f.ring.at(1).to_u32())
+                let (on, facing) = if f.surface is .Some(r) { (r.id, r.same_sense) } else { (NONE, false) }
+                k.pair(f.ring.at(2).to_u32(), on)
+                k.pair(f.mat_id.to_u32(), if facing { 1u32 } else { 0u32 })
+            }
+            k.word(m.surfaces.len())
+            for s in m.surfaces { k.surface(s) }
+            if m.exact is .Some(e) {
+                k.word(1)
+                k.word(e.of.hi)
+                k.word(e.of.lo)
+                for n in e.normals { k.point(n) }
+            } else { k.word(0) }
+        }
+    }
+    let sum = sum_of(k.words, key)
+    let out: Vec<u8> = Vec.filled(8 * (k.words.len() + 3), 0u8)
+    std.bytes.store_u64_le_slice(mut out, 0, MARK)
+    std.bytes.store_u64_le_slice(mut out, 8, sum.hi)
+    std.bytes.store_u64_le_slice(mut out, 16, sum.lo)
+    for i in 0..k.words.len() { std.bytes.store_u64_le_slice(mut out, 24 + 8 * i, k.words[i]) }
+    .Some(out)
+}
+
+priv struct Eye { words: Vec<u64>, at: u64 = 0 }
+@inline priv fn Eye.word(mut e: Eye) -> u64 {
+    e.at += 1
+    e.words[e.at - 1]
+}
+@inline priv fn Eye.number(mut e: Eye) -> f64 { std.f64.from_bits(e.word()) }
+@inline priv fn Eye.pair(mut e: Eye) -> (u32, u32) {
+    let w = e.word()
+    ((w & 0xFFFFFFFF).to_u32(), (w >> 32).to_u32())
+}
+@inline priv fn Eye.point(mut e: Eye) -> sc.V3 {
+    let x = e.number()
+    let y = e.number()
+    sc.v3(x, y, e.number())
+}
+priv fn Eye.text(mut e: Eye) -> str {
+    let bytes: Vec<u8> = [e.word().to_u8() for _ in 0..e.word()]
+    std.text.from_utf8(bytes) ?? ""
+}
+priv fn Eye.guide(mut e: Eye) -> sc.Guide {
+    let at = e.point()
+    let axis = e.point()
+    let kind = e.word()
+    let a = e.number()
+    let b = e.number()
+    let form: sc.GuideForm = match kind {
+        0 => .Plane
+        1 => .Cylinder { radius: a }
+        2 => .Cone { base_radius: a, semi_angle: b }
+        3 => .Sphere { radius: a }
+        _ => .Torus { major: a, minor: b }
+    }
+    sc.Guide { at, axis, form }
+}
+priv fn Eye.surface(mut e: Eye) -> sc.Surface {
+    let origin = e.point()
+    let axis = e.point()
+    let ref_dir = e.point()
+    let kind = e.word()
+    let a = e.number()
+    let b = e.number()
+    let shape: sc.Shape = match kind {
+        0 => .Plane
+        1 => .Cylinder { radius: a }
+        2 => .Cone { base_radius: a, semi_angle: b }
+        3 => .Sphere { radius: a }
+        4 => .Torus { major: a, minor: b }
+        _ => {
+            let x = e.guide()
+            .Rolled { radius: a, a: x, b: e.guide() }
+        }
+    }
+    sc.Surface { origin, axis, ref_dir, shape }
+}
+/// The drawing in a file, or nothing when it is not whole or belongs to another key.
+priv fn read(bytes: [u8], key: sc.Print) -> Option<Drawing> {
+    if bytes.len() < 40 || bytes.len() % 8 != 0 || std.bytes.load_u64_le(bytes, 0) != MARK { return .None }
+    let e = Eye { words: [std.bytes.load_u64_le(bytes, 8 * i) for i in 3..bytes.len() / 8] }
+    if sum_of(e.words, key) != (sc.Print { hi: std.bytes.load_u64_le(bytes, 8), lo: std.bytes.load_u64_le(bytes, 16) }) { return .None }
+    let note = e.text()
+    if e.word() == 0 { return .Some(Drawing { mesh: .Err(e.text()), note }) }
+    let m = sc.Mesh { smooth: sc.Smooth { angle_deg: .Some(30.0) } }
+    let n = e.word()
+    m.verts.reserve(n)
+    for _ in 0..n { m.verts.push(e.point()) }
+    let count = e.word()
+    // Three words for each face have to be there.
+    if e.at + 3 * count >= e.words.len() { return .None }
+    m.faces.reserve(count)
+    for _ in 0..count {
+        let (a, b) = e.pair()
+        let (c, on) = e.pair()
+        let (mat, facing) = e.pair()
+        let f = sc.Face.new(sc.Ring.tri(a.to_u64(), b.to_u64(), c.to_u64()), m.alloc_lineage(), 0)
+        f.mat_id = mat.to_u16()
+        if on != NONE { f.surface = .Some(sc.SurfaceRef { id: on, same_sense: facing == 1 }) }
+        m.faces.push(move f)
+    }
+    m.surfaces = [e.surface() for _ in 0..e.word()]
+    if e.word() == 1 {
+        let hi = e.word()
+        let of = sc.Print { hi, lo: e.word() }
+        m.exact = .Some(sc.ExactNormals { of, normals: [e.point() for _ in 0..3 * count] })
+    }
+    .Some(Drawing { mesh: .Ok(m), note })
+}
