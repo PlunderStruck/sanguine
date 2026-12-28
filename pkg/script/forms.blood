@@ -19,6 +19,7 @@ fn Stage.op_sheet(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tas
         }
         grid = said(try sc.prim.smooth_grid(grid, steps, wrap))?
     } else if a.has("within") { fail sc.lang.bad("${a.ctx}: within= is for a smooth surface; add smooth=true") }
+    let level = grid.clone()
     if shift != 0.0 { grid = said(try sc.prim.shifted_grid(grid, shift, wrap))? }
     let m = if a.flag("open")? { said(try sc.prim.sheet_open(grid, wrap, op))? } else {
         said(try sc.prim.sheet(grid, a.num("thickness")?, wrap, op))?
@@ -26,7 +27,7 @@ fn Stage.op_sheet(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tas
     if !a.flag("open")? {
         // Its thickness was given, so a check need not doubt it.
         said(try m.add_intent("sheet"))?
-        st.look_for_folds(a, m, given)
+        st.look_for_folds(a, m, given, grid, Bent { grid: move level, shift, thickness: a.num("thickness")?, wrap })
     }
     st.placed(a, op, move m)?
 }
@@ -39,18 +40,75 @@ priv fn evened(limit: f64, fair: sc.prim.Fair, given: [Vec<sc.V3>]) -> str {
     let few = std.text.join(["point ${s.col} of row ${s.row}, ${sc.render.point_text(given[s.row][s.col], fine)}, belongs near ${sc.render.point_text(s.to, fine)}" for s in all[..std.num.min(all.len(), 6)]], "; ")
     "$text. ${if all.len() == 1 { "One point stands out from all around it" } else { "${all.len()} points stand out from all around them, the clearest first" }}: $few. Counted from 0. Read ${if all.len() == 1 { "it" } else { "them" }} again, unless the surface is meant to turn sharply there"
 }
-/// Say where in the grid of the script a sheet passes through itself.
-priv fn Stage.look_for_folds(mut st: Stage, a: sc.lang.Args, m: sc.Mesh, grid: [Vec<sc.V3>]) needs { std.tasks.Tasks } {
+/// A surface before it is moved by `shift` and given its thickness.
+priv struct Bent { grid: Vec<Vec<sc.V3>>, shift: f64, thickness: f64, wrap: bool }
+/// Whether the sheet with these numbers instead keeps clear of itself.
+priv fn Bent.is_clear(b: Bent, shift: f64, thickness: f64) -> bool needs { std.tasks.Tasks } {
+    let made: Result<sc.Mesh, sc.Error> = try {
+        let grid = if shift == 0.0 { b.grid.clone() } else { sc.prim.shifted_grid(b.grid, shift, b.wrap)? }
+        sc.prim.sheet(grid, thickness, b.wrap, 0)?
+    }
+    match made { .Ok(m) => sc.check.check_self_intersections(m, sc.check.SELF_INTERSECTION_BUDGET) != .Overlap, .Err(_) => false }
+}
+/// The largest shift at this thickness that keeps clear, or the largest thickness without a shift, a little less than exactly.
+priv fn Bent.most(b: Bent, of_shift: bool) -> f64 needs { std.tasks.Tasks } {
+    let (good, bad) = (0.0f64, if of_shift { b.shift } else { b.thickness })
+    for _ in 0..7 {
+        let mid = 0.5 * (good + bad)
+        if (if of_shift { b.is_clear(mid, b.thickness) } else { b.is_clear(0.0, mid) }) { good = mid } else { bad = mid }
+    }
+    good
+}
+/// What of the shift or the thickness is too much, and how much would do.
+priv fn Bent.advice(b: Bent) -> str needs { std.tasks.Tasks } {
+    let size = sc.num(b.thickness)
+    if b.shift != 0.0 && b.is_clear(0.0, b.thickness) {
+        let fits = b.most(true)
+        return "It bends too tightly there for shift=${sc.num(b.shift)}. The most that works at this thickness is about shift=${about(fits)}"
+    }
+    if b.is_clear(0.0, 0.01 * b.thickness) {
+        let fits = b.most(false)
+        return "It bends too tightly there for thickness=$size. The most that works${if b.shift != 0.0 { " without a shift" } else { "" }} is about thickness=${about(fits)}"
+    }
+    "Rows or points there are out of order, since even a very thin sheet runs through itself"
+}
+/// Say where in the grid of the script a sheet passes through itself, and what would mend it. `moved` is the surface in the
+/// middle of the sheet, which may have more points between those of `grid`.
+priv fn Stage.look_for_folds(mut st: Stage, a: sc.lang.Args, m: sc.Mesh, grid: [Vec<sc.V3>], moved: [Vec<sc.V3>], bent: Bent) needs { std.tasks.Tasks } {
     if st.crossings.len() >= 3 { return }
-    let (.Overlap, .Some(p)) = sc.check.check_self_intersections_with_witness(m, sc.check.SELF_INTERSECTION_BUDGET) else { return }
-    if !p.is_finite() { return }
-    let (r, c, best) = (0u64, 0u64, std.f64.INFINITY)
-    for i in 0..grid.len() { for k in 0..grid[i].len() {
-        let d = grid[i][k].sub(p).len_sq()
-        if d < best { r = i; c = k; best = d }
-    } }
-    let q = grid[r][c]
-    st.crossings.push("${line_of(a)}: the sheet passes through itself at ${spot(p)}, nearest to point $c of row $r, ${spot(q)}, both counted from 0. Rows or points there are out of order, or the ${if a.has("within") { "thickness, shift or within" } else { "thickness or shift" }} is more than the bend allows")
+    let (.Overlap, .Some(first)) = sc.check.check_self_intersections_with_witness(m, sc.check.SELF_INTERSECTION_BUDGET) else { return }
+    if !first.is_finite() { return }
+    let found: Vec<sc.V3> = [first]
+    if m.faces.len() <= 20_000 {
+        let corners: Vec<[u32; 3]> = []
+        for f in 0..m.faces.len() { for t in m.triangulate_face(f) { corners.push([t[0].to_u32(), t[1].to_u32(), t[2].to_u32()]) } }
+        let middle: fn(sc.Mesh, [u32; 3]) -> sc.V3 = { m, t => sc.tri_middle([m.verts[t[0].to_u64()], m.verts[t[1].to_u64()], m.verts[t[2].to_u64()]]) }
+        let pairs = sc.check.weave(m.verts, corners).crossings()
+        // A few hundred of them, from everywhere, are enough to name the places.
+        let step = pairs.len() / 300 + 1
+        for n in 0..pairs.len() / step { let (i, k) = pairs[n * step]; found.push(middle(m, corners[i.to_u64()]).lerp(middle(m, corners[k.to_u64()]), 0.5)) }
+    }
+    // The points of the script that those are nearest to, the ones with most of them first.
+    let hits: Vec<(u64, u64, u64, sc.V3)> = []
+    for p in found {
+        let (r, c, best) = (0u64, 0u64, std.f64.INFINITY)
+        for i in 0..moved.len() { for k in 0..moved[i].len() {
+            let d = moved[i][k].sub(p).len_sq()
+            if d < best { r = i; c = k; best = d }
+        } }
+        let back: fn(u64, u64, u64, bool) -> u64 = { i, fine, n, round => if round { (i * n + fine / 2) / fine % n } else if fine < 2 { 0 } else { (i * (n - 1) + (fine - 1) / 2) / (fine - 1) } }
+        r = back(r, moved.len(), grid.len(), false)
+        c = back(c, moved[0].len(), grid[0].len(), bent.wrap)
+        let known = false
+        for h in mut hits { if h.1 == r && h.2 == c { h.0 += 1; known = true } }
+        if !known { hits.push((1, r, c, p)) }
+    }
+    hits.sort_by { a, b => b.0.cmp(a.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    let (_, r, c, p) = hits[0]
+    let more = std.text.join(["point ${h.2} of row ${h.1}, ${spot(grid[h.1][h.2])}" for h in hits[1..std.num.min(hits.len(), 8)]], "; ")
+    let rest = if hits.len() > 8 { "; and ${hits.len() - 8} more" } else { "" }
+    let others = if hits.len() > 1 { ". Also near $more$rest" } else { "" }
+    st.crossings.push("${line_of(a)}: the sheet passes through itself at ${spot(p)}, nearest to point $c of row $r, ${spot(grid[r][c])}$others; all counted from 0. ${bent.advice()}")
 }
 fn Stage.op_nurbs_surface(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op = st.scene.next_op()
@@ -175,25 +233,21 @@ priv fn heights_in(path: str, bytes: [u8]) -> sc.prim.HeightGrid fails { sc.lang
     }
     sc.prim.HeightGrid { rows: move rows, cell: 1.0 }
 }
-priv fn spot(p: sc.V3) -> str { "(${about(p.x)}, ${about(p.y)}, ${about(p.z)})" }
-
-/// The depths that belong together: all of them, or where they jump by more than the outline is large, the larger group.
-priv fn one_depth(deeps: [f64], rays: [sc.V3], ahead: sc.V3) -> (f64, f64) {
-    let sorted = deeps.to_vec()
-    sorted.sort()
-    let mid = sorted[sorted.len() / 2]
-    let size = sc.Aabb.of([w.scale(mid / w.dot(ahead)) for w in rays]).size().len()
-    let split: u64 = 0
-    for i in 1..sorted.len() { if split == 0 || sorted[i] - sorted[i - 1] > sorted[split] - sorted[split - 1] { split = i } }
-    if split == 0 || sorted[split] - sorted[split - 1] <= 1.5 * size { return (sorted[0], sorted[sorted.len() - 1]) }
-    if 2 * split >= sorted.len() { (sorted[0], sorted[split - 1]) } else { (sorted[split], sorted[sorted.len() - 1]) }
+priv fn spot(p: sc.V3) -> str {
+    // What is left over from rounding is a zero.
+    let least = 0.000001 * p.len()
+    let axes = [if x.abs() < least { "0" } else { about(x) } for x in [p.x, p.y, p.z]]
+    "(${std.text.join(axes, ", ")})"
 }
 
-fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.Error } {
+priv const EDGE_ON_WHY: str = "from there the skin is seen almost edge on, at less than 10 degrees, so one pixel is many times as long on it. Draw this from another side, or in plan view with dir="
+fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op = st.scene.next_op()
     let .Curve { points: given, flat } = a.bound("points")? else { fail sc.lang.bad("internal: beam() without points") }
     let ways = (if a.has("dir") { 1u64 } else { 0 }) + (if a.has("eye") { 1u64 } else { 0 }) + (if a.has("camera") { 1u64 } else { 0 })
     if ways != 1 { fail sc.lang.bad("beam: say how it is seen with one of dir=(x,y,z), eye=(x,y,z) and camera=\"name\"") }
+    let follow = a.flag("follow")?
+    if follow && !a.has("on") { fail sc.lang.bad("beam: follow=true needs on=part, the part whose skin it follows") }
     let at: Vec<sc.V3> = given.clone()
     let seen: sc.prim.Seen = if a.has("dir") { .Along(a.point("dir")?) } else if a.has("eye") { .From(a.point("eye")?) } else {
         let name = a.text("camera")?
@@ -215,8 +269,11 @@ fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.
             if met.is_empty() { fail sc.lang.bad("beam: none of these pixels shows the part given as on=. `look` with photo= and pick= tells which part is there; on=[a, b] takes several") }
             // A pixel beside the part lies as deep as the others do on average. So does one that slips past an edge and
             // shows a place far behind it, or the beam would reach all the way there.
-            let deeps = [p.sub(c.eye).dot(ahead) for p in met]
-            let (low, high_end) = one_depth(deeps, rays, ahead)
+            let deeps = [p.at.sub(c.eye).dot(ahead) for p in met]
+            let sorted = deeps.clone()
+            sorted.sort()
+            let mid = sorted[sorted.len() / 2]
+            let (low, high_end) = sc.prim.one_depth(deeps, sc.Aabb.of([w.scale(mid / w.dot(ahead)) for w in rays]).size().len())
             let (deep, kept) = (0.0f64, 0.0f64)
             for d in deeps { if d >= low && d <= high_end { deep += d; kept += 1.0 } }
             deep = deep / kept
@@ -225,13 +282,14 @@ fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.
             let next: u64 = 0
             for w in rays {
                 let t = deep / w.dot(ahead)
-                let shown = next < met.len() && met[next].sub(c.eye).normalized().dot(w) > 1.0 - 1e-12
-                if shown && deeps[next] >= low && deeps[next] <= high_end { at.push(met[next]) } else {
+                let shown = next < met.len() && met[next].at.sub(c.eye).normalized().dot(w) > 1.0 - 1e-12
+                if shown && deeps[next] >= low && deeps[next] <= high_end { at.push(met[next].at) } else {
                     if shown { let p = given[at.len()]; astray.push("(${sc.num(std.f64.round(10.0 * p.x) / 10.0)}, ${sc.num(std.f64.round(10.0 * p.y) / 10.0)})") }
                     at.push(c.eye.add_scaled(w, t))
                 }
                 if shown { next += 1 }
             }
+            if !follow && met.count({ p => p.sine < sc.prim.EDGE_ON }) > met.len() / 2 { st.scene.warnings.push("${line_of(a)}: $EDGE_ON_WHY") }
             if !astray.is_empty() {
                 let few = std.text.join(astray[0..std.num.min(astray.len(), 6)].to_vec(), ", ")
                 st.scene.warnings.push("${line_of(a)}: ${astray.len()} of ${given.len()} pixels show a place far away from what the others show: $few${if astray.len() > 6 { " .." } else { "" }}. They are taken to be as deep as the others. Look whether the outline slips past an edge there")
@@ -243,5 +301,8 @@ fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val fails { sc.lang.
     let width: Option<f64> = if a.has("width") { .Some(a.num("width")?) } else { .None }
     if flat && width.is_none() && tangled([sc.v2(p.x, p.y) for p in given]) is .Some(why) { st.scene.warnings.push("${line_of(a)}: $why. What lies between two crossings is left out") }
     let reach = sc.prim.Reach { before: if a.has("before") { .Some(a.num("before")?) } else { .None }, behind: if a.has("behind") { .Some(a.num("behind")?) } else { .None } }
-    st.give(said(try sc.prim.beam(at, seen, width, reach, op))?)
+    if !follow { return st.give(said(try sc.prim.beam(at, seen, width, reach, op))?) }
+    let made = said(try sc.prim.beam_on(at, seen, width, reach, [st.scene.held(id) for id in a.meshes("on")?.view_of()], op))?
+    if made.edge_on > 0.25 { st.scene.warnings.push("${line_of(a)}: $EDGE_ON_WHY") }
+    st.give(made.mesh.clone())
 }

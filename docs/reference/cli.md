@@ -60,7 +60,7 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--size PX` or `WxH` | 512 | Size in pixels, such as `800` or `1200x800`. Each side from 128 to 2048. One number is the width: the picture is square, or has the shape that a `camera()` of the script gives with its `size=` |
 | `--mode MODE` | `shaded` | See below |
 | `--paths N` | 64 | Only for photos: paths of light for each pixel. The grain that is left is taken out at the end. With more paths, fine detail in dark and glossy places gets truer |
-| `--light LIGHT` | `studio` | Only for photos. `studio` is bright and even, with lamps that stand round the whole model. `portrait` is soft light from beside the camera, a bright edge from behind and a dark background. It goes where the camera goes, so it suits people, animals and close-ups. `overcast` is a soft sky without lamps. Glass, cars and other shiny things show no white patches in it |
+| `--light LIGHT` | `studio` | Only for photos. `studio` is bright and even, with lamps that stand round the whole model. `portrait` is soft light from beside the camera, a bright edge from behind and a dark background. It goes where the camera goes, so it suits people, animals and close-ups. `overcast` is a soft sky without lamps. Glass and other shiny things show no white patches in it. `showroom` is a dark room with wide soft light from above and from behind the camera, and a polished floor. Paint keeps its colour in it, and the outline of a car stands out |
 | `--pose POSE` | at rest | The model in a pose, or at one moment of a movement such as `walk@0.4` |
 | `--aa` | off | Smoother edges in the modes other than `photo` |
 | `--camera FILE` | none | Only `render`: a camera from a JSON file |

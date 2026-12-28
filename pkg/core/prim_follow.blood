@@ -1,0 +1,371 @@
+/// Panels and strips that lie on a skin of any shape, drawn as they are seen from one side.
+namespace sc.prim
+
+/// The skin is measured at so many places along the longer side of the outline at first, and at so many at most, or at
+/// about so many in all.
+priv const FEWEST: f64 = 16.0
+priv const ALONG: f64 = 256.0
+priv const PLACES: f64 = 8000.0
+/// It is measured more finely until it bends by less than this from one place to the next, in radians.
+priv const BEND: f64 = 0.01
+/// A skin that is seen flatter than this, as the sine of the angle, is not made any deeper along the line of sight.
+priv const FLATTEST: f64 = 0.25
+/// Seen flatter than 10 degrees, a skin says little about where on it something lies.
+pub const EDGE_ON: f64 = 0.17364817766693033
+
+/// Of depths that belong together all, or where they jump by more than 1.5 times `size` the larger group.
+pub fn one_depth(deeps: [f64], size: f64) -> (f64, f64) {
+    let sorted = deeps.to_vec()
+    sorted.sort()
+    let split: u64 = 0
+    for i in 1..sorted.len() { if split == 0 || sorted[i] - sorted[i - 1] > sorted[split] - sorted[split - 1] { split = i } }
+    if split == 0 || sorted[split] - sorted[split - 1] <= 1.5 * size { return (sorted[0], sorted[sorted.len() - 1]) }
+    if 2 * split >= sorted.len() { (sorted[0], sorted[split - 1]) } else { (sorted[split], sorted[sorted.len() - 1]) }
+}
+
+/// The skin of some meshes: its triangles, and the directions in which it faces at their corners.
+priv struct Skin { tris: Vec<[sc.V3; 3]>, facing: Vec<[sc.V3; 3]>, rays: sc.bvh.Rays }
+priv fn skin_of(all: [view sc.Mesh]) -> Skin needs { std.tasks.Tasks } {
+    let tris = corners_of(all)
+    let facing: Vec<[sc.V3; 3]> = []
+    for m in all {
+        let normals = m.corner_normals_parallel()
+        for f in 0..m.faces.len() { let n = normals.of(f); for i in 1..n.len() - 1 { facing.push([n[0], n[i], n[i + 1]]) } }
+    }
+    let rays = sc.bvh.rays(tris)
+    Skin { tris, facing, rays }
+}
+/// How far along `way` from `from` the skin lies: not its flat triangle, but the curved skin that this stands for.
+priv fn Skin.along(s: Skin, from: sc.V3, way: sc.V3) -> Option<f64> {
+    let l = s.rays.first(from, way, 0.0, std.f64.INFINITY)?
+    let by = bulge(s.tris[l.tri.to_u64()], s.facing[l.tri.to_u64()], [1.0 - l.u - l.v, l.u, l.v], way)
+    .Some(l.t + by)
+}
+/// How much farther than the triangle `t` its curved skin lies along `way`, at the place with the weights `b`: halfway
+/// to the planes that touch the skin at the corners, which is exact where it bends evenly.
+priv fn bulge(t: [sc.V3; 3], n: [sc.V3; 3], b: [f64; 3], way: sc.V3) -> f64 {
+    let at = t[0].scale(b[0]).add_scaled(t[1], b[1]).add_scaled(t[2], b[2])
+    let (off, faces) = (sc.ZERO, sc.ZERO)
+    for i in 0..3u64 {
+        off = off.add_scaled(n[i], 0.5 * b[i] * t[i].sub(at).dot(n[i]))
+        faces = faces.add_scaled(n[i], b[i])
+    }
+    let slant = faces.dot(way) / sc.greater(faces.len() * way.len(), 1e-300)
+    if std.f64.abs(slant) < FLATTEST { slant = if slant < 0.0 { -FLATTEST } else { FLATTEST } }
+    let by = off.dot(faces) / sc.greater(faces.len(), 1e-300) / (slant * way.len())
+    if std.f64.is_finite(by) { by } else { 0.0 }
+}
+
+/// Square cells across the picture. Those that the outline touches are used, and at their corners it is known how deep
+/// the skin lies. No number there means that there is none.
+priv struct Net { x0: f64, y0: f64, step: f64, nx: u64, ny: u64, used: Vec<bool>, needed: Vec<bool>, deep: Vec<f64> }
+priv fn Net.has(n: Net, i: i64, j: i64) -> bool { i >= 0 && j >= 0 && i < n.nx.to_i64() && j < n.ny.to_i64() && n.used[j.to_u64() * n.nx + i.to_u64()] }
+priv fn Net.across(n: Net) -> u64 { n.nx + 1 }
+/// The numbers of the corners of a cell, all the way round.
+priv fn Net.corners(n: Net, i: u64, j: u64) -> [u64; 4] { let a = j * n.across() + i; [a, a + 1, a + n.across() + 1, a + n.across()] }
+priv fn Net.corner(n: Net, k: u64) -> sc.V2 { sc.v2(n.x0 + (k % n.across()).to_f64() * n.step, n.y0 + (k / n.across()).to_f64() * n.step) }
+priv fn Net.place(n: Net, s: Sight, k: u64) -> sc.V3 { let p = n.corner(k); s.place(p.x, p.y, n.deep[k]) }
+/// The corners beside one, along x or y, that have a number too. At a rim it is the corner itself.
+priv fn Net.beside(n: Net, k: u64, along_x: bool) -> (u64, u64) {
+    let (by, at, last) = if along_x { (1u64, k % n.across(), n.nx) } else { (n.across(), k / n.across(), n.ny) }
+    let known: fn(Net, u64) -> bool = { n, q => n.needed[q] && n.deep[q] == n.deep[q] }
+    (if at > 0 && known(n, k - by) { k - by } else { k }, if at < last && known(n, k + by) { k + by } else { k })
+}
+/// The mean of the numbers at the up to eight corners around one.
+priv fn Net.mean_around(n: Net, v: [f64], k: u64) -> Option<f64> {
+    let (sum, count) = (0.0f64, 0.0f64)
+    let (i, j) = (k % n.across(), k / n.across())
+    for b in std.num.max(j, 1) - 1..std.num.min(j + 2, n.ny + 1) { for a in std.num.max(i, 1) - 1..std.num.min(i + 2, n.across()) {
+        let q = b * n.across() + a
+        if q != k && n.needed[q] && v[q] == v[q] { sum += v[q]; count += 1.0 }
+    } }
+    if count > 0.0 { .Some(sum / count) } else { .None }
+}
+
+/// The corners of a box around the outline, and the area inside of it.
+priv fn extent_of(loops: [Vec<sc.V2>]) -> (sc.V2, sc.V2, f64) {
+    let (lo, hi) = (sc.v2(std.f64.INFINITY, std.f64.INFINITY), sc.v2(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY))
+    let area = 0.0f64
+    for l in loops { for i in 0..l.len() {
+        let (p, q) = (l[i], l[(i + 1) % l.len()])
+        lo = sc.v2(sc.lesser(lo.x, p.x), sc.lesser(lo.y, p.y))
+        hi = sc.v2(sc.greater(hi.x, p.x), sc.greater(hi.y, p.y))
+        area += 0.5 * (p.x * q.y - q.x * p.y)
+    } }
+    (lo, hi, std.f64.abs(area))
+}
+/// The cells inside of the outline, those that its edge runs through, and one more all around.
+priv fn net_over(loops: [Vec<sc.V2>], step: f64) -> Net {
+    let (lo, hi, _) = extent_of(loops)
+    // Not a whole number of cells from the edge, so that no line of the net lies in a straight side of the outline.
+    let n = Net { x0: lo.x - 2.37 * step, y0: lo.y - 2.41 * step, step, nx: ((hi.x - lo.x) / step).to_u64() + 6, ny: ((hi.y - lo.y) / step).to_u64() + 6, used: [], needed: [], deep: [] }
+    let touched = Vec.filled(n.nx * n.ny, false)
+    for l in loops { for i in 0..l.len() {
+        let (p, q) = (l[i], l[(i + 1) % l.len()])
+        let pieces = (2.0 * q.sub(p).len() / step).to_u64() + 1
+        for k in 0..pieces + 1 {
+            let at = p.add(q.sub(p).scale(k.to_f64() / pieces.to_f64()))
+            touched[((at.y - n.y0) / step).to_u64() * n.nx + ((at.x - n.x0) / step).to_u64()] = true
+        }
+    } }
+    for j in 0..n.ny {
+        let y = n.y0 + (j.to_f64() + 0.5) * step
+        let cuts: Vec<f64> = []
+        for l in loops { for i in 0..l.len() {
+            let (p, q) = (l[i], l[(i + 1) % l.len()])
+            if (p.y > y) != (q.y > y) { cuts.push(p.x + (y - p.y) / (q.y - p.y) * (q.x - p.x)) }
+        } }
+        cuts.sort()
+        for c in 0..cuts.len() / 2 { for i in 0..n.nx { let x = n.x0 + (i.to_f64() + 0.5) * step; if x > cuts[2 * c] && x < cuts[2 * c + 1] { touched[j * n.nx + i] = true } } }
+    }
+    n.used = Vec.filled(n.nx * n.ny, false)
+    for j in 0..n.ny { for i in 0..n.nx {
+        if !touched[j * n.nx + i] { continue }
+        for b in std.num.max(j, 1) - 1..std.num.min(j + 2, n.ny) { for a in std.num.max(i, 1) - 1..std.num.min(i + 2, n.nx) { n.used[b * n.nx + a] = true } }
+    } }
+    // Two cells that meet in a corner only would make an edge with four sides.
+    let again = true
+    while again {
+        again = false
+        for j in 0..n.ny - 1 { for i in 0..n.nx - 1 {
+            let at = [j * n.nx + i, j * n.nx + i + 1, (j + 1) * n.nx + i, (j + 1) * n.nx + i + 1]
+            let u = [n.used[k] for k in at]
+            if u[0] == u[3] && u[1] == u[2] && u[0] != u[1] { for k in at { n.used[k] = true }; again = true }
+        } }
+    }
+    n.needed = Vec.filled(n.across() * (n.ny + 1), false)
+    for j in 0..n.ny { for i in 0..n.nx { if n.used[j * n.nx + i] { for k in n.corners(i, j) { n.needed[k] = true } } } }
+    n
+}
+/// How deep the skin lies at each corner. Places far from where the others lie are something else, behind or in front.
+priv fn Net.measure(mut n: Net, s: Sight, skin: Skin, start: f64) {
+    n.deep = Vec.filled(n.needed.len(), std.f64.NAN)
+    let met: Vec<f64> = []
+    for k in 0..n.needed.len() {
+        if !n.needed[k] { continue }
+        let p = n.corner(k)
+        if skin.along(if s.wide { s.eye } else { s.place(p.x, p.y, start) }, s.way(p.x, p.y)) is .Some(d) { n.deep[k] = start + d; met.push(start + d) }
+    }
+    if met.is_empty() { return }
+    let (low, high) = one_depth(met, s.size)
+    for d in mut n.deep { if !(d >= low && d <= high) { d = std.f64.NAN } }
+}
+/// How much the skin bends at most from one cell to the next, in radians.
+priv fn Net.bend(n: Net) -> f64 {
+    let most = 0.0f64
+    for k in 0..n.deep.len() {
+        if !n.needed[k] || n.deep[k] != n.deep[k] { continue }
+        for x in [true, false] {
+            let (a, b) = n.beside(k, x)
+            if a == k || b == k { continue }
+            let (up, down) = ((n.deep[b] - n.deep[k]) / n.step, (n.deep[k] - n.deep[a]) / n.step)
+            most = sc.greater(most, std.f64.abs(std.f64.atan(up) - std.f64.atan(down)))
+        }
+    }
+    most
+}
+/// Beside the skin it goes on about as deep as at the nearest places on it, without steps. False when there is no skin
+/// at all.
+priv fn Net.fill(mut n: Net) -> bool {
+    let (sum, count) = (0.0f64, 0.0f64)
+    let open: Vec<u64> = []
+    for k in 0..n.deep.len() { if n.needed[k] { if n.deep[k] == n.deep[k] { sum += n.deep[k]; count += 1.0 } else { open.push(k) } } }
+    if count == 0.0 { return false }
+    let beside = open.clone()
+    while !open.is_empty() {
+        let (left, found): (Vec<u64>, Vec<(u64, f64)>) = ([], [])
+        for k in open { if n.mean_around(n.deep, k) is .Some(d) { found.push((k, d)) } else { left.push(k) } }
+        if found.is_empty() { for k in left { n.deep[k] = sum / count }; break }
+        for (k, d) in found { n.deep[k] = d }
+        open = move left
+    }
+    // Where such places meet from two sides they may be of very different depths.
+    for i in 0..400 {
+        let most = 0.0f64
+        for at in 0..beside.len() {
+            let k = beside[if i % 2 == 0 { at } else { beside.len() - 1 - at }]
+            let d = n.mean_around(n.deep, k) ?? n.deep[k]
+            most = sc.greater(most, std.f64.abs(d - n.deep[k]))
+            n.deep[k] = d
+        }
+        if most < 0.001 * n.step { break }
+    }
+    true
+}
+/// The ways straight into the skin at the corners, evened out from one to the next, and the share of the corners that are
+/// seen edge on.
+priv fn Net.inward(n: Net, s: Sight) -> (Vec<sc.V3>, f64) {
+    let out = Vec.filled(n.deep.len(), sc.ZERO)
+    let (flat, all) = (0.0f64, 0.0f64)
+    for k in 0..n.deep.len() {
+        if !n.needed[k] { continue }
+        let ((a, b), (c, d)) = (n.beside(k, true), n.beside(k, false))
+        let square = n.place(s, b).sub(n.place(s, a)).cross(n.place(s, d).sub(n.place(s, c))).normalized()
+        let p = n.corner(k)
+        let way = s.way(p.x, p.y).normalized()
+        let sine = square.dot(way)
+        if square.len_sq() < 0.5 || !square.is_finite() { square = way; sine = 1.0 }
+        all += 1.0
+        if std.f64.abs(sine) < EDGE_ON { flat += 1.0 }
+        out[k] = if sine < 0.0 { square.scale(-1.0) } else { square }
+    }
+    for _ in 0..8 {
+        let next = out.clone()
+        for j in 0..n.ny + 1 { for i in 0..n.across() {
+            let k = j * n.across() + i
+            if !n.needed[k] { continue }
+            let sum = sc.ZERO
+            for b in std.num.max(j, 1) - 1..std.num.min(j + 2, n.ny + 1) { for a in std.num.max(i, 1) - 1..std.num.min(i + 2, n.across()) { sum = sum.add(out[b * n.across() + a]) } }
+            next[k] = out[k].add(sum.normalized()).normalized()
+        } }
+        out = move next
+    }
+    (out, flat / all)
+}
+/// The two halves of a cell, as places in [`Net.corners`]: cut along the diagonal that bends less.
+priv fn Net.halves(n: Net, i: u64, j: u64) -> [[u64; 3]; 2] {
+    let at = n.corners(i, j)
+    if std.f64.abs(n.deep[at[0]] - n.deep[at[2]]) <= std.f64.abs(n.deep[at[1]] - n.deep[at[3]]) { [[0, 1, 2], [0, 2, 3]] } else { [[0, 1, 3], [1, 2, 3]] }
+}
+/// The corners of the half cell in which (x, y) lies, and the weight of each there.
+priv fn Net.weights(n: Net, x: f64, y: f64) -> ([u64; 3], [f64; 3]) {
+    let (u, v) = (sc.within((x - n.x0) / n.step, 0.0, n.nx.to_f64() - 1e-9), sc.within((y - n.y0) / n.step, 0.0, n.ny.to_f64() - 1e-9))
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (fx, fy) = (u - i.to_f64(), v - j.to_f64())
+    let at = n.corners(i, j)
+    if n.halves(i, j)[0][2] == 2 {
+        if fx >= fy { return ([at[0], at[1], at[2]], [1.0 - fx, fx - fy, fy]) }
+        return ([at[0], at[2], at[3]], [1.0 - fy, fx, fy - fx])
+    }
+    if fx + fy <= 1.0 { return ([at[0], at[1], at[3]], [1.0 - fx - fy, fx, fy]) }
+    ([at[1], at[2], at[3]], [1.0 - fy, fx + fy - 1.0, 1.0 - fx])
+}
+
+/// What [`beam_on`] made, and the share of the outline in which the skin is seen flatter than [`EDGE_ON`].
+pub struct Followed { pub mesh: sc.Mesh, pub edge_on: f64 }
+
+/// Like [`beam`], but `reach` counts from the skin of the meshes `on` at every place, square to the skin: a panel or a
+/// strip as deep everywhere. Where the skin ends it goes on as deep as at the end.
+pub fn beam_on(at: [sc.V3], seen: sc.prim.Seen, width: Option<f64>, reach: sc.prim.Reach, on: [view sc.Mesh], op_id: u32) -> sc.prim.Followed needs { std.tasks.Tasks } fails { sc.Error } {
+    let s = sight(at, seen, width)?
+    let (before, behind) = s.reach(reach)?
+    if before + behind <= 1e-9 * sc.greater(s.size, 1e-9) { fail sc.err("beam: before and behind leave it no depth") }
+    let skin = skin_of(on)
+    if skin.tris.is_empty() { fail sc.err("beam: the part given as on= is empty") }
+    let start = 0.0f64
+    if !s.wide {
+        start = std.f64.INFINITY
+        for t in skin.tris { for p in t { start = sc.lesser(start, p.dot(s.ahead) - s.size) } }
+    }
+    let (lo, hi, area) = extent_of(s.loops)
+    let long = sc.greater(hi.x - lo.x, hi.y - lo.y)
+    let finest = sc.greater(long / ALONG, std.f64.sqrt(area / PLACES))
+    if !(finest > 0.0 && std.f64.is_finite(finest)) { fail sc.err("beam: the outline has no size") }
+    let net = net_over(s.loops, sc.greater(long / FEWEST, finest))
+    net.measure(s, skin, start)
+    while net.step > finest && net.bend() > BEND {
+        net = net_over(s.loops, sc.greater(0.5 * net.step, finest))
+        net.measure(s, skin, start)
+    }
+    if !net.fill() { fail sc.err("beam: the outline lies beside the part given as on=, so there is no skin to follow") }
+    let (inward, edge_on) = net.inward(s)
+    // A wall over the whole net, of which the outline takes its part.
+    let m = sc.Mesh.new()
+    let ids = Vec.filled(net.deep.len(), u64.MAX)
+    let (front, back) = (net.deep.clone(), net.deep.clone())
+    let (near, far) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for k in 0..net.deep.len() {
+        if !net.needed[k] { continue }
+        let p = net.corner(k)
+        // Seen at a slant, a way straight through the skin is longer along the line of sight.
+        let way = s.way(p.x, p.y)
+        let by = 1.0 / sc.greater(inward[k].dot(way), FLATTEST * way.len())
+        let (z0, z1) = (net.deep[k] - by * before, net.deep[k] + by * behind)
+        if s.wide { z0 = sc.greater(z0, 0.02 * net.deep[k]) }
+        front[k] = z0
+        back[k] = z1
+        near = sc.lesser(near, z0)
+        far = sc.greater(far, z1)
+        ids[k] = m.add_vert(s.place(p.x, p.y, z0))
+        m.add_vert(s.place(p.x, p.y, z1))
+    }
+    for j in 0..net.ny { for i in 0..net.nx {
+        if !net.used[j * net.nx + i] { continue }
+        let at = net.corners(i, j)
+        let (a, b, c, d) = (ids[at[0]], ids[at[1]], ids[at[2]], ids[at[3]])
+        for h in net.halves(i, j) {
+            m.add_face([ids[at[h[0]]], ids[at[h[1]]], ids[at[h[2]]]], op_id, "front")
+            m.add_face([ids[at[h[2]]] + 1, ids[at[h[1]]] + 1, ids[at[h[0]]] + 1], op_id, "back")
+        }
+        let (x, y) = (i.to_i64(), j.to_i64())
+        for (free, p, q) in [(!net.has(x, y - 1), a, b), (!net.has(x + 1, y), b, c), (!net.has(x, y + 1), c, d), (!net.has(x - 1, y), d, a)] { if free { m.add_face([q, p, p + 1, q + 1], op_id, "rim") } }
+    } }
+    m.ensure_outward_winding()
+    // Long sides are divided, or each would become one face with very many corners.
+    for l in mut s.loops {
+        let out: Vec<sc.V2> = []
+        for i in 0..l.len() {
+            let (p, q) = (l[i], l[(i + 1) % l.len()])
+            let pieces = (q.sub(p).len() / (8.0 * net.step)).to_u64() + 1
+            for k in 0..pieces { out.push(p.add(q.sub(p).scale(k.to_f64() / pieces.to_f64()))) }
+        }
+        l = move out
+    }
+    let room = 0.05 * (far - near)
+    let whole = s.solid(if s.wide { sc.greater(near - room, 0.5 * near) } else { near - room }, far + room, op_id)?
+    let cut = sc.bool.op_report(m, whole, .Intersect, "", op_id, .IfNeeded)?
+    // Its sides run along the lines of sight so far. Turn them square to the skin.
+    let out = net.sides(s, inward, before, behind)
+    let square = cut.mesh.clone()
+    for v in mut square.verts {
+        let (x, y, z) = s.seen(v)
+        let (k, w) = net.weights(x, y)
+        let deep: fn(Sight, [f64], [u64; 3], [f64; 3]) -> f64 = { s, d, k, w => if s.wide { 1.0 / (w[0] / d[k[0]] + w[1] / d[k[1]] + w[2] / d[k[2]]) } else { w[0] * d[k[0]] + w[1] * d[k[1]] + w[2] * d[k[2]] } }
+        let (z0, z1) = (deep(s, front, k, w), deep(s, back, k, w))
+        let part = sc.within((z - z0) / (z1 - z0), 0.0, 1.0)
+        let way = out[k[0]].scale(w[0]).add_scaled(out[k[1]], w[1]).add_scaled(out[k[2]], w[2])
+        v = s.place(x, y, deep(s, net.deep, k, w)).add_scaled(way, part * (before + behind) - before)
+    }
+    let whole = sc.check.check_self_intersections(square, sc.check.SELF_INTERSECTION_BUDGET) == .Clear
+    sc.prim.Followed { mesh: if whole { move square } else { cut.mesh.clone() }, edge_on }
+}
+/// The ways along which the sides run at each corner, 1 deep: straight into the skin, and where it bends too sharply for
+/// that along the line of sight, with a gradual change between them.
+priv fn Net.sides(n: Net, s: Sight, inward: [sc.V3], before: f64, behind: f64) -> Vec<sc.V3> {
+    let seen = Vec.filled(n.deep.len(), sc.ZERO)
+    for k in 0..n.deep.len() {
+        if !n.needed[k] { continue }
+        let p = n.corner(k)
+        let way = s.way(p.x, p.y).normalized()
+        seen[k] = way.scale(1.0 / sc.greater(inward[k].dot(way), FLATTEST))
+    }
+    let share = Vec.filled(n.deep.len(), 1.0f64)
+    let out = inward.to_vec()
+    for _ in 0..12 {
+        let turned: Vec<u64> = []
+        for j in 0..n.ny { for i in 0..n.nx { if n.used[j * n.nx + i] && !n.has_room(s, out, i, j, before, behind) { for k in n.corners(i, j) { turned.push(k) } } } }
+        if turned.is_empty() { return out }
+        for k in turned { share[k] = 0.0 }
+        // An eighth more from each corner to the next, at most.
+        for _ in 0..8 {
+            let next = share.clone()
+            for k in 0..share.len() { if n.needed[k] { for x in [true, false] { let (a, b) = n.beside(k, x); next[k] = sc.lesser(next[k], sc.lesser(share[a], share[b]) + 0.125) } } }
+            share = move next
+        }
+        for k in 0..out.len() { if n.needed[k] { out[k] = seen[k].lerp(inward[k], share[k]) } }
+    }
+    seen
+}
+/// Whether a cell neither turns over nor shrinks to a tenth when it is moved out of the skin and into it.
+priv fn Net.has_room(n: Net, s: Sight, out: [sc.V3], i: u64, j: u64, before: f64, behind: f64) -> bool {
+    let at = n.corners(i, j)
+    for h in n.halves(i, j) {
+        let p = [n.place(s, at[k]) for k in h]
+        let own = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        for by in [-before, behind] {
+            let q = [p[k].add_scaled(out[at[h[k]]], by) for k in 0..3u64]
+            if !(q[1].sub(q[0]).cross(q[2].sub(q[0])).dot(own) > 0.1 * own.len_sq()) { return false }
+        }
+    }
+    true
+}
