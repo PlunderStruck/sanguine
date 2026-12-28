@@ -12,7 +12,7 @@ sanguine --version
 ```
 
 ```text output
-sanguine 0.6.0
+sanguine 0.7.0
 ```
 
 ## Step 1: Make a plate
