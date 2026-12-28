@@ -80,7 +80,7 @@ A mesh is made of flat faces. All of these take `at=(x, y, z)` or a list of plac
 | `extrude2d([(x, y), ...], d0, d1, holes=, plane="xy")` | an outline with thickness. `plane` can be `"xz"` or `"yz"` |
 | `loft([(z, [(x, y), ...]), ...])` | a skin over outlines at several heights |
 | `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals |
-| `beam(points, dir=(0, 1, 0), before=, behind=)` | a solid that covers an outline as it is seen from one side, to cut lamps and windows. `width=` takes a line. `eye=` or `camera=` see it with perspective |
+| `beam(points, dir=(0, 1, 0), before=, behind=)` | a solid that covers an outline as it is seen from one side, to cut lamps and windows. `width=` takes a line. `eye=` or `camera=` see it with perspective. Pixels that slip past an edge and show something far behind are named, and taken to be as deep as the others |
 | `facets(points, faces, t=)` | a solid from corners and faces |
 | `tube([(x, y, z), ...], r=)` | a round tube along points |
 | `arc_tube(center=, rx=, rz=, start=-90, end=90, r=)` | a tube along part of an ellipse |
