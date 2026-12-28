@@ -4,12 +4,16 @@ namespace sc.mcp
 priv struct Past { tool: str, args: str, fresh: str, ms: f64 }
 /// Longer sessions than this are not remembered.
 priv const MOST_PAST: u64 = 67_108_864
-priv const NOTHING: Told = Told { bad: false, changed: false, rev: 0, drawn: .None, filed: .None, mark: 0, pictures: [] }
+priv const NOTHING: Told = Told { bad: false, changed: false, rev: 0, drawn: .None, filed: .None, mark: 0, kept: false, pictures: [] }
 
 /// The side of a session that must not be lost: what was done, so that a new engine can be brought to where a dead one was.
 pub struct Session {
     past: Vec<Past> = []
     past_bytes: u64 = 0
+    /// The scene as it was after so many of them, with the lint lines told until then.
+    kept: Option<(u64, Vec<Vec<u8>>)> = .None
+    /// The engine has the scene from there, and not the way back beyond it.
+    short: bool = false
     forgetful: bool = false
     /// What the scene was after the last of them.
     mark: u64 = 0
@@ -18,11 +22,17 @@ pub struct Session {
     /// Something the client must hear with the next answer.
     news: str = ""
     last: Told = NOTHING
+    /// What was kept with the last answer.
+    priv fresh: Vec<Vec<u8>> = []
 }
 
 /// Run a tool. `.None` when `stop` asked to give up; the scene is then as it was before.
 pub fn Session.call(mut s: Session, tool: str, args: std.json.Value, stop: || -> bool) -> Option<Said> needs { Motor } {
-    if s.broken && !s.rebuild(stop) { return .None }
+    if s.short && !s.broken && looks_back(tool, args) {
+        let _ = Motor.ask(call("tx", RESET)) { false }
+        s.broken = true
+    }
+    if s.broken && !s.rebuild(looks_back(tool, args), stop) { return .None }
     let started = Motor.now()
     match Motor.ask(call(tool, sc.stdio.ordered(args)), stop) {
         .Parts { parts } => {
@@ -33,7 +43,7 @@ pub fn Session.call(mut s: Session, tool: str, args: std.json.Value, stop: || ->
         }
         .Crashed { why } => {
             s.broken = true
-            if !s.rebuild(stop) { return .None }
+            if !s.rebuild(false, stop) { return .None }
             let now = if !s.news.is_empty() { s.heard() } else if s.past.is_empty() { "the scene is empty" } else { "the scene is as it was before this call" }
             .Some(Said { text: "ERR: internal error in tool '$tool': the engine ended with $why; $now", bad: true })
         }
@@ -43,6 +53,11 @@ pub fn Session.call(mut s: Session, tool: str, args: std.json.Value, stop: || ->
         }
     }
 }
+priv const RESET: str = "{\"action\":\"reset\"}"
+/// Whether a call needs what was before the scene as it is now.
+priv fn looks_back(tool: str, args: std.json.Value) -> bool {
+    tool == "tx" && (try step(args)) is .Ok(t) && t.action is "undo" | "rollback" || tool == "look" && args.get_view("before").is_some()
+}
 priv fn call(tool: str, args: str) -> Vec<Vec<u8>> { [std.bytes.of_str("call"), std.bytes.of_str(tool), std.bytes.of_str(args)] }
 priv fn Past.message(p: Past) -> Vec<Vec<u8>> { [std.bytes.of_str("again"), std.bytes.of_str(p.tool), std.bytes.of_str(p.args), std.bytes.of_str(p.fresh)] }
 priv fn Session.heard(mut s: Session) -> str { std.mem.replace(mut s.news, "") }
@@ -51,6 +66,7 @@ priv fn Session.read(mut s: Session, parts: Vec<Vec<u8>>) -> Said {
     s.last = std.json.decode<Told>(text_of(parts, 0)) ?? Told { bad: true, rev: s.last.rev, ..NOTHING }
     let pictures: Vec<Picture> = []
     for p in s.last.pictures { pictures.push(Picture { mime: p.mime.clone(), bytes: if pictures.len() + 2 < parts.len() { parts[pictures.len() + 2].clone() } else { [] }, width: p.width, height: p.height }) }
+    s.fresh = if s.last.kept && parts.len() >= 4 { parts[parts.len() - 2..].to_vec() } else { [] }
     Said { text: text_of(parts, 1), bad: s.last.bad, pictures, changed: s.last.changed }
 }
 priv fn Session.remember(mut s: Session, tool: str, args: std.json.Value, ms: f64) {
@@ -66,6 +82,7 @@ priv fn Session.remember(mut s: Session, tool: str, args: std.json.Value, ms: f6
         s.past = []
         s.forgetful = true
     }
+    if s.last.kept { s.kept = .Some((s.past.len() + 1, std.mem.replace(mut s.fresh, []))) }
     if s.forgetful { return }
     let fresh = "${if s.last.drawn == .Some(s.last.rev) { "picture " } else { "" }}${if s.last.filed == .Some(s.last.rev) { "file" } else { "" }}"
     s.past.push(Past { tool: tool.clone(), args: text, fresh, ms })
@@ -74,12 +91,47 @@ priv fn Session.forget(mut s: Session) {
     s.past = []
     s.past_bytes = 0
     s.forgetful = false
+    s.kept = .None
+    s.short = false
 }
-/// Bring a new engine to where the dead one was, by running every call again. False when `stop` asked to give up.
-priv fn Session.rebuild(mut s: Session, stop: || -> bool) -> bool needs { Motor } {
-    let whole = !s.forgetful
-    let i: u64 = 0
-    while whole && i < s.past.len() {
+priv enum Rebuilt { Yes, No, Stopped }
+/// Bring a new engine to where the dead one was: from the scene that was kept last, or, when `all` is wanted or that fails,
+/// by running every call again. False when `stop` asked to give up.
+priv fn Session.rebuild(mut s: Session, all: bool, stop: || -> bool) -> bool needs { Motor } {
+    let done: Rebuilt = .No
+    s.short = false
+    if !all && std.mem.replace(mut s.kept, .None) is .Some(k) {
+        done = s.go_on_from(k.0, k.1, stop)
+        s.short = done is .Yes
+        if done is .No { let _ = Motor.ask(call("tx", RESET)) { false } } else if s.kept.is_none() { s.kept = .Some(move k) }
+    }
+    if done is .No && !s.forgetful { done = s.run_again(0, stop) }
+    if done is .Stopped { return false }
+    s.broken = false
+    if done is .No {
+        s.news = "the engine ended and the scene could not be built again, so it is empty now"
+        let _ = Motor.ask(call("tx", RESET)) { false }
+        s.forget()
+        s.last = NOTHING
+    } else if !s.past.is_empty() && s.last.mark != s.mark { s.news = "the engine ended and the scene was built again, but it is not the same: a file that it loads has changed" }
+    true
+}
+/// Hand the engine the scene that was kept after `n` calls, and do what came after them.
+priv fn Session.go_on_from(mut s: Session, n: u64, parts: Vec<Vec<u8>>, stop: || -> bool) -> Rebuilt needs { Motor } {
+    if n > s.past.len() { return .No }
+    let message: Vec<Vec<u8>> = [std.bytes.of_str("back")]
+    for p in parts { message.push(p.clone()) }
+    match Motor.ask(message, stop) {
+        .Parts { parts } => if s.read(parts).bad { return .No }
+        .Crashed { .. } => return .No
+        .Stopped => return .Stopped
+    }
+    let done = s.run_again(n, stop)
+    if done is .Yes && s.last.mark != s.mark { .No } else { done }
+}
+/// Run all calls again but the first `n`.
+priv fn Session.run_again(mut s: Session, n: u64, stop: || -> bool) -> Rebuilt needs { Motor } {
+    for i in n..s.past.len() {
         let started = Motor.now()
         let most = s.past[i].ms * 10.0 + 10_000.0
         let late = false
@@ -87,17 +139,10 @@ priv fn Session.rebuild(mut s: Session, stop: || -> bool) -> bool needs { Motor 
             late = ms_from(started) > most
             late || stop()
         }
-        if reply is .Stopped && !late { return false }
+        if reply is .Stopped && !late { return .Stopped }
         // A call that failed at one of its files has changed the scene all the same.
-        whole = reply is .Parts { parts } && s.read(parts).changed
-        i += 1
+        if !(reply is .Parts { parts } && s.read(parts).changed) { return .No }
+        if s.last.kept { s.kept = .Some((i + 1, std.mem.replace(mut s.fresh, []))) }
     }
-    s.broken = false
-    if !whole {
-        s.news = "the engine ended and the scene could not be built again, so it is empty now"
-        let _ = Motor.ask(call("tx", "{\"action\":\"reset\"}")) { false }
-        s.forget()
-        s.last = NOTHING
-    } else if !s.past.is_empty() && s.last.mark != s.mark { s.news = "the engine ended and the scene was built again, but it is not the same: a file that it loads has changed" }
-    true
+    .Yes
 }

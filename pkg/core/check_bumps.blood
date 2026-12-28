@@ -1,0 +1,588 @@
+/// Bumps, dents and bends in a skin that ought to run smoothly, found without looking at a picture.
+namespace sc.check
+
+/// The skin is cut by planes across x, y and z, so many over the longest side of the part. Along each cut it is known how
+/// far the skin has turned. A bump turns it one way and back again, more than the skin on both sides of it does.
+priv const CUTS: f64 = 192.0
+/// Widths that are looked for: from the finest up to a ninth of the part, each so much wider than the last.
+priv const FINEST: f64 = 0.0025
+priv const WIDEST: f64 = 0.09
+priv const WIDER: f64 = 1.4
+/// One width in steps, how far from the middle of a bump its surroundings begin, and where they end at least and at most.
+priv const STEPS: f64 = 6.0
+priv const NEAR: i64 = 16
+priv const ENOUGH: i64 = 21
+priv const FAR: i64 = 25
+/// A cut that runs along the skin instead of across it says little. This is the sine of the angle.
+priv const ACROSS: f64 = 0.55
+/// Cosine of the angle between two shading directions at one place that still belong to one skin: half a degree.
+priv const ONE_SKIN: f64 = 0.99996
+
+/// Bumps that tilt a skin by this many degrees are plain to see in a reflection.
+pub const PLAIN_TILT: f64 = 0.5
+/// Bumps that tilt it by more are the shape of the part and no fault.
+pub const SHAPE_TILT: f64 = 12.0
+/// A skin that bends by less than this at one line looks smooth, and one that bends by more has an edge there.
+priv const CREASE: f64 = 2.0
+priv const EDGE: f64 = 25.0
+
+/// What share of the turn of one face may be wrong.
+priv const COARSE: f64 = 0.35
+
+/// A place where a skin bends out and back again, or in.
+pub struct Bump {
+    pub at: sc.V3
+    pub out: sc.V3
+    /// Not a bump but a line along which the skin bends all at once, though it is shaded as if it were smooth.
+    pub crease: bool
+    /// Out of the skin, and not into it.
+    pub raised: bool
+    /// How far it turns the skin to each side, in degrees. A reflection swings by twice as much. Of a crease, how far it bends.
+    pub tilt: f64
+    pub height: f64
+    pub width: f64
+    /// The ends of it. A long one is a ridge or a groove.
+    pub from: sc.V3
+    pub to: sc.V3
+    /// A thin sheet shows it on its other side too.
+    pub through: bool = false
+}
+pub fn Bump.long(b: sc.check.Bump) -> f64 { b.from.sub(b.to).len() + b.width }
+
+/// Where a cut crosses an edge of a triangle.
+@derive(Copy) priv struct Crossing { edge: u64, at: sc.V3, out: sc.V3 }
+/// A stretch of a cut through one smooth skin: how far along it each point is, and how far the skin has turned there.
+priv struct Run { s: Vec<f64>, turn: Vec<f64>, at: Vec<sc.V3>, out: Vec<sc.V3>, sine: Vec<f64>, axis: u64, closed: bool }
+priv fn Run.of(axis: u64) -> Run { Run { s: [], turn: [], at: [], out: [], sine: [], axis, closed: false } }
+@derive(Copy) priv struct Hit { at: sc.V3, out: sc.V3, crease: bool = false, raised: bool, tilt: f64, height: f64, width: f64, s: f64 }
+priv struct Skins { ids: Vec<[u32; 3]>, tris: Vec<[sc.V3; 3]>, out: Vec<[sc.V3; 3]> }
+
+priv fn axis_of(p: sc.V3, a: u64) -> f64 { if a == 0 { p.x } else if a == 1 { p.y } else { p.z } }
+
+/// All bumps and dents that turn the skin by `least` degrees or more, and all creases, the strongest first.
+pub fn bumps(m: sc.Mesh, least: f64) -> Vec<sc.check.Bump> needs { std.tasks.Tasks } {
+    let box = m.aabb()
+    let size = sc.greater(sc.greater(box.size().x, box.size().y), box.size().z)
+    if m.faces.is_empty() || !(size > 0.0) || m.hairs > 0 { return [] }
+    let k = skins_of(m)
+    let step = size / CUTS
+    let hits: Vec<Hit> = []
+    let spots = Spots { at: [], out: [], cell: size / 40.0, cells: Map.new() }
+    for a in 0..3u64 {
+        let lo = axis_of(box.min, a)
+        let n = (axis_of(box.size(), a) / step).to_u64() + 1
+        // Off the middle, since symmetric models have whole rows of corners there.
+        let first = lo + 0.4823 * step
+        let cut: Vec<Vec<u32>> = [[] for _ in 0..n]
+        for t in 0..k.tris.len() {
+            let c = k.tris[t]
+            let low = sc.lesser(sc.lesser(axis_of(c[0], a), axis_of(c[1], a)), axis_of(c[2], a))
+            let high = sc.greater(sc.greater(axis_of(c[0], a), axis_of(c[1], a)), axis_of(c[2], a))
+            let i = sc.greater(std.f64.floor((low - first) / step), 0.0).to_u64()
+            while i < n && first + i.to_f64() * step <= high {
+                if first + i.to_f64() * step > low { cut[i].push(t.to_u32()) }
+                i += 1
+            }
+        }
+        let jobs = [i for i in 0..n]
+        let found = std.tasks.par_map_dynamic(jobs, 4) { i => hits_in(k, cut[i], a, first + i.to_f64() * step, size, least) }
+        for f in found { hits.append_copy(f.hits); spots.at.append_copy(f.at); spots.out.append_copy(f.out) }
+    }
+    if hits.is_empty() { return [] }
+    spots.sort_in()
+    let folds = if hits.any({ h => h.crease }) { folds_of(k, size / 40.0) } else { Folds { spots: Spots { at: [], out: [], cell: 1.0, cells: Map.new() }, deg: [], long: [] } }
+    let real = std.tasks.par_map_dynamic(hits, 16) { h => if h.crease { folds.stands_out(h) } else { spots.bears_out(h) } }
+    let lines: Vec<(sc.check.Bump, Vec<sc.V3>)> = []
+    // What bends for a few faces only is where a bump begins, in faces that are too coarse for it.
+    for l in gathered([hits[i] for i in 0..hits.len() if real[i] && hits[i].crease], step) { if l.0.from.sub(l.0.to).len() >= LINE * l.0.width { lines.push((l.0.clone(), l.1.clone())) } }
+    // The skin beside a crease looks like a bump.
+    let beside = Spots { at: [], out: [], cell: size / 40.0, cells: Map.new() }
+    for l in lines { for p in l.1 { beside.at.push(p); beside.out.push(sc.V3.splat(l.0.width)) } }
+    beside.sort_in()
+    let rest = [hits[i] for i in 0..hits.len() if real[i] && !hits[i].crease && !beside.near(hits[i])]
+    let all = [l.0.clone() for l in lines]
+    for b in gathered(rest, step) { all.push(b.0.clone()) }
+    one_side(all, box.center())
+}
+/// A crease is so many times as long as the faces beside it that show it.
+priv const LINE: f64 = 1.5
+/// Whether a bump lies at a crease. For those `out` holds how wide they are.
+priv fn Spots.near(s: Spots, h: Hit) -> bool {
+    if s.at.is_empty() { return false }
+    let widest = 0.0
+    for w in s.out { widest = sc.greater(widest, w.x) }
+    let reach = 0.5 * sc.greater(widest, h.width)
+    let (lo, hi) = (s.cell_of(h.at.sub(sc.V3.splat(reach))), s.cell_of(h.at.add(sc.V3.splat(reach))))
+    for x in lo.0..hi.0 + 1 { for y in lo.1..hi.1 + 1 { for z in lo.2..hi.2 + 1 {
+        if s.cells.lookup((x, y, z)) is .Some(l) { for i in l { if s.at[i].sub(h.at).len() < 0.5 * sc.greater(s.out[i].x, h.width) { return true } } }
+    } } }
+    false
+}
+
+priv fn skins_of(m: sc.Mesh) -> Skins needs { std.tasks.Tasks } {
+    let normals = m.corner_normals_parallel()
+    let k = Skins { ids: [], tris: [], out: [] }
+    let cuts: Vec<[u64; 3]> = []
+    for f in 0..m.faces.len() {
+        let ring = m.faces[f].ring.view()
+        let n = normals.of(f)
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(f, mut cuts) }
+        for c in cuts {
+            k.ids.push([ring[c[0]].to_u32(), ring[c[1]].to_u32(), ring[c[2]].to_u32()])
+            k.tris.push([m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]])
+            k.out.push([n[c[0]], n[c[1]], n[c[2]]])
+        }
+    }
+    k
+}
+
+/// What one cut shows: bumps, and all points of its runs.
+priv struct Cut { hits: Vec<Hit>, at: Vec<sc.V3>, out: Vec<sc.V3> }
+priv fn hits_in(k: Skins, cut: [u32], a: u64, level: f64, size: f64, least: f64) -> Cut {
+    let out: Vec<Hit> = []
+    let (at, facing): (Vec<sc.V3>, Vec<sc.V3>) = ([], [])
+    for r in runs_in(k, cut, a, level, size) {
+        at.append_copy(r.at)
+        facing.append_copy(r.out)
+        let found: Vec<Hit> = []
+        let w = FINEST * size
+        while w <= WIDEST * size { bumps_along(r, w, least, mut found); w *= WIDER }
+        found.sort_by { (x: Hit, y: Hit) -> Ordering => if x.tilt > y.tilt { .Less } else if x.tilt < y.tilt { .Greater } else { .Equal } }
+        creases_along(r, mut out)
+        let first = out.len()
+        for h in found { if !out[first..].any({ o => std.f64.abs(o.s - h.s) < 0.5 * sc.greater(o.width, h.width) }) { out.push(h) } }
+    }
+    Cut { hits: out, at, out: facing }
+}
+
+priv fn runs_in(k: Skins, cut: [u32], a: u64, level: f64, size: f64) -> Vec<Run> {
+    let ends: Vec<Crossing> = Vec.with_capacity(2 * cut.len())
+    for t in cut {
+        let (ids, p, n) = (k.ids[t.to_u64()], k.tris[t.to_u64()], k.out[t.to_u64()])
+        for i in 0..3u64 {
+            let j = (i + 1) % 3
+            if (axis_of(p[i], a) > level) == (axis_of(p[j], a) > level) { continue }
+            // From the lower number, so that both triangles beside an edge get the same point.
+            let (u, v) = if ids[i] < ids[j] { (i, j) } else { (j, i) }
+            let by = (level - axis_of(p[u], a)) / (axis_of(p[v], a) - axis_of(p[u], a))
+            ends.push(Crossing { edge: (ids[u].to_u64() << 32) | ids[v].to_u64(), at: p[u].add_scaled(p[v].sub(p[u]), by), out: n[u].add_scaled(n[v].sub(n[u]), by).normalized() })
+        }
+    }
+    let none = ends.len()
+    let other = Vec.filled(none, none)
+    let order = [i for i in 0..none]
+    order.sort_by { (x: u64, y: u64) -> Ordering => ends[x].edge.cmp(ends[y].edge) }
+    let i: u64 = 0
+    while i < none {
+        let j = i + 1
+        while j < none && ends[order[j]].edge == ends[order[i]].edge { j += 1 }
+        if j == i + 2 && ends[order[i]].out.dot(ends[order[i + 1]].out) > ONE_SKIN { other[order[i]] = order[i + 1]; other[order[i + 1]] = order[i] }
+        i = j
+    }
+    let used = Vec.filled(none / 2, false)
+    let runs: Vec<Run> = []
+    // First the open ones, from their ends, and then what is left, which are rings.
+    for ring in [false, true] { for e in 0..none {
+        if used[e / 2] || (!ring && other[e] != none) { continue }
+        let line: Vec<Crossing> = [ends[e]]
+        let at = e
+        while true {
+            used[at / 2] = true
+            let far = at ^ 1
+            line.push(ends[far])
+            if other[far] == none || used[other[far] / 2] { break }
+            at = other[far]
+        }
+        measured(line, ring, a, size, mut runs)
+    } }
+    runs
+}
+/// Measure how a cut turns, and part it where the plane runs along the skin.
+priv fn measured(line: [Crossing], closed: bool, a: u64, size: f64, mut runs: Vec<Run>) {
+    let r = Run.of(a)
+    let whole = true
+    for c in line {
+        let (u, v) = (axis_of(c.out, (a + 1) % 3), axis_of(c.out, (a + 2) % 3))
+        let sine = std.f64.sqrt(u * u + v * v)
+        if !(sine > ACROSS) {
+            whole = false
+            if r.s.len() > 3 { runs.push(move r) }
+            r = Run.of(a)
+            continue
+        }
+        let turn = std.f64.atan2(v, u)
+        if r.s.is_empty() { r.s.push(0.0) } else {
+            let last = r.s.len() - 1
+            let d = c.at.sub(r.at[last]).len()
+            if d < 1e-9 * size { continue }
+            let by = turn - r.turn[last]
+            turn = r.turn[last] + by - 2.0 * std.f64.PI * std.f64.round(by / (2.0 * std.f64.PI))
+            r.s.push(r.s[last] + d)
+        }
+        r.turn.push(turn); r.at.push(c.at); r.out.push(c.out); r.sine.push(sine)
+    }
+    if r.s.len() > 3 { r.closed = closed && whole; runs.push(move r) }
+}
+
+/// How far a run has turned at even steps, a little smoothed. A ring is told a bit past its ends.
+priv struct Even { turn: Vec<f64>, step: f64, n: i64, more: i64 }
+priv fn Even.at(e: Even, i: i64) -> f64 { e.turn[(i + e.more).to_u64()] }
+/// How fast it turns from one step to another, by the line that fits best.
+priv fn Even.slope(e: Even, from: i64, to: i64) -> f64 {
+    let mid = 0.5 * (from + to).to_f64()
+    let (xy, xx) = (0.0f64, 0.0f64)
+    for i in from..to + 1 { let x = i.to_f64() - mid; xy += x * e.at(i); xx += x * x }
+    xy / xx
+}
+/// The mean of each step: the area below the line through the points.
+priv fn Run.means(r: Run, step: f64, n: u64) -> Vec<f64> {
+    let last = r.s.len() - 1
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let (area, before, i) = (0.0f64, 0.0f64, 0u64)
+    for k in 0..n {
+        let (x0, x1) = (sc.greater((k.to_f64() - 0.5) * step, 0.0), sc.lesser((k.to_f64() + 0.5) * step, r.s[last]))
+        while i + 1 < last && r.s[i + 1] < x1 { area += 0.5 * (r.s[i + 1] - r.s[i]) * (r.turn[i] + r.turn[i + 1]); i += 1 }
+        let d = x1 - r.s[i]
+        let now = area + d * (r.turn[i] + 0.5 * d * (r.turn[i + 1] - r.turn[i]) / (r.s[i + 1] - r.s[i]))
+        out.push(if x1 - x0 > 1e-6 * step { (now - before) / (x1 - x0) } else { r.turn[last] })
+        before = now
+    }
+    out
+}
+priv fn Run.even(r: Run, step: f64) -> Even {
+    let last = r.s.len() - 1
+    let n = (r.s[last] / step).to_i64() + 1
+    let more = if r.closed { FAR + 6 } else { 0 }
+    let round = r.turn[last] - r.turn[0]
+    let mean = r.means(step, n.to_u64())
+    // Past the ends a ring begins again, and an open run goes on as if it were turned about its end.
+    let wide: Vec<f64> = Vec.with_capacity((n + 2 * more + 10).to_u64())
+    for i in -more - 5..n + more + 5 {
+        wide.push(if i >= 0 && i < n { mean[i.to_u64()] } else if r.closed { if i < 0 { mean[(i + n - 1).to_u64()] - round } else { mean[(i - n + 1).to_u64()] + round } } else if i < 0 { 2.0 * mean[0] - mean[(-i).to_u64()] } else { 2.0 * mean[(n - 1).to_u64()] - mean[(2 * n - 2 - i).to_u64()] })
+    }
+    let bell = [std.f64.exp(-0.125 * (i * i).to_f64()) for i in 0..6u64]
+    let sum = bell[0]
+    for i in 1..6u64 { sum += 2.0 * bell[i] }
+    let e = Even { turn: Vec.with_capacity(wide.len()), step, n, more }
+    for i in 5..wide.len() - 5 {
+        let x = bell[0] * wide[i]
+        for j in 1..6u64 { x += bell[j] * (wide[i - j] + wide[i + j]) }
+        e.turn.push(x / sum)
+    }
+    e
+}
+
+/// Bumps about four times `w` wide along one run.
+priv fn bumps_along(r: Run, w: f64, least: f64, mut out: Vec<Hit>) {
+    let step = w / STEPS
+    let last = r.s.len() - 1
+    let long = r.s[last]
+    if long < (2 * FAR).to_f64() * step { return }
+    let e = r.even(step)
+    let across = (2 * NEAR).to_f64()
+    let own = Vec.filled((2 * NEAR + 1).to_u64(), 0.0f64)
+    let i = if r.closed { 0i64 } else { ENOUGH }
+    let end = if r.closed { e.n - 1 } else { e.n - ENOUGH }
+    while i < end {
+        // How the skin on both sides turns, and what the middle turns more than that would lead to.
+        let left = e.slope(std.num.max(i - FAR, -e.more), i - NEAR)
+        let right = e.slope(i + NEAR, std.num.min(i + FAR, e.n - 1 + e.more))
+        for k in 0..own.len() { let x = k.to_f64(); own[k] = e.at(i - NEAR + k.to_i64()) - e.at(i - NEAR) - left * x - (right - left) * x * x / (2.0 * across) }
+        for sign in [1.0f64, -1.0] { if e.hit(r, own, i, sign, least) is .Some(h) { if r.fine_enough(h) { out.push(h) } } }
+        i += 2
+    }
+}
+/// Lines of faces that bend much more than those on both sides of them.
+priv fn creases_along(r: Run, mut out: Vec<Hit>) {
+    let n = r.s.len()
+    let turned: fn(Run, f64, u64) -> f64 = { r, s, near =>
+        let i = std.num.min(near, r.s.len() - 2)
+        while i > 0 && r.s[i] > s { i -= 1 }
+        while i + 2 < r.s.len() && r.s[i + 1] < s { i += 1 }
+        r.turn[i] + sc.within((s - r.s[i]) / (r.s[i + 1] - r.s[i]), 0.0, 1.0) * (r.turn[i + 1] - r.turn[i])
+    }
+    let best: Option<Hit> = .None
+    for i in 2..std.num.max(n, 4) - 2 {
+        // A bend at an edge is shaded over the faces on both sides, and the cut meets their diagonals too.
+        let w = sc.greater(r.s[i + 2] - r.s[i], r.s[i] - r.s[i - 2])
+        let s = r.s[i]
+        if s < 3.0 * w || s + 3.0 * w > r.s[n - 1] { continue }
+        let (a, b, c, d) = (turned(r, s - 3.0 * w, i), turned(r, s - w, i), turned(r, s + w, i), turned(r, s + 3.0 * w, i))
+        let bend = c - b - 0.5 * (b - a + d - c)
+        let deg = std.f64.abs(bend) * r.sine[i] * 180.0 / std.f64.PI
+        if !(deg >= CREASE) || std.f64.abs(b - a) > 0.25 * std.f64.abs(bend) || std.f64.abs(d - c) > 0.25 * std.f64.abs(bend) { continue }
+        let way = r.at[i + 1].sub(r.at[i - 1])
+        let h = Hit { at: r.at[i], out: r.out[i], crease: true, raised: bend * axis_of(way.cross(r.out[i]), r.axis) < 0.0, tilt: deg, height: 0.0, width: 2.0 * w, s }
+        if best is .Some(o) {
+            if s - o.s < o.width { if h.tilt > o.tilt { best = .Some(h) }; continue }
+            if o.tilt <= EDGE { out.push(o) }
+        }
+        best = .Some(h)
+    }
+    if best is .Some(o) { if o.tilt <= EDGE { out.push(o) } }
+}
+/// The directions at the corners of coarse faces are not quite right, which looks like small bumps about as wide as a
+/// face. So a bump is as wide as a few faces, or it is much stronger than what one face turns.
+priv fn Run.fine_enough(r: Run, h: Hit) -> bool {
+    let (turned, face) = (0.0f64, 0.0f64)
+    // The cut meets the diagonal of each face too.
+    for i in 0..r.s.len() - 2 {
+        if r.s[i + 2] < h.s - h.width || r.s[i] > h.s + h.width { continue }
+        turned += std.f64.abs(r.turn[i + 1] - r.turn[i])
+        face = sc.greater(face, r.s[i + 2] - r.s[i])
+    }
+    h.width >= 4.0 * face || h.width >= 2.0 * face && h.tilt > COARSE * turned * 180.0 / std.f64.PI * face / (2.0 * h.width)
+}
+/// The bump in the middle of a window, when there is one: the skin turns by `sign` first, then back by twice as much and
+/// then by `sign` again.
+priv fn Even.hit(e: Even, r: Run, own: [f64], i: i64, sign: f64, least: f64) -> Option<Hit> {
+    let mid = NEAR.to_u64()
+    let (up, down) = (mid - 1, mid + 1)
+    for j in 2..mid - 1 {
+        if sign * own[mid - j] > sign * own[up] { up = mid - j }
+        if sign * own[mid + j] < sign * own[down] { down = mid + j }
+    }
+    // It is met again a few steps on, so only where it is in the middle.
+    if up + down > 2 * mid + 3 || up + down + 3 < 2 * mid { return .None }
+    let (high, low) = (sign * own[up], sign * own[down])
+    let tilt = sc.lesser(sc.lesser(high, sign * own[2 * mid] - low), 0.5 * (high - low)) * 180.0 / std.f64.PI
+    if !(tilt >= least) { return .None }
+    let last = r.s.len() - 1
+    let s = (i.to_f64() + 0.5 * (up + down).to_f64() - mid.to_f64()) * e.step
+    if r.closed { s = if s < 0.0 { s + r.s[last] } else if s >= r.s[last] { s - r.s[last] } else { s } }
+    let q: u64 = 0
+    while q + 1 < last && r.s[q + 1] < s { q += 1 }
+    let by = sc.within((s - r.s[q]) / (r.s[q + 1] - r.s[q]), 0.0, 1.0)
+    // A cut that leans on the skin shows it steeper than it is.
+    let sine = r.sine[q] + by * (r.sine[q + 1] - r.sine[q])
+    tilt *= sine
+    if !(tilt >= least) { return .None }
+    let height = 0.0
+    for k in 0..(up + down) / 2 { height += sign * own[k] * e.step }
+    let sense = axis_of(r.at[q + 1].sub(r.at[q]).cross(r.out[q]), r.axis)
+    .Some(Hit { at: r.at[q].add_scaled(r.at[q + 1].sub(r.at[q]), by), out: r.out[q].add_scaled(r.out[q + 1].sub(r.out[q]), by).normalized(), raised: sign * sense > 0.0, tilt, height: std.f64.abs(height) * sine, width: 2.0 * (down - up).to_f64() * e.step, s })
+}
+
+/// Points all over the skin, in cells to find them by place.
+priv struct Spots { at: Vec<sc.V3>, out: Vec<sc.V3>, cell: f64, cells: Map<(i64, i64, i64), Vec<u64>> }
+priv fn Spots.cell_of(s: Spots, p: sc.V3) -> (i64, i64, i64) { (std.f64.floor(p.x / s.cell).to_i64(), std.f64.floor(p.y / s.cell).to_i64(), std.f64.floor(p.z / s.cell).to_i64()) }
+priv fn Spots.sort_in(mut s: Spots) {
+    let keys = [s.cell_of(p) for p in s.at]
+    let order = [i for i in 0..keys.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => keys[a].0.cmp(keys[b].0).then(keys[a].1.cmp(keys[b].1)).then(keys[a].2.cmp(keys[b].2)).then(a.cmp(b)) }
+    let i: u64 = 0
+    while i < order.len() {
+        let j = i
+        let all: Vec<u64> = []
+        while j < order.len() && keys[order[j]] == keys[order[i]] { all.push(order[j]); j += 1 }
+        s.cells.insert(keys[order[i]], move all)
+        i = j
+    }
+}
+/// So many points around a bump are looked at.
+priv const LOOKED_AT: u64 = 500
+/// Where the ring around a bump begins and ends, and how far the bump itself reaches, in widths of it.
+priv const RING_FROM: f64 = 0.65
+priv const RING_TO: f64 = 1.05
+priv const INNER: f64 = 0.5
+/// What share of how far a skin turns around a bump the bump must reach itself.
+priv const LOST: f64 = 0.06
+/// Whether the skin all around says the same as the cut. A plane through a fair skin can show a bump where there is
+/// none, as through the inside of a tyre. So a smooth surface is laid through the ring around the place, and the skin
+/// inside of that must lean away from it.
+priv fn Spots.bears_out(s: Spots, h: Hit) -> bool {
+    let reach = RING_TO * h.width
+    let (lo, hi) = (s.cell_of(h.at.sub(sc.V3.splat(reach))), s.cell_of(h.at.add(sc.V3.splat(reach))))
+    let near: Vec<u64> = []
+    for x in lo.0..hi.0 + 1 { for y in lo.1..hi.1 + 1 { for z in lo.2..hi.2 + 1 {
+        if s.cells.lookup((x, y, z)) is .Some(l) { for i in l { if s.at[i].sub(h.at).len_sq() < reach * reach && s.out[i].dot(h.out) > 0.5 { near.push(i) } } }
+    } } }
+    let each = near.len() / LOOKED_AT + 1
+    let u = sc.ortho_ref_dir(h.out, .None)
+    let v = h.out.cross(u)
+    let rows: [[f64; 11]; 10] = [[0.0; 11]; 10]
+    let k: u64 = 0
+    let sides: [bool; 8] = [false; 8]
+    while k < near.len() {
+        let d = s.at[near[k]].sub(h.at).div(h.width)
+        let n = s.out[near[k]]
+        k += each
+        let (x, y) = (d.dot(u), d.dot(v))
+        if x * x + y * y < RING_FROM * RING_FROM { continue }
+        sides[((std.f64.atan2(y, x) / std.f64.PI + 1.0) * 3.999).to_u64()] = true
+        let w = n.dot(h.out)
+        let (p, px, py) = cubic_at(x, y)
+        add_row(mut rows, p, d.dot(h.out), 2.0)
+        add_row(mut rows, px, -n.dot(u) / w, w)
+        add_row(mut rows, py, -n.dot(v) / w, w)
+    }
+    let seen: u64 = 0
+    for x in sides { if x { seen += 1 } }
+    if seen < 5 { return false }
+    for i in 3..10u64 { rows[i][i] += 1e-3 * rows[0][0] }
+    let c = solved_10(rows) ?? { return false }
+    // How far the skin leans from that surface, inside and in the ring.
+    let (ring, inside): (Vec<f64>, Vec<f64>) = ([], [])
+    let turned = 0.0
+    k = 0
+    while k < near.len() {
+        let d = s.at[near[k]].sub(h.at).div(h.width)
+        let n = s.out[near[k]]
+        k += each
+        let (x, y) = (d.dot(u), d.dot(v))
+        let r = std.f64.sqrt(x * x + y * y)
+        let (_, px, py) = cubic_at(x, y)
+        let (a, b) = (0.0f64, 0.0f64)
+        for i in 0..10u64 { a += c[i] * px[i]; b += c[i] * py[i] }
+        let lean = 180.0 / std.f64.PI * std.f64.acos(sc.within(h.out.add_scaled(u, -a).add_scaled(v, -b).normalized().dot(n), -1.0, 1.0))
+        turned = sc.greater(turned, 180.0 / std.f64.PI * std.f64.acos(sc.within(h.out.dot(n), -1.0, 1.0)))
+        if r >= RING_FROM { ring.push(lean) } else if r <= INNER { inside.push(lean) }
+    }
+    if ring.is_empty() || inside.is_empty() { return false }
+    ring.sort()
+    inside.sort()
+    let (calm, off) = (ring[ring.len() / 2], inside[inside.len() * 9 / 10])
+    // On a skin that turns away far all around, a cubic is not near enough for the last degree.
+    off >= 0.5 * h.tilt && calm <= 0.4 * off && h.tilt >= LOST * turned
+}
+/// The edges at which the flat faces of a skin bend by a degree or more: their middles, which way they run, by how much
+/// they bend and how long they are.
+priv struct Folds { spots: Spots, deg: Vec<f64>, long: Vec<f64> }
+priv fn folds_of(k: Skins, cell: f64) -> Folds {
+    let sides: Vec<(u64, u64)> = Vec.with_capacity(3 * k.ids.len())
+    for t in 0..k.ids.len() { for i in 0..3u64 {
+        let (u, v) = (k.ids[t][i].to_u64(), k.ids[t][(i + 1) % 3].to_u64())
+        sides.push((if u < v { (u << 32) | v } else { (v << 32) | u }, 3 * t + i))
+    } }
+    sides.sort_by { (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let f = Folds { spots: Spots { at: [], out: [], cell, cells: Map.new() }, deg: [], long: [] }
+    let facing: fn([sc.V3; 3]) -> sc.V3 = { t => t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized() }
+    for i in 1..sides.len() {
+        if sides[i].0 != sides[i - 1].0 { continue }
+        let (s, t) = (sides[i].1 / 3, sides[i - 1].1 / 3)
+        let deg = 180.0 / std.f64.PI * std.f64.acos(sc.within(facing(k.tris[s]).dot(facing(k.tris[t])), -1.0, 1.0))
+        if !(deg >= 1.0) { continue }
+        let (a, b) = (k.tris[s][sides[i].1 % 3], k.tris[s][(sides[i].1 + 1) % 3])
+        f.spots.at.push(a.add(b).scale(0.5))
+        f.spots.out.push(b.sub(a).normalized())
+        f.deg.push(deg)
+        f.long.push(b.sub(a).len())
+    }
+    f.spots.sort_in()
+    f
+}
+/// Whether the skin bends along one line there and not at every face around, as that of a coarse ball does.
+priv fn Folds.stands_out(f: Folds, h: Hit) -> bool {
+    let reach = 1.5 * h.width
+    let (lo, hi) = (f.spots.cell_of(h.at.sub(sc.V3.splat(reach))), f.spots.cell_of(h.at.add(sc.V3.splat(reach))))
+    let near: Vec<u64> = []
+    for x in lo.0..hi.0 + 1 { for y in lo.1..hi.1 + 1 { for z in lo.2..hi.2 + 1 {
+        if f.spots.cells.lookup((x, y, z)) is .Some(l) { for i in l { if f.spots.at[i].sub(h.at).len() < reach + 0.5 * f.long[i] && f.deg[i] > 0.5 * h.tilt { near.push(i) } } }
+    } } }
+    // How far a place is from the line through `at` that an edge would go on along.
+    let beside: fn(sc.V3, sc.V3, sc.V3) -> f64 = { p, at, way => p.sub(at).sub(way.scale(p.sub(at).dot(way))).len() }
+    let best: Option<u64> = .None
+    for i in near {
+        if beside(h.at, f.spots.at[i], f.spots.out[i]) > 0.5 * h.width { continue }
+        if best is .Some(b) && f.spots.at[b].sub(h.at).len() - 0.5 * f.long[b] <= f.spots.at[i].sub(h.at).len() - 0.5 * f.long[i] { continue }
+        best = .Some(i)
+    }
+    let .Some(b) = best else { return true }
+    let (on, off) = (0.0f64, 0.0f64)
+    for i in near { if std.f64.abs(f.spots.out[i].dot(f.spots.out[b])) > 0.9 && beside(f.spots.at[i], f.spots.at[b], f.spots.out[b]) < 0.25 * h.width { on += f.long[i] } else { off += f.long[i] } }
+    off < on
+}
+/// The ten terms of a cubic in two directions, and how they change along each.
+priv fn cubic_at(x: f64, y: f64) -> ([f64; 10], [f64; 10], [f64; 10]) {
+    ([1.0, x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y], [0.0, 1.0, 0.0, 2.0 * x, y, 0.0, 3.0 * x * x, 2.0 * x * y, y * y, 0.0], [0.0, 0.0, 1.0, 0.0, x, 2.0 * y, 0.0, x * x, 2.0 * x * y, 3.0 * y * y])
+}
+priv fn add_row(mut rows: [[f64; 11]; 10], p: [f64; 10], value: f64, weight: f64) {
+    for i in 0..10u64 {
+        let q = weight * p[i]
+        if q == 0.0 { continue }
+        for j in 0..10u64 { rows[i][j] += q * p[j] }
+        rows[i][10] += q * value
+    }
+}
+priv fn solved_10(rows: [[f64; 11]; 10]) -> Option<[f64; 10]> {
+    let a = rows
+    for i in 0..10u64 {
+        let best = i
+        for j in i + 1..10u64 { if std.f64.abs(a[j][i]) > std.f64.abs(a[best][i]) { best = j } }
+        if !(std.f64.abs(a[best][i]) > 1e-12) { return .None }
+        let line = a[best]
+        a[best] = a[i]
+        a[i] = line
+        for j in 0..10u64 {
+            if j == i { continue }
+            let by = a[j][i] / a[i][i]
+            for q in i..11u64 { a[j][q] -= by * a[i][q] }
+        }
+    }
+    let out: [f64; 10] = [0.0; 10]
+    for i in 0..10u64 { out[i] = a[i][10] / a[i][i] }
+    .Some(out)
+}
+
+priv fn farthest(hits: [Hit], of: [u64], p: sc.V3) -> sc.V3 {
+    let best = p
+    for q in of { if hits[q].at.sub(p).len() > best.sub(p).len() { best = hits[q].at } }
+    best
+}
+/// Hits of cuts that lie side by side belong to one bump. With each come the places of its hits.
+priv fn gathered(hits: [Hit], step: f64) -> Vec<(sc.check.Bump, Vec<sc.V3>)> {
+    let order = [i for i in 0..hits.len()]
+    order.sort_by { (x: u64, y: u64) -> Ordering => if hits[x].tilt > hits[y].tilt { .Less } else if hits[x].tilt < hits[y].tilt { .Greater } else { x.cmp(y) } }
+    let of = Vec.filled(hits.len(), hits.len())
+    let out: Vec<(sc.check.Bump, Vec<sc.V3>)> = []
+    let cells: Map<(i64, i64, i64), Vec<u64>> = Map.new()
+    let widest = 2.0 * step
+    for h in hits { widest = sc.greater(widest, 0.5 * h.width) }
+    let cell: fn(sc.V3, f64) -> (i64, i64, i64) = { p, w => (std.f64.floor(p.x / w).to_i64(), std.f64.floor(p.y / w).to_i64(), std.f64.floor(p.z / w).to_i64()) }
+    for i in 0..hits.len() {
+        let c = cell(hits[i].at, widest)
+        if cells.lookup(c) is .Some(l) { let more = l.clone(); more.push(i); cells.insert(c, move more) } else { cells.insert(c, [i]) }
+    }
+    for first in order {
+        if of[first] != hits.len() { continue }
+        let top = hits[first]
+        of[first] = first
+        let mine: Vec<u64> = [first]
+        let k: u64 = 0
+        while k < mine.len() {
+            let h = hits[mine[k]]
+            k += 1
+            let c = cell(h.at, widest)
+            for x in c.0 - 1..c.0 + 2 { for y in c.1 - 1..c.1 + 2 { for z in c.2 - 1..c.2 + 2 {
+                let .Some(l) = cells.lookup((x, y, z)) else { continue }
+                for q in l {
+                    let o = hits[q]
+                    if of[q] != hits.len() || o.raised != h.raised || o.crease != h.crease || o.out.dot(h.out) < 0.5 { continue }
+                    if o.at.sub(h.at).len() > sc.greater(2.0 * step, 0.5 * sc.lesser(o.width, h.width)) { continue }
+                    of[q] = first
+                    mine.push(q)
+                }
+            } } }
+        }
+        // The two hits that lie farthest apart, near enough: the farthest from any, and the farthest from that.
+        // A line shows in more than one cut.
+        if top.crease && mine.len() < 3 { continue }
+        let a = farthest(hits, mine, top.at)
+        out.push((sc.check.Bump { at: top.at, out: top.out, crease: top.crease, raised: top.raised, tilt: top.tilt, height: top.height, width: top.width, from: a, to: farthest(hits, mine, a) }, [hits[i].at for i in mine]))
+    }
+    out
+}
+priv fn one_side(move all: Vec<sc.check.Bump>, middle: sc.V3) -> Vec<sc.check.Bump> {
+    all.sort_by { (x: sc.check.Bump, y: sc.check.Bump) -> Ordering => if x.tilt > y.tilt { .Less } else if x.tilt < y.tilt { .Greater } else { .Equal } }
+    let kept: Vec<sc.check.Bump> = []
+    for b in move all {
+        // The other side of a thin sheet shows the same bump the other way round. The side that faces away from the middle stays.
+        let twin = kept.find_index({ (o: sc.check.Bump) -> bool => o.crease == b.crease && o.raised != b.raised && o.out.dot(b.out) < -0.7 && o.at.sub(b.at).len() < 0.5 * sc.greater(o.width, b.width) })
+        if twin is .Some(t) {
+            if b.out.dot(b.at.sub(middle)) > kept[t].out.dot(kept[t].at.sub(middle)) { kept[t] = move b }
+            kept[t].through = true
+        } else { kept.push(move b) }
+    }
+    kept
+}

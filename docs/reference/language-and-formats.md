@@ -213,6 +213,8 @@ Outlines are `form_rect(w, h, r=0, at=(x, y))`, `form_disc(r, at=(x, y))`, `form
 | `edge` | `soft`, `sharp` or `flat` |
 | `ends` | `fade`, or `full` for a stroke that keeps its strength to the ends |
 | `mirror` | `x`, `y` or `z`: the same on the other side |
+| `hold` | A line on the skin, or a list of lines, that stays exactly where it is, such as a seam or a wheel arch |
+| `hold_edges=true` | The same for all edges in reach: sharp bends, open rims, and where the material changes |
 | `detail` | Longest side of the triangles there |
 
 `hair(guides, width, where=form, locks=, hairs=)` grows hair or fur on a mesh and gives it back as a part of its own. A photo shows every single hair; other pictures and files hold the locks. `sanguine spec hair` explains guides, partings, curls and colours.
@@ -251,9 +253,9 @@ assert clearance(case, door) < 0.001, "the door touches the case"
 | `inst(mesh, at=[...], rot=, scale=, group=, name=)` | many copies that share one mesh. Without `name=` they are named after the part (`bolt`), and a second set in the same script gets a number (`bolt2`) |
 | `pivot("base")` | origin of the parts in GLB files, for all parts or after `\|` for one |
 | `camera(eye, target, fov=35, name="front")` | a view for `--view camera:front`. `size=(w, h)` is that of the photo it belongs to, for `beam(camera=)`, and the shape of its pictures |
-| `intent("seated")` | says that a contact is meant, so `lint` does not warn. Also `"reveal"`, `"display"` and `"sheet"` |
+| `intent("seated")` | says that a contact is meant, so `lint` does not warn. Also `"reveal"`, `"display"`, `"sheet"` and `"pieces"`. `intent("seated", ["foot*"])` means only contacts with these parts. [Warnings](cli.md#warnings) says which word goes with which |
 | `checkpoint("a")`, `rollback("a")`, `undo()` | go back within a script or a session |
-| `load_scene("file.glb")` | loads parts, names and groups. `frames=true` keeps the turned frames of the groups |
+| `load_scene("file.glb")` | loads parts, names and groups. `frames=true` keeps the turned frames of the groups. A `.scene` file replaces all that is there |
 
 ### Questions and tests
 
@@ -350,6 +352,7 @@ diff: +plate (vol=4414.884)
 | Format | Read | Write | Unit | Notes |
 | --- | --- | --- | --- | --- |
 | `.glb`, `.gltf` | yes | yes | always metres | Names, groups, materials, copies, colours, texture coordinates. Y up in the file |
+| `.scene` | `load_scene` | yes | in the file | All of a scene exactly as it is, also forms, bones and cameras. Only for the same version of Sanguine |
 | `.obj` | yes | yes | none | Names, normals, texture coordinates. No colours |
 | `.stl` | yes | yes | none | Triangles only. `--ascii` with `convert` |
 | `.3mf` | yes | yes | in the file | Names, materials, corner colours. `sanguine-print export` adds what a printer needs |

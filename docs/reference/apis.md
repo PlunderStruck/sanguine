@@ -13,18 +13,16 @@ All interfaces run the same language and give the same report. [Language, units 
 - **Resources:** `sanguine://spec`, and `sanguine://spec/` with `patterns`, `look`, `deform`, `curves`, `forms`, `hair`, `rig`, `uv`, `normals`, `remesh`, `scene`, `stdlib` or `limits`.
 - **Longest message:** 16 MiB. A longer one gets error `-32600`, and the session goes on.
 
-The scene lives in a second process. When a script brings that process down, the call gets an error and the scene is built again.
-
 ### Tools
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `eval` | `code`, `strict`, `brief`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it |
-| `look` | `from`, `zoom`, `pick`, `at`, `span`, `photo`, `match`, `line`, `before`, `pose`, `game`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or in poses and movements, tells what is at a pixel of the last picture, or lays the scene over a photo |
+| `look` | `from`, `zoom`, `pick`, `at`, `span`, `photo`, `match`, `fov`, `line`, `snap`, `grid`, `before`, `pose`, `game`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or in poses and movements, tells what is at a pixel of the last picture, or lays the scene over a photo |
 | `inspect` | `part`, `lint`, `profile`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts, by the rules of `profile`. `topic`: a chapter of the language description, `functions` for a list of all operations, or the name of one |
-| `check` | `kind`, `part`, `with` | The work of the four programs below, on the open scene. Without arguments it lists the kinds and what each takes in `with` |
+| `check` | `kind`, `part`, `with` | The work of the four programs below, on the open scene, and [bumps, places and jobs](#check). Without arguments it lists the kinds and what each takes in `with` |
 | `tx` | `action`, `tag` | `checkpoint`, `rollback`, `undo` or `reset`. `tag` is `default` when you give none |
-| `export` | `path` or `paths`, `game`, `part`, `scene`, `size`, `view`, `mode`, `inline`, `options` | Writes files or pictures of the scene as it is |
+| `export` | `path` or `paths`, `game`, `part`, `scene`, `size`, `view`, `mode`, `inline`, `background`, `options` | Writes files or pictures of the scene as it is |
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
@@ -35,9 +33,10 @@ The scene lives in a second process. When a script brings that process down, the
 | `part` | text | only this part. Not together with `scene` |
 | `scene` | yes or no | all named parts together |
 | `size` | whole number | width and height of a picture in pixels, 128 to 2048. 512 when not given |
-| `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene. `export` also takes `camera:NAME` |
+| `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene, or `camera:NAME` |
 | `mode` | text | `shaded`, `section`, `wire`, `scale`, `photo` or `stripes` |
 | `inline` | yes or no | send pictures along with the answer. On when not given |
+| `background` | yes or no | `export`: do not wait for a photo. The answer comes at once with the number of a [job](#check) |
 | `options` | object | pictures: `paths` of light for a photo, `light` (`studio`, `portrait`, `overcast` or `showroom`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
 | `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
 | `zoom` | 4 numbers | the box of the last picture that is to fill the new one: left, top, right, bottom |
@@ -45,13 +44,29 @@ The scene lives in a second process. When a script brings that process down, the
 | `at`, `span` | 3 numbers, number | the middle of the picture and how much it shows, in units of the model |
 | `photo` | text | a PNG or JPEG of the real thing. The picture shows the photo, the model seen the same way, and both in one. `zoom` and `pick` are then pixels of the photo |
 | `match` | list of 5 numbers each | the same place in the photo and on the model: photo x, photo y, model x, y, z. Two or more lay the model over the photo, and the server remembers how |
-| `line` | list of points | pixels of the photo along an edge, such as a jaw or a roof. The answer says how far the model's edge is from the line at each place |
+| `line` | list of points | pixels of the photo along an edge, such as a jaw or a roof. The answer says how far the model's edge is from the line at each place. All of `from`, `zoom`, `grid`, `match`, `line` and `pick` go together in one call |
+| `fov`, `snap`, `grid` | number, number, yes or no | with `photo`: the degrees it shows from top to bottom, when its lens is known; how many pixels a line may move onto the edge in the photo; and thin lines with their numbers in the margins |
 | `before` | text | compare with `last`, the state before the last change, or with a checkpoint |
 | `pose` | list of texts | poses, movements (four moments each) or moments such as `"walk@0.4"`, one beside the other. The answer says what is wrong in them |
 | `game` | yes or no | `look`: the full model beside its light versions. `export`: writes the light version that `game()` describes, with bones and movements |
 | `color` | text | `clay`, `own`, `wire` or `stripes`, and for a model with bones `bones`, `strain` or `weights:BONE`. `clay` when not given |
 
 An unknown argument or a value of the wrong type is refused before anything runs. The scene and the files stay as they were.
+
+### Check
+
+| Kind | `with` | Answer |
+| --- | --- | --- |
+| `bumps` | `least` 0.5 (degrees), `at` and `span` | dents, bumps and creases of a skin that should run smoothly: how deep, how wide, on which part and where, worst first, and a picture under striped light with their numbers |
+| `probe` | `points`, up to 500 | one line for each place: the nearest part, the distance, the point on its skin and the kind of surface there |
+| `photos` | `photos`: a list of `{"photo", "from", "line", "match"}`, or the path of a JSON file with it. Without it, the lines and places of every photo looked at so far | how far the model is from all of them, for each photo, curve and place, what each was at the last check, and one picture of all |
+| `job` | `id`, `wait` in seconds, up to 50 | a photo that is still being drawn, or how long it has been going. Without `id` all of them |
+
+A photo that is not done after 45 seconds goes on as a job, so that no client gives up waiting. Modelling goes on meanwhile: the photo shows the scene as it was when you asked. The next answer after it is done says so.
+
+### After a crash
+
+The scene lives in a second process. When a script brings it down, or something ends it from outside, the server starts a new one and the scene is there again. A scene that took more than 2 seconds to make is kept and comes back without that work. `export {"path": "all.scene"}` writes the same to a file, for `load_scene("all.scene")` in a later session. Such a file holds everything exactly, also forms, bones, cameras and settings, but only the same version of Sanguine reads it. To keep a model for good, keep its script or a `.glb`.
 
 ### Limits on files
 

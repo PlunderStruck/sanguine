@@ -1,0 +1,168 @@
+namespace sc.mcp
+
+// Photos take long. They are drawn beside the work, from a copy of what they show, so that a call that asks for one can
+// answer before the client loses patience, and the model can go on changing.
+
+/// A photo that is still to be drawn, with a copy of everything it shows.
+struct Sitting {
+    path: str
+    format: sc.render.Format
+    scene: sc.scene.Scene
+    what: sc.scene.Pick
+    /// `scene camera:front [photo]`, for the answer.
+    title: str
+    parts: Option<u64>
+    view: str
+    look: sc.render.Options
+    beside: Option<Neighbour>
+    /// The picture is wanted in the answer too.
+    inline: bool
+    /// Nobody waits for it.
+    aside: bool
+    /// What an error says after the file, about the script that ran before.
+    after: str
+}
+/// The photo that goes beside a picture, and the camera that took it.
+struct Neighbour { photo: sc.Pixels, camera: Option<sc.render.Camera>, name: str, crops: Vec<[f64; 4]> }
+/// What became of it: a line for the answer, and the picture if it is wanted.
+struct Painted { line: str, bad: bool = false, picture: Option<Picture> = .None }
+
+fn Sitting.drawn(s: Sitting) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+    if s.beside is .Some(b) { return s.scene.beside_photo(s.what, b.photo, b.camera, b.name, b.crops, s.look) catch { x => fail sc.err(x.text()) } }
+    s.scene.picture(s.what, s.view, s.look) catch { x => fail sc.err(x.text()) }
+}
+fn Sitting.painted(s: Sitting) -> Painted needs { std.sys.Fs, std.tasks.Tasks } {
+    let started = std.perf.now_ns()
+    let done = try {
+        let p = s.drawn()?
+        let bytes = p.encode(s.format)?
+        save(s.path, bytes)?
+        Painted { line: "OK rendered ${p.w}x${p.h} ${s.title} preview '${s.path}'${if s.parts is .Some(n) { " (parts=$n)" } else { "" }} [${ms_since(started)}ms]", picture: if s.inline { .Some(Picture { mime: s.format.mime(), bytes, width: p.w, height: p.h }) } else { .None } }
+    }
+    match move done { .Ok(p) => move p, .Err(e) => Painted { line: "ERR: export '${s.path}' failed${s.after}: ${e.msg}", bad: true } }
+}
+
+/// Stands in a text for the line of a photo that is not drawn yet.
+fn blank(i: u64) -> str { "\u{1}photo $i\u{1}" }
+/// Draw everything that is still to be drawn, one after the other, and put it into the answer.
+fn Said.finish(mut s: Said) needs { std.sys.Fs, std.tasks.Tasks } {
+    let all = std.mem.replace(mut s.later, [])
+    for i in 0..all.len() { s.put(i, all[i].painted()) }
+}
+priv fn Said.put(mut s: Said, i: u64, move p: Painted) {
+    s.text = s.text.replace(blank(i), p.line)
+    if p.bad { s.bad = true }
+    if move p.picture is .Some(x) { s.pictures.push(move x) }
+}
+
+/// How long a call waits for its photos. Some clients give up on a call after a minute.
+priv const PATIENCE_MS: f64 = 45_000.0
+/// `check job` may be asked to wait for so long.
+priv const LONGEST_WAIT_S: f64 = 50.0
+
+priv enum Stand { Waits, Drawn { since: u64 }, Done { painted: Painted } }
+priv struct Hung { id: u64, path: str, stand: Stand, told: bool }
+/// All photos of this engine, in the order they were asked for.
+struct Board { hung: Vec<Hung> }
+struct Job { id: u64, sitting: Sitting }
+/// Where the engine hangs what is to be drawn, for the painter to take.
+struct Wall { jobs: std.sync.Channel<Job>, board: std.sync.Mutex<Board> }
+fn Wall.new() -> Wall { Wall { jobs: std.sync.Channel.new(0), board: std.sync.Mutex.new(Board { hung: [] }) } }
+fn Wall.take_down(move w: Wall) {
+    let Wall { jobs, board } = move w
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+/// Draw what is on the wall until it closes.
+fn paint_all(w: Wall) needs { std.sys.Fs, std.tasks.Tasks } {
+    while (try w.jobs.recv()) is .Ok(j) {
+        w.board.with { mut b => b.set(j.id, .Drawn { since: std.perf.now_ns() }) }
+        let painted = j.sitting.painted()
+        w.board.with { mut b => b.set(j.id, .Done { painted }) }
+    }
+}
+priv fn Board.set(mut b: Board, id: u64, move to: Stand) { if b.hung.find_index({ h => h.id == id }) is .Some(i) { b.hung[i].stand = move to } }
+priv fn Board.is_done(b: Board, id: u64) -> bool { b.hung.any({ h => h.id == id && h.stand is .Done }) }
+priv fn Board.line(b: Board, i: u64) -> str {
+    let h = b.hung[i]
+    match h.stand {
+        .Waits => "job ${h.id}: '${h.path}' waits for the photos before it"
+        .Drawn { since } => "job ${h.id}: '${h.path}' is being drawn, for ${sc.fixed((std.perf.now_ns() - since).to_f64() / 1e9, 0)} s so far"
+        .Done { painted } => "job ${h.id}: ${painted.line}"
+    }
+}
+/// What was drawn, once: the second time only the line is left.
+priv fn Board.take(mut b: Board, id: u64) -> Option<Painted> {
+    let i = b.hung.find_index({ h => h.id == id })?
+    if !(b.hung[i].stand is .Done) { return .None }
+    b.hung[i].told = true
+    let .Done { painted } = std.mem.replace(mut b.hung[i].stand, .Waits) else { return .None }
+    b.hung[i].stand = .Done { painted: Painted { line: painted.line.clone(), bad: painted.bad } }
+    .Some(move painted)
+}
+/// True once photo `id` is done, false after `ms`.
+priv fn Wall.wait(w: Wall, id: u64, ms: f64) -> bool needs { std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    loop {
+        if w.board.with({ mut b => b.is_done(id) }) { return true }
+        if (std.perf.now_ns() - from).to_f64() / 1e6 >= ms { return false }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+}
+
+/// Do what a message asks, as [`Engine.reply`] does, but with the photos on the wall.
+fn Wall.reply(w: Wall, mut e: Engine, parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if text_of(parts, 0) == "back" { return e.come_back(parts) }
+    let args = std.json.Value.parse(text_of(parts, 2)) ?? .Null
+    let said = if text_of(parts, 1) == "check" && sc.stdio.value_at(args, "kind").as_str() is .Some(k) && k == "job" { w.told(args) } else { e.start(text_of(parts, 1), args, text_of(parts, 0) == "again") }
+    let started = std.perf.now_ns()
+    let all = std.mem.replace(mut said.later, [])
+    let ids: Vec<u64> = []
+    for s in move all {
+        let aside = s.aside
+        let path = s.path.clone()
+        let id = w.board.with { mut b =>
+            let id = b.hung.len() + 1
+            b.hung.push(Hung { id, path: path.clone(), stand: .Waits, told: false })
+            id
+        }
+        let _ = w.jobs.send(Job { id, sitting: move s })
+        ids.push(id)
+        let left = if aside { 0.0 } else { PATIENCE_MS - (std.perf.now_ns() - started).to_f64() / 1e6 }
+        let ready = w.wait(id, left)
+        let painted = w.board.with { mut b => b.take(id) }
+        if ready && painted is .Some(p) { said.put(ids.len() - 1, p.clone()) } else {
+            said.put(ids.len() - 1, Painted { line: "drawing '$path' goes on as job $id. Work on meanwhile: it shows the model as it was now. check(kind=\"job\", with={\"id\": $id, \"wait\": 40}) gives the picture" })
+        }
+    }
+    // Whoever works on hears of it with the next answer.
+    let news = w.board.with { mut b =>
+        let out: Vec<str> = []
+        for i in 0..b.hung.len() { if b.hung[i].stand is .Done && !b.hung[i].told { b.hung[i].told = true; out.push(b.line(i)) } }
+        out
+    }
+    for n in news { said.text.push("\nNOTE: $n") }
+    e.packed(said, text_of(parts, 3))
+}
+/// The answer to `check job`.
+priv fn Wall.told(w: Wall, args: std.json.Value) -> Said needs { std.tasks.Tasks } {
+    match try w.asked(args) { .Ok(s) => move s, .Err(e) => Said { text: "ERR: ${e.msg}", bad: true } }
+}
+priv fn Wall.asked(w: Wall, args: std.json.Value) -> Said needs { std.tasks.Tasks } fails { sc.Error } {
+    let c = check_of(args)?
+    only(c.with, "job", ["id", "wait"])?
+    let all = w.board.with { mut b => [b.line(i) for i in 0..b.hung.len()] }
+    if all.is_empty() { fail sc.err("check job: no photo was asked for since the engine started") }
+    let .Some(n) = number_in(c.with, "id")? else { return Said { text: std.text.join(all, "\n") } }
+    if !(n >= 1.0 && n <= all.len().to_f64()) { fail sc.err("check job: there is no job ${sc.num(n)} (1 to ${all.len()}); after a new start of the engine photos must be asked for again") }
+    let id = n.to_u64()
+    let _ = w.wait(id, 1000.0 * sc.within(number_in(c.with, "wait")? ?? 0.0, 0.0, LONGEST_WAIT_S))
+    let line = w.board.with { mut b => b.line(id - 1) }
+    let out = Said { text: line }
+    if w.board.with({ mut b => b.take(id) }) is .Some(p) {
+        out.bad = p.bad
+        if p.picture is .Some(x) { out.pictures.push(x.clone()) }
+    }
+    out
+}

@@ -1,26 +1,32 @@
 namespace sc.mcp
 
 /// An engine in the same process that dies when its dice say so: before the work, or after it and before the answer.
-priv struct Mortal { engine: Engine, dice: std.rand.Rng, percent: u64 = 0, calls: u64 = 0, deaths: u64 = 0 }
+priv struct Mortal { engine: Engine, dice: std.rand.Rng, percent: u64 = 0, calls: u64 = 0, deaths: u64 = 0, keep_after_ms: f64 = 2000.0, backs: u64 = 0 }
+priv fn Mortal.fresh(m: Mortal) -> Engine {
+    let e = engine()
+    e.keep_after_ms = m.keep_after_ms
+    e
+}
 priv layer Here(m: std.sync.Mutex<Mortal>): Motor needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     fn ask(parts: Vec<Vec<u8>>, stop: || -> bool) -> sc.stdio.Outcome {
         if stop() {
-            m.with { mut x => x.engine = engine() }
+            m.with { mut x => x.engine = x.fresh() }
             return .Stopped
         }
         m.with { mut x =>
             x.calls += 1
-            let again = text_of(parts, 0) == "again"
+            let again = text_of(parts, 0) != "call"
+            if text_of(parts, 0) == "back" { x.backs += 1 }
             // Dying while it is rebuilt loses the scene, which is another test.
             let fate = x.dice.below(if again { 100_000 } else { 200 })
             if fate < x.percent {
-                x.engine = engine()
+                x.engine = x.fresh()
                 x.deaths += 1
                 return .Crashed { why: "signal 11" }
             }
             let said = x.engine.reply(parts)
             if fate < 2 * x.percent {
-                x.engine = engine()
+                x.engine = x.fresh()
                 x.deaths += 1
                 return .Crashed { why: "exit code 1" }
             }
@@ -99,16 +105,20 @@ priv fn same_with_deaths(m: std.sync.Mutex<Mortal>, seed: u64) -> str needs { st
 }
 test "an engine that dies at any moment loses nothing" {
     let died: u64 = 0
-    for seed in 0..16 {
+    let back: u64 = 0
+    for seed in 0..24 {
         provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
-            let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(seed + 1000) })
+            // Some keep the whole scene after every call, some after a few, and some never.
+            let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(seed + 1000), keep_after_ms: [0.0f64, 0.3, 2000.0][seed % 3] })
+            m.with { mut x => x.engine = x.fresh() }
             let why = same_with_deaths(m, seed)
             if !why.is_empty() { std.test.fail_msg("seed $seed $why") }
             died += m.with { mut x => x.deaths }
+            back += m.with { mut x => x.backs }
             let _ = std.sync.Mutex.into_inner(move m)
         }
     }
-    assert died > 100
+    assert died > 150 && back > 50
 }
 
 priv fn with_files(m: std.sync.Mutex<Mortal>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
@@ -134,6 +144,33 @@ test "a scene that cannot be built again as it was is not passed off as the same
         assert seen[0].contains("- b: V=8") && !seen[0].contains("NOTE")
         assert seen[1].ends_with("\nNOTE: the engine ended and the scene was built again, but it is not the same: a file that it loads has changed") && !seen[2].contains("NOTE")
         assert seen[3].contains("parts=0") && seen[3].ends_with("\nNOTE: the engine ended and the scene could not be built again, so it is empty now") && !seen[4].contains("NOTE")
+        let _ = std.sync.Mutex.into_inner(move m)
+    }
+}
+
+priv fn step_on(m: std.sync.Mutex<Mortal>, mut s: Session, tool: str, args: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    provide { Here(m) } { (s.call(tool, json(args)) { false } ?? Said { text: "nothing" }).text.clone() }
+}
+priv fn called_off(m: std.sync.Mutex<Mortal>, mut s: Session) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } { provide { Here(m) } { let _ = s.call("inspect", .Null) { true } } }
+priv fn calls(m: std.sync.Mutex<Mortal>) -> u64 { m.with { mut x => std.mem.replace(mut x.calls, 0) } }
+test "a scene that was kept comes back without the work, and the way back beyond it when it is asked for" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let m = std.sync.Mutex.new(Mortal { engine: engine(), dice: std.rand.seeded(1), keep_after_ms: 0.0 })
+        m.with { mut x => x.engine = x.fresh() }
+        let s = Session {}
+        for i in 1..6 { let _ = step_on(m, mut s, "eval", "{\"code\":\"a$i = box($i,1,1)\"}") }
+        let _ = step_on(m, mut s, "tx", "{\"action\":\"checkpoint\",\"tag\":\"five\"}")
+        let before = step_on(m, mut s, "inspect", "{}")
+        let _ = calls(m)
+        called_off(m, mut s)
+        assert timeless(step_on(m, mut s, "inspect", "{}")) == timeless(before)
+        // One to come back, one for the question.
+        assert calls(m) == 2
+        let _ = step_on(m, mut s, "eval", "{\"code\":\"del(\\\"a1\\\")\"}")
+        assert step_on(m, mut s, "tx", "{\"action\":\"rollback\",\"tag\":\"five\"}").starts_with("OK rolled back to 'five'")
+        assert calls(m) > 7
+        for _ in 0..3 { assert step_on(m, mut s, "tx", "{\"action\":\"undo\"}").starts_with("OK undo") }
+        assert step_on(m, mut s, "inspect", "{}").contains("parts=4")
         let _ = std.sync.Mutex.into_inner(move m)
     }
 }

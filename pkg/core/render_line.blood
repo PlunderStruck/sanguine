@@ -3,6 +3,8 @@ namespace sc.render
 
 /// How much deeper, in pixels, the next pixel must lie to count as behind an edge.
 priv const EDGE_JUMP: f64 = 8.0
+/// The skin has a sharp edge where it turns by more than this, as a cosine, within two pixels.
+priv const FOLD: f64 = 0.8660254037844387
 /// A curve is looked at every two pixels, or at this many places when it is longer.
 priv const PLACES: u64 = 1000
 /// Where a drawn line turns by more than this it has a corner. Elsewhere it is round.
@@ -16,7 +18,13 @@ priv const DRAWN: [u8; 3] = [0, 235, 70]
 /// A stretch where the model leaves the curve: its name, the curve there, and some ways from the model's edge to it.
 struct Flag { name: str, on: Vec<(f64, f64)>, ways: Vec<((f64, f64), (f64, f64))> }
 /// What there is to say about a curve, and what to paint.
-struct Held { lines: Vec<str>, flags: Vec<Flag> }
+struct Held {
+    lines: Vec<str>, flags: Vec<Flag>
+    /// The average and the worst gap in pixels, the average in units of the model, and at how many places it was measured.
+    mean: f64 = 0.0, worst: f64 = 0.0, long: f64 = 0.0, places: u64 = 0
+    /// What was said about the stretch that is worst.
+    worst_text: Option<str> = .None
+}
 
 /// The curve through the places of a drawn line, as points close together: round, with its sharp corners kept.
 fn drawn_curve(line: [(f64, f64)]) -> Vec<(f64, f64)> {
@@ -80,15 +88,20 @@ fn stations_of(curve: [(f64, f64)], every: f64, most: u64) -> Vec<Station> {
     out
 }
 /// The nearest edge of the model within `reach` pixels, looked for from the curve outwards to both sides: where something
-/// lies much deeper, or where another part begins. `rim` takes only the outline, where the model ends.
+/// lies much deeper, where another part begins, or where the skin has a sharp edge. The last gives way to one of the others
+/// that is at most twice as far. `rim` takes only the outline, where the model ends.
 priv fn nearest(s: Depth, at: Station, reach: f64, rim: bool) -> Option<(f64, f64)> {
     let fine = 0.5
-    let last = [met_at(s, at.x, at.y); 2]
+    let start = faced_at(s, at.x, at.y)
+    let last = [start; 2]
+    let ways: [Vec<sc.V3>; 2] = [[start.2], [start.2]]
+    let fold: Option<(f64, f64)> = .None
     for j in 1..std.f64.ceil(reach / fine).to_u64() + 1 {
+        if fold is .Some(f) { if j.to_f64() * fine > 2.0 * std.f64.abs(f.0) + 1.0 { return fold } }
         for (i, side) in [(0u64, 1.0f64), (1, -1.0)] {
             let off = side * j.to_f64() * fine
-            let (now, part) = met_at(s, at.x + at.nx * off, at.y + at.ny * off)
-            let (was, before) = last[i]
+            let (now, part, faces) = faced_at(s, at.x + at.nx * off, at.y + at.ny * off)
+            let (was, before, _) = last[i]
             let front = std.f64.min(now, was)
             let ends = !std.f64.is_finite(now) || !std.f64.is_finite(was)
             if (ends || !rim) && (part != before || (was != now && std.f64.abs(now - was) > length_at(s, EDGE_JUMP, front))) {
@@ -102,10 +115,24 @@ priv fn nearest(s: Depth, at: Station, reach: f64, rim: bool) -> Option<(f64, f6
                 }
                 return .Some((0.5 * (a + b), front))
             }
-            last[i] = (now, part)
+            last[i] = (now, part, faces)
+            ways[i].push(faces)
+            if rim || ends || fold.is_some() { continue }
+            let back = std.num.min(j, 4u64)
+            let old = ways[i][j - back]
+            // One thin triangle that faces elsewhere is no edge: the skin has to stay turned.
+            if old.dot(faces) < FOLD && old.dot(faced_at(s, at.x + at.nx * (off + side), at.y + at.ny * (off + side)).2) < FOLD {
+                let (a, b) = (off - side * back.to_f64() * fine, off)
+                for _ in 0..7 {
+                    let mid = 0.5 * (a + b)
+                    let way = faced_at(s, at.x + at.nx * mid, at.y + at.ny * mid).2
+                    if way.dot(old) > way.dot(faces) { a = mid } else { b = mid }
+                }
+                fold = .Some((0.5 * (a + b), now))
+            }
         }
     }
-    .None
+    fold
 }
 priv fn stretches(at: [Station]) -> Vec<Stretch> {
     let out: Vec<Stretch> = []
@@ -154,6 +181,10 @@ fn held_against(s: Depth, curve: [(f64, f64)], name: str, tag: str, rim: Option<
         if gap > worst.0 { worst = (gap, length_at(s, gap, e.1), i) }
     } }
     if n == 0 { held.lines.push("$name: no edge of the model within ${sc.fixed(reach, 0)} px anywhere along it"); return held }
+    held.mean = sum / n.to_f64()
+    held.long = long / n.to_f64()
+    held.worst = worst.0
+    held.places = n
     held.lines.push("$name: ${size_text(s, unit, sum / n.to_f64(), long / n.to_f64())} off on average, at worst ${size_text(s, unit, worst.0, worst.1)} at ${at[worst.2].text()}; ${100 * near / at.len()}% of it lies within 1 px (checked at ${at.len()} places)")
     let off: Vec<Stretch> = []
     let small = 0u64
@@ -193,6 +224,9 @@ fn held_against(s: Depth, curve: [(f64, f64)], name: str, tag: str, rim: Option<
         held.lines.push("$where: ${size_text(s, unit, std.f64.abs(mean), gap)} off; at=[${std.text.join(points, ", ")}] by=${sc.render.point_text(step, 0.2 / s.pose.scale)}")
         held.flags.push(move flag)
     }
+    let top: Option<u64> = .None
+    for k in 0..off.len() { if off[k].how != .None && (top.is_none() || (top is .Some(t) && weight(off[k], reach) > weight(off[t], reach))) { top = .Some(k) } }
+    if top is .Some(t) { held.worst_text = .Some(held.lines[t + 1].clone()) }
     if small > 0 { held.lines.push("  and $small smaller ${if small == 1 { "stretch" } else { "stretches" }}") }
     held
 }

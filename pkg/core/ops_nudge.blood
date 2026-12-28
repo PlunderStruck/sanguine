@@ -37,6 +37,10 @@ pub struct Nudge {
     pub detail: f64 = 0.0
     /// More faces than this are refused; 0 is no limit.
     pub most: u64 = 0
+    /// Lines on the skin that stay where they are. The strength grows from nothing there to all of it half of `r` away.
+    pub hold: Vec<Vec<sc.V3>> = []
+    /// The same for edges: where the skin bends sharply, ends, or changes its material.
+    pub hold_edges: bool = false
 }
 /// The changed mesh, and what a person would like to know about it.
 pub struct Nudged {
@@ -156,11 +160,13 @@ pub fn nudge(m: sc.Mesh, n: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tas
     let fans = was.fans()
     let ways: Vec<sc.V3> = Vec.filled(was.verts.len(), sc.ZERO)
     let spots: Vec<Reach> = []
+    let rims = if n.hold_edges { held_edges(was, fans, lines, n.r) } else { Rims { ends: Map.new(), sides: [] } }
     for i in 0..lines.len() {
         let by = if i == 1 && n.by is .Some(v) && n.mirror is .Some(axis) { Option.Some(flipped(v, axis)) } else { n.by }
-        spots.push(within_reach(was, fans, lines[i], by, n, mut ways))
+        spots.push(within_reach(was, fans, lines[i], by, n, rims, mut ways))
     }
     let out = was.clone()
+    held_still(skin, was, n, rims, mut spots)
     // Where both sides meet, they count together as much as one alone, and there is no ridge between them.
     let share: Map<u64, (f64, f64, sc.V3)> = Map.new()
     for s in spots { for i in 0..s.ids.len() {
@@ -176,8 +182,52 @@ pub fn nudge(m: sc.Mesh, n: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tas
     sc.ops.Nudged { mesh: move out, off, worst, moved, folded }
 }
 
+/// The skin bends more than this at an edge that is held.
+priv const HELD_DEG: f64 = 30.0
+/// Edges that stay, and the points at their ends. No stroke reaches across them.
+priv struct Rims { ends: Map<u64, bool>, sides: Vec<(sc.V3, sc.V3)> }
+priv fn held_edges(m: sc.Mesh, fans: sc.Fans, lines: [Vec<sc.V3>], r: f64) -> Rims {
+    let out = Rims { ends: Map.new(), sides: [] }
+    let limit = std.f64.cos(sc.radians(HELD_DEG))
+    for v in 0..m.verts.len() {
+        if !lines.any({ l => on_line(l, m.verts[v]).0.sub(m.verts[v]).len() < 1.5 * r }) { continue }
+        for c in fans.of(v) {
+            let f = c.face.to_u64()
+            let ring = m.faces[f].ring.view()
+            let to = ring[(c.pos.to_u64() + 1) % ring.len()]
+            // The face on the other side has this edge the other way round.
+            let stays = true
+            for d in fans.of(to) {
+                let g = d.face.to_u64()
+                let other = m.faces[g].ring.view()
+                if g != f && other[(d.pos.to_u64() + 1) % other.len()] == v {
+                    stays = m.faces[g].mat_id != m.faces[f].mat_id || sc.loop_normal(m.verts, ring).normalized().dot(sc.loop_normal(m.verts, other).normalized()) < limit
+                }
+            }
+            if stays { out.ends.insert(v, true); out.ends.insert(to, true); out.sides.push((m.verts[v], m.verts[to])) }
+        }
+    }
+    out
+}
+/// Takes the strength away from points at lines and edges that are to stay.
+priv fn held_still(skin: Pelt, m: sc.Mesh, n: sc.ops.Nudge, rims: Rims, mut spots: Vec<Reach>) needs { std.tasks.Tasks } {
+    let bars = rims.sides.clone()
+    for h in n.hold {
+        if h.is_empty() { continue }
+        let (line, _, _) = laid_on(skin, h, n.r)
+        for i in 0..line.len() { let q = line[if i == 0 { 0 } else { i - 1 }]; bars.push((q, line[i])); if n.mirror is .Some(axis) { bars.push((flipped(q, axis), flipped(line[i], axis))) } }
+    }
+    if bars.is_empty() { return }
+    let tree = sc.bvh.build_wide([sc.Aabb.of([b.0, b.1]) for b in bars])
+    let far = 0.5 * n.r
+    for s in mut spots { for i in 0..s.ids.len() {
+        let p = m.verts[s.ids[i]]
+        let near = tree.nearest(p, far) { k => sc.closest_on_segment(p, bars[k].0, bars[k].1).sub(p).len_sq() }
+        if near is .Some(h) { s.share[i] *= 1.0 - falloff(sc.closest_on_segment(p, bars[h.item].0, bars[h.item].1).sub(p).len(), far) }
+    } }
+}
 /// What a stroke reaches along the skin, how strongly, and which way it moves each point at full strength.
-priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>, n: sc.ops.Nudge, mut ways: Vec<sc.V3>) -> Reach {
+priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>, n: sc.ops.Nudge, rims: Rims, mut ways: Vec<sc.V3>) -> Reach {
     let box = sc.Aabb.of(line).grown(n.r)
     let dist: Map<u64, f64> = Map.new()
     let edge = std.f64.INFINITY
@@ -204,7 +254,7 @@ priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>
         }
     }
     while next.pop() is .Some(at) {
-        if -at.score > (along.get(at.vert) ?? std.f64.INFINITY) { continue }
+        if -at.score > (along.get(at.vert) ?? std.f64.INFINITY) || rims.ends.contains(at.vert) { continue }
         for c in fans.of(at.vert) {
             let ring = m.faces[c.face.to_u64()].ring.view()
             for v in [ring[(c.pos.to_u64() + 1) % ring.len()], ring[(c.pos.to_u64() + ring.len() - 1) % ring.len()]] {
@@ -223,7 +273,7 @@ priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>
     for v in ids {
         // The way along the skin is always longer than straight through. Where it is much longer, the skin turns back.
         let w = strength(dist.get(v) ?? n.r, n.r, n.fade) * falloff(sc.greater((along.get(v) ?? n.r) - 1.4 * n.r, 0.0), 0.5 * n.r)
-        if w <= 0.0 { continue }
+        if w <= 0.0 || rims.ends.contains(v) { continue }
         out.ids.push(v)
         out.share.push(w)
         ways[v] = facing(m, fans, v)

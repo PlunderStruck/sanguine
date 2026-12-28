@@ -9,7 +9,13 @@ print      with: printer, material, nozzle. Walls, overhangs, bed, islands. A pi
 orient     with: printer, material. Which way up it prints best.
 cnc        with: machine 3axis|5axis|lathe, material alu6061|steel304|brass360|delrin, min_endmill_radius_mm
 stress     with: material, fixed, load_face (min_x|max_x|min_y|max_y|min_z|max_z), force_n [x,y,z], target_safety_factor
-probe      with: point [x,y,z]. The exact surface there: plane, bore, cone.
+probe      with: points [[x,y,z], ..]. The exact surface at each place: plane, bore, cone.
+bumps      with: least 0.5 (degrees), at [x,y,z], span. Dents, bumps and creases of a skin that should run
+           smoothly, with their places, and a picture in stripes. nudge(.., at, d=, r=) takes one out.
+photos     All photos at once: every line and place that look held against a photo so far, measured again on the
+           model as it is now, with what each was before, and one picture. Run it after each change of the shape.
+           with: photos [{photo, from (camera of the script), line, match}], or a JSON file of these, to give them here.
+job        with: id, wait (seconds, up to 50). Photos that are still being drawn; without id all of them.
 print_file with: out (.3mf|.stl|.step), printer, material, orient true. A file ready for the slicer.
 These calculate, or read what `with` names:
 fit        nominal_mm, hole "H7", shaft "g6", or fastener "M3"
@@ -33,6 +39,8 @@ fn check_of(args: std.json.Value) -> Check fails { sc.Error } {
     if !with.is_object() { fail sc.err("'with' must be an object, such as {\"material\": \"PETG\"}") }
     Check { kind: (sc.stdio.word(args, "kind")? ?? ""), part: sc.stdio.word(args, "part")?, with }
 }
+/// So many places are looked at in one call.
+priv const MOST_PLACES: u64 = 500
 /// A scene with what is to be checked: one part, or all that is not only a helper.
 priv fn Engine.checked_scene(e: Engine, part: Option<str>) -> sc.scene.Scene needs { std.tasks.Tasks } fails { sc.Error } {
     let parts = if part is .Some(name) { e.stage.scene.shown(.One { name: name.clone() }) catch { x => fail sc.err(x.text()) } } else { e.stage.scene.shown_finished() }
@@ -110,11 +118,26 @@ fn Engine.check(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Env, st
             for n in done.notes { said.text.push("\nnote: $n") }
         }
         "probe" => {
-            only(w, "probe", ["point"])?
-            let p = numbers(sc.stdio.value_at(w, "point"), "point", 3)?
-            let found = sc.cad.cli.probed(e.checked_scene(c.part)?, sc.v3(p[0], p[1], p[2]), .None)?
-            said.text = std.json.encode(found)
+            only(w, "probe", ["point", "points"])?
+            let list = sc.stdio.value_at(w, "points")
+            let scene = e.checked_scene(c.part)?
+            if list.is_null() {
+                let p = numbers(sc.stdio.value_at(w, "point"), "point", 3)?
+                said.text = std.json.encode(sc.cad.cli.probed(scene, sc.v3(p[0], p[1], p[2]), .None)?)
+                return
+            }
+            if !list.is_array() || list.len() == 0 || list.len() > MOST_PLACES { fail sc.err("check probe: 'points' must be a list of 1 to $MOST_PLACES places, [[x, y, z], ..]") }
+            let points: Vec<sc.V3> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(v) { let p = numbers(v.to_owned(), "points[$i]", 3)?; points.push(sc.v3(p[0], p[1], p[2])) } }
+            let hits = sc.cad.cli.probed_all(scene, points, .None)?
+            said.text = std.text.join(["${i + 1}: ${sc.cad.cli.probe_line(hits[i])}" for i in 0..hits.len()], "\n")
         }
+        "bumps" => e.bumps(c, mut said)?
+        "photos" => {
+            only(w, "photos", ["photos"])?
+            e.look_at_all(sc.stdio.value_at(w, "photos"), c.part, mut said)?
+        }
+        "job" => fail sc.err("check job: no photo was asked for since the engine started")
         "fit" => said.text = e.passed_on("cad_iso_fit", w)?
         "step" => said.text = e.passed_on("cad_inspect_step", w)?
         "import" => {
@@ -147,8 +170,36 @@ fn Engine.check(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Env, st
             }
             said.text = std.text.join(lines, "\n")
         }
-        k => fail sc.err("unknown check '$k' (print, orient, cnc, stress, probe, print_file, fit, print_fit, profiles, materials, step, import, params, sketch, workplane, bend, unfold, fold)")
+        k => fail sc.err("unknown check '$k' (print, orient, cnc, stress, probe, bumps, print_file, fit, print_fit, profiles, materials, step, import, params, sketch, workplane, bend, unfold, fold)")
     }
+}
+/// Where a skin is not smooth, as a list and with numbers on a picture in stripes.
+priv fn Engine.bumps(mut e: Engine, c: Check, mut said: Said) needs { std.tasks.Tasks } fails { sc.Error } {
+    only(c.with, "bumps", ["least", "at", "span", "from"])?
+    let least = number_in(c.with, "least")? ?? sc.check.PLAIN_TILT
+    if !(least >= 0.05 && least <= 45.0) { fail sc.err("check bumps: 'least' is how many degrees a bump must tilt the skin, 0.05 to 45") }
+    let parts = if c.part is .Some(name) { e.stage.scene.shown(.One { name: name.clone() }) catch { x => fail sc.err(x.text()) } } else { e.stage.scene.shown_finished() }
+    let box = sc.render.bounds(parts)
+    if !box.is_valid() { fail sc.err("there is nothing to check yet") }
+    let at: Option<sc.V3> = .None
+    if !sc.stdio.value_at(c.with, "at").is_null() { let p = numbers(sc.stdio.value_at(c.with, "at"), "at", 3)?; at = .Some(sc.v3(p[0], p[1], p[2])) }
+    let span = number_in(c.with, "span")?
+    if span is .Some(s) { if !(s > 0.0) { fail sc.err("check bumps: 'span' must be a length above 0") } }
+    let u = sc.render.uneven(parts, least, if at is .Some(p) { .Some((p, 0.5 * (span ?? sc.greater(box.size().len(), 1e-9)))) } else { .None })
+    let sides = if sc.stdio.word(c.with, "from")? is .Some(name) { [e.side(name)?].to_vec() } else { u.sides(sc.render.MOST_BUMPS) }
+    let views = [sc.render.Look3 { turn: s.0, tilt: s.1, at: at ?? box.center(), span: 1.0 } for s in sides]
+    let wide = 0.0
+    for v in views { wide = std.f64.max(wide, v.fitting(box)) }
+    for v in mut views { v.span = span ?? wide }
+    let sheet = sc.render.Sheet { cols: views.len(), size: LARGEST, views }
+    let picture = sc.render.side_by_side([[sc.render.look_picture(parts, v, sheet.size, .Stripes)? for v in sheet.views]])
+    picture.numbered()
+    u.mark(mut picture, sheet, parts)
+    said.pictures.push(Picture { mime: "image/png", bytes: picture.encode(.Png)?, width: picture.w, height: picture.h })
+    said.text = std.text.join(u.lines(sc.render.MOST_BUMPS, e.stage.scene.now.unit.symbol()), "\n")
+    e.saw(parts, sheet)
+    e.sheet = .Some(move sheet)
+    e.posed = .None
 }
 /// Put the parts of a STEP file into the scene, as one edit.
 priv fn Engine.import_step(mut e: Engine, path: str, mut said: Said) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {

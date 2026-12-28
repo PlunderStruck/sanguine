@@ -116,10 +116,11 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--photo FILE` | A PNG or JPEG of the real thing: the photo, the model seen the same way, and both in one with the model's edges in red. Takes one `--from`. Without a script it shows the photo alone and larger, also with `--zoom`, `--grid`, `--line` and `--snap`, to judge it and to draw its edges first. All pixels, also those of `--zoom` and `--pick`, are then pixels of the photo |
 | `--match PX,PY,X,Y,Z` | The same place in the photo and on the model. Two or more lay the model flat over the photo. With six or more, near and far ones, the camera of a photo with perspective is found: where it stood, how it was held, and its lens. The photo must not be cropped then. The answer says how far off each place is, and the `by=` that moves it there. It also says when the photo was taken from another side than you gave, and which place to look at again when all others fit without it. When the places hardly tell the lens, the answer says so. With `--camera FILE` they only check that camera |
 | `--fov DEG` | With `--match`: what the photo shows from top to bottom, when its lens is known. Four places are then enough, and the camera is more certain. For a lens of F mm on full frame, or its equivalent, a level photo that nobody cropped shows 2 atan(12 / F) |
-| `--line 'PX,PY PX,PY ..'` | A whole curve along an edge in the photo, such as a jaw or a roof: 8 to 20 pixels in order, nearer to each other where it bends. A corner of more than 40 degrees stays sharp. The curve is drawn in green on the photo: look with `--zoom` that it lies on the edge. All of the curve is checked, not only these places. The answer says how far the model's edge is from it, and for each stretch that is off, points along the model's edge there and the `by=` that closes the gap. In the picture these stretches are magenta and have the letters of the answer. Give it once for each curve to check many in one call |
+| `--line 'PX,PY PX,PY ..'` | A whole curve along an edge in the photo, such as a jaw or a roof: 8 to 20 pixels in order, nearer to each other where it bends. A corner of more than 40 degrees stays sharp. The curve is drawn in green on the photo: look with `--zoom` that it lies on the edge. All of the curve is checked, not only these places. The answer says how far the model's edge is from it, and for each stretch that is off, points along the model's edge there and the `by=` that closes the gap. In the picture these stretches are magenta and have the letters of the answer. Give it once for each curve to check many in one call. An edge of the model is its outline, the border of a part, or a sharp edge of its skin |
 | `--grid` | Thin lines across the photo, with their numbers in the margins, to read places for `--match` and `--line` from. With `--zoom` they are finer, down to single pixels |
 | `--snap PX` | Moves each `--line` onto the edge in the photo, 1 to 60 pixels away at most, and tells the new places. It follows the clearest change of colour that runs evenly beside the line. Small values, such as 5, refine a line that is nearly right. It also names each stretch where the photo has hardly an edge |
 | `--line outline` | The same for the whole outline, which is found by itself when the thing stands before a plain ground |
+| `--photos FILE` | Holds the model against all photos at once, from all sides, with a line of numbers for each curve and place and one picture of all. The file is JSON: `[{"photo": "side.jpg", "from": "side", "line": [[[350, 756], [371, 740]]], "match": [[704, 787, 900, -1335, 327]]}, ...]`. `photo` is looked for beside this file, `from` is a `camera()` of the script that has the size of the photo, and `line` may be `"outline"`. Run it after every change: one that helps the side view may spoil the front |
 | `--lay SCALE,ROLL,X,Y[,LENS]` | Lays the model over the photo as an earlier answer did, without `--match` |
 | `--camera FILE` | Lays the model over the photo with a known camera, the JSON file of `render --camera`. A `camera()` of the script that has the size of the photo needs no file: `--from NAME`. The answer to `--match` ends with this JSON when it found one, and with the same as a `camera()` line for the script |
 | `--pose NAMES` | Poses, movements (four moments each) or single moments such as `walk@0.4`, one beside the other. Says what is wrong in them |
@@ -127,6 +128,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--game` | The full model beside the light versions that `game()` describes, and their triangles |
 | `--part NAME` | One part alone |
 | `--color`, `--wire`, `--stripes` | With its own colours, with its triangles, or under striped light that shows dents |
+| `--bumps [DEG]` | Finds dents, bumps and creases of a skin that should run smoothly, and says of each how deep, how wide, where and on which part. The picture shows the skin under striped light with their numbers. `DEG` is how far a place must tilt the skin to count, 0.5 when not given. With `--at` and `--span` only that area. What tilts it by more than 12 degrees is taken for a wanted shape |
 | `--size PX` | Width of each view |
 
 ## `convert`
@@ -203,6 +205,8 @@ Limits for each profile:
 `visual` also lets screws and other small parts sit inside larger ones.
 
 Every run also says when a step did nothing you can see: a tool that is beside the part, a shape that is buried in another, or a hollow inside that nothing reaches. After writing a STEP file it says how many faces are flat and round.
+
+More than four warnings of a kind come together: one line says what they are and how many, and then come the names, by the part that has most of them. What is meant does not count as a fault when the script says so: `base | intent("seated", ["foot*"])` for contacts with all parts whose names begin with `foot`. The words are `seated` for parts that go into each other, `reveal` for narrow gaps, `sheet` for thin walls, `display` for long thin parts and `pieces` for a part of many loose pieces.
 
 A clean report does not mean that a part can be printed. Use `sanguine-print check` for overhangs and bridges.
 
@@ -282,7 +286,7 @@ M4 (pitch 0.70 mm): tap=3.30 mm, clearance(close/norm/loose)=4.3/4.5/4.8 mm, SHC
 | `fit SIZE HOLE SHAFT` | Limits of an ISO 286 fit, sizes in mm |
 | `hardware [M2..M12]` | Holes for metric screws |
 | `params SCRIPT [--set NAME=VALUE]...` | Lists and changes the numbers at the top of a script. A comment such as `# [40..100, step=5] mm: text` gives the limits. `--no-bounds` ignores them |
-| `probe FILE --point X,Y,Z` | Which face is nearest to a point |
+| `probe FILE --point X,Y,Z ...` | Which face is nearest to each point. Give `--point` once for each |
 | `--mcp` | Starts an [MCP server](apis.md#other-servers) |
 
 Most take `--json`.

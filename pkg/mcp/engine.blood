@@ -9,6 +9,8 @@ pub struct Said {
     pub pictures: Vec<Picture> = []
     /// The session is no longer what it was, even if the call then failed.
     pub changed: bool = false
+    /// Photos that are still to be drawn. In the text stands [`blank`] for each.
+    later: Vec<Sitting> = []
 }
 
 /// The scene of one client and the tools that work on it.
@@ -21,6 +23,8 @@ pub struct Engine {
     sheet: Option<sc.render.Sheet> = .None
     /// The photo that was looked at last, and how the model lay over it.
     beside: Option<(str, sc.render.Pose)> = .None
+    /// The lines and places that were held against photos so far, to check them all again.
+    traced: Vec<sc.render.Traced> = []
     /// The last picture, when it showed poses.
     posed: Option<Posed> = .None
     stances: Vec<Stance> = []
@@ -29,13 +33,26 @@ pub struct Engine {
     glimpses: Vec<Glimpse> = []
     /// The lint lines that were told already.
     flaws: Vec<str> = []
+    /// When the call that runs now came in.
+    asked_at: u64 = 0
+    /// So long would it take to build the scene again from what was kept last, and from so much on it is kept.
+    unkept_ms: f64 = 0.0
+    keep_after_ms: f64 = 2000.0
 }
 
 pub fn Engine.new(move rules: sc.stdio.Rules) -> Engine { Engine { stage: sc.script.Stage.on(rules.scene()), table: sc.lang.Table.new(), rules, known: known_arguments() } }
 
-/// Run a tool. `again` runs a call a second time to get back to a scene that was lost: it writes no files.
+/// Run a tool and draw all that it asks for.
 pub fn Engine.call(mut e: Engine, tool: str, args: std.json.Value, again: bool = false) -> Said needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let said = e.start(tool, args, again)
+    said.finish()
+    said
+}
+/// Run a tool. Photos are left to be drawn. `again` runs a call a second time to get back to a scene that was lost: it
+/// writes no files.
+fn Engine.start(mut e: Engine, tool: str, args: std.json.Value, again: bool) -> Said needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let said = Said { text: "" }
+    e.asked_at = std.perf.now_ns()
     let done = try e.run(tool, args, again, mut said)
     // It was sent already.
     if again { said.pictures = [] }
@@ -165,6 +182,14 @@ priv fn Engine.taken_back(mut e: Engine, move before: Vec<(str, sc.scene.Measure
 priv fn Engine.write_all(mut e: Engine, w: Wanted, move lines: Vec<str>, mut said: Said) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let after = if lines.is_empty() { "" } else { " after eval succeeded (scene at r${e.stage.scene.revision()})" }
     for p in w.paths {
+        if w.mode == .Photo && !w.game && sc.render.Format.of_path(p) is .Some(format) {
+            if (try e.sitting(w, p, format, after)) is .Ok(s) {
+                said.changed = true
+                lines.push(blank(said.later.len()))
+                said.later.push(move s)
+                continue
+            }
+        }
         match try e.write_one(w, p) {
             .Ok((line, picture)) => {
                 said.changed = true
@@ -181,7 +206,7 @@ priv fn Engine.write_all(mut e: Engine, w: Wanted, move lines: Vec<str>, mut sai
     }
     if !said.bad {
         if !w.game { e.stage.scene.left_out(w, mut lines) }
-        if w.paths.any({ p => sc.render.Format.of_path(p).is_none() }) && e.unfinished() is .Some(t) { lines.push(t) }
+        if w.paths.any({ p => sc.render.Format.of_path(p).is_none() && sc.export.extension_key(std.path.extension(p) ?? "") != sc.scene.KEPT }) && e.unfinished() is .Some(t) { lines.push(t) }
     }
     said.text = std.text.join(lines, "\n")
 }
@@ -201,14 +226,13 @@ priv fn sc.scene.Scene.left_out(s: sc.scene.Scene, w: Wanted, mut lines: Vec<str
 }
 
 priv fn Engine.write_one(mut e: Engine, w: Wanted, path: str) -> (str, Option<Picture>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
-    let dir = (std.path.parent(path) ?? "")
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { x => fail sc.err(sc.stdio.io_text(x.kind)) } }
+    make_room(path)?
     if w.game { return e.write_light(path)? }
-    let what: sc.scene.Pick = if w.scene { .All } else if w.part is .Some(p) { .One { name: p.clone() } } else { .Newest }
+    let what = w.what()
     let started = std.perf.now_ns()
     let parts = e.stage.scene.part_names().len()
     if sc.render.Format.of_path(path) is .Some(format) {
-        let look = sc.render.Options { size: w.size, mode: w.mode, height: w.extra.height, aa: w.extra.aa, paths: w.extra.paths, light: w.extra.light, pose: w.extra.pose.clone(), transparent: w.extra.transparent }
+        let look = w.look()
         let drawn = if w.extra.beside is .Some(photo) { e.beside_photo(what, photo, w, look)? } else { e.stage.scene.picture(what, w.view, look) catch { x => fail sc.err(x.text()) } }
         let bytes = drawn.encode(format)?
         save(path, bytes)?
@@ -237,19 +261,40 @@ priv fn Engine.write_one(mut e: Engine, w: Wanted, path: str) -> (str, Option<Pi
     if kind is "step" | "stp" && (try std.sys.Fs.read(path)) is .Ok(bytes) { line.push("; ${sc.step.faces_in(bytes).0}") }
     (line, .None)
 }
+/// All that a photo needs, so that it can be drawn while the scene goes on to change.
+priv fn Engine.sitting(mut e: Engine, w: Wanted, path: str, format: sc.render.Format, after: str) -> Sitting needs { std.sys.Fs } fails { sc.Error } {
+    make_room(path)?
+    let what = w.what()
+    let beside: Option<Neighbour> = .None
+    if w.extra.beside is .Some(photo) { beside = .Some(e.neighbour(photo, w)?) }
+    let scene = e.stage.scene.kept_for(what) catch { x => fail sc.err(x.text()) }
+    e.stage.scene.mark_rendered()
+    e.saw_picture(w)
+    Sitting { path: path.clone(), format, scene: move scene, what: move what, title: "${if w.scene { "scene " } else { "" }}${w.view} [${w.mode.name()}]", parts: if w.scene { .Some(e.stage.scene.part_names().len()) } else { .None }, view: w.view.clone(), look: w.look(), beside: move beside, inline: w.inline, aside: w.aside, after: after.clone() }
+}
+priv fn make_room(path: str) needs { std.sys.Fs } fails { sc.Error } {
+    let dir = (std.path.parent(path) ?? "")
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { x => fail sc.err(sc.stdio.io_text(x.kind)) } }
+}
+priv fn Wanted.what(w: Wanted) -> sc.scene.Pick { if w.scene { .All } else if w.part is .Some(p) { .One { name: p.clone() } } else { .Newest } }
+priv fn Wanted.look(w: Wanted) -> sc.render.Options { sc.render.Options { size: w.size, mode: w.mode, height: w.extra.height, aa: w.extra.aa, paths: w.extra.paths, light: w.extra.light, pose: w.extra.pose.clone(), transparent: w.extra.transparent } }
 /// The finished model beside the photo, seen by the camera that took it: one of the script, or the one that `look` found.
 priv fn Engine.beside_photo(e: Engine, what: sc.scene.Pick, path: str, w: Wanted, look: sc.render.Options) -> sc.render.Picture needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let n = e.neighbour(path, w)?
+    e.stage.scene.beside_photo(what, n.photo, n.camera, n.name, n.crops, look) catch { x => fail sc.err(x.text()) }
+}
+priv fn Engine.neighbour(e: Engine, path: str, w: Wanted) -> Neighbour needs { std.sys.Fs } fails { sc.Error } {
     let photo = e.photo_at(path)?
     let name = if w.view.starts_with("camera:") { w.view[7..].clone() } else { "" }
     let camera: Option<sc.render.Camera> = if !name.is_empty() || w.view == "camera" { .None } else if e.beside is .Some(b) && b.0 == path && b.1.lens > 0.0 { .Some(b.1.camera(photo.width, photo.height)) } else {
         fail sc.err("'beside' needs the camera that took the photo: find it first with look {photo, match}, or give view \"camera:NAME\" for a camera of the script")
     }
-    e.stage.scene.beside_photo(what, photo, camera, name, w.extra.crops, look) catch { x => fail sc.err(x.text()) }
+    Neighbour { photo: move photo, camera, name: move name, crops: w.extra.crops.clone() }
 }
 /// The pixels of a photo that the rules allow to read.
 fn Engine.photo_at(e: Engine, path: str) -> sc.Pixels needs { std.sys.Fs } fails { sc.Error } {
     sc.roots.check_inside_roots(e.rules.roots, path, "photo path")?
     sc.picture_pixels(sc.stdio.read_file(path, sc.render.MAX_PHOTO, sc.err("the photo is larger than ${sc.render.MAX_PHOTO >> 20} MiB"))?) catch { x => fail sc.err("photo '$path': ${x.msg}") }
 }
-priv fn ms_since(ns: u64) -> str { sc.fixed((std.perf.now_ns() - ns).to_f64() / 1e6, 2) }
+fn ms_since(ns: u64) -> str { sc.fixed((std.perf.now_ns() - ns).to_f64() / 1e6, 2) }
 fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { sc.Error } { sc.io.write_file(path, bytes) catch { x => fail sc.err(sc.stdio.io_text(x.kind)) } }
