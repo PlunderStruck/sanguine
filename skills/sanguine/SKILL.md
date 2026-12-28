@@ -74,6 +74,34 @@ Then start again at 1. Go from large to small: outline and proportions, then the
 
 **You are done when** a fresh look at the whole and close-ups of every important place show nothing that you would correct. For something alive, a product or a vehicle, that takes ten rounds or more. For a part made to given sizes, `assert` proves the sizes, and one or two rounds with `look` find what is missing, buried or on the wrong side: nudge nothing there. Read every `WARN` line, and fix it or know why it is fine.
 
+## Copies of a real thing in a photo
+
+Match the photo as closely as you can: the whole outline, then every line inside it. Good numbers alone prove little, because the model is only held against the lines that you drew on the photo. So work in this order, and do not go on while a step is wrong.
+
+1. **Photos you can read an edge from.** The model gets no better than they are, so this step comes first, and it is worth many tries.
+   - Take one straight from the side, the front, the back and above, and two at an angle, all of the same version and state: doors shut, wheels straight.
+   - Good is: the thing stands still and is sharp, its colour stands out from a plain ground, nothing stands in front of it, nobody cropped it, it was taken from far away with a long lens, and it is 2500 pixels wide or more. Good sources are press photos, auctions, museums and shops. Get the full-size original, not the preview.
+   - Bad is: motion blur, a dark thing on a dark ground, glare or reflections along the edge, a busy ground, a wide lens close up, a small or enlarged picture, a drawing or another 3D model.
+   - Look at ten or more before you choose. `look` shows a photo alone when there is no model yet. `zoom` in on the outline of each: if you cannot tell within 2 pixels where the thing ends, take another one.
+   - **Photos from the user go through the same test. Tell them plainly when one is not good enough**, which one, why, and what to send or look for instead, for example "the side photo is blurred at the nose, so I cannot see its shape; can you send one of it standing still, from straight beside it?" Say it before you model, look for better ones yourself, and use the poor one only for what it does show.
+   - Find the real sizes in more than one place.
+2. **The camera, before any shape.** Every photo has perspective, so never judge a shape before the camera of that photo is known. Make a stand-in from what is certain, such as the wheels and a box of the outer size. Then `match` 6 to 12 of its places, near and far, high and low. Take sharp ones, such as the centre of a rim or a corner, and read each from a close-up with `grid`, which draws numbered lines across the photo. The answer should be 2 pixels or less, and places that you left out must fit too. When it says that the places hardly tell the lens, add nearer and farther ones, or give `fov` when the lens is known: a wrong lens bends every outline. Put the line `camera(name=...)` that it gives into the script, one for each photo with a name of its own. After that `from` with this name lays the model over that photo again. When two photos disagree, suspect a camera first and the shape second.
+3. **Your line on the photo.** A line read off the whole photo is easily 10 pixels wrong, and a model that fits it is wrong by as much. `zoom` in with `grid` until the picture shows 100 to 200 pixels of the photo, and read 8 to 20 places along the edge. Look again at the same zoom without the grid: **the green line must cover the edge in the photo all the way**. Where ground shows between them, or where the line runs inside the thing, read those places again. Do not take a shadow, a reflection or something behind for the edge. Then `snap` 5 moves the line the last few pixels onto the edge and tells its places, which you keep. It refines a line that is nearly right and does not choose the edge for you, so look once more. When it says that the photo has hardly an edge there, take a clearer photo. Only after that does the answer about the model count.
+4. **The outline of the model**, in every photo, before any detail. Then the large lines inside: wheel arches, windows, lamps, doors, seams. Go on until each line is within 2 pixels on average, and correct every stretch that is flagged. Change the numbers that the shape is made of, not the skin.
+5. **Your eyes.** Put the photo beside the finished picture, with a crop for every place that people look at, and compare the shape itself: where it is fullest, where it turns, how steeply it ends, how thin it is at the tip. Every bulge and curve of the model must be in the photo, and the other way round. A long edge is one clean sweep: a wobble is a fault, also when it is only a pixel. Most of them come from too many points, so take some out.
+6. **Between the lines** nothing is measured. Look at the reflections on dark, glossy paint: they must run as long clean lines, as in the photo. Broken or wavy ones show dents.
+7. **Lamps, windows, vents and seams** are cut by the pixels of the photo, with `cut(beam([(px, py), ...], camera="photo", on=body))`, after the shape under them fits. Check those pixels as in step 3.
+
+| Step | With the MCP tools | In a shell |
+| --- | --- | --- |
+| 2 | `look {"photo": "side.jpg", "from": ["90,0"], "match": [[704, 787, 900, -1335, 327], ...]}` | `sanguine look car.sang --photo side.jpg --from 90,0 --match 704,787,900,-1335,327 ... -o a.png` |
+| 2, 3 | `look {"photo": "side.jpg", "zoom": [340, 640, 480, 770], "grid": true}` | `sanguine look --photo side.jpg --zoom 340,640,480,770 --grid -o a.png`, without a script the photo alone |
+| 3 | `look {"photo": "side.jpg", "from": ["side"], "line": [[[350, 756], [371, 740], ...]], "zoom": [340, 640, 480, 770], "snap": 5}` | `sanguine look car.sang --photo side.jpg --from side -o a.png` and `--line '350,756 371,740 ..' --zoom 340,640,480,770 --snap 5` |
+| 4 | `look {"line": [[[..]], [[..]]]}` with all lines of the photo | the same with `--line` for each |
+| 5 | `export {"path": "a.png", "view": "camera:side", "mode": "photo", "options": {"beside": "side.jpg", "crop": [[340, 600, 820, 900]]}}` | `sanguine render --scene --mode photo --view camera:side --beside side.jpg --crop 340,600,820,900 -o a.png car.sang` |
+
+Say at the end how far off each outline is, what you could not measure, and which photo would help most to get further.
+
 ## Characters that move, and models for a game
 
 Read the topic `rig` first. Finish the look of the model before you begin, standing at rest: it looks towards `-y`, arms a little away from the body, legs apart, hard things and things in the hand as parts of their own. Then go in this order, and **look after each step**:
@@ -106,7 +134,7 @@ Find every row that fits the job, and run its check on the final model. Fix what
 | is bent from sheet metal | `check` with `"unfold"` instead of a drawing by hand | `sanguine-sheet unfold spec.json flat.dxf` |
 | has to carry a load | `check` with `"stress"`, the material, the side that is held and the force | `sanguine-fem check part.stl MATERIAL FIXED_SIDE LOAD_SIDE FX FY FZ` |
 | goes out as STEP | read how many faces are flat and round, and why some are flat where round ones belong | `sanguine-cad inspect-step part.step` |
-| copies a real thing in a photo | lay it over the photo with `match`, 6 places or more, then hold all its edges against the photo with `line`, from two sides or more, and correct what is flagged. At the end compare the finished picture: `export` with `"mode": "photo", "options": {"beside": "ref.jpg"}` | `sanguine look --photo ref.jpg --match .. --line '..'`, `sanguine render --mode photo --beside ref.jpg --camera FILE` |
+| copies a real thing in a photo | go through [Copies of a real thing in a photo](#copies-of-a-real-thing-in-a-photo), all steps, with two photos or more | `sanguine look --photo ref.jpg --match .. --line '..'`, `sanguine render --mode photo --beside ref.jpg --view camera:NAME` |
 | starts from a loaded file | look at it and `inspect` it before you change it, and `repair()` when it is not closed | `sanguine inspect file.glb` |
 | is for a game | `game()` in the script, `look {"game": true}`, then `export` with `"game": true` | `sanguine look --game`, `sanguine eval --scene --game --out a.glb` |
 | has bones | look at every pose and movement, and put right what the answers name | `sanguine look --pose NAME` |

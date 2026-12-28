@@ -1,0 +1,136 @@
+/// A line that was drawn roughly on a photo, moved onto the edge that the photo has beside it.
+namespace sc.render
+
+/// A line is moved every so many pixels, or at so many places when it is longer.
+priv const EVERY: f64 = 4.0
+priv const SNAPPED: u64 = 2000
+/// How many of the places across an edge may move from one place along to the next, to either side, and all the ways it can.
+priv const LEAN: u64 = 4
+priv const LEANS: u64 = 9
+/// The colours on both sides of an edge differ by this much, or it is hardly one.
+priv const FAINT: f64 = 14.0
+
+/// The colour of the photo between its pixels.
+priv fn color_at(p: sc.Pixels, x: f64, y: f64) -> [f64; 3] {
+    let (u, v) = (sc.within(x - 0.5, 0.0, p.width.to_f64() - 1.0), sc.within(y - 0.5, 0.0, p.height.to_f64() - 1.0))
+    let (a, b) = (std.num.min(u.to_u64(), std.num.max(p.width, 2) - 2), std.num.min(v.to_u64(), std.num.max(p.height, 2) - 2))
+    let (fx, fy) = (u - a.to_f64(), v - b.to_f64())
+    let (c, d) = (std.num.min(a + 1, p.width - 1), std.num.min(b + 1, p.height - 1))
+    let out = [0.0f64; 3]
+    for k in 0..3u64 {
+        let q: fn(sc.Pixels, u64, u64, u64) -> f64 = { p, x, y, k => p.rgb[(y * p.width + x) * 3 + k].to_f64() }
+        out[k] = (1.0 - fy) * ((1.0 - fx) * q(p, a, b, k) + fx * q(p, c, b, k)) + fy * ((1.0 - fx) * q(p, a, d, k) + fx * q(p, c, d, k))
+    }
+    out
+}
+/// How much the colour changes there from one side of the line to the other.
+priv fn change_at(p: sc.Pixels, s: Station, off: f64, every: f64) -> f64 {
+    let sum = [0.0f64; 3]
+    for part in [-0.4f64, -0.2, 0.0, 0.2, 0.4] { let along = part * every; for away in [0.75f64, 1.75, 2.75] {
+        let (x, y) = (s.x + s.nx * off + s.ny * along, s.y + s.ny * off - s.nx * along)
+        let (a, b) = (color_at(p, x + s.nx * away, y + s.ny * away), color_at(p, x - s.nx * away, y - s.ny * away))
+        for k in 0..3u64 { sum[k] += a[k] - b[k] }
+    } }
+    std.f64.sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) / 15.0
+}
+/// How far from the line the place `k` of a row is, with the line at `half` and the places `fine` apart.
+priv fn offset(k: u64, half: u64, fine: f64) -> f64 { fine * (k.to_f64() - half.to_f64()) }
+/// Whether the line turns a corner between two places.
+priv fn turns(a: Station, b: Station) -> bool { a.nx * b.nx + a.ny * b.ny < 0.8 }
+/// How far beside each place the edge lies that runs along all of them, no farther than `reach` pixels, and whether the
+/// photo has hardly an edge there. Of all ways beside the line it is the one with the clearest change of colour that bends
+/// the least against the line. So it stays on one edge, and does not jump to a bright streak that runs beside it for a while. The places looked at are `fine` pixels apart.
+priv fn edge_beside(p: sc.Pixels, at: [Station], reach: f64, fine: f64, every: f64) -> (Vec<f64>, Vec<bool>) needs { std.tasks.Tasks } {
+    let half = std.num.max(std.f64.ceil(reach / fine).to_u64(), 1)
+    let wide = 2 * half + 1
+    let seen = std.tasks.par_map_dynamic(at, 8) { s => [change_at(p, s, offset(k, half, fine), every) for k in 0..wide] }
+    // The best way to each place of a row, for each lean with which it can arrive: `k * LEANS + lean`.
+    let from: Vec<Vec<u8>> = []
+    let ends: Vec<u64> = []
+    let best = Vec.filled(wide * LEANS, 0.0f64)
+    for i in 0..at.len() {
+        // Past a corner the line runs elsewhere, and so do the places beside it: the way starts anew.
+        let bends = i > 0 && turns(at[i], at[i - 1])
+        let first = 0u64
+        for j in 1..best.len() { if best[j] < best[first] { first = j } }
+        ends.push(if bends { first } else { std.u64.MAX })
+        let now: Vec<f64> = Vec.with_capacity(wide * LEANS)
+        let back: Vec<u8> = Vec.with_capacity(wide * LEANS)
+        for k in 0..wide {
+            let far = offset(k, half, fine) / reach
+            let here = 0.3 * far * far - seen[i][k] / (seen[i][k] + 30.0)
+            for lean in 0..LEANS {
+                if i == 0 || bends { now.push(here + if bends { best[first] } else { 0.0 }); back.push(lean.to_u8()); continue }
+                // It came from the place that lies the lean back.
+                let was = k + LEAN
+                if was < lean || was - lean >= wide { now.push(1e12); back.push(lean.to_u8()); continue }
+                let (cost, take) = (std.f64.INFINITY, lean)
+                for l in 0..LEANS {
+                    let turn = l.to_f64() - lean.to_f64()
+                    let c = best[(was - lean) * LEANS + l] + turn * turn * fine * fine
+                    if c < cost { cost = c; take = l }
+                }
+                now.push(here + cost)
+                back.push(take.to_u8())
+            }
+        }
+        best = move now
+        from.push(move back)
+    }
+    let state = 0u64
+    for j in 1..best.len() { if best[j] < best[state] { state = j } }
+    let steps = Vec.filled(at.len(), 0.0f64)
+    let faint = Vec.filled(at.len(), false)
+    for i in 0..at.len() {
+        let r = at.len() - 1 - i
+        let (k, lean) = (state / LEANS, state % LEANS)
+        steps[r] = offset(k, half, fine)
+        faint[r] = seen[r][k] < FAINT
+        state = if ends[r] != std.u64.MAX { ends[r] } else if r > 0 { (k + LEAN - lean) * LEANS + from[r][state].to_u64() } else { state }
+    }
+    // The mean with the neighbours evens out that the places are a little apart.
+    let even = [{
+        let (sum, n) = (0.0f64, 0.0f64)
+        for j in i - std.num.min(i, 2)..std.num.min(i + 3, at.len()) { if !turns(at[j], at[i]) { sum += steps[j]; n += 1.0 } }
+        sum / n
+    } for i in 0..at.len()]
+    (even, faint)
+}
+/// A line on the edge of the photo, and what there is to say about how it came there.
+struct Snapped { curve: Vec<(f64, f64)>, lines: Vec<str> }
+/// `curve` on the edge that lies up to `reach` pixels beside it.
+fn snapped(p: sc.Pixels, curve: [(f64, f64)], reach: f64, name: str) -> Snapped needs { std.tasks.Tasks } {
+    let long = 0.0f64
+    for i in 1..curve.len() { long += std.f64.hypot(curve[i].0 - curve[i - 1].0, curve[i].1 - curve[i - 1].1) }
+    let every = sc.within(long / 40.0, 1.0, EVERY)
+    let was = stations_of(curve, every, SNAPPED)
+    let at = was.clone()
+    let faint: Vec<bool> = []
+    // First which edge it is, and from there where exactly.
+    for (far, fine) in [(reach, 0.5f64), (std.f64.min(reach, 3.0), 0.125)] {
+        let (steps, bare) = edge_beside(p, at, far, fine, every)
+        for i in 0..at.len() { at[i].x += at[i].nx * steps[i]; at[i].y += at[i].ny * steps[i] }
+        for i in 1..at.len() - 1 {
+            if turns(was[i - 1], was[i]) || turns(was[i], was[i + 1]) { continue }
+            let (dx, dy) = (at[i + 1].x - at[i - 1].x, at[i + 1].y - at[i - 1].y)
+            let l = std.f64.hypot(dx, dy)
+            if l > 0.0 { at[i].nx = -dy / l; at[i].ny = dx / l }
+        }
+        faint = move bare
+    }
+    let out = Snapped { curve: [(s.x, s.y) for s in at], lines: [] }
+    let steps = [std.f64.hypot(at[i].x - was[i].x, at[i].y - was[i].y) for i in 0..at.len()]
+    let (sum, worst) = (0.0f64, 0u64)
+    for i in 0..steps.len() { sum += steps[i]; if steps[i] > steps[worst] { worst = i } }
+    let count = std.num.clamp(at.len() / 25 + 1, 5, 24)
+    let told = [{ let q = out.curve[(out.curve.len() - 1) * i / (count - 1)]; "${sc.fixed(q.0, 1)},${sc.fixed(q.1, 1)}" } for i in 0..count]
+    out.lines.push("$name: moved onto the edge in the photo, by ${sc.fixed(sum / at.len().to_f64(), 1)} px on average and ${sc.fixed(steps[worst], 1)} px at ${was[worst].text()}. It runs through ${std.text.join(told, " ")}")
+    let i = 0u64
+    while i < at.len() {
+        let j = i
+        while j < at.len() && faint[j] { j += 1 }
+        if j - i > std.num.max(at.len() / 30, 3) { out.lines.push("  the photo has hardly an edge there from ${at[i].text()} to ${at[j - 1].text()}: look closely, or take a clearer photo") }
+        i = j + 1
+    }
+    out
+}
