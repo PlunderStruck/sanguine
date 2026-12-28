@@ -250,7 +250,7 @@ assert clearance(case, door) < 0.001, "the door touches the case"
 | `group("a/b")`, `pivot=` | puts the part under parents in GLB files. `pivot` is `"origin"`, `"center"`, `"base"` or a point, such as a hinge |
 | `inst(mesh, at=[...], rot=, scale=, group=, name=)` | many copies that share one mesh. Without `name=` they are named after the part (`bolt`), and a second set in the same script gets a number (`bolt2`) |
 | `pivot("base")` | origin of the parts in GLB files, for all parts or after `\|` for one |
-| `camera(eye, target, fov=35, name="front")` | a view for `--view camera:front`. `size=(w, h)` is that of the photo it belongs to, for `beam(camera=)` |
+| `camera(eye, target, fov=35, name="front")` | a view for `--view camera:front`. `size=(w, h)` is that of the photo it belongs to, for `beam(camera=)`, and the shape of its pictures |
 | `intent("seated")` | says that a contact is meant, so `lint` does not warn. Also `"reveal"`, `"display"` and `"sheet"` |
 | `checkpoint("a")`, `rollback("a")`, `undo()` | go back within a script or a session |
 | `load_scene("file.glb")` | loads parts, names and groups. `frames=true` keeps the turned frames of the groups |

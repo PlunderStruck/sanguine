@@ -228,6 +228,7 @@ sanguine convert --unit mm part.glb part.3mf
 - **For a printer:** `.3mf`. `sanguine-print check part.sang` looks for overhangs and thin walls.
 - **Photos:** `--paths 16` for a try, 64 without it, 200 for a picture to show. Grain is taken out at the end. Skin and wax need `soak`.
 - **Glass:** a pane of 2 to 4 mm with `mat("glass", (0.9,0.93,0.95), roughness=0, transmission=1)`. Its colour is what comes through, so dark glass is `(0.4,0.42,0.45)`. Leave `ior` alone. When the lamps show as white patches in a windscreen, a bottle or black paint, take `--light overcast`, a soft sky without lamps.
+- **Shine:** car paint, lacquer and polished stone are nearly mirrors: `roughness=0.04`. Smooth plastic has 0.15 to 0.3, satin 0.4, rubber and cloth 0.8. Above 0.1 paint looks dull. Reflections need lamps, so show shiny things with `--light studio`; under `overcast` they look flat. A lamp mirrored with a wavy edge shows a wavy surface.
 - **STEP files in:** `sanguine-cad convert part.step -o part.glb`.
 
 ## When something goes wrong
