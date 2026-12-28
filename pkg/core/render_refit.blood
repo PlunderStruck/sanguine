@@ -1,0 +1,135 @@
+/// Whether the camera of a photo stands in the wrong place. Then all its lines are off, and no change of the shape puts them right.
+namespace sc.render
+
+/// A place of a drawn line, the way across it, and the place of the model whose edge shows nearest there.
+@derive(Copy) struct Mark { x: f64, y: f64, nx: f64, ny: f64, at: sc.V3 }
+/// Lines that are nearer than this on average do not say much about the camera.
+priv const NEAR: f64 = 2.0
+/// Another camera is told when no more than this share of the misses is left with it.
+priv const LEFT: f64 = 0.6
+/// It takes this many places of lines to know a camera from them.
+priv const MARKS: u64 = 60
+
+/// A camera that fits better: how far the lines are off with it on average, and the places.
+struct Refit { pose: sc.render.Pose, lines: f64, places: f64 }
+
+/// The same model, seen by another camera.
+priv fn Depth.seen_by(mut s: Depth, p: sc.render.Pose) {
+    s.pose = p
+    s.sides = p.sides()
+    s.eye = p.eye()
+}
+/// Look for a camera near `depth`'s that fits the lines and the places better. `depth` is left as it was.
+fn better_camera(mut depth: Depth, curves: [Vec<(f64, f64)>], rims: [Option<(f64, f64)>], pins: [sc.render.Pin], first: [Mark], off: f64, unit: str) -> Option<Refit> needs { std.tasks.Tasks } {
+    let start = depth.pose
+    if start.lens <= 0.0 || first.len() < MARKS || off < NEAR { return .None }
+    let best = Refit { pose: start, lines: off, places: if pins.is_empty() { 0.0 } else { start.miss(pins) } }
+    let marks = first.to_vec()
+    // The lens last, and only for a clear gain: a little nearer with a wider lens looks almost the same.
+    for free in [false, true] {
+        let from = best.pose
+        let seen = marks.clone()
+        for _ in 0..4 {
+            let q = drawn_to(from, seen, pins, free)
+            depth.seen_by(q)
+            let (sum, places) = (0.0f64, 0u64)
+            let next: Vec<Mark> = []
+            for i in 0..curves.len() {
+                let held = held_against(depth, curves[i], "", "", rims[i], unit)
+                sum += held.mean * held.places.to_f64()
+                places += held.places
+                next.append_move(held.marks.clone())
+            }
+            // A camera that looks past the model has no misses either.
+            if 10 * places < 9 * first.len() { break }
+            let now = sum / places.to_f64()
+            if now > if free { 0.85 * best.lines } else { 0.98 * best.lines } { break }
+            best = Refit { pose: q, lines: now, places: if pins.is_empty() { 0.0 } else { q.miss(pins) } }
+            from = q
+            seen = move next
+            marks = seen.clone()
+        }
+    }
+    depth.seen_by(start)
+    if best.lines <= LEFT * off { .Some(best) } else { .None }
+}
+/// The camera moved so that the places of the model come onto the lines, and the matching places onto theirs.
+priv fn drawn_to(start: sc.render.Pose, marks: [Mark], pins: [sc.render.Pin], free: bool) -> sc.render.Pose {
+    // The places count together for a quarter of what the lines do.
+    let heavy = if pins.is_empty() { 0.0 } else { 0.25 * marks.len().to_f64() / pins.len().to_f64() }
+    let gaps = [{ let (u, v) = start.pixel(m.at); std.f64.abs((u - m.x) * m.nx + (v - m.y) * m.ny) } for m in marks]
+    gaps.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    // What is much farther off than most is a wrong shape there, or another edge.
+    let most = std.f64.max(1.5 * gaps[gaps.len() / 2], 1.0)
+    let p = start
+    let cost = cost_of(p, marks, pins, heavy, most)
+    let care: f64 = 1e-3
+    for _ in 0..40 {
+        let s = p.sides()
+        let turned = [{ let q = p.changed(i, 1e-4); (q, q.sides()) } for i in 0..7u64]
+        let a = [[0.0f64; 8]; 7]
+        for m in marks {
+            let (u, v) = s.pixel(p, m.at)
+            let gap = (u - m.x) * m.nx + (v - m.y) * m.ny
+            let slope = [if i == 6 && !free { 0.0 } else { let (x, y) = turned[i].1.pixel(turned[i].0, m.at); ((x - u) * m.nx + (y - v) * m.ny) / 1e-4 } for i in 0..7u64]
+            add_row(mut a, slope, -gap, if std.f64.abs(gap) > most { most / std.f64.abs(gap) } else { 1.0 })
+        }
+        for q in pins {
+            let (u, v) = s.pixel(p, q.at)
+            let there = [if i == 6 && !free { (u, v) } else { turned[i].1.pixel(turned[i].0, q.at) } for i in 0..7u64]
+            add_row(mut a, [(there[i].0 - u) / 1e-4 for i in 0..7u64], q.x - u, heavy)
+            add_row(mut a, [(there[i].1 - v) / 1e-4 for i in 0..7u64], q.y - v, heavy)
+        }
+        let better = false
+        while care < 1e8 {
+            let m = a
+            for i in 0..7u64 { m[i][i] = m[i][i] * (1.0 + care) + 1e-9 }
+            let q = p
+            if solved_7(m) is .Some(by) { for i in 0..7u64 { q = q.changed(i, sc.within(by[i], -10.0, 10.0)) } }
+            let now = cost_of(q, marks, pins, heavy, most)
+            if now < cost {
+                better = cost - now > 1e-7 * cost
+                p = q
+                cost = now
+                care = std.f64.max(0.2 * care, 1e-9)
+                break
+            }
+            care *= 6.0
+        }
+        if !better { break }
+    }
+    p
+}
+priv fn add_row(mut a: [[f64; 8]; 7], slope: [f64], gap: f64, heavy: f64) {
+    for i in 0..7u64 {
+        for j in 0..7u64 { a[i][j] += heavy * slope[i] * slope[j] }
+        a[i][7] += heavy * slope[i] * gap
+    }
+}
+priv fn cost_of(p: sc.render.Pose, marks: [Mark], pins: [sc.render.Pin], heavy: f64, most: f64) -> f64 {
+    let s = p.sides()
+    let sum = 0.0
+    for m in marks {
+        if p.size_at(m.at.dot(s.out)) <= 0.0 { return std.f64.INFINITY }
+        let (u, v) = s.pixel(p, m.at)
+        let gap = std.f64.abs((u - m.x) * m.nx + (v - m.y) * m.ny)
+        sum += if gap <= most { gap * gap } else { most * (2.0 * gap - most) }
+    }
+    for q in pins {
+        if p.size_at(q.at.dot(s.out)) <= 0.0 { return std.f64.INFINITY }
+        let (u, v) = s.pixel(p, q.at)
+        sum += heavy * ((q.x - u) * (q.x - u) + (q.y - v) * (q.y - v))
+    }
+    sum
+}
+/// What to say about it: how much better it fits, how far it is from the old one, and the line for the script.
+fn Refit.text(r: Refit, was: sc.render.Pose, off: f64, pins: [sc.render.Pin], name: str, photo: sc.Pixels, unit: str) -> str {
+    let (a, b) = (was.sides(), r.pose.sides())
+    let same = a.right.dot(b.right) + a.down.dot(b.down) + a.out.dot(b.out)
+    let turned = 180.0 / std.f64.PI * std.f64.acos(sc.within(0.5 * (same - 1.0), -1.0, 1.0))
+    let gone = r.pose.eye().sub(was.eye()).len()
+    let places = if pins.is_empty() { "" } else { " and the places ${sc.fixed(r.places, 1)} instead of ${sc.fixed(was.miss(pins), 1)}" }
+    let lens = if std.f64.abs(r.pose.lens - was.lens) > 1e-9 * was.lens { ", with another lens" } else { "" }
+    let line = r.pose.camera(photo.width, photo.height).line(if name.is_empty() { "photo" } else { name }, photo.width, photo.height)
+    "  another camera fits better: its lines are ${sc.fixed(r.lines, 1)} px off instead of ${sc.fixed(off, 1)}$places. It stands ${sc.render.length_text(gone, 1e-3 * gone + 1e-9)} $unit from this one and is turned by ${sc.fixed(turned, 2)} degrees$lens: $line"
+}

@@ -1,0 +1,263 @@
+/// The same place or edge of a thing, marked in two photos or more: it lies where their sights meet.
+namespace sc.render
+
+/// A place (one pixel) or an edge (a curve) that other photos show too, under the same name.
+@derive(Eq, bind.Pack) pub struct Same { pub name: str, pub at: Vec<(f64, f64)> }
+/// As many are kept for one photo.
+pub const MOST_SAME: u64 = 60
+/// Photos taken from less than so many degrees apart say little about depth.
+priv const NARROW: f64 = 4.0
+/// An edge is looked at in so many places, and told by so many points.
+priv const ALONG: u64 = 48
+priv const KNOTS: u64 = 12
+
+/// The camera of a photo. `flip` is 0 to 2 for x to z when its marks show the other half of a thing that is the same on
+/// both sides: then all of it is seen in a mirror. 3 is without.
+@derive(Copy) priv struct Stand { pose: sc.render.Pose, sides: Sides, flip: u64 }
+priv fn Stand.turned(s: Stand, p: sc.V3) -> sc.V3 { match s.flip { 0 => sc.v3(-p.x, p.y, p.z), 1 => sc.v3(p.x, -p.y, p.z), 2 => sc.v3(p.x, p.y, -p.z), _ => p } }
+priv fn Stand.pixel(s: Stand, p: sc.V3) -> (f64, f64) { s.sides.pixel(s.pose, s.turned(p)) }
+/// How long a pixel is at a point, or infinite behind the camera.
+priv fn Stand.length(s: Stand, p: sc.V3) -> f64 { let k = s.pose.size_at(s.turned(p).dot(s.sides.out)); if k > 0.0 { 1.0 / k } else { std.f64.INFINITY } }
+/// The line on which everything lies that shows at a pixel.
+@derive(Copy) priv struct Sight { photo: u64, x: f64, y: f64, from: sc.V3, way: sc.V3 }
+priv fn Stand.sight(t: Stand, photo: u64, x: f64, y: f64) -> Sight {
+    let (p, s) = (t.pose, t.sides)
+    if p.lens > 0.0 { return Sight { photo, x, y, from: t.turned(p.eye()), way: t.turned(way_of(p, s, x, y).normalized()) } }
+    Sight { photo, x, y, from: t.turned(s.right.scale((x - p.x) / p.scale).add_scaled(s.down, (y - p.y) / p.scale)), way: t.turned(s.out.neg()) }
+}
+/// The angle between two sights in degrees, 0 to 90.
+priv fn between(a: Sight, b: Sight) -> f64 { 180.0 / std.f64.PI * std.f64.atan2(a.way.cross(b.way).len(), std.f64.abs(a.way.dot(b.way))) }
+/// The point nearest to all of them together.
+priv fn meeting(all: [Sight]) -> Option<sc.V3> {
+    let c = [sc.ZERO; 3]
+    let b = sc.ZERO
+    for s in all {
+        let w = s.way
+        c[0] = c[0].add(sc.v3(1.0 - w.x * w.x, -w.x * w.y, -w.x * w.z))
+        c[1] = c[1].add(sc.v3(-w.x * w.y, 1.0 - w.y * w.y, -w.y * w.z))
+        c[2] = c[2].add(sc.v3(-w.x * w.z, -w.y * w.z, 1.0 - w.z * w.z))
+        b = b.add(s.from.add_scaled(w, -s.from.dot(w)))
+    }
+    let det = c[0].dot(c[1].cross(c[2]))
+    if !(std.f64.abs(det) > 1e-9) { return .None }
+    .Some(sc.v3(b.dot(c[1].cross(c[2])) / det, c[0].dot(b.cross(c[2])) / det, c[0].dot(c[1].cross(b)) / det))
+}
+
+/// The skin of the model, to ask what lies nearest.
+priv struct Hide { tree: sc.bvh.Tree, corners: Vec<[sc.V3; 3]>, of: Vec<u64>, names: Vec<str> }
+priv fn hide_of(parts: [sc.render.Shown], d: Depth) -> Hide needs { std.tasks.Tasks } { Hide { tree: sc.bvh.build_wide([sc.tri_box(t) for t in d.corners]), corners: d.corners.clone(), of: d.of.clone(), names: [p.name.clone() for p in parts] } }
+/// The nearest skin that one of the sights could see, and whose it is. The back of a wall does not count.
+priv fn Hide.near(h: Hide, p: sc.V3, seen: [Sight]) -> Option<(sc.V3, str)> {
+    let hit = h.tree.nearest(p, std.f64.INFINITY) { i =>
+        let t = h.corners[i]
+        let out = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+        let faces = false
+        for s in seen { if out.dot(s.way) < 0.0 { faces = true } }
+        if faces { sc.closest_on_triangle(p, t[0], t[1], t[2]).sub(p).len_sq() } else { std.f64.INFINITY }
+    }
+    let .Some(k) = hit else { return .None }
+    let t = h.corners[k.item]
+    .Some((sc.closest_on_triangle(p, t[0], t[1], t[2]), h.names[h.of[k.item]].clone()))
+}
+
+/// What the places say, and what to paint into each photo.
+struct Shared { lines: Vec<str>, marks: Vec<Vec<Flag>>, met: u64 }
+/// Work out all places and edges that two photos or more have a mark for.
+fn shared_places(parts: [sc.render.Shown], all: [sc.render.Traced], poses: [sc.render.Pose], depth: Depth, unit: str) -> Shared needs { std.tasks.Tasks } {
+    let out = Shared { lines: [], marks: [[] for _ in all], met: 0 }
+    let names: Vec<str> = []
+    for t in all { for s in t.same { if !names.contains(s.name) { names.push(s.name.clone()) } } }
+    if names.is_empty() { return out }
+    let hide = hide_of(parts, depth)
+    let stands = [Stand { pose: poses[k], sides: poses[k].sides(), flip: match all[k].mirror { "x" => 0, "y" => 1, "z" => 2, _ => 3 } } for k in 0..poses.len()]
+    for name in names {
+        let who: Vec<(u64, Vec<(f64, f64)>)> = []
+        for k in 0..all.len() { if all[k].same.find_index({ s => s.name == name }) is .Some(i) { who.push((k, all[k].same[i].at.clone())) } }
+        let where = "  $name (${if who.len() == 1 { "photo" } else { "photos" }} ${std.text.join(["${w.0 + 1}" for w in who], ", ")})"
+        if who.len() < 2 { out.lines.push("$where: mark it in a second photo too, taken from another side"); continue }
+        let single = who[0].1.len() == 1
+        if who.find_index({ w => (w.1.len() == 1) != single }) is .Some(_) { out.lines.push("$where: give one pixel in every photo, or a line in every photo"); continue }
+        let sights: Vec<Sight> = [stands[w.0].sight(w.0, w.1[w.1.len() / 2].0, w.1[w.1.len() / 2].1) for w in who]
+        let wide = 0.0f64
+        for i in 0..who.len() { for j in i + 1..who.len() { wide = std.f64.max(wide, between(sights[i], sights[j])) } }
+        if wide < NARROW { out.lines.push("$where: these photos were taken from almost the same side (${sc.fixed(wide, 1)} deg apart), so they do not tell how deep it lies. Mark it in one from another side"); continue }
+        if single { one_place(where, name, sights, wide, stands, hide, unit, mut out) } else { one_edge(where, name, who, sights, stands, hide, unit, mut out) }
+    }
+    out
+}
+priv fn one_place(where: str, name: str, sights: [Sight], wide: f64, stands: [Stand], hide: Hide, unit: str, mut out: Shared) {
+    let found: Option<sc.V3> = meeting(sights)
+    if found is .Some(p) { for s in sights { if stands[s.photo].length(p) == std.f64.INFINITY { found = .None } } }
+    let .Some(p) = found else { out.lines.push("$where: the sights do not meet in front of the cameras. Look whether each pixel shows the same place, and at the cameras"); return }
+    let (off, px, long) = (0.0f64, 0.0f64, 0.0f64)
+    for s in sights {
+        let (x, y) = stands[s.photo].pixel(p)
+        let pixel = stands[s.photo].length(p)
+        let miss = std.f64.hypot(x - s.x, y - s.y)
+        off = std.f64.max(off, miss)
+        long = std.f64.max(long, miss * pixel)
+        px = std.f64.max(px, pixel)
+    }
+    out.met += 1
+    let sure = px / std.f64.sin(sc.radians(wide))
+    let text = "$where: at=${sc.render.point_text(p, px)}; the sights miss it by ${sc.fixed(off, 1)} px (${sc.render.length_text(long, 0.1 * px)} $unit), and one pixel read wrong moves it by ${sc.render.length_text(sure, 0.1 * px)} $unit"
+    if off > 6.0 { text.push(". That is much: look whether each pixel shows the same place, and at the cameras") }
+    if hide.near(p, sights) is .Some(n) {
+        let by = p.sub(n.0)
+        text.push(if by.len() < px { "; the skin of '${n.1}' is there" } else { "; the skin of '${n.1}' is ${sc.render.length_text(by.len(), 0.1 * px)} away, by=${sc.render.point_text(by, 0.2 * px)}" })
+        for s in sights { out.marks[s.photo].push(Flag { name: name.upper(), on: [(s.x, s.y)], ways: [(stands[s.photo].pixel(n.0), (s.x, s.y))] }) }
+    }
+    out.lines.push(text)
+}
+
+/// A place of an edge: which station of the first photo it belongs to, how far along the curve of the second, and where.
+@derive(Copy) priv struct Knot { station: u64, along: f64, p: sc.V3 }
+/// The longest row of knots that runs along both curves the same way (`ahead`) or against each other, and the shortest of these.
+priv fn chain(all: [Knot], ahead: bool) -> (Vec<Knot>, f64) {
+    let best: Vec<(u64, f64, u64)> = []
+    let top: Option<u64> = .None
+    for i in 0..all.len() {
+        let mine = (1u64, 0.0f64, i)
+        for j in 0..i {
+            if all[j].station >= all[i].station || (if ahead { all[j].along > all[i].along } else { all[j].along < all[i].along }) { continue }
+            let (n, l) = (best[j].0 + 1, best[j].1 + all[i].p.sub(all[j].p).len())
+            if n > mine.0 || (n == mine.0 && l < mine.1) { mine = (n, l, j) }
+        }
+        best.push(mine)
+        if top.is_none() || (top is .Some(t) && (mine.0 > best[t].0 || (mine.0 == best[t].0 && mine.1 < best[t].1))) { top = .Some(i) }
+    }
+    let out: Vec<Knot> = []
+    let .Some(at) = top else { return (out, 0.0) }
+    let long = best[at].1
+    loop { out.push(all[at]); if best[at].2 == at { break }; at = best[at].2 }
+    out.reverse()
+    (out, long)
+}
+/// How far a pixel lies beside a curve.
+priv fn beside_curve(c: [(f64, f64)], x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 1..c.len() {
+        let (dx, dy) = (c[i].0 - c[i - 1].0, c[i].1 - c[i - 1].1)
+        let l = dx * dx + dy * dy
+        let t = if l > 0.0 { sc.within(((x - c[i - 1].0) * dx + (y - c[i - 1].1) * dy) / l, 0.0, 1.0) } else { 0.0 }
+        best = std.f64.min(best, std.f64.hypot(c[i - 1].0 + t * dx - x, c[i - 1].1 + t * dy - y))
+    }
+    best
+}
+/// An edge as two of the photos show it: where it runs, at how many places they were asked, and at how many of these it runs
+/// along the sight of the second photo.
+priv struct Strand { a: u64, b: u64, row: Vec<Knot>, asked: u64, blunt: u64, miss: f64 }
+/// Work out an edge from two photos. Both ways to follow the second curve are answered.
+priv fn strands(a: u64, b: u64, who: [(u64, Vec<(f64, f64)>)], curves: [Vec<(f64, f64)>], stands: [Stand]) -> [Strand; 2] {
+    let (ka, kb) = (who[a].0, who[b].0)
+    let (sa, sb) = (stands[ka], stands[kb])
+    let other: Vec<Sight> = [sb.sight(kb, q.0, q.1) for q in curves[b]]
+    let stations = stations_of(curves[a], 2.0, ALONG)
+    let knots: Vec<Knot> = []
+    let blunt = 0u64
+    let side: fn(Sight, Sight) -> f64 = { u, v => v.from.sub(u.from).dot(u.way.cross(v.way)) }
+    for i in 0..stations.len() {
+        let one = sa.sight(ka, stations[i].x, stations[i].y)
+        let was = if other.is_empty() { 0.0 } else { side(one, other[0]) }
+        let slanted = false
+        let before = knots.len()
+        for j in 1..other.len() {
+            let now = side(one, other[j])
+            let from = was
+            was = now
+            if (from < 0.0) == (now < 0.0) { continue }
+            let t = from / (from - now)
+            let (q0, q1) = (curves[b][j - 1], curves[b][j])
+            let two = sb.sight(kb, q0.0 + (q1.0 - q0.0) * t, q0.1 + (q1.1 - q0.1) * t)
+            let .Some(p) = meeting([one, two]) else { continue }
+            let long = sb.length(p)
+            if long == std.f64.INFINITY || sa.length(p) == std.f64.INFINITY { continue }
+            // Where the edge runs along the sight of the other photo, the place could be anywhere on it.
+            let (u, v) = (sb.pixel(p), sb.pixel(p.add_scaled(one.way, 5.0 * long / std.f64.max(std.f64.sin(sc.radians(between(one, two))), 0.02))))
+            let (dx, dy, ex, ey) = (v.0 - u.0, v.1 - u.1, q1.0 - q0.0, q1.1 - q0.1)
+            if std.f64.abs(dx * ey - dy * ex) < 0.2 * std.f64.hypot(dx, dy) * std.f64.hypot(ex, ey) { slanted = true; continue }
+            knots.push(Knot { station: i, along: j.to_f64() + t, p })
+        }
+        if slanted && knots.len() == before { blunt += 1 }
+    }
+    let n = [a, b, stations.len(), blunt]
+    [strand_of(knots, true, n, who, curves, stands), strand_of(knots, false, n, who, curves, stands)]
+}
+/// `n` is the first photo, the second, at how many places it was asked and at how many it could not be told.
+priv fn strand_of(knots: [Knot], ahead: bool, n: [u64; 4], who: [(u64, Vec<(f64, f64)>)], curves: [Vec<(f64, f64)>], stands: [Stand]) -> Strand {
+    let (row, _) = chain(knots, ahead)
+    // The other photos say how well it fits.
+    let miss = 0.0f64
+    for w in 0..who.len() { if w != n[0] && w != n[1] { miss = std.f64.max(miss, beside_line(row, curves[w], stands[who[w].0])) } }
+    Strand { a: n[0], b: n[1], row, asked: n[2], blunt: n[3], miss }
+}
+/// How far an edge lies beside the line of another photo, in its pixels on average.
+priv fn beside_line(row: [Knot], line: [(f64, f64)], s: Stand) -> f64 {
+    let sum = 0.0f64
+    for q in row { let (x, y) = s.pixel(q.p); sum += beside_curve(line, x, y) }
+    sum / std.num.max(row.len(), 1).to_f64()
+}
+priv fn Strand.long(s: Strand) -> f64 { let l = 0.0f64; for i in 1..s.row.len() { l += s.row[i].p.sub(s.row[i - 1].p).len() }; l }
+/// Long enough to believe in.
+priv fn Strand.holds(s: Strand) -> bool { s.row.len() >= 3 && 4 * s.row.len() >= s.asked }
+/// Whether it says more than another one: other photos agree with it by far, or it is longer, or straighter.
+priv fn Strand.beats(s: Strand, o: Strand) -> bool {
+    if s.holds() != o.holds() { return s.holds() }
+    if std.f64.abs(s.miss - o.miss) > 2.0 { return s.miss < o.miss }
+    let (n, m) = (s.row.len() * o.asked, o.row.len() * s.asked)
+    if n != m { return n > m }
+    s.long() < o.long()
+}
+priv fn one_edge(where: str, name: str, who: [(u64, Vec<(f64, f64)>)], sights: [Sight], stands: [Stand], hide: Hide, unit: str, mut out: Shared) {
+    let curves = [drawn_curve(w.1) for w in who]
+    let best: Option<Strand> = .None
+    let rival = false
+    for i in 0..who.len() { for j in i + 1..who.len() { if between(sights[i], sights[j]) >= NARROW {
+        let two = strands(i, j, who, curves, stands)
+        // Two photos alone may fit two edges equally well, when the curve and the cameras are mirror images.
+        let twin = two[0].holds() && two[1].holds() && 10 * two[0].row.len() >= 9 * two[1].row.len() && 10 * two[1].row.len() >= 9 * two[0].row.len() && std.f64.abs(two[0].miss - two[1].miss) <= 2.0
+        for s in two { if best.is_none() || (best is .Some(b) && s.beats(b)) { best = .Some(s.clone()); rival = twin } }
+    } } }
+    let .Some(found) = best else { return }
+    let (a, b, row) = (found.a, found.b, found.row.clone())
+    if !found.holds() {
+        out.lines.push(if 2 * found.blunt > found.asked { "$where: from the one side to the other the camera moved along this edge, so the photos do not tell how deep it lies. Mark it in one taken from higher, lower or another side" } else { "$where: the lines meet at only ${row.len()} of ${found.asked} places. Look whether they follow the same edge, and at the cameras" })
+        return
+    }
+    let (ka, kb) = (who[a].0, who[b].0)
+    let (sa, sb) = (stands[ka], stands[kb])
+    let wide = between(sights[a], sights[b])
+    out.met += 1
+    let px = std.f64.max(sa.length(row[row.len() / 2].p), sb.length(row[row.len() / 2].p))
+    let (ma, mb) = (curves[a][curves[a].len() / 2], curves[b][curves[b].len() / 2])
+    let eyes = [sa.sight(ka, ma.0, ma.1), sb.sight(kb, mb.0, mb.1)]
+    let shown = std.num.min(KNOTS, row.len())
+    let points = [row[i * (row.len() - 1) / (shown - 1)].p for i in 0..shown]
+    let text = "$where: at=[${std.text.join([sc.render.point_text(p, px) for p in points], ", ")}]; found along ${100 * (row[row.len() - 1].station - row[0].station + 1) / found.asked}% of the line, one pixel read wrong moves it by about ${sc.render.length_text(px / std.f64.sin(sc.radians(wide)), 0.1 * px)} $unit"
+    for w in 0..who.len() { if w != a && w != b { text.push("; in photo ${who[w].0 + 1} it lies ${sc.fixed(beside_line(row, curves[w], stands[who[w].0]), 1)} px beside the line") } }
+    if rival { text.push("; these photos would fit another edge as well, so mark it in one more") }
+    let (sum, worst, n, whose) = (0.0f64, (0.0f64, sc.ZERO, sc.ZERO), 0u64, "")
+    let near: Vec<(sc.V3, sc.V3)> = []
+    for q in row { if hide.near(q.p, eyes) is .Some(h) {
+        let gap = q.p.sub(h.0).len()
+        sum += gap
+        n += 1
+        near.push((h.0, q.p))
+        if gap >= worst.0 { worst = (gap, h.0, q.p); whose = h.1.clone() }
+    } }
+    if n > 0 {
+        let mean = sum / n.to_f64()
+        text.push("; the skin of the model is ${sc.render.length_text(mean, 0.1 * px)} away on average")
+        if worst.0 > px { text.push(", at worst ${sc.render.length_text(worst.0, 0.1 * px)} at ${sc.render.point_text(worst.1, px)} of '$whose', by=${sc.render.point_text(worst.2.sub(worst.1), 0.2 * px)}") }
+    }
+    for w in 0..who.len() {
+        let k = who[w].0
+        let ways: Vec<((f64, f64), (f64, f64))> = []
+        for i in 0..std.num.min(shown, near.len()) {
+            let (skin, p) = near[i * (near.len() - 1) / std.num.max(std.num.min(shown, near.len()) - 1, 1)]
+            ways.push((stands[k].pixel(skin), stands[k].pixel(p)))
+        }
+        out.marks[k].push(Flag { name: name.upper(), on: thinned_line(curves[w]), ways })
+    }
+    out.lines.push(text)
+}

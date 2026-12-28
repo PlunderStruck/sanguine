@@ -37,7 +37,7 @@ All interfaces run the same language and give the same report. [Language, units 
 | `mode` | text | `shaded`, `section`, `wire`, `scale`, `photo` or `stripes` |
 | `inline` | yes or no | send pictures along with the answer. On when not given |
 | `background` | yes or no | `export`: do not wait for a photo. The answer comes at once with the number of a [job](#check) |
-| `options` | object | pictures: `paths` of light for a photo, `light` (`studio`, `portrait`, `overcast` or `showroom`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
+| `options` | object | pictures: `paths` of light for a photo, `light` (`studio`, `portrait`, `overcast`, `showroom` or `hall`) and `floor` (its brightness, 0 to 1) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
 | `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
 | `zoom` | 4 numbers | the box of the last picture that is to fill the new one: left, top, right, bottom |
 | `pick` | list of points | pixels of the last picture. The answer has the part, the point on its skin and the way it looks |
@@ -59,7 +59,7 @@ An unknown argument or a value of the wrong type is refused before anything runs
 | --- | --- | --- |
 | `bumps` | `least` 0.5 (degrees), `at` and `span` | dents, bumps and creases of a skin that should run smoothly: how deep, how wide, on which part and where, worst first, and a picture under striped light with their numbers |
 | `probe` | `points`, up to 500 | one line for each place: the nearest part, the distance, the point on its skin and the kind of surface there |
-| `photos` | `photos`: a list of `{"photo", "from", "line", "match"}`, or the path of a JSON file with it. Without it, the lines and places of every photo looked at so far | how far the model is from all of them, for each photo, curve and place, what each was at the last check, and one picture of all |
+| `photos` | `photos`: a list of `{"photo", "from", "line", "match", "same", "mirror"}`, or the path of a JSON file with it. Without it, the lines and places of every photo looked at so far | how far the model is from all of them, for each photo, curve and place, what each was at the last check, a better camera where the one of a photo stands wrong, and one picture of all. `same` names places and edges that two photos or more show, as [in a shell](cli.md#look): the answer says where they lie in space |
 | `job` | `id`, `wait` in seconds, up to 50 | a photo that is still being drawn, or how long it has been going. Without `id` all of them |
 
 A photo that is not done after 45 seconds goes on as a job, so that no client gives up waiting. Modelling goes on meanwhile: the photo shows the scene as it was when you asked. The next answer after it is done says so.

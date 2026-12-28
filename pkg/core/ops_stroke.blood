@@ -1,0 +1,183 @@
+/// Laying places and strokes on a skin.
+namespace sc.ops
+
+/// The skin's triangles, to find the nearest one.
+struct Pelt { tris: Vec<[sc.V3; 3]>, tree: sc.bvh.Tree }
+fn pelt_of(m: sc.Mesh) -> Pelt needs { std.tasks.Tasks } {
+    let tris: Vec<[sc.V3; 3]> = Vec.with_capacity(m.faces.len())
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        if ring.len() == 3 { tris.push([m.verts[ring[0]], m.verts[ring[1]], m.verts[ring[2]]]); continue }
+        cuts.clear()
+        m.triangulate_face_into(fi, mut cuts)
+        for c in cuts { tris.push([m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]]) }
+    }
+    let tree = sc.bvh.build_wide([sc.tri_box(t) for t in tris])
+    Pelt { tris: move tris, tree: move tree }
+}
+fn Pelt.nearest(s: Pelt, p: sc.V3) -> Option<sc.V3> {
+    let near = s.tree.nearest(p, std.f64.INFINITY) { i => sc.closest_on_triangle(p, s.tris[i][0], s.tris[i][1], s.tris[i][2]).sub(p).len_sq() }
+    if near is .Some(h) { .Some(sc.closest_on_triangle(p, s.tris[h.item][0], s.tris[h.item][1], s.tris[h.item][2])) } else { .None }
+}
+/// A place on the skin and the way it looks there.
+@derive(Copy) struct Foot { at: sc.V3, up: sc.V3 }
+/// The nearest place where the skin looks the way of `up` at least as much as `least` says, and across `wall` if there is one.
+priv fn Pelt.nearest_by(s: Pelt, p: sc.V3, up: sc.V3, least: f64, wall: Option<sc.V3>) -> Option<Foot> {
+    let near = s.tree.nearest(p, std.f64.INFINITY) { i =>
+        let t = s.tris[i]
+        let n = t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized()
+        let fits = n.dot(up) >= least && (if wall is .Some(w) { std.f64.abs(n.dot(w)) < 0.5 } else { true })
+        if fits { sc.closest_on_triangle(p, t[0], t[1], t[2]).sub(p).len_sq() } else { std.f64.INFINITY }
+    }
+    let .Some(h) = near else { return .None }
+    if h.t == std.f64.INFINITY { return .None }
+    let t = s.tris[h.item]
+    .Some(Foot { at: sc.closest_on_triangle(p, t[0], t[1], t[2]), up: t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized() })
+}
+/// The way the skin looks at `q` on it: at an edge between those of its faces.
+priv fn Pelt.facing_at(s: Pelt, q: sc.V3, eps: f64) -> sc.V3 {
+    let sum = sc.ZERO
+    for i in s.tree.near_box(sc.Aabb.of([q]), eps) {
+        let t = s.tris[i]
+        if sc.closest_on_triangle(q, t[0], t[1], t[2]).sub(q).len() <= eps { sum = sum.add(t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized()) }
+    }
+    sum.normalized()
+}
+/// How far it is from `p` on the skin through the part to its other side, going along `dir`.
+fn Pelt.thick_at(s: Pelt, p: sc.V3, dir: sc.V3, limit: f64) -> Option<f64> {
+    let hit = s.tree.first_hit(p, dir, limit) { i, far =>
+        let t = s.tris[i]
+        let leaves = t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized().dot(dir) > 1e-6
+        if leaves && sc.ray_triangle(p, dir, t[0], t[1], t[2]) is .Some(h) && h.t > 1e-6 * limit && h.t <= far { .Some(h.t) } else { .None }
+    }
+    if hit is .Some(h) { .Some(h.t) } else { .None }
+}
+/// Where a given place can lie on the skin. That is one place, but two when it lies in the middle of a sheet, as the points
+/// do that the sheet was made of. A stroke that goes `along` over the rim of a sheet does not end on the rim's narrow wall.
+priv fn Pelt.feet(s: Pelt, p: sc.V3, along: Option<sc.V3>, r: f64) -> Vec<Foot> {
+    let .Some(q) = s.nearest(p) else { return [] }
+    let first = Foot { at: q, up: s.facing_at(q, 1e-6 * r) }
+    let off: fn(sc.V3, Foot) -> f64 = { p, f => f.at.sub(p).len() }
+    if along is .Some(way) {
+        let wall: Option<sc.V3> = .None
+        for i in s.tree.near_box(sc.Aabb.of([q]), 1e-6 * r) {
+            let t = s.tris[i]
+            let n = t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized()
+            if std.f64.abs(n.dot(way)) > 0.7 && sc.closest_on_triangle(q, t[0], t[1], t[2]).sub(q).len() <= 1e-6 * r { wall = .Some(n) }
+        }
+        if wall is .Some(w) && s.nearest_by(p, sc.ZERO, -1.0, wall) is .Some(a) && s.nearest_by(p, a.up.neg(), 0.5, wall) is .Some(b) && sc.greater(off(p, a), off(p, b)) < 0.5 * r {
+            return if either(p, a, b) { [a, b] } else { [a] }
+        }
+    }
+    if s.nearest_by(p, first.up.neg(), 0.5, .None) is .Some(b) && off(p, b) < 0.5 * r && either(p, first, b) { [first, b] } else { [first] }
+}
+/// Whether `p` lies inside a sheet and not clearly at `a`, the side that it is nearer to. Points of a script are often rounded.
+priv fn either(p: sc.V3, a: Foot, b: Foot) -> bool {
+    let (to, over) = (a.at.sub(p), b.at.sub(p))
+    to.dot(a.up) > 0.0 && over.dot(b.up) > 0.0 && over.len() < 9.0 * to.len()
+}
+/// A stroke that turns by more than this at a given point has a corner there, in degrees. Elsewhere it is round.
+priv const STROKE_CORNER: f64 = 60.0
+/// Which way a round curve through `at` runs at each point, coming in and going out. They differ only at a corner.
+priv fn runs_through(at: [sc.V3]) -> Vec<(sc.V3, sc.V3)> {
+    let n = at.len()
+    let out: Vec<(sc.V3, sc.V3)> = []
+    let ring = n > 3 && at[0].sub(at[n - 1]).len() < 1e-6 * at[0].sub(at[1]).len()
+    for i in 0..n {
+        let before = if i > 0 { at[i].sub(at[i - 1]) } else if ring { at[0].sub(at[n - 2]) } else { sc.ZERO }
+        let after = if i + 1 < n { at[i + 1].sub(at[i]) } else if ring { at[1].sub(at[0]) } else { sc.ZERO }
+        let (a, b) = (before.normalized(), after.normalized())
+        if before.len_sq() == 0.0 || after.len_sq() == 0.0 { let one = if before.len_sq() == 0.0 { b } else { a }; out.push((one, one)); continue }
+        if a.dot(b) < std.f64.cos(sc.radians(STROKE_CORNER)) { out.push((a, b)); continue }
+        // The nearer neighbour counts for more, so that uneven points give no waves.
+        let mid = a.scale(after.len()).add_scaled(b, before.len()).normalized()
+        out.push((mid, mid))
+    }
+    // An end bends on as its neighbour does, rather than running straight out.
+    if n > 2 && !ring {
+        for (end, by, next) in [(0u64, 1u64, at[1].sub(at[0]).normalized()), (n - 1, n - 2, at[n - 1].sub(at[n - 2]).normalized())] {
+            let turn = if end == 0 { out[by].0 } else { out[by].1 }
+            let own = next.scale(2.0 * next.dot(turn)).sub(turn).normalized()
+            out[end] = (own, own)
+        }
+    }
+    out
+}
+/// The place `t` of the way from `a` to `b` on a curve that leaves along `from` and arrives along `to`.
+priv fn bowed(a: sc.V3, b: sc.V3, from: sc.V3, to: sc.V3, t: f64) -> sc.V3 {
+    let long = b.sub(a).len()
+    let (t2, t3) = (t * t, t * t * t)
+    a.scale(2.0 * t3 - 3.0 * t2 + 1.0).add_scaled(from, (t3 - 2.0 * t2 + t) * long).add_scaled(b, 3.0 * t2 - 2.0 * t3).add_scaled(to, (t3 - t2) * long)
+}
+/// A stroke on the skin, with points close enough together to follow it.
+struct Laid {
+    line: Vec<sc.V3>
+    /// The way the skin looks at each point.
+    ups: Vec<sc.V3>
+    /// How far the farthest of the given points was from the skin, and which one that was.
+    off: f64
+    worst: u64
+}
+/// The stroke laid onto the skin, as a round curve through the given points, with a point at least every half of `fine`.
+/// `r` is how far it reaches. It stays on one side of a sheet: on the side of the points that lie clearly on one, and
+/// otherwise on the outer one, seen from the middle of the part.
+fn Pelt.laid(s: Pelt, at: [sc.V3], r: f64, fine: f64) -> Laid {
+    let feet = [s.feet(at[i], if at.len() > 1 { .Some(at[if i + 1 < at.len() { i + 1 } else { i }].sub(at[if i > 0 { i - 1 } else { 0 }]).normalized()) } else { .None }, r) for i in 0..at.len()]
+    let out = Laid { line: [], ups: [], off: 0.0, worst: 0 }
+    if feet.is_empty() || feet[0].is_empty() { return out }
+    let from = feet.len()
+    for i in 0..feet.len() { if from == feet.len() && feet[i].len() == 1 { from = i } }
+    let sure = from < feet.len()
+    if !sure { from = 0 }
+    let took = [f[0] for f in feet]
+    for i in from + 1..feet.len() { took[i] = most_like(feet[i], took[i - 1].up) }
+    for k in 0..from { took[from - 1 - k] = most_like(feet[from - 1 - k], took[from - k].up) }
+    if !sure {
+        let mid = s.tree.bounds().center()
+        let outward = 0.0
+        for f in took { outward += f.up.dot(f.at.sub(mid)) }
+        if outward < -1e-6 * r { for i in 0..took.len() { took[i] = most_like(feet[i], took[i].up.neg()) } }
+    }
+    // Which way the skin looks where a point was put in between, or none for a given point.
+    let looks: Vec<Option<sc.V3>> = []
+    let runs = runs_through([f.at for f in took])
+    // The curve itself, before it is laid on the skin.
+    let aims: Vec<sc.V3> = []
+    for i in 0..took.len() {
+        let off = took[i].at.sub(at[i]).len()
+        if off > out.off { out.off = off; out.worst = i }
+        if i > 0 {
+            let gap = took[i].at.sub(took[i - 1].at)
+            let n = sc.within(std.f64.ceil(gap.len() / (0.5 * fine)), 1.0, 64.0).to_u64()
+            for k in 1..n {
+                let t = k.to_f64() / n.to_f64()
+                let up = took[i - 1].up.lerp(took[i].up, t)
+                let aim = bowed(took[i - 1].at, took[i].at, runs[i - 1].1, runs[i].0, t)
+                if s.nearest_like(aim, up) is .Some(f) { out.line.push(f.at); out.ups.push(f.up); looks.push(.Some(up)); aims.push(aim) }
+            }
+        }
+        out.line.push(took[i].at)
+        out.ups.push(took[i].up)
+        looks.push(.None)
+        aims.push(took[i].at)
+    }
+    // Along a crease the nearest skin is now on one side and now on the other. Pulled back to the bend of the curve, the
+    // stroke does not zigzag.
+    for _ in 0..12 { for i in 1..out.line.len() { if looks[i] is .Some(up) && i + 1 < out.line.len() {
+        let bend = aims[i].sub(aims[i - 1].lerp(aims[i + 1], 0.5))
+        if s.nearest_like(out.line[i].lerp(out.line[i - 1].lerp(out.line[i + 1], 0.5).add(bend), 0.7), up) is .Some(f) { out.line[i] = f.at; out.ups[i] = f.up }
+    } } }
+    out
+}
+priv fn most_like(feet: [Foot], up: sc.V3) -> Foot {
+    let best = feet[0]
+    for f in feet { if f.up.dot(up) > best.up.dot(up) { best = f } }
+    best
+}
+/// The nearest skin that looks about the way of `up`. Straight between two places on a bent sheet, the nearest skin is its back.
+priv fn Pelt.nearest_like(s: Pelt, p: sc.V3, up: sc.V3) -> Option<Foot> {
+    // Between the front and the back of something, both count.
+    let near: Option<Foot> = if up.len() < 0.3 { .None } else { s.nearest_by(p, up, 1e-9, .None) }
+    if near.is_some() { near } else { s.nearest_by(p, sc.ZERO, -1.0, .None) }
+}

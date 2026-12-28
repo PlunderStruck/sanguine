@@ -11,6 +11,10 @@ namespace sc.render
     pub pins: Vec<sc.render.Pin> = []
     pub lines: Vec<Vec<(f64, f64)>> = []
     pub outline: bool = false
+    /// Places and edges that other photos show too, under the same names.
+    pub same: Vec<sc.render.Same> = []
+    /// `x`, `y` or `z` when these show the other half of a thing that is the same on both sides.
+    pub mirror: str = ""
     /// The average and the worst of each line when it was measured last, in pixels.
     pub was: Vec<(f64, f64)> = []
 }
@@ -42,18 +46,18 @@ pub fn Traced.take(mut t: sc.render.Traced, lines: [Vec<(f64, f64)>], pins: [sc.
     for p in pins { if t.pins.find_index({ o => o.at.sub(p.at).len() < 1e-9 || far((o.x, o.y), (p.x, p.y)) < 1.0 }) is .Some(i) { t.pins[i] = p } else { t.pins.push(p) } }
     t.outline = t.outline || outline
 }
-pub fn Traced.is_empty(t: sc.render.Traced) -> bool { t.lines.is_empty() && t.pins.is_empty() && !t.outline }
+pub fn Traced.is_empty(t: sc.render.Traced) -> bool { t.lines.is_empty() && t.pins.is_empty() && !t.outline && t.same.is_empty() }
 
 /// Read photos with their lines: `[{"photo": "side.jpg", "from": "side", "line": [[[x,y],..],..], "match": [[px,py,x,y,z],..]}, ..]`.
-/// `"line"` may also be `"outline"`.
+/// `"line"` may also be `"outline"`. `"same": {"NAME": [x,y]}`, or a list of pixels, marks what other photos show under this name too.
 pub fn traced_of(v: std.json.Value) -> Vec<sc.render.Traced> fails { sc.Error } {
     let shape = "photos must be a list such as [{\"photo\": \"side.jpg\", \"from\": \"side\", \"line\": [[[410,220],[480,190]], ..], \"match\": [[704,787,900,-1335,327], ..]}]"
     if !v.is_array() || v.len() == 0 || v.len() > 24 { fail sc.err(shape) }
     let out: Vec<sc.render.Traced> = []
-    let known: [str; 4] = ["photo", "from", "line", "match"]
+    let known: [str; 6] = ["photo", "from", "line", "match", "same", "mirror"]
     for i in 0..v.len() {
         let .Some(one) = v.at_view(i) else { break }
-        if one is .Object { keys, .. } { for j in 0..keys.len() { if !known.to_vec().contains(keys[j]) { fail sc.err("photos[$i]: unknown '${keys[j]}' (valid: photo, from, line, match)") } } } else { fail sc.err(shape) }
+        if one is .Object { keys, .. } { for j in 0..keys.len() { if !known.to_vec().contains(keys[j]) { fail sc.err("photos[$i]: unknown '${keys[j]}' (valid: photo, from, line, match, same, mirror)") } } } else { fail sc.err(shape) }
         let t = Traced { photo: under(one.to_owned(), "photo").as_str() ?? "", camera: under(one.to_owned(), "from").as_str() ?? "" }
         if t.photo.is_empty() { fail sc.err(shape) }
         let lines: Vec<Vec<(f64, f64)>> = []
@@ -77,7 +81,16 @@ pub fn traced_of(v: std.json.Value) -> Vec<sc.render.Traced> fails { sc.Error } 
         t.was = [(-1.0f64, -1.0f64) for _ in t.lines]
         t.pins = move pins
         t.outline = outline
-        if t.is_empty() { fail sc.err("photos[$i]: give 'line', 'match' or both") }
+        let s = under(one.to_owned(), "same")
+        if s is .Object { keys, .. } { for j in 0..keys.len() {
+            let what = under(s.clone(), keys[j])
+            let single = if what.at_view(0) is .Some(x) { x.as_f64().is_some() } else { false }
+            let at: Vec<(f64, f64)> = if single { let two = numbers_of(what, 2, "photos[$i]: 'same' '${keys[j]}'")?; [(two[0], two[1])].to_vec() } else { pairs_of(what, i)? }
+            t.same.push(sc.render.Same { name: keys[j].clone(), at })
+        } } else if !s.is_null() { fail sc.err("photos[$i]: 'same' must be names with a pixel or a line each, such as {\"shoulder\": [2341,1072], \"crease\": [[410,220],[480,190]]}") }
+        if under(one.to_owned(), "mirror").as_str() is .Some(m) { if m != "x" && m != "y" && m != "z" { fail sc.err("photos[$i]: 'mirror' must be x, y or z (got '$m')") }; t.mirror = m.clone() }
+        if t.same.len() > MOST_SAME { fail sc.err("photos[$i]: more than $MOST_SAME places in 'same'") }
+        if t.is_empty() { fail sc.err("photos[$i]: give 'line', 'match' or 'same'") }
         out.push(move t)
     }
     out
@@ -107,33 +120,42 @@ pub fn see_photos(parts: [sc.render.Shown], mut all: Vec<sc.render.Traced>, pixe
     let shown: Vec<sc.render.Picture> = []
     let (sum, long, count) = (0.0f64, 0.0f64, 0u64)
     let (worst, where, lines) = (0.0f64, "", 0u64)
+    let refits = 0u64
     let wide = if all.len() == 1 { widest } else { widest / 2 }
+    let stands = poses.to_vec()
+    for k in 0..stands.len() { if stands[k].lens > 0.0 { stands[k].mid = [0.5 * pixels[k].width.to_f64(), 0.5 * pixels[k].height.to_f64()] } }
+    let shared = Shared { lines: [], marks: [[] for _ in all], met: 0 }
+    if all.find_index({ t => !t.same.is_empty() }) is .Some(_) { shared = shared_places(parts, all, stands, depth_of(parts, stands[0]), unit) }
     for k in 0..all.len() {
-        let pose = poses[k]
-        if pose.lens > 0.0 { pose.mid = [0.5 * pixels[k].width.to_f64(), 0.5 * pixels[k].height.to_f64()] }
+        let pose = stands[k]
         let depth = depth_of(parts, pose)
         let steps = all[k].photo.split("/")
         let title = "${k + 1} ${steps[steps.len() - 1]}${if all[k].camera.is_empty() { "" } else { " (camera ${all[k].camera})" }}"
         let curves = [drawn_curve(l) for l in all[k].lines]
         let told: Vec<str> = []
+        let drawn = lines
         let marks: Vec<Flag> = []
         let now: Vec<(f64, f64)> = []
         let (own, places) = (0.0f64, 0u64)
+        let rims: Vec<Option<(f64, f64)>> = []
+        let found: Vec<Mark> = []
         if all[k].outline { curves.push(outline_of(pixels[k])?) }
         for i in 0..curves.len() {
             let ring = i == all[k].lines.len()
             let name = if ring { "outline" } else { "line ${i + 1}" }
             let rim: Option<(f64, f64)> = if ring { .Some((pixels[k].width.to_f64(), pixels[k].height.to_f64())) } else { .None }
+            rims.push(rim)
             let held = held_against(depth, curves[i], name, if ring { "O" } else { "${i + 1}" }, rim, unit)
             lines += 1
             if held.places == 0 { told.push("  ${held.lines[0]}"); now.push((-1.0, -1.0)); continue }
             own += held.mean * held.places.to_f64()
             long += held.long * held.places.to_f64()
             places += held.places
+            found.append_copy(held.marks)
             if held.worst > worst { worst = held.worst; where = "photo ${k + 1}, $name" }
             let was = if i < all[k].was.len() { all[k].was[i] } else { (-1.0f64, -1.0f64) }
             let before = if was.0 >= 0.0 && (std.f64.abs(was.0 - held.mean) >= 0.05 || std.f64.abs(was.1 - held.worst) >= 0.3) { "; was ${sc.fixed(was.0, 1)} px, worst ${sc.fixed(was.1, 1)}" } else { "" }
-            told.push("  ${held.lines[0].split(" (checked at ")[0].split("; ")[0]}$before")
+            told.push("  ${held.lines[0].split(" (checked at ")[0].split("; ")[0]}${if held.strayed > 0 { ", without ${held.strayed} of ${held.places + held.strayed} places where the nearest edge is another one" } else { "" }}$before")
             if held.worst_text is .Some(t) { told.push("  $t") }
             now.push((held.mean, held.worst))
             marks.append_move(move held.flags)
@@ -145,20 +167,33 @@ pub fn see_photos(parts: [sc.render.Shown], mut all: Vec<sc.render.Traced>, pixe
             let report = pose.report(all[k].pins)
             for i in 0..report.len() { if report[i].contains("moves there") { told.push("    place ${report[i]}") } }
         }
-        said.push("photo $title: ${if places > 0 { "lines ${sc.fixed(own / places.to_f64(), 1)} px off on average" } else { "no line to measure" }}")
+        let other: Option<str> = .None
+        if places > 0 && better_camera(mut depth, curves, rims, all[k].pins, found, own / places.to_f64(), unit) is .Some(r) {
+            other = .Some(r.text(pose, own / places.to_f64(), all[k].pins, all[k].camera, pixels[k], unit))
+            refits += 1
+        }
+        if lines > drawn || !all[k].pins.is_empty() { said.push("photo $title: ${if places > 0 { "lines ${sc.fixed(own / places.to_f64(), 1)} px off on average" } else { "no line to measure" }}") } else { said.push("photo $title") }
+        // The steps that the lines tell would bend the shape to a wrong camera, so this comes before them.
+        if other is .Some(t) { said.push(t.clone()) }
         said.append_move(move told)
         sum += own
         count += places
         if k < SHOWN {
-            let box = around(curves, all[k].pins, pixels[k])
+            let seen: Vec<Vec<(f64, f64)>> = [c.clone() for c in curves]
+            for s in all[k].same { seen.push(s.at.clone()) }
+            for m in shared.marks[k] { for (a, b) in m.ways { seen.push([a, b]) } }
+            marks.append_move(shared.marks[k].clone())
+            let box = around(seen, all[k].pins, pixels[k])
             let (w, h) = panel_for(box, std.num.max(wide, 3 * SIDE) - 2 * SIDE)?
             let three = panels_of(parts, pixels[k], box, all[k].pins, curves, marks, depth, .Clay, w, h, false)?
             shown.push(framed([three[2].clone()], ["${k + 1}"], box, w.to_f64() / (box[2] - box[0])))
         }
     }
-    let head = if count == 0 { "photos: ${all.len()}, and no line that the model has an edge near" } else { "photos: ${all.len()} with $lines ${if lines == 1 { "line" } else { "lines" }}, ${sc.fixed(sum / count.to_f64(), 1)} px (${sc.render.length_text(long / count.to_f64(), 0.01 * long / count.to_f64())} $unit) off on average; at worst ${sc.fixed(worst, 1)} px in $where" }
+    let head = if lines == 0 { "photos: ${all.len()}, no line to measure${if shared.met > 0 { ", ${shared.met} in more than one photo" } else { "" }}" } else if count == 0 { "photos: ${all.len()}, and no line that the model has an edge near" } else { "photos: ${all.len()} with $lines ${if lines == 1 { "line" } else { "lines" }}, ${sc.fixed(sum / count.to_f64(), 1)} px (${sc.render.length_text(long / count.to_f64(), 0.01 * long / count.to_f64())} $unit) off on average; at worst ${sc.fixed(worst, 1)} px in $where" }
     let out: Vec<str> = [head]
     out.append_move(move said)
+    if refits > 0 { out.push("Try the other camera before you change the shape: lines all round that are off come from the camera. Keep it when its places and the other photos fit as well; otherwise the shape is wrong") }
+    if !shared.lines.is_empty() { out.push("the same places, where the sights of the photos meet:"); out.append_move(shared.lines.clone()) }
     if all.len() > SHOWN { out.push("the picture shows the first $SHOWN photos") }
     Seen { picture: tiled(shown, if shown.len() > 1 { 2 } else { 1 }), lines: move out }
 }
@@ -169,7 +204,7 @@ priv fn around(curves: [Vec<(f64, f64)>], pins: [sc.render.Pin], photo: sc.Pixel
     let take: Vec<(f64, f64)> = [(p.x, p.y) for p in pins]
     for c in curves { take.append_copy(c) }
     for (x, y) in take { b = [std.f64.min(b[0], x), std.f64.min(b[1], y), std.f64.max(b[2], x), std.f64.max(b[3], y)] }
-    let room = std.f64.max(0.06 * std.f64.max(b[2] - b[0], b[3] - b[1]), 30.0)
+    let room = std.f64.max(0.06 * std.f64.max(b[2] - b[0], b[3] - b[1]), 40.0)
     // Not flatter than two to one, and not higher than wide.
     let (cx, cy) = (0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]))
     let (rw, rh) = (0.5 * (b[2] - b[0]) + room, 0.5 * (b[3] - b[1]) + room)

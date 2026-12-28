@@ -203,18 +203,20 @@ Outlines are `form_rect(w, h, r=0, at=(x, y))`, `form_disc(r, at=(x, y))`, `form
 
 `distance(form, point)`, `touch(form, from, dir)` and `gap(a, b)` measure without drawing. `paint(form, color)` colours a mesh where the form covers it.
 
-`nudge(at, d, r)` moves the skin of a mesh near one place, or along a stroke when `at` is a list of points. It finds the nearest skin, so it stays in place when the shape below changes.
+`nudge(at, d, r)` moves the skin of a mesh near one place, or along a stroke when `at` is a list of points: a round curve through them, with a corner where it turns by more than 60 degrees. It finds the nearest skin, so it stays in place when the shape below changes.
 
 | Option | Meaning |
 | --- | --- |
 | `d`, or `by=(dx,dy,dz)` | How far out (below 0 in), or which way |
 | `r` | Nothing further away than this moves |
+| `r_left` | Another reach for the left side of a stroke, going along it with the skin facing you. `r` is then the right side. `r=40, r_left=3` makes a body line: soft on one side, a clear edge on the other |
 | `how` | `push`, `swell`, `smooth`, `flatten`, `pinch` or `scale` |
 | `edge` | `soft`, `sharp` or `flat` |
 | `ends` | `fade`, or `full` for a stroke that keeps its strength to the ends |
 | `mirror` | `x`, `y` or `z`: the same on the other side |
 | `hold` | A line on the skin, or a list of lines, that stays exactly where it is, such as a seam or a wheel arch |
 | `hold_edges=true` | The same for all edges in reach: sharp bends, open rims, and where the material changes |
+| `through=true` | Takes the other side of a thin part along, so that a sheet keeps its thickness. Without it only the side at the place moves, and a dent deeper than the sheet is thick comes out at the back |
 | `detail` | Longest side of the triangles there |
 
 `hair(guides, width, where=form, locks=, hairs=)` grows hair or fur on a mesh and gives it back as a part of its own. A photo shows every single hair; other pictures and files hold the locks. `sanguine spec hair` explains guides, partings, curls and colours.

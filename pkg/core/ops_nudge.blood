@@ -28,6 +28,8 @@ pub struct Nudge {
     pub by: Option<sc.V3> = .None
     /// Nothing further than this from the stroke moves.
     pub r: f64
+    /// Another reach for the left side of a stroke, as one goes along it with the skin facing up. `r` is then the right one.
+    pub left: Option<f64> = .None
     pub fade: sc.ops.Fade = .Soft
     /// Strokes keep their full strength to the ends.
     pub blunt: bool = false
@@ -41,7 +43,11 @@ pub struct Nudge {
     pub hold: Vec<Vec<sc.V3>> = []
     /// The same for edges: where the skin bends sharply, ends, or changes its material.
     pub hold_edges: bool = false
+    /// The skin behind the place goes with it, so that a sheet keeps its thickness. Up to half of `r` behind it.
+    pub through: bool = false
 }
+/// Where a nudge went through the other side of a thin part: how thick it is there, and how far the skin was moved.
+@derive(Copy, Show) pub struct Pierced { pub at: sc.V3, pub thick: f64, pub moved: f64 }
 /// The changed mesh, and what a person would like to know about it.
 pub struct Nudged {
     pub mesh: sc.Mesh
@@ -53,8 +59,29 @@ pub struct Nudged {
     pub moved: f64
     /// Faces that now look the other way.
     pub folded: u64
+    /// The worst place where the skin now lies behind the other side of the part.
+    pub pierced: Option<sc.ops.Pierced>
 }
 
+/// A stroke on the skin and how far it reaches to either side. `ups` has the way out of the skin at each point and `lefts` the
+/// way to the left, which is empty when the sides are alike.
+priv struct Track { line: Vec<sc.V3>, ups: Vec<sc.V3>, lefts: Vec<sc.V3>, right: f64, left: f64 }
+priv fn track_of(line: [sc.V3], ups: [sc.V3], right: f64, left: f64) -> Track {
+    let out = Track { line: line.to_vec(), ups: ups.to_vec(), lefts: [], right, left }
+    if right != left { for i in 0..line.len() {
+        out.lefts.push(ups[i].cross(line[if i + 1 < line.len() { i + 1 } else { i }].sub(line[if i > 0 { i - 1 } else { 0 }])).normalized())
+    } }
+    out
+}
+/// How far `p` is from the stroke, where the wider of its two reaches counts as it is and the other one is stretched to it.
+priv fn Track.away(k: Track, p: sc.V3) -> f64 {
+    let (q, i, t) = on_line(k.line, p)
+    let d = p.sub(q)
+    if k.lefts.is_empty() || !(d.len() > 0.0) { return d.len() }
+    // From one side to the other round an end it changes evenly.
+    let side = sc.within(d.div(d.len()).dot(k.lefts[i].lerp(k.lefts[i + 1], t).normalized()), -1.0, 1.0)
+    d.len() * sc.greater(k.left, k.right) / (k.right + (k.left - k.right) * (0.5 + 0.5 * side))
+}
 /// The part of the skin that one stroke reaches: a strength for each vertex in reach, and the way it goes.
 priv struct Reach { ids: Vec<u64>, share: Vec<f64>, step: Vec<sc.V3> }
 
@@ -83,55 +110,16 @@ priv fn on_line(line: [sc.V3], p: sc.V3) -> (sc.V3, u64, f64) {
     }
     best
 }
-/// The skin's triangles, to find the nearest one.
-struct Pelt { tris: Vec<[sc.V3; 3]>, tree: sc.bvh.Tree }
-fn pelt_of(m: sc.Mesh) -> Pelt needs { std.tasks.Tasks } {
-    let tris: Vec<[sc.V3; 3]> = Vec.with_capacity(m.faces.len())
-    let cuts: Vec<[u64; 3]> = []
-    for fi in 0..m.faces.len() {
-        let ring = m.faces[fi].ring.view()
-        if ring.len() == 3 { tris.push([m.verts[ring[0]], m.verts[ring[1]], m.verts[ring[2]]]); continue }
-        cuts.clear()
-        m.triangulate_face_into(fi, mut cuts)
-        for c in cuts { tris.push([m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]]) }
-    }
-    let tree = sc.bvh.build_wide([sc.tri_box(t) for t in tris])
-    Pelt { tris: move tris, tree: move tree }
-}
-fn Pelt.nearest(s: Pelt, p: sc.V3) -> Option<sc.V3> {
-    let near = s.tree.nearest(p, std.f64.INFINITY) { i => sc.closest_on_triangle(p, s.tris[i][0], s.tris[i][1], s.tris[i][2]).sub(p).len_sq() }
-    if near is .Some(h) { .Some(sc.closest_on_triangle(p, s.tris[h.item][0], s.tris[h.item][1], s.tris[h.item][2])) } else { .None }
-}
-/// The stroke laid onto the skin, with points close enough together to follow it, how far off the farthest of the given ones was, and which.
-priv fn laid_on(s: Pelt, at: [sc.V3], r: f64) -> (Vec<sc.V3>, f64, u64) {
-    let given: Vec<sc.V3> = []
-    let off = 0.0
-    let worst = 0u64
-    for i in 0..at.len() { if s.nearest(at[i]) is .Some(q) {
-        if q.sub(at[i]).len() > off { off = q.sub(at[i]).len(); worst = i }
-        given.push(q)
-    } }
-    let out: Vec<sc.V3> = []
-    let held: Vec<bool> = []
-    for i in 0..given.len() {
-        if i > 0 {
-            let gap = given[i].sub(given[i - 1])
-            let n = sc.within(std.f64.ceil(gap.len() / (0.5 * r)), 1.0, 64.0).to_u64()
-            for k in 1..n { if s.nearest(given[i - 1].add_scaled(gap, k.to_f64() / n.to_f64())) is .Some(q) { out.push(q); held.push(false) } }
-        }
-        out.push(given[i])
-        held.push(true)
-    }
-    // Along a crease the nearest skin is now on one side and now on the other. Pulled tight, the stroke does not zigzag.
-    for _ in 0..12 { for i in 1..out.len() { if !held[i] && i + 1 < out.len() {
-        if s.nearest(out[i].lerp(out[i - 1].lerp(out[i + 1], 0.5), 0.7)) is .Some(q) { out[i] = q }
-    } } }
-    (out, off, worst)
-}
 priv fn flipped(p: sc.V3, axis: u64) -> sc.V3 { p.mul(if axis == 0 { sc.v3(-1.0, 1.0, 1.0) } else if axis == 1 { sc.v3(1.0, -1.0, 1.0) } else { sc.v3(1.0, 1.0, -1.0) }) }
 
 /// Change the skin round a place. A closed skin stays closed, because points only move.
-pub fn nudge(m: sc.Mesh, n: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tasks } fails { sc.Error } {
+pub fn nudge(m: sc.Mesh, asked: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tasks } fails { sc.Error } {
+    let n = asked.clone()
+    if asked.left is .Some(l) {
+        if asked.at.len() < 2 { fail sc.err("another reach on the left needs a stroke, at= with two points or more") }
+        if !(l > 0.0 && std.f64.is_finite(l)) { fail sc.err("the reach on the left must be above 0 (got ${sc.num(l)})") }
+        n.r = sc.greater(asked.r, l)
+    }
     if m.faces.is_empty() { fail sc.err("empty mesh") }
     if n.at.is_empty() { fail sc.err("at has no points") }
     if n.at.len() > 512 { fail sc.err("at has more than 512 points") }
@@ -140,21 +128,39 @@ pub fn nudge(m: sc.Mesh, n: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tas
     if n.how is .Scale && !(n.amount > 0.0) { fail sc.err("a place can only be scaled by a factor above 0 (got ${sc.num(n.amount)})") }
     for v in m.verts { if !v.is_finite() { fail sc.err("a point of the mesh has a non-finite position") } }
     let skin = pelt_of(m)
-    let (line, off, worst) = laid_on(skin, n.at, n.r)
+    let slim = if n.left is .Some(l) { sc.lesser(asked.r, l) } else { n.r }
+    let laid = skin.laid(n.at, n.r, slim)
+    let line = laid.line.clone()
     if line.is_empty() { fail sc.err("the mesh has no skin to nudge") }
     let lines: Vec<Vec<sc.V3>> = [line.clone()]
+    let ups: Vec<Vec<sc.V3>> = [laid.ups.clone()]
     if n.mirror is .Some(axis) {
         // A stroke on the plane of the mirror is its own image.
         let far = false
         for p in line { if p.sub(flipped(p, axis)).len() > 0.04 * n.r { far = true } }
-        if far { let (other, _, _) = laid_on(skin, [flipped(p, axis) for p in line], n.r); lines.push(move other) }
+        if far {
+            let other = skin.laid([flipped(p, axis) for p in line], n.r, slim)
+            lines.push(other.line.clone())
+            ups.push(other.ups.clone())
+        }
     }
     // Without a wish for the detail, a wide nudge of a fine mesh gets what there is room for.
     let detail = if n.detail > 0.0 { n.detail } else { n.r / 8.0 }
+    // The narrow side of a stroke needs finer triangles than the wide one.
+    let base: Result<sc.Mesh, sc.Error> = if slim < n.r { try m.split_near(lines, 1.2 * slim, sc.lesser(detail, slim / 4.0), n.most) } else { .Ok(m.clone()) }
+    let m = base?
     let split = try m.split_near(lines, n.r, detail, n.most)
     while n.detail <= 0.0 && split.is_err() && detail < 0.4 * n.r {
         detail *= 1.5
         split = try m.split_near(lines, n.r, detail, n.most)
+    }
+    if split is .Err(e) && n.detail > 0.0 {
+        // Name one that works, so that nobody has to try. Going down, every step costs little until the last ones.
+        let fits = 0.0
+        let next = 0.5 * n.r
+        while next > n.detail && (try m.split_near(lines, n.r, next, n.most)).is_ok() { fits = next; next /= 1.2 }
+        if fits > 0.0 { fail sc.err("detail=${sc.num(n.detail)} needs more than the limit of ${n.most} faces here; detail=${sc.num(std.f64.ceil(fits * 1000.0 / n.r) * n.r / 1000.0)} fits") }
+        fail e.clone()
     }
     let was = split?
     let fans = was.fans()
@@ -163,10 +169,14 @@ pub fn nudge(m: sc.Mesh, n: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tas
     let rims = if n.hold_edges { held_edges(was, fans, lines, n.r) } else { Rims { ends: Map.new(), sides: [] } }
     for i in 0..lines.len() {
         let by = if i == 1 && n.by is .Some(v) && n.mirror is .Some(axis) { Option.Some(flipped(v, axis)) } else { n.by }
-        spots.push(within_reach(was, fans, lines[i], by, n, rims, mut ways))
+        // In a mirror, left is right.
+        let left = n.left ?? asked.r
+        let track = if i == 1 { track_of(lines[i], ups[i], left, asked.r) } else { track_of(lines[i], ups[i], asked.r, left) }
+        spots.push(within_reach(was, fans, track, by, n, rims, mut ways))
     }
     let out = was.clone()
     held_still(skin, was, n, rims, mut spots)
+    if n.through || slim < n.r { for i in 0..lines.len() { carried(skin, was, fans, lines[i], ups[i], n, mut spots[i]) } }
     // Where both sides meet, they count together as much as one alone, and there is no ridge between them.
     let share: Map<u64, (f64, f64, sc.V3)> = Map.new()
     for s in spots { for i in 0..s.ids.len() {
@@ -178,8 +188,100 @@ pub fn nudge(m: sc.Mesh, n: sc.ops.Nudge) -> sc.ops.Nudged needs { std.tasks.Tas
     }
     let moved = 0.0
     for v in share.keys() { moved = sc.greater(moved, out.verts[v].sub(was.verts[v]).len()) }
-    let folded = shaded_anew(was, fans, mut out, share)
-    sc.ops.Nudged { mesh: move out, off, worst, moved, folded }
+    let folded = shaded_anew(was, fans, mut out, share, 2e-4 * n.r * n.r)
+    let pierced = pierced_by(skin, was, fans, out, share, detail)
+    sc.ops.Nudged { mesh: move out, off: laid.off, worst: laid.worst, moved, folded, pierced }
+}
+/// The skin that lies behind what a stroke reaches gets the same share and way as the place in front of it. Without `through`
+/// the back stays, and what is in reach round a rim gets less and less from the front to there: beside the narrow side of a
+/// stroke one would pass the other.
+priv fn carried(skin: Pelt, m: sc.Mesh, fans: sc.Fans, line: [sc.V3], dirs: [sc.V3], n: sc.ops.Nudge, mut s: Reach) needs { std.tasks.Tasks } {
+    let way_at: fn([sc.V3], [sc.V3], sc.V3) -> sc.V3 = { line, dirs, p =>
+        let (_, i, t) = on_line(line, p)
+        if line.len() > 1 { dirs[i].lerp(dirs[i + 1], t).normalized() } else { dirs[0] }
+    }
+    let front: Map<u64, u64> = Map.new()
+    for i in 0..s.ids.len() { if facing(m, fans, s.ids[i]).dot(way_at(line, dirs, m.verts[s.ids[i]])) > 0.3 { front.insert(s.ids[i], i) } }
+    let faces: Map<u64, bool> = Map.new()
+    for v in front.keys() { for c in fans.of(v) {
+        let f = c.face.to_u64()
+        let ring = m.faces[f].ring.view()
+        if ring.len() == 3 && sc.loop_normal(m.verts, ring).normalized().dot(way_at(line, dirs, m.verts[v])) > 0.3 { faces.insert(f, true) }
+    } }
+    let ids = faces.keys()
+    if ids.is_empty() { return }
+    ids.sort()
+    let corners = [[m.faces[f].ring.at(0), m.faces[f].ring.at(1), m.faces[f].ring.at(2)] for f in ids]
+    let tris = [[m.verts[c[0]], m.verts[c[1]], m.verts[c[2]]] for c in corners]
+    let tree = sc.bvh.build_wide([sc.tri_box(t) for t in tris])
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..s.ids.len() { place.insert(s.ids[i], i) }
+    let (share, step) = (s.share.clone(), s.step.clone())
+    let box = sc.Aabb.of(line).grown(n.r)
+    for v in 0..m.verts.len() {
+        let p = m.verts[v]
+        if front.contains(v) || p.x < box.min.x || p.x > box.max.x || p.y < box.min.y || p.y > box.max.y || p.z < box.min.z || p.z > box.max.z { continue }
+        if on_line(line, p).0.sub(p).len() >= n.r || (!n.through && !place.contains(v)) { continue }
+        let .Some(h) = tree.nearest(p, n.r, { i => sc.closest_on_triangle(p, tris[i][0], tris[i][1], tris[i][2]).sub(p).len_sq() }) else { continue }
+        let .Some((far, w)) = sc.closest_weights(p, tris[h.item]) else { continue }
+        // What stands in front of the place is not a part of the sheet.
+        let deep = std.f64.sqrt(far)
+        let q = tris[h.item][0].scale(w[0]).add_scaled(tris[h.item][1], w[1]).add_scaled(tris[h.item][2], w[2])
+        if p.sub(q).dot(way_at(line, dirs, q)) > 1e-6 * n.r { continue }
+        let sum = 0.0
+        let part = 0.0
+        let go = sc.ZERO
+        for k in 0..3 { if front.contains(corners[h.item][k]) {
+            let i = front.get(corners[h.item][k]) ?? 0
+            sum += w[k] * share[i]
+            part += w[k]
+            go = go.add_scaled(step[i], w[k])
+        } }
+        let full = if part > 0.0 { sum * falloff(sc.greater(deep - 0.5 * n.r, 0.0), 0.5 * n.r) } else { 0.0 }
+        let way = if part > 0.0 { go.div(part) } else { sc.ZERO }
+        if place.contains(v) {
+            let i = place.get(v) ?? 0
+            if !n.through {
+                // A little inside the rim, so that the line of sight does not run along its wall.
+                let t = tris[h.item]
+                let from = q.lerp(t[0].add(t[1]).add(t[2]).div(3.0), 0.01)
+                let thick = skin.thick_at(from, way_at(line, dirs, q).scale(-1.0), n.r) ?? n.r
+                s.share[i] = sc.lesser(s.share[i], full * sc.within(1.0 - deep / thick, 0.0, 1.0))
+                continue
+            }
+            s.share[i] = full
+            s.step[i] = way
+        } else if full > 0.0 {
+            s.ids.push(v)
+            s.share.push(full)
+            s.step.push(way)
+        }
+    }
+}
+/// Where the moved skin came out on the other side of the part, which had stayed where it was.
+priv fn pierced_by(skin: Pelt, was: sc.Mesh, fans: sc.Fans, out: sc.Mesh, share: Map<u64, (f64, f64, sc.V3)>, detail: f64) -> Option<sc.ops.Pierced> {
+    let worst: Option<sc.ops.Pierced> = .None
+    let past = 0.0
+    let way = sc.ZERO
+    let ids = share.keys()
+    ids.sort()
+    for v in ids {
+        let step = out.verts[v].sub(was.verts[v])
+        let len = step.len()
+        if !(len > past) || facing(was, fans, v).dot(step) > -0.3 * len { continue }
+        let dir = step.div(len)
+        if skin.thick_at(was.verts[v], dir, len) is .Some(t) && len - t > past {
+            past = len - t
+            way = dir
+            worst = .Some(sc.ops.Pierced { at: was.verts[v], thick: t, moved: len })
+        }
+    }
+    if worst is .Some(w) {
+        // The other side may have moved as well.
+        let back = w.at.add_scaled(way, w.thick)
+        for v in ids { if was.verts[v].sub(back).len() < 1.5 * detail && facing(was, fans, v).dot(way) > 0.3 && out.verts[v].sub(was.verts[v]).dot(way) > 0.5 * w.moved { return .None } }
+    }
+    worst
 }
 
 /// The skin bends more than this at an edge that is held.
@@ -214,7 +316,7 @@ priv fn held_still(skin: Pelt, m: sc.Mesh, n: sc.ops.Nudge, rims: Rims, mut spot
     let bars = rims.sides.clone()
     for h in n.hold {
         if h.is_empty() { continue }
-        let (line, _, _) = laid_on(skin, h, n.r)
+        let line = skin.laid(h, n.r, n.r).line
         for i in 0..line.len() { let q = line[if i == 0 { 0 } else { i - 1 }]; bars.push((q, line[i])); if n.mirror is .Some(axis) { bars.push((flipped(q, axis), flipped(line[i], axis))) } }
     }
     if bars.is_empty() { return }
@@ -227,14 +329,15 @@ priv fn held_still(skin: Pelt, m: sc.Mesh, n: sc.ops.Nudge, rims: Rims, mut spot
     } }
 }
 /// What a stroke reaches along the skin, how strongly, and which way it moves each point at full strength.
-priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>, n: sc.ops.Nudge, rims: Rims, mut ways: Vec<sc.V3>) -> Reach {
+priv fn within_reach(m: sc.Mesh, fans: sc.Fans, track: Track, by: Option<sc.V3>, n: sc.ops.Nudge, rims: Rims, mut ways: Vec<sc.V3>) -> Reach {
+    let line = track.line.clone()
     let box = sc.Aabb.of(line).grown(n.r)
     let dist: Map<u64, f64> = Map.new()
     let edge = std.f64.INFINITY
     for v in 0..m.verts.len() {
         let p = m.verts[v]
         if p.x < box.min.x || p.x > box.max.x || p.y < box.min.y || p.y > box.max.y || p.z < box.min.z || p.z > box.max.z { continue }
-        let d = on_line(line, p).0.sub(p).len()
+        let d = track.away(p)
         if d < n.r { dist.insert(v, d) }
         edge = sc.lesser(edge, d)
     }
@@ -270,17 +373,19 @@ priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>
     let ids = along.keys()
     ids.sort()
     let out = Reach { ids: [], share: [], step: [] }
+    let areas: Vec<sc.V3> = []
     for v in ids {
         // The way along the skin is always longer than straight through. Where it is much longer, the skin turns back.
         let w = strength(dist.get(v) ?? n.r, n.r, n.fade) * falloff(sc.greater((along.get(v) ?? n.r) - 1.4 * n.r, 0.0), 0.5 * n.r)
         if w <= 0.0 || rims.ends.contains(v) { continue }
         out.ids.push(v)
         out.share.push(w)
-        ways[v] = facing(m, fans, v)
+        areas.push(area_round(m, fans, v))
+        ways[v] = areas[areas.len() - 1].normalized()
     }
-    if line.len() > 1 && !n.blunt { thinned(m, line, n, mut out) }
+    if line.len() > 1 && !n.blunt { thinned(m, track, n, mut out) }
     // The skin's direction at each point of the stroke, and its middle.
-    let dirs = [turned_to(m, out, ways, q, n.r) for q in line]
+    let dirs = [turned_to(m, out, areas, line[i], track.ups[i], n.r) for i in 0..line.len()]
     let mid = sc.ZERO
     let sum: f64 = 0.0
     for i in 0..out.ids.len() { mid = mid.add_scaled(m.verts[out.ids[i]], out.share[i]); sum += out.share[i] }
@@ -302,7 +407,8 @@ priv fn within_reach(m: sc.Mesh, fans: sc.Fans, line: [sc.V3], by: Option<sc.V3>
     out
 }
 /// A stroke that is not a ring gets narrower and weaker towards its ends, so it does not look stamped.
-priv fn thinned(m: sc.Mesh, line: [sc.V3], n: sc.ops.Nudge, mut s: Reach) {
+priv fn thinned(m: sc.Mesh, track: Track, n: sc.ops.Nudge, mut s: Reach) {
+    let line = track.line.clone()
     let along: Vec<f64> = [0.0]
     for i in 1..line.len() { along.push(along[i - 1] + line[i].sub(line[i - 1]).len()) }
     let whole = along[line.len() - 1]
@@ -310,25 +416,28 @@ priv fn thinned(m: sc.Mesh, line: [sc.V3], n: sc.ops.Nudge, mut s: Reach) {
     let run = std.f64.min(2.0 * n.r, whole / 3.0)
     for i in 0..s.ids.len() {
         let p = m.verts[s.ids[i]]
-        let (q, k, t) = on_line(line, p)
+        let (_, k, t) = on_line(line, p)
+        let far = track.away(p)
         let here = along[k] + t * (along[k + 1] - along[k])
         let left = std.f64.min(here, whole - here)
         if left >= run { continue }
         // 0 at the end, 1 where the stroke has its full strength.
         let full = 1.0 - falloff(left, run)
-        s.share[i] *= full * strength(p.sub(q).len(), n.r * (0.4 + 0.6 * full), n.fade) / std.f64.max(strength(p.sub(q).len(), n.r, n.fade), 1e-9)
+        s.share[i] *= full * strength(far, n.r * (0.4 + 0.6 * full), n.fade) / std.f64.max(strength(far, n.r, n.fade), 1e-9)
     }
 }
-/// The direction of the skin at a vertex, by area.
-priv fn facing(m: sc.Mesh, fans: sc.Fans, v: u64) -> sc.V3 {
+/// The direction of the skin at a vertex, as long as the area round it.
+priv fn area_round(m: sc.Mesh, fans: sc.Fans, v: u64) -> sc.V3 {
     let sum = sc.ZERO
     for c in fans.of(v) { sum = sum.add(sc.loop_normal(m.verts, m.faces[c.face.to_u64()].ring.view())) }
-    sum.normalized()
+    sum
 }
-/// The direction of the skin round `q`.
-priv fn turned_to(m: sc.Mesh, s: Reach, ways: [sc.V3], q: sc.V3, r: f64) -> sc.V3 {
+priv fn facing(m: sc.Mesh, fans: sc.Fans, v: u64) -> sc.V3 { area_round(m, fans, v).normalized() }
+/// The direction of the skin round `q`, which itself looks along `own`. It goes by area, so that the many small triangles on
+/// the rim of a sheet do not outweigh the sheet, and the back of the sheet does not count.
+priv fn turned_to(m: sc.Mesh, s: Reach, areas: [sc.V3], q: sc.V3, own: sc.V3, r: f64) -> sc.V3 {
     let sum = sc.ZERO
-    for v in s.ids { sum = sum.add_scaled(ways[v], falloff(m.verts[v].sub(q).len(), r)) }
+    for i in 0..s.ids.len() { if areas[i].normalized().dot(own) >= -0.3 { sum = sum.add_scaled(areas[i], falloff(m.verts[s.ids[i]].sub(q).len(), r)) } }
     sum.normalized()
 }
 /// Even out the points in reach, about as far as a third of the radius, however fine the mesh is.
@@ -365,7 +474,7 @@ priv fn evened(mut m: sc.Mesh, fans: sc.Fans, share: Map<u64, (f64, f64, sc.V3)>
 priv const BENT_DEG: f64 = 40.0
 /// Give the faces that changed new shading directions and keep those of all others. What was known of the true surface no longer
 /// holds there. The answer is how many faces turned over.
-priv fn shaded_anew(was: sc.Mesh, fans: sc.Fans, mut out: sc.Mesh, share: Map<u64, (f64, f64, sc.V3)>) -> u64 {
+priv fn shaded_anew(was: sc.Mesh, fans: sc.Fans, mut out: sc.Mesh, share: Map<u64, (f64, f64, sc.V3)>, slight: f64) -> u64 {
     let kept: Option<sc.CornerNormals> = if was.has_exact_normals() || was.has_any_smooth() { .Some(was.corner_normals()) } else { .None }
     out.exact = .None
     out.clear_certs()
@@ -376,7 +485,9 @@ priv fn shaded_anew(was: sc.Mesh, fans: sc.Fans, mut out: sc.Mesh, share: Map<u6
     for fi in 0..out.faces.len() {
         if !touched[fi] { continue }
         out.faces[fi].surface = .None
-        if normals[fi].dot(sc.loop_normal(was.verts, was.faces[fi].ring.view())) < 0.0 { folded += 1 }
+        let before = sc.loop_normal(was.verts, was.faces[fi].ring.view())
+        // Slivers in the narrow wall of a rim turn over within that wall, which nobody can see.
+        if normals[fi].dot(before) < 0.0 && before.len() > slight { folded += 1 }
     }
     if !out.has_any_smooth() { out.smooth = sc.Smooth { angle_deg: .Some(BENT_DEG), weighted: true } }
     let .Some(old) = kept else { return folded }
