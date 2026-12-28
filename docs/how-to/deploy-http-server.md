@@ -19,8 +19,8 @@ curl -s http://127.0.0.1:8080/health
 ```
 
 ```text output
-sanguine-server 0.5.1 listening on http://127.0.0.1:8080 (workers=4)
-{"status":"ok","version":"0.5.1","workers":4}
+sanguine-server 0.6.0 listening on http://127.0.0.1:8080 (workers=4)
+{"status":"ok","version":"0.6.0","workers":4}
 ```
 
 | Option | Variable | Default | Meaning |
