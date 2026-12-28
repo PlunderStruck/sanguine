@@ -12,7 +12,7 @@ alpha_only = sphere(1, at=(-1.35, 0, 0))
   | mat("alpha_only", color=(1, 1, 1), alpha=0.25, transmission=0, roughness=0.2)
 
 transmission_only = sphere(1, at=(1.35, 0, 0))
-  | mat("transmission_only", color=(1, 1, 1), alpha=1, transmission=0.6, roughness=0.2)
+  | mat("transmission_only", color=(1, 1, 1), alpha=1, transmission=0.6, roughness=0)
 
 upper_marker = box(5.2, 0.25, 0.95, at=(0, 1.5, 0.5))
   | mat("upper_marker", color=(0.05, 0.7, 0.55))
@@ -73,7 +73,7 @@ sanguine render --scene --mode photo --view front --size 360 --paths 32 --out ph
 4
 ```
 
-In the photo the right ball works like solid glass and shows the bars upside down. `ior` sets how much the light bends. It is 1.5 when you do not give it, as in glass. The colour of glass is what comes through it once.
+In the photo the right ball works like solid glass and shows the bars upside down. `ior` sets how much the light bends. It is 1.5 when you do not give it, as in glass. The colour of glass is what comes through it once. A `roughness` above 0.05 makes frosted glass, which blurs what is behind it.
 
 The left ball is only thin there: you see the bars straight through it, with a quarter of its white over them on the near side, and again on the far side.
 

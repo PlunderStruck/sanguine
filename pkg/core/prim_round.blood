@@ -1,0 +1,104 @@
+/// The true directions of a smooth sheet. Worked out from its flat cells they would be half a cell off along the rims, and two
+/// panels that meet there would not mirror as one.
+namespace sc.prim
+
+/// Cells that lean from the true surface by more than this are too coarse to be shaded as round.
+priv const LEANS_DEG: f64 = 40.0
+
+/// The direction of a curve at `p`, from the next point on it, the one before, and the one after the next. Uneven steps count
+/// as what they are.
+priv fn heading(p: sc.V3, next: sc.V3, before: Option<sc.V3>, after: Option<sc.V3>) -> sc.V3 {
+    let ahead = next.sub(p)
+    let a = ahead.len()
+    if !(a > 1e-12) { return sc.ZERO }
+    let way = ahead.div(a)
+    if before is .Some(q) {
+        let b = p.sub(q).len()
+        if b > 1e-12 { return way.scale(b).add(p.sub(q).div(b).scale(a)).div(a + b) }
+    }
+    if after is .Some(q) {
+        let c = q.sub(next).len()
+        if c > 1e-12 { return way.add(way.sub(q.sub(next).div(c)).scale(a / (a + c))) }
+    }
+    way
+}
+/// Place `k` of a line of `count` points, or none where it ends. A `ring` goes round.
+priv fn place(k: i64, count: i64, ring: bool) -> Option<u64> { if ring { .Some(((k + count) % count).to_u64()) } else if k >= 0 && k < count { .Some(k.to_u64()) } else { .None } }
+/// The heading at point `i` of a line of points that runs through its neighbour at `step`, 1 or -1, always seen forwards.
+/// A curve ends at a crease.
+priv fn runs_along(at: (u64) -> sc.V3, sharp: [bool], i: u64, step: i64, count: u64, ring: bool) -> sc.V3 {
+    let (k, n) = (i.to_i64(), count.to_i64())
+    let .Some(next) = place(k + step, n, ring) else { return sc.ZERO }
+    let ends: fn([bool], u64) -> bool = { sharp, i => i < sharp.len() && sharp[i] }
+    let before: Option<sc.V3> = if ends(sharp, i) { .None } else if place(k - step, n, ring) is .Some(j) { .Some(at(j)) } else { .None }
+    let after: Option<sc.V3> = if ends(sharp, next) { .None } else if place(k + 2 * step, n, ring) is .Some(j) { .Some(at(j)) } else { .None }
+    heading(at(i), at(next), before, after).scale(step.to_f64())
+}
+
+/// The direction of the smooth surface at point `c` of row `r`, as the cell that begins at row `top` and point `left` sees it.
+priv fn round_dir(grid: [Vec<sc.V3>], wrap: bool, sharp: sc.prim.Creases, r: u64, c: u64, top: u64, left: u64) -> sc.V3 {
+    let u = runs_along({ i => grid[r][i] }, sharp.cols, c, if c == left { 1 } else { -1 }, grid[0].len(), wrap)
+    let v = runs_along({ i => grid[i][c] }, sharp.rows, r, if r == top { 1 } else { -1 }, grid.len(), false)
+    u.cross(v).normalized()
+}
+/// Give `m`, a wall or a surface over `grid`, the directions of the smooth surface that the grid was taken from. `each` is how
+/// many points of `m` belong to one point of the grid: the front one, and the back one of a wall.
+priv fn round_off(mut m: sc.Mesh, grid: [Vec<sc.V3>], wrap: bool, each: u64, sharp: sc.prim.Creases) {
+    let (rows, cols) = (grid.len(), grid[0].len())
+    // The narrow walls round a sheet are shaded among themselves.
+    let is_rim: fn([u64], u64) -> bool = { ring, each => ring.any { v => v % each != ring[0] % each } }
+    let walls = m.without_geometry()
+    walls.verts = m.verts.clone()
+    walls.faces = [f.clone() for f in m.faces if is_rim(f.ring.view(), each)]
+    let of_walls = walls.corner_normals()
+    // Away from the creases all cells round a point see the same direction there.
+    let known: Vec<Option<sc.V3>> = Vec.filled(rows * cols, .None)
+    let all: Vec<sc.V3> = Vec.with_capacity(5 * m.faces.len())
+    let limit = std.f64.cos(sc.radians(LEANS_DEG))
+    let wall: u64 = 0
+    for f in m.faces {
+        let ring = f.ring.view()
+        if is_rim(ring, each) { for n in of_walls.of(wall) { all.push(n) }; wall += 1; continue }
+        let flat = sc.loop_normal(m.verts, ring).normalized()
+        // The cell of the grid that this face lies in.
+        let (top, first, last) = (rows, cols, 0u64)
+        for v in ring {
+            top = std.num.min(top, v / each / cols)
+            first = std.num.min(first, v / each % cols)
+            last = std.num.max(last, v / each % cols)
+        }
+        let left = if wrap && last - first > 1 { last } else { first }
+        for v in ring {
+            let at = v / each
+            let (r, c) = (at / cols, at % cols)
+            let one_way = (c < sharp.cols.len() && sharp.cols[c]) || (r < sharp.rows.len() && sharp.rows[r])
+            let n = if one_way { round_dir(grid, wrap, sharp, r, c, top, left) } else if known[at] is .Some(n) { n } else {
+                let n = round_dir(grid, wrap, sharp, r, c, top, left)
+                known[at] = .Some(n)
+                n
+            }
+            if n.dot(flat) < 0.0 { n = n.neg() }
+            all.push(if n.dot(flat) > limit { n } else { flat })
+        }
+    }
+    m.set_exact(move all)
+}
+/// Join the points that lie in one place, as [`Mesh.weld_and_clean`] does, and keep the directions of what is left.
+priv fn weld_round(mut m: sc.Mesh, tol: f64) {
+    let was: Map<u64, u64> = Map.new()
+    for fi in 0..m.faces.len() { was.insert(m.faces[fi].lineage, fi) }
+    let before = m.clone()
+    let old = m.corner_normals()
+    m.weld_and_clean(tol)
+    let all: Vec<sc.V3> = Vec.with_capacity(old.normals.len())
+    for f in m.faces {
+        let fi = was.get(f.lineage) ?? 0
+        let ring = before.faces[fi].ring.view()
+        for v in f.ring.view() {
+            let best: u64 = 0
+            for k in 1..ring.len() { if before.verts[ring[k]].sub(m.verts[v]).len_sq() < before.verts[ring[best]].sub(m.verts[v]).len_sq() { best = k } }
+            all.push(old.of(fi)[best])
+        }
+    }
+    m.set_exact(move all)
+}

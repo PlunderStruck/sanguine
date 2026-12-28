@@ -79,7 +79,7 @@ A mesh is made of flat faces. All of these take `at=(x, y, z)` or a list of plac
 | `revolve([(r, z), ...], segs=32)` | turns an outline around Z. It closes itself at the axis. Repeat the first point to get a ring |
 | `extrude2d([(x, y), ...], d0, d1, holes=, plane="xy")` | an outline with thickness. `plane` can be `"xz"` or `"yz"` |
 | `loft([(z, [(x, y), ...]), ...])` | a skin over outlines at several heights |
-| `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals. `within=2` lets a smooth surface pass up to 2 beside its points, which takes out the dents that points read from a picture leave in shiny paint, and names points that stand out |
+| `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals. `within=2` lets a smooth surface pass up to 2 beside its points, which takes out the dents that points read from a picture leave in shiny paint, and names points that stand out. Points that swing to and fro from row to row are slid along the surface. Without `within=` they are only named |
 | `beam(points, dir=(0, 1, 0), before=, behind=)` | a solid that covers an outline as it is seen from one side, to cut lamps and windows. `width=` takes a line. `eye=` or `camera=` see it with perspective. Pixels that slip past an edge and show something far behind are named, and taken to be as deep as the others. With `follow=true, on=body` it takes the curve of the skin of `body`, and `before` and `behind` count from there: a lamp glass, a trim strip, or with `cut` a groove of even depth |
 | `facets(points, faces, t=)` | a solid from corners and faces |
 | `tube([(x, y, z), ...], r=)` | a round tube along points |
@@ -169,9 +169,9 @@ half = sphere(5) | bisect(normal=(0, 0, 1), offset=0) | mirror(x) | move(120, 50
 
 ### Materials
 
-`mat(name, color=(r, g, b), metallic=0, roughness=0.5, alpha=1, transmission=0, ior=1.5, emissive=(r, g, b), emissive_strength=1, double_sided=false, soak=0, film=0, faces=)`
+`mat(name, color=(r, g, b), metallic=0, roughness=0.5, alpha=1, transmission=0, ior=1.5, emissive=(r, g, b), emissive_strength=1, double_sided=false, soak=0, film=0, film_strength=1, specular=1, faces=)`
 
-Colours go from 0 to 1, as on a screen, or are codes such as `"#b01818"`. `alpha` below 1 shows what is behind, as if a part of the surface were missing. `transmission=1` makes glass, which mirrors and bends light, and lets its own colour through. `soak` lets light into the surface, as in skin and wax, and only shows in photos. `film` is the thickness in nanometres of a thin coat on glass. It mirrors in rainbow bands, as soap bubbles, lenses and headlights do: 200 gives broad bands, 500 narrow and paler ones. `faces=top` colours only some faces.
+Colours go from 0 to 1, as on a screen, or are codes such as `"#b01818"`. `alpha` below 1 shows what is behind, as if a part of the surface were missing. `transmission=1` makes glass, which mirrors and bends light, and lets its own colour through. Glass is clear unless you give it a `roughness`: 0.2 blurs what is seen through it, and 0.5 is frosted glass. Only photos show the blur. `soak` lets light into the surface, as in skin and wax, and only shows in photos. `film` is the thickness in nanometres of a thin coat on glass. It mirrors in rainbow bands, as soap bubbles, lenses and headlights do: 200 gives broad bands, 500 narrow and paler ones. `film_strength` weakens these colours, from 1 down to 0. `specular` does the same with the shine of everything that is not metal, so `specular=0.3` keeps black trim black in bright light. `faces=top` colours only some faces.
 
 ## Forms
 

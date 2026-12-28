@@ -17,8 +17,9 @@ namespace sc.render
     /// The angles were worked out from matching places and are not those that somebody told.
     pub found: bool = false
 }
-/// The same place in the photo, in its pixels, and on the model.
-@derive(Copy, Eq, Show, bind.Pack) pub struct Pin { pub x: f64, pub y: f64, pub at: sc.V3 }
+/// The same place in the photo, in its pixels, and on the model. Of a place `open` along an axis, only the other two numbers
+/// are known: a tyre on the ground, a point on the middle line. It is anywhere on the line through `at`.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Pin { pub x: f64, pub y: f64, pub at: sc.V3, pub open: Option<sc.V3> = .None }
 
 /// The largest file of a photo.
 pub const MAX_PHOTO: u64 = 67_108_864
@@ -96,6 +97,13 @@ pub fn pose_of_named(c: sc.export.Camera, width: u64, height: u64) -> Option<sc.
     .Some(pose_of_camera(sc.render.Camera { eye: c.eye.to_array(), target: c.target.to_array(), up: c.up.to_array(), width, height, fov_y_degrees: .Some(c.fov_deg) }, width, height)?)
 }
 
+/// Why a camera of the script cannot stand for a photo of this size, or "" when it can.
+pub fn unfit(c: sc.export.Camera, width: u64, height: u64) -> str {
+    if c.size == .Some((width.to_f64(), height.to_f64())) { return "" }
+    let has = if c.size is .Some(s) { "is for a picture of size=(${sc.num(s.0)}, ${sc.num(s.1)})" } else { "has no size=" }
+    "camera '${c.name}' $has and the photo has size=($width, $height), so only its side was taken"
+}
+
 /// A first guess: the model fills most of the photo.
 pub fn pose_filling(turn: f64, tilt: f64, box: sc.Aabb, photo: sc.Pixels) -> sc.render.Pose {
     let l = sc.render.Look3 { turn, tilt, at: sc.ZERO, span: 1.0 }
@@ -106,9 +114,58 @@ pub fn pose_filling(turn: f64, tilt: f64, box: sc.Aabb, photo: sc.Pixels) -> sc.
     p.y = 0.5 * photo.height.to_f64() - y
     p
 }
+/// Where a pin is on the model when the camera is `p`, and the way across the line in the photo that it may lie on. What it
+/// is off along that line says nothing.
+@derive(Copy) struct OnLine { at: sc.V3, across: Option<(f64, f64)> }
+fn Pin.held(q: sc.render.Pin, p: sc.render.Pose, s: Sides) -> OnLine {
+    let .Some(way) = q.open else { return OnLine { at: q.at, across: .None } }
+    let k = p.size_at(q.at.dot(s.out))
+    if k <= 0.0 { return OnLine { at: q.at, across: .None } }
+    let (x, y) = s.pixel(p, q.at)
+    // How the pixel runs when the place begins to move along its line.
+    let away = if p.lens > 0.0 { p.lens / k } else { std.f64.INFINITY }
+    let near = way.dot(s.out)
+    let (u, v) = if p.lens > 0.0 { (k * way.dot(s.right) + (x - p.mid[0]) * near / away, k * way.dot(s.down) + (y - p.mid[1]) * near / away) } else { (k * way.dot(s.right), k * way.dot(s.down)) }
+    let fast = std.f64.sqrt(u * u + v * v)
+    // A line that comes straight at the camera is one point in the photo.
+    if fast < 1e-9 * k { return OnLine { at: q.at, across: .None } }
+    let far = ((q.x - x) * u + (q.y - y) * v) / fast
+    // Things run faster in the photo the nearer they come.
+    let along = if p.lens > 0.0 { let slow = fast * away + far * near; if slow > 1e-3 * fast * away { far * away / slow } else { 1e3 * far / fast } } else { far / fast }
+    OnLine { at: q.at.add_scaled(way, along), across: .Some((-v / fast, u / fast)) }
+}
+/// How far a pixel is from what a pin asks for: both ways, or only across the line it may lie on.
+fn OnLine.gap(h: OnLine, dx: f64, dy: f64) -> (f64, f64) { if h.across is .Some((a, b)) { (dx * a + dy * b, 0.0) } else { (dx, dy) } }
+/// How many places the pins are worth: one that is open along an axis says half as much.
+fn worth(pins: [sc.render.Pin]) -> f64 {
+    let n = 0.0
+    for p in pins { n += if p.open.is_some() { 0.5 } else { 1.0 } }
+    n
+}
+/// A pin from `[photo x, photo y, x, y, z]`, where one of the last three may be left open.
+pub fn pin_of(v: [Option<f64>]) -> Option<sc.render.Pin> {
+    if v.len != 5 { return .None }
+    let (.Some(px), .Some(py)) = (v[0], v[1]) else { return .None }
+    let axes = [sc.AXIS_X, sc.AXIS_Y, sc.AXIS_Z]
+    let open: Option<sc.V3> = .None
+    for i in 0..3u64 { if v[2 + i].is_none() { if open.is_some() { return .None }; open = .Some(axes[i]) } }
+    .Some(sc.render.Pin { x: px, y: py, at: sc.v3(v[2] ?? 0.0, v[3] ?? 0.0, v[4] ?? 0.0), open })
+}
+
 /// Lay the model over the photo so that the pins meet as well as they can: moved, sized and tipped, never bent.
 pub fn pose_of(turn: f64, tilt: f64, pins: [sc.render.Pin]) -> sc.render.Pose fails { sc.Error } {
-    if pins.len() < 2 { fail sc.err("it takes at least two matching places to lay the model over a photo") }
+    let known = [p for p in pins if p.open.is_none()]
+    if known.len() < 2 { fail sc.err("it takes at least two matching places to lay the model over a photo${if known.len() < pins.len() { ". Those with an open coordinate come on top" } else { "" }}") }
+    let p = pose_on(turn, tilt, known)?
+    if known.len() == pins.len() { return p }
+    // The open ones go where they fit best so far, and then all of them count.
+    for _ in 0..40u64 {
+        let s = p.sides()
+        p = pose_on(turn, tilt, [sc.render.Pin { at: q.held(p, s).at, open: .None, ..q } for q in pins])?
+    }
+    p
+}
+priv fn pose_on(turn: f64, tilt: f64, pins: [sc.render.Pin]) -> sc.render.Pose fails { sc.Error } {
     let l = sc.render.Look3 { turn, tilt, at: sc.ZERO, span: 1.0 }
     let n = pins.len().to_f64()
     let (px, py, qa, qb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
@@ -134,9 +191,11 @@ pub fn Pose.miss(p: sc.render.Pose, pins: [sc.render.Pin]) -> f64 {
     let s = p.sides()
     let sum = 0.0
     for q in pins {
-        if p.size_at(q.at.dot(s.out)) <= 0.0 { return std.f64.INFINITY }
-        let (x, y) = s.pixel(p, q.at)
-        sum += (q.x - x) * (q.x - x) + (q.y - y) * (q.y - y)
+        let h = q.held(p, s)
+        if p.size_at(h.at.dot(s.out)) <= 0.0 { return std.f64.INFINITY }
+        let (x, y) = s.pixel(p, h.at)
+        let (a, b) = h.gap(q.x - x, q.y - y)
+        sum += a * a + b * b
     }
     std.f64.sqrt(sum / pins.len().to_f64())
 }
@@ -169,11 +228,13 @@ priv fn Pose.settled(start: sc.render.Pose, pins: [sc.render.Pin], held: bool) -
         let a = [[0.0f64; 8]; 7]
         let turned = [{ let q = p.changed(i, 1e-4); (q, q.sides()) } for i in 0..7u64]
         for q in pins {
-            let (x, y) = s.pixel(p, q.at)
-            let slope = [if held && i == 6 { (0.0f64, 0.0f64) } else { let (u, v) = turned[i].1.pixel(turned[i].0, q.at); ((u - x) / 1e-4, (v - y) / 1e-4) } for i in 0..7u64]
+            let h = q.held(p, s)
+            let (x, y) = s.pixel(p, h.at)
+            let (dx, dy) = h.gap(q.x - x, q.y - y)
+            let slope = [if held && i == 6 { (0.0f64, 0.0f64) } else { let (u, v) = turned[i].1.pixel(turned[i].0, h.at); h.gap((u - x) / 1e-4, (v - y) / 1e-4) } for i in 0..7u64]
             for i in 0..7u64 {
                 for j in 0..7u64 { a[i][j] += slope[i].0 * slope[j].0 + slope[i].1 * slope[j].1 }
-                a[i][7] += slope[i].0 * (q.x - x) + slope[i].1 * (q.y - y)
+                a[i][7] += slope[i].0 * dx + slope[i].1 * dy
             }
         }
         let better = false
@@ -221,7 +282,7 @@ fn solved_7(rows: [[f64; 8]; 7]) -> Option<[f64; 7]> {
 /// When it stood so far away that nothing looks smaller for being behind, the pose has no lens, only the right angles.
 pub fn camera_from(near: sc.render.Pose, pins: [sc.render.Pin], width: u64, height: u64, lens: f64 = 0.0) -> Option<(sc.render.Pose, f64)> {
     let known = lens
-    if pins.len() < if known > 0.0 { PINS_FOR_PLACE } else { PINS_FOR_LENS } { return .None }
+    if worth(pins) < (if known > 0.0 { PINS_FOR_PLACE } else { PINS_FOR_LENS }).to_f64() { return .None }
     let mid = [0.5 * width.to_f64(), 0.5 * height.to_f64()]
     let long = std.num.max(width, height).to_f64()
     let best: Option<(sc.render.Pose, f64)> = .None
@@ -266,10 +327,12 @@ pub fn camera_from(near: sc.render.Pose, pins: [sc.render.Pin], width: u64, heig
 pub fn Pose.report(p: sc.render.Pose, pins: [sc.render.Pin]) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..pins.len() {
-        let (x, y) = p.pixel(pins[i].at)
+        let at = pins[i].held(p, p.sides()).at
+        let (x, y) = p.pixel(at)
         let (dx, dy) = (pins[i].x - x, pins[i].y - y)
         let off = std.f64.sqrt(dx * dx + dy * dy)
-        out.push("${i + 1}: ${sc.fixed(off, 1)} px off${if off < 1.0 { "" } else { "; moves there by=${sc.render.point_text(p.step(dx, dy, pins[i].at), 0.2 / p.scale)}" }}")
+        let where = if pins[i].open is .Some(way) { "; the open ${if way.x > 0.5 { "x" } else if way.y > 0.5 { "y" } else { "z" }} is ${sc.render.length_text(at.dot(way), 0.2 / p.scale)}" } else { "" }
+        out.push("${i + 1}: ${sc.fixed(off, 1)} px off$where${if off < 1.0 { "" } else { "; moves there by=${sc.render.point_text(p.step(dx, dy, at), 0.2 / p.scale)}" }}")
     }
     out
 }

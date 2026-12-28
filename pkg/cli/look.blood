@@ -40,6 +40,8 @@ priv struct Look {
     game: bool = false
     /// List the bumps and dents that tilt the skin by so many degrees, and mark them.
     bumps: Option<f64> = .None
+    /// Find the parts of which nothing shows from outside, and look at these alone.
+    hidden: bool = false
     /// A file of photos with their lines and places, to hold them all against the model.
     photos: Option<str> = .None
     /// Width of each view; 0 picks one.
@@ -100,7 +102,13 @@ priv fn Look.parse(move w: Words, move rules: sc.stdio.Rules) -> Look fails { sc
             "--zoom" => { let v = numbers_after(mut w, word, 4, "a box X0,Y0,X1,Y1 in pixels")?; l.zoom = .Some([v[0], v[1], v[2], v[3]]) }
             "--pick" => { let v = numbers_after(mut w, word, 2, "a pixel X,Y")?; l.picks.push((v[0], v[1])) }
             "--photo" => l.photo = .Some(w.value("--photo requires a PNG or JPEG file")?)
-            "--match" => { let v = numbers_after(mut w, word, 5, "PHOTO_X,PHOTO_Y,X,Y,Z")?; l.pins.push(sc.render.Pin { x: v[0], y: v[1], at: sc.v3(v[2], v[3], v[4]) }) }
+            "--match" => {
+                let what = "PHOTO_X,PHOTO_Y,X,Y,Z, where one of X, Y, Z may be ? when it is not known"
+                let text = w.next() ?? { fail misused("$word requires $what") }
+                let v: Vec<Option<f64>> = []
+                for x in text.replace("(", "").replace(")", "").split(",") { if x.trim() == "?" { v.push(.None) } else { v.push(.Some(finite(x.trim()) ?? { fail misused("$word requires $what (got '$text')") })) } }
+                l.pins.push(sc.render.pin_of(v) ?? { fail misused("$word requires $what (got '$text')") })
+            }
             "--line" if w.at < w.list.len() && w.list[w.at] == "outline" => { w.at += 1; l.outline = true }
             "--camera" => l.camera = .Some(w.value("--camera requires a JSON file, as for `sanguine render`")?)
             "--line" => {
@@ -140,6 +148,7 @@ priv fn Look.parse(move w: Words, move rules: sc.stdio.Rules) -> Look fails { sc
                 l.bumps = .Some(least)
                 l.coat = .Stripes
             }
+            "--hidden" => l.hidden = true
             "--before" => l.before = .Some(w.value("--before requires the script as it was")?)
             "--part" => l.part = .Some(w.value("--part requires a name")?)
             "--color" => l.coat = .Own
@@ -159,15 +168,17 @@ priv fn Look.parse(move w: Words, move rules: sc.stdio.Rules) -> Look fails { sc
     if l.snap > 0.0 && l.line.is_empty() { fail misused("--snap goes with --line 'PX,PY PX,PY ..'") }
     if l.camera.is_some() && (l.lay.is_some() || !l.from.is_empty() || l.fov > 0.0) { fail misused("--camera says all of how the photo was taken: leave out --from, --fov and --lay. --match then tells how well it fits") }
     if l.fov > 0.0 && l.pins.is_empty() { fail misused("--fov goes with --match PX,PY,X,Y,Z") }
-    if (!l.poses.is_empty() || l.paint.is_some()) && (l.photo.is_some() || l.before.is_some()) { fail misused("--pose, --bones, --weights and --strain do not go with --photo or --before") }
+    if l.paint.is_some() && l.photo.is_some() || (!l.poses.is_empty() || l.paint.is_some()) && l.before.is_some() { fail misused("--bones, --weights and --strain do not go with --photo, and these and --pose not with --before") }
+    if l.photo.is_some() && l.poses.len() > 1 { fail misused("a --photo shows one --pose") }
     if l.photo.is_some() && (l.at.is_some() || l.span.is_some() || l.before.is_some() || l.from.len() > 1 || l.out.is_empty()) { fail misused("--photo goes with --out, one --from, and --match, --fov, --line, --snap, --grid, --lay, --camera, --zoom, --pick, --part, --color, --wire and --size; pixels are those of the photo") }
     if l.bumps.is_some() && (l.photo.is_some() || l.before.is_some() || l.game || !l.poses.is_empty() || l.paint.is_some()) { fail misused("--bumps goes with --from, --at, --span, --zoom, --part and --size") }
+    if l.hidden && (l.photo.is_some() || l.photos.is_some() || l.before.is_some() || l.game || !l.poses.is_empty() || l.paint.is_some() || l.bumps.is_some() || l.part.is_some()) { fail misused("--hidden looks at the whole model and goes with --from, --at, --span, --zoom, --pick and --size") }
     if l.from.is_empty() && l.bumps.is_none() { l.from.push(if l.photo.is_some() { (0.0f64, 0.0f64) } else { (35.0f64, 25.0f64) }) }
     if l.from.len() > 6 { fail misused("--from can be given up to 6 times") }
     l
 }
 
-priv struct Made { parts: Vec<sc.render.Shown>, warnings: Vec<str>, unit: str, cameras: Vec<sc.export.Camera>, figure: Option<sc.rig.Figure>, game: Option<sc.scene.Game> }
+priv struct Made { parts: Vec<sc.render.Shown>, warnings: Vec<str>, unit: str, cameras: Vec<sc.export.Camera>, figure: Option<sc.rig.Figure>, game: Option<sc.scene.Game>, scene: Option<sc.scene.Scene> = .None }
 /// The parts a script makes, and what it complains about.
 priv fn Look.made(l: Look, input: Option<str>) -> Made needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
     let j = l.job.clone()
@@ -184,8 +195,13 @@ priv fn Look.made(l: Look, input: Option<str>) -> Made needs { std.sys.Stdio, st
         let game: Option<sc.scene.Game> = match try st.scene.game() { .Ok(g) => .Some(move g), .Err(e) => fail failed(e.msg) }
         return Made { parts: [], warnings: seen.warnings.clone(), unit: st.scene.now.unit.symbol(), cameras: st.scene.now.cameras.clone(), figure, game }
     }
+    if l.photo.is_some() && !l.poses.is_empty() {
+        let parts = match try st.scene.shown_posed(what, l.poses[0]) { .Ok(p) => move p, .Err(e) => fail failed(e.msg) }
+        return Made { parts, warnings: seen.warnings.clone(), unit: st.scene.now.unit.symbol(), cameras: st.scene.now.cameras.clone(), figure, game: .None }
+    }
+    let scene: Option<sc.scene.Scene> = if l.photos.is_some() { .Some(st.scene.clone()) } else { .None }
     if !l.poses.is_empty() || l.paint.is_some() { figure = match try st.scene.figure() { .Ok(f) => .Some(move f), .Err(e) => fail failed(e.msg) } }
-    match try st.scene.shown(what) { .Ok(parts) => Made { parts, warnings: seen.warnings.clone(), unit: st.scene.now.unit.symbol(), cameras: st.scene.now.cameras.clone(), figure, game: .None }, .Err(e) => fail failed(e.text()) }
+    match try st.scene.shown(what) { .Ok(parts) => Made { parts, warnings: seen.warnings.clone(), unit: st.scene.now.unit.symbol(), cameras: st.scene.now.cameras.clone(), figure, game: .None, scene }, .Err(e) => fail failed(e.text()) }
 }
 fn look(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
     let l = Look.parse(move w, sc.stdio.Rules.from_env().remembering())?
@@ -195,7 +211,7 @@ fn look(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
 priv fn seen(move l: Look) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
     // Before there is a script, a photo can be looked at alone.
     let alone = l.photo.is_some() && l.job.input.is_none()
-    let Made { parts, warnings, unit, cameras, figure, game } = if alone { Made { parts: [], warnings: [], unit: "mm", cameras: [], figure: .None, game: .None } } else { l.made(l.job.input)? }
+    let Made { parts, warnings, unit, cameras, figure, game, scene } = if alone { Made { parts: [], warnings: [], unit: "mm", cameras: [], figure: .None, game: .None } } else { l.made(l.job.input)? }
     for (i, name) in l.cameras {
         let .Some(k) = cameras.find_index({ c => c.name == name }) else { fail misused("--from: no side and no camera is called '$name' (cameras: ${if cameras.is_empty() { "none" } else { std.text.join([c.name.clone() for c in cameras], ", ") }})") }
         l.from[i] = sc.render.side_of(cameras[k].eye, cameras[k].target)
@@ -203,10 +219,16 @@ priv fn seen(move l: Look) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs,
     for line in warnings { std.sys.Stdio.eprintln("WARN: $line") }
     if game is .Some(g) { return l.beside(g, unit)? }
     let old: Option<Vec<sc.render.Shown>> = if l.before is .Some(path) { .Some(l.made(.Some(path.clone()))?.parts) } else { .None }
+    let hidden: Vec<str> = []
+    if l.hidden {
+        let all = sc.render.hidden_parts(parts)
+        hidden = sc.render.hidden_lines(parts, all)
+        if !all.is_empty() { parts = [parts[c.part].clone() for c in all] }
+    }
     let box = sc.render.bounds(parts)
     if !box.is_valid() && l.photo.is_none() { fail failed("there is nothing to look at") }
     if figure is .Some(f) { return l.posed(f, unit)? }
-    if l.photos is .Some(path) { return l.at_all_photos(path, parts, cameras, unit)? }
+    if l.photos is .Some(path) { return l.at_all_photos(path, scene ?? sc.scene.Scene.new(), parts, cameras, unit)? }
     if l.photo is .Some(path) {
         let bytes = match try sc.stdio.read_file(path, sc.render.MAX_PHOTO, sc.err("larger than ${sc.render.MAX_PHOTO >> 20} MiB")) { .Ok(b) => move b, .Err(e) => fail failed("photo '$path': ${e.msg}") }
         let photo = match try sc.picture_pixels(bytes) { .Ok(p) => move p, .Err(e) => fail failed("photo '$path': ${e.msg}") }
@@ -215,6 +237,8 @@ priv fn seen(move l: Look) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs,
             let c = match try sc.render.Camera.parse(text) { .Ok(c) => c, .Err(e) => fail failed("camera '$file': ${e.msg}") }
             .Some(match try sc.render.pose_of_camera(c, photo.width, photo.height) { .Ok(p) => p, .Err(e) => fail failed("camera '$file': ${e.msg}") })
         } else if !l.cameras.is_empty() && cameras.find_index({ c => c.name == l.cameras[0].1 }) is .Some(k) {
+            let no = sc.render.unfit(cameras[k], photo.width, photo.height)
+            if !no.is_empty() { std.sys.Stdio.eprintln("WARN: $no") }
             match try sc.render.pose_of_named(cameras[k], photo.width, photo.height) { .Ok(p) => p, .Err(e) => fail failed("camera '${cameras[k].name}': ${e.msg}") }
         } else { .None }
         let sure = l.lay.is_none() && pose.is_some()
@@ -260,6 +284,7 @@ priv fn seen(move l: Look) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs,
     let where = "${std.text.join(["--from ${sc.num(v.turn)},${sc.num(v.tilt)}" for v in views], " ")} --at ${sc.render.point_text(views[0].at, pixel).replace(" ", "").replace("(", "").replace(")", "")} --span ${sc.render.length_text(span, 0.1 * pixel)}${if l.size > 0 { " --size $size" } else { "" }}"
     let answer = "view: $where   (1 px = ${sc.sci(pixel, 1)} $unit)"
     for line in said { answer.push("\n$line") }
+    for line in hidden { answer.push("\n$line") }
     if uneven is .Some(u) {
         for line in u.lines(sc.render.MOST_BUMPS, unit) { answer.push("\n$line") }
     }
@@ -292,7 +317,7 @@ priv fn seen(move l: Look) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs,
     done(say(answer)?)
 }
 /// The model against all photos of a list. Their files are named from the folder of the list.
-priv fn Look.at_all_photos(l: Look, path: str, parts: [sc.render.Shown], cameras: [sc.export.Camera], unit: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
+priv fn Look.at_all_photos(l: Look, path: str, scene: sc.scene.Scene, parts: [sc.render.Shown], cameras: [sc.export.Camera], unit: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { sc.stdio.Stop } {
     let text = match try read_input(.Some(path.clone())) { .Ok(t) => t, .Err(e) => fail failed(e.msg) }
     let list = std.json.Value.parse(text) catch { _ => fail failed("photos '$path': this is not JSON") }
     let all = match try sc.render.traced_of(list) { .Ok(a) => move a, .Err(e) => fail failed("photos '$path': ${e.msg}") }
@@ -308,7 +333,9 @@ priv fn Look.at_all_photos(l: Look, path: str, parts: [sc.render.Shown], cameras
         poses.push((match try sc.render.pose_of_named(cameras[k], photo.width, photo.height) { .Ok(p) => p, .Err(e) => fail failed("camera '${t.camera}': ${e.msg}") }) ?? { fail failed("camera '${t.camera}' has not the size of '${t.photo}', which is size=(${photo.width}, ${photo.height})") })
         pixels.push(move photo)
     }
-    let seen = match try sc.render.see_photos(parts, mut all, pixels, poses, unit, if l.size > 0 { 2 * l.size } else { WIDEST }) { .Ok(s) => move s, .Err(e) => fail failed(e.msg) }
+    let models: Vec<Vec<sc.render.Shown>> = []
+    for name in sc.render.stances_of(all).0 { models.push(if name.is_empty() { parts.to_vec() } else { match try scene.shown_posed(.All, name) { .Ok(p) => move p, .Err(e) => fail failed("photos '$path': ${e.msg}") } }) }
+    let seen = match try sc.render.see_photos(models, mut all, pixels, poses, unit, if l.size > 0 { 2 * l.size } else { WIDEST }) { .Ok(s) => move s, .Err(e) => fail failed(e.msg) }
     l.save(seen.picture)?
     done(say(std.text.join(seen.lines, "\n"))?)
 }

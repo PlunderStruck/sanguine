@@ -1,0 +1,128 @@
+/// The parts of a model of which nothing shows, however it is turned, and what stands before them. A layer that lies a
+/// little too deep, or a part that another one swallowed, looks right in every number and is missing in every picture.
+namespace sc.render
+
+/// A part of which nothing shows, or hardly anything: `share` of its skin, from 0 to 1. The parts that cover it come after,
+/// the one that covers most first.
+@derive(Show) pub struct Covered { pub part: u64, pub share: f64, pub by: Vec<u64> }
+
+/// So many places are looked at on each part, each in up to so many directions.
+priv const SPOTS: u64 = 200
+priv const WAYS: u64 = 26
+/// Where none of them shows, so many more are tried, so that a narrow opening is found.
+priv const MORE_SPOTS: u64 = 3000
+priv const MORE_WAYS: u64 = 60
+/// A part that shows less than this share of its skin hardly shows.
+priv const HARDLY: f64 = 0.03
+
+/// What light meets: every triangle, with the part it is of and whether one sees through it.
+priv struct Walls { rays: sc.bvh.Rays, of: Vec<u32>, clear: Vec<bool>, least: f64 }
+
+pub fn hidden_parts(parts: [sc.render.Shown]) -> Vec<sc.render.Covered> needs { std.tasks.Tasks } {
+    let ids = [i for i in 0..parts.len()]
+    let skins = std.tasks.par_map_dynamic(ids, 1) { i => skin_of(parts[i].mesh) }
+    let (tris, of, clear): (Vec<[sc.V3; 3]>, Vec<u32>, Vec<bool>) = ([], [], [])
+    for i in ids { for (t, c) in skins[i] { tris.push(t); of.push(i.to_u32()); clear.push(c) } }
+    let walls = Walls { rays: sc.bvh.rays(tris), of, clear, least: 1e-6 * sc.render.bounds(parts).size().len() }
+    let found = std.tasks.par_map_dynamic(ids, 1) { i =>
+        // Hair is lines and has no skin of its own.
+        if parts[i].mesh.hairs > 0 || skins[i].is_empty() { Option.None } else { walls.cover(i, skins[i]) }
+    }
+    let out: Vec<sc.render.Covered> = []
+    for f in found { if f is .Some(c) { out.push(c.clone()) } }
+    out
+}
+priv fn skin_of(m: sc.Mesh) -> Vec<([sc.V3; 3], bool)> {
+    let see = [x.transmission > 0.01 || x.is_alpha_blended() for x in m.materials]
+    let (out, tris): (Vec<([sc.V3; 3], bool)>, Vec<[u64; 3]>) = ([], [])
+    for k in 0..m.faces.len() {
+        tris.clear()
+        m.triangulate_face_into(k, mut tris)
+        let mat = m.faces[k].mat_id.to_u64()
+        let ring: view sc.Ring = m.faces[k].ring
+        for t in tris { out.push(([m.verts[ring.at(t[0])], m.verts[ring.at(t[1])], m.verts[ring.at(t[2])]], mat < see.len() && see[mat])) }
+    }
+    out
+}
+/// What covers a part, or `.None` when enough of it shows.
+priv fn Walls.cover(w: Walls, part: u64, skin: [([sc.V3; 3], bool)]) -> Option<sc.render.Covered> {
+    let who: Vec<(u64, u64)> = []
+    let places = spread(skin, SPOTS)
+    let open: u64 = 0
+    for i in 0..SPOTS {
+        let out = false
+        // Every place looks out in ways of its own, so that together they find narrow openings too.
+        for a in 0..WAYS {
+            let .Some(k) = w.first_wall(places[i], some_way(a * SPOTS + i)) else { out = true; break }
+            if k == part { continue }
+            if who.find_index({ x => x.0 == k }) is .Some(j) { who[j].1 += 1 } else { who.push((k, 1)) }
+        }
+        if out { open += 1 }
+    }
+    let share = open.to_f64() / SPOTS.to_f64()
+    if share >= HARDLY { return .None }
+    if open == 0 {
+        let places = spread(skin, MORE_SPOTS)
+        // Whoever looks closer and still finds something says that it is less than the least that was looked for before.
+        for a in 0..MORE_WAYS { for i in 0..MORE_SPOTS { if share == 0.0 && w.first_wall(places[i], some_way(a * MORE_SPOTS + i)).is_none() { share = 0.5 / SPOTS.to_f64() } } }
+    }
+    who.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    .Some(sc.render.Covered { part, share, by: [x.0 for x in who if 5 * x.1 >= who[0].1] })
+}
+/// The part that light from a place meets first, through all that is clear.
+priv fn Walls.first_wall(w: Walls, from: sc.V3, way: sc.V3) -> Option<u64> {
+    let t = w.least
+    for _ in 0..64u64 {
+        let .Some(l) = w.rays.first(from, way, t, std.f64.INFINITY) else { return .None }
+        if !w.clear[l.tri.to_u64()] { return .Some(w.of[l.tri.to_u64()].to_u64()) }
+        t = l.t + w.least
+    }
+    .None
+}
+/// So many places on a skin, each for the same share of it.
+priv fn spread(skin: [([sc.V3; 3], bool)], n: u64) -> Vec<sc.V3> {
+    let area: fn([sc.V3; 3]) -> f64 = { t => t[1].sub(t[0]).cross(t[2].sub(t[0])).len() }
+    let whole = 0.0
+    for (t, _) in skin { whole += area(t) }
+    let out: Vec<sc.V3> = []
+    let (k, past): (u64, f64) = (0, 0.0)
+    for i in 0..n {
+        let want = whole * (i.to_f64() + 0.5) / n.to_f64()
+        while k + 1 < skin.len && past + area(skin[k].0) < want { past += area(skin[k].0); k += 1 }
+        // Even, but in no pattern that a grid of triangles could repeat.
+        let (a, b) = (share(i.to_f64() * 0.7548776662466927), share(i.to_f64() * 0.5698402909980532))
+        if a + b > 1.0 { a = 1.0 - a; b = 1.0 - b }
+        let t = skin[k].0
+        out.push(t[0].add(t[1].sub(t[0]).scale(0.01 + 0.97 * a)).add(t[2].sub(t[0]).scale(0.01 + 0.97 * b)))
+    }
+    out
+}
+priv fn share(x: f64) -> f64 { x - std.f64.floor(x) }
+/// A direction, a new one for each number, and all of them together even all around.
+priv fn some_way(i: u64) -> sc.V3 {
+    let (up, round) = (1.0 - 2.0 * share((i.to_f64() + 0.5) * 0.41421356237309503), 2.0 * std.f64.PI * share((i.to_f64() + 0.5) * 0.7320508075688772))
+    let r = std.f64.sqrt(sc.greater(1.0 - up * up, 0.0))
+    sc.v3(r * std.f64.cos(round), r * std.f64.sin(round), up)
+}
+
+/// So many parts are named at most.
+priv const MOST_HIDDEN: u64 = 40
+/// What there is to say about them.
+pub fn hidden_lines(parts: [sc.render.Shown], all: [sc.render.Covered]) -> Vec<str> {
+    let out: Vec<str> = []
+    let tell: fn([sc.render.Shown], sc.render.Covered) -> str = { parts, c => "${parts[c.part].name}: behind ${std.text.join([parts[k].name.clone() for k in c.by[..std.num.min(c.by.len(), 3)]], ", ")}" }
+    let gone = [c.clone() for c in all if c.share == 0.0]
+    if gone.is_empty() { out.push("hidden: none. Of each of the ${parts.len()} parts something shows from outside") } else {
+        out.push("hidden: of ${gone.len()} of the ${parts.len()} parts nothing shows, from no side. What should show lies too deep, or what is before it is too thick:")
+        for c in gone[..std.num.min(gone.len(), MOST_HIDDEN)] { out.push("  ${tell(parts, c)}") }
+        if gone.len() > MOST_HIDDEN { out.push("  and ${gone.len() - MOST_HIDDEN} more") }
+    }
+    let rest = [c.clone() for c in all if c.share > 0.0]
+    if !rest.is_empty() {
+        out.push("hardly shown: of ${rest.len()} less than ${sc.num(100.0 * HARDLY)}% of the skin:")
+        for c in rest[..std.num.min(rest.len(), MOST_HIDDEN)] { out.push("  ${tell(parts, c)}") }
+        if rest.len() > MOST_HIDDEN { out.push("  and ${rest.len() - MOST_HIDDEN} more") }
+    }
+    if !all.is_empty() { out.push("The picture has only these parts") }
+    out
+}
