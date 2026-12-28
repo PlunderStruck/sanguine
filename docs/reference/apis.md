@@ -38,7 +38,7 @@ The scene lives in a second process. When a script brings that process down, the
 | `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene. `export` also takes `camera:NAME` |
 | `mode` | text | `shaded`, `section`, `wire`, `scale` or `photo` |
 | `inline` | yes or no | send pictures along with the answer. On when not given |
-| `options` | object | pictures: `paths` of light for a photo, `light` (`studio` or `portrait`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
+| `options` | object | pictures: `paths` of light for a photo, `light` (`studio`, `portrait` or `overcast`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
 | `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
 | `zoom` | 4 numbers | the box of the last picture that is to fill the new one: left, top, right, bottom |
 | `pick` | list of points | pixels of the last picture. The answer has the part, the point on its skin and the way it looks |

@@ -171,7 +171,7 @@ half = sphere(5) | bisect(normal=(0, 0, 1), offset=0) | mirror(x) | move(120, 50
 
 `mat(name, color=(r, g, b), metallic=0, roughness=0.5, alpha=1, transmission=0, ior=1.5, emissive=(r, g, b), emissive_strength=1, double_sided=false, soak=0, faces=)`
 
-Colours go from 0 to 1, as on a screen. `soak` lets light into the surface, as in skin and wax, and only shows in photos. `faces=top` colours only some faces.
+Colours go from 0 to 1, as on a screen. `alpha` below 1 shows what is behind, as if a part of the surface were missing. `transmission=1` makes glass, which mirrors and bends light, and lets its own colour through. `soak` lets light into the surface, as in skin and wax, and only shows in photos. `faces=top` colours only some faces.
 
 ## Forms
 

@@ -73,7 +73,9 @@ sanguine render --scene --mode photo --view front --size 360 --paths 32 --out ph
 4
 ```
 
-In the photo both balls work like solid glass and show the bars upside down. The photo mode treats the two values the same way: it lets through the larger one of `transmission` and `1 - alpha`. `ior` sets how much the light bends. It is 1.5 when you do not give it, as in glass.
+In the photo the right ball works like solid glass and shows the bars upside down. `ior` sets how much the light bends. It is 1.5 when you do not give it, as in glass. The colour of glass is what comes through it once.
+
+The left ball is only thin there: you see the bars straight through it, with a quarter of its white over them on the near side, and again on the far side.
 
 For a hollow bulb or a bottle, model the wall. For example, cut a smaller ball out of the ball. A solid ball of glass is a lens.
 

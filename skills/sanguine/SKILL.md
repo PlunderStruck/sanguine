@@ -94,7 +94,7 @@ Match the photo as closely as you can: the whole outline, then every line inside
 
 | Step | With the MCP tools | In a shell |
 | --- | --- | --- |
-| 2 | `look {"photo": "side.jpg", "from": ["90,0"], "match": [[704, 787, 900, -1335, 327], ...]}` | `sanguine look car.sang --photo side.jpg --from 90,0 --match 704,787,900,-1335,327 ... -o a.png` |
+| 2 | `look {"photo": "side.jpg", "from": ["90,0"], "match": [[704, 787, 900, -1335, 327], ...]}` | `sanguine look car.sang --photo side.jpg --from 90,0 --match 704,787,900,-1335,327 --match .. -o a.png` |
 | 2, 3 | `look {"photo": "side.jpg", "zoom": [340, 640, 480, 770], "grid": true}` | `sanguine look --photo side.jpg --zoom 340,640,480,770 --grid -o a.png`, without a script the photo alone |
 | 3 | `look {"photo": "side.jpg", "from": ["side"], "line": [[[350, 756], [371, 740], ...]], "zoom": [340, 640, 480, 770], "snap": 5}` | `sanguine look car.sang --photo side.jpg --from side -o a.png` and `--line '350,756 371,740 ..' --zoom 340,640,480,770 --snap 5` |
 | 4 | `look {"line": [[[..]], [[..]]]}` with all lines of the photo | the same with `--line` for each |
@@ -226,7 +226,8 @@ sanguine convert --unit mm part.glb part.3mf
 - **For machines and CAD:** `.step`. It keeps forms and simple meshes as exact faces.
 - **For the web and games:** `.glb`, with materials and colours, always in metres.
 - **For a printer:** `.3mf`. `sanguine-print check part.sang` looks for overhangs and thin walls.
-- **Photos:** `--paths 16` for a try, 64 without it, 200 for a picture to show. Grain is taken out at the end. Glass needs `transmission`, skin and wax need `soak`.
+- **Photos:** `--paths 16` for a try, 64 without it, 200 for a picture to show. Grain is taken out at the end. Skin and wax need `soak`.
+- **Glass:** a pane of 2 to 4 mm with `mat("glass", (0.9,0.93,0.95), roughness=0, transmission=1)`. Its colour is what comes through, so dark glass is `(0.4,0.42,0.45)`. Leave `ior` alone. When the lamps show as white patches in a windscreen, a bottle or black paint, take `--light overcast`, a soft sky without lamps.
 - **STEP files in:** `sanguine-cad convert part.step -o part.glb`.
 
 ## When something goes wrong

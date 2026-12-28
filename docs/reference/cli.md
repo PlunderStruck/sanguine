@@ -60,7 +60,7 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--size PX` or `WxH` | 512 | Size in pixels, such as `800` or `1200x800`. Each side from 128 to 2048 |
 | `--mode MODE` | `shaded` | See below |
 | `--paths N` | 64 | Only for photos: paths of light for each pixel. The grain that is left is taken out at the end. With more paths, fine detail in dark and glossy places gets truer |
-| `--light LIGHT` | `studio` | Only for photos. `studio` is bright and even, with lamps that stand round the whole model. `portrait` is soft light from beside the camera, a bright edge from behind and a dark background. It goes where the camera goes, so it suits people, animals and close-ups |
+| `--light LIGHT` | `studio` | Only for photos. `studio` is bright and even, with lamps that stand round the whole model. `portrait` is soft light from beside the camera, a bright edge from behind and a dark background. It goes where the camera goes, so it suits people, animals and close-ups. `overcast` is a soft sky without lamps. Glass, cars and other shiny things show no white patches in it |
 | `--pose POSE` | at rest | The model in a pose, or at one moment of a movement such as `walk@0.4` |
 | `--aa` | off | Smoother edges in the modes other than `photo` |
 | `--camera FILE` | none | Only `render`: a camera from a JSON file |
@@ -138,6 +138,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--from-unit UNIT` | Unit of the input. Needed for files that do not say it |
 | `--to-unit`, `--unit`, `-u UNIT` | Unit of the output |
 | `--from-up`, `--to-up` | Which way is up: `auto`, `y` or `z` |
+| `--max-faces N` | Most faces of the input. 2,000,000 when not given |
 | `--merge` | Make one mesh of all parts |
 | `--repair` | Join points, close holes, turn faces |
 | `--ascii`, `--binary` | Kind of STL and PLY files. Binary when not given |
@@ -148,7 +149,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 
 ## `inspect`
 
-`sanguine inspect [--unit UNIT] [--yup|--no-yup] [--json] FILE`. It never fails on a broken mesh, it reports it. Sizes are in metres unless you give `--unit`.
+`sanguine inspect [--unit UNIT] [--yup|--no-yup] [--max-faces N] [--json] FILE`. It never fails on a broken mesh, it reports it. It reads up to 2,000,000 faces when `--max-faces` is not given. Sizes are in metres unless you give `--unit`.
 
 ## `spec`
 
