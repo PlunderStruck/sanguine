@@ -8,6 +8,7 @@ Sanguine makes 3D models from short scripts and checks that every part is a clos
 | connect Claude Code, Cursor, Codex or a local model | [Connect AI agents](how-to/connect-ai-agents.md) |
 | make a machine part with fillets and a STEP file | [Exact parts](how-to/exact-cad.md) |
 | make animals, plants and soft products | [Organic shapes](how-to/organic-shapes.md) |
+| make a character with bones and movements for a game | [Game characters](how-to/game-characters.md) |
 | use millimetres, or clean up a mesh | [Units and existing meshes](how-to/units-and-mesh-processing.md) |
 | export glass and other clear materials | [Transparent materials](how-to/transparent-glb-materials.md) |
 | run an HTTP server | [HTTP server](how-to/deploy-http-server.md) |

@@ -147,6 +147,8 @@ sanguine eval --scene --out dragon.glb examples/dragon.sang
 
 **Photos without a GPU.** `--mode photo` follows light through the scene: soft shadows, metal, gloss, and skin and wax that let light in. The grain that this leaves is taken out at the end.
 
+**Characters that move.** Bones, poses and movements are lines of the script. The skin follows by itself, and `look` says what is wrong in a pose: a wrist bent too far, a foot in the ground, a coat that tears. `--game` turns the model into one light mesh with all fine detail in its textures, as a GLB file for game engines. Tested in Godot.
+
 **Paint by shape.** `paint(form, color)` colours a mesh by any other form, with a clean or a soft edge.
 
 **Fewer surprises.** Rewriting it all turned up faults in the original, and none were copied on purpose.

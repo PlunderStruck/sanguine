@@ -40,6 +40,14 @@ pub struct Room {
 }
 /// A picture laid over every surface of material `mat`, straight along its own axes. `glows` makes it a screen.
 pub struct Slide { pub mat: u16, pub width: u64, pub height: u64, pub rgb: Vec<u8>, pub corner: sc.V3, pub across: sc.V3, pub down: sc.V3, pub glows: f64 = 0.0 }
+/// A picture wrapped round everything of material `mat`, by the texture coordinates in `Scene.places`.
+pub struct Wrap {
+    pub mat: u16
+    pub look: sc.Pixels
+    /// Fine bumps and how rough and metallic each place is, as a light model for a game has them. The bumps need `Scene.leans`.
+    pub bumps: Option<sc.Pixels> = .None
+    pub surface: Option<sc.Pixels> = .None
+}
 /// Paint on surfaces of material `mat`: whatever lies inside `shape` takes on `color`, with an edge about `soft` wide.
 /// `cover` is how much of the old colour it hides. Later paints go over earlier ones.
 pub struct Paint { pub mat: u16, pub shape: sc.solid.Solid, pub soft: f64, pub color: [f32; 3], pub cover: f64 = 1.0 }
@@ -52,13 +60,20 @@ pub struct Scene {
     /// What the colour of the material is multiplied by at the corners of every triangle, one skin after the other. Empty
     /// for no change.
     pub tints: Vec<[sc.V3; 3]> = []
+    pub wraps: Vec<sc.trace.Wrap> = []
+    /// Texture coordinates at the corners of every triangle, like `tints`. Empty without wraps.
+    pub places: Vec<[[f32; 2]; 3]> = []
+    /// Which way the bumps of a picture run at the corners of every triangle. Empty without bumps.
+    pub leans: Vec<[[f32; 4]; 3]> = []
+    /// Pieces of single hairs. `Scene.of` finds them in meshes of hair.
+    pub threads: Vec<sc.trace.Thread> = []
 }
 /// Finished picture, three bytes per pixel, top row first.
 pub struct Shot { pub width: u64, pub height: u64, pub rgb: Vec<u8> }
 
 /// A paint made ready: where it can be found at all, and its colour as light.
 priv struct Coat { mat: u16, shape: sc.solid.Solid, soft: f64, color: sc.V3, cover: f64, around: sc.Aabb }
-priv struct Stage { coats: Vec<Coat>,  rays: sc.bvh.Rays, normals: Vec<[sc.V3; 3]>, sides: Vec<sc.V3>, mats: Vec<u16>, looks: Vec<Look>, ground: Look, chalk: Look, eps: f64 }
+priv struct Stage { coats: Vec<Coat>,  rays: sc.bvh.Rays, normals: Vec<[sc.V3; 3]>, sides: Vec<sc.V3>, mats: Vec<u16>, looks: Vec<Look>, ground: Look, chalk: Look, eps: f64, hair: Strands, wraps: Vec<u32>, grades: Vec<Vec<Look>> }
 
 /// A photo studio around a box: a big soft lamp from the upper left, a cooler one from the right, and a strip behind.
 pub fn studio(bounds: sc.Aabb) -> sc.trace.Room {
@@ -86,6 +101,43 @@ pub fn studio(bounds: sc.Aabb) -> sc.trace.Room {
     }
 }
 
+/// Portrait light, set by the camera and not by the model: a big soft lamp beside the camera, a faint one across from it
+/// that keeps the shadows open, and two from behind that draw a bright edge round hair and shoulders. `bounds` is the
+/// whole model, of which the picture may show only a part.
+pub fn portrait(view: sc.trace.View, bounds: sc.Aabb) -> sc.trace.Room {
+    let back = view.eye.sub(view.at)
+    let whole = sc.greater(bounds.size().len() * 0.5, 1e-9)
+    // Half of what the picture shows, but never so little that the lamps would stand inside the model.
+    let r = sc.greater(sc.lesser(back.len() * std.f64.tan(sc.radians(view.angle_deg) * 0.5), whole), whole * 0.1)
+    let out = back.normalized()
+    let right = view.up.cross(out).normalized()
+    let up = out.cross(right)
+    // `turn` counts to the right of the camera, `lift` upward from it.
+    let lamp: fn((sc.V3, sc.V3, sc.V3), sc.V3, f64, f64, f64, f64, f64, sc.V3) -> sc.trace.Lamp = { axes, mid, r, turn, lift, w, h, light =>
+        let (a, b) = (sc.radians(turn), sc.radians(lift))
+        let dir = axes.0.scale(std.f64.sin(a) * std.f64.cos(b)).add(axes.1.scale(std.f64.sin(b))).add(axes.2.scale(std.f64.cos(a) * std.f64.cos(b)))
+        let across = axes.1.cross(dir).normalized().scale(w * r)
+        let down = across.cross(dir).normalized().scale(h * r)
+        sc.trace.Lamp { corner: mid.add(dir.scale(4.0 * r)).sub(across.scale(0.5)).sub(down.scale(0.5)), across, down, light }
+    }
+    let axes = (right, up, out)
+    sc.trace.Room {
+        lamps: [
+            lamp(axes, view.at, r, -38.0, 32.0, 2.4, 2.4, sc.v3(9.6, 9.1, 8.5))
+            lamp(axes, view.at, r, 48.0, 4.0, 3.2, 3.2, sc.v3(1.7, 1.75, 1.85))
+            lamp(axes, view.at, r, 145.0, 38.0, 1.2, 2.6, sc.v3(12.0, 12.3, 13.0))
+            lamp(axes, view.at, r, -150.0, 44.0, 1.2, 2.2, sc.v3(7.5, 7.7, 8.0))
+        ]
+        above: sc.V3.splat(0.2)
+        below: sc.V3.splat(0.12)
+        backdrop: sc.v3(0.17, 0.175, 0.185)
+        floor: .Some(bounds.min.z)
+        floor_color: sc.V3.splat(0.2)
+        fade: 3.2 * whole
+        middle: bounds.center()
+    }
+}
+
 /// Take a picture by following light paths. The same input always gives the same picture, on any number of threads.
 pub fn picture(scene: sc.trace.Scene, room: sc.trace.Room, view: sc.trace.View, how: sc.trace.Effort) -> sc.trace.Shot needs { std.tasks.Tasks } fails { sc.Error } {
     if view.width == 0 || view.height == 0 || view.width > 16384 || view.height > 16384 { fail sc.err("picture sides must be 1 to 16384 pixels") }
@@ -98,7 +150,9 @@ pub fn picture(scene: sc.trace.Scene, room: sc.trace.Room, view: sc.trace.View, 
         if s.mat.to_u64() < looks.len() { looks[s.mat.to_u64()].slide = i.to_u32() + 1 }
     }
     let corners: Vec<[sc.V3; 3]> = []
-    let stage = Stage { coats: [coat_of(c) for c in scene.paints], rays: sc.bvh.rays([]), normals: [], sides: [], mats: [], looks, ground: ready(Look { color: room.floor_color, metal: 0.0, alpha: 0.5, glow: sc.ZERO, clear: 0.0, ior: 1.0, slide: 0 }), chalk: ready(Look { color: sc.V3.splat(1.0), metal: 0.0, alpha: 1.0, glow: sc.ZERO, clear: 0.0, ior: 1.0, slide: 0 }), eps: 0.0 }
+    let stage = Stage { coats: [coat_of(c) for c in scene.paints], rays: sc.bvh.rays([]), normals: [], sides: [], mats: [], looks, ground: ready(Look { color: room.floor_color, metal: 0.0, alpha: 0.5, glow: sc.ZERO, clear: 0.0, ior: 1.0, slide: 0 }), chalk: ready(Look { color: sc.V3.splat(1.0), metal: 0.0, alpha: 1.0, glow: sc.ZERO, clear: 0.0, ior: 1.0, slide: 0 }), eps: 0.0, hair: strands_of(scene.threads.clone()), wraps: Vec.filled(looks.len(), 0), grades: [] }
+    for i in 0..scene.wraps.len() { let m = scene.wraps[i].mat.to_u64(); if m < stage.wraps.len() { stage.wraps[m] = i.to_u32() + 1 } }
+    for w in scene.wraps { stage.grades.push(if w.surface.is_some() { [ { let r = sc.greater(i.to_f64() / 31.0, 0.03); ready(Look { alpha: r * r, soaks: false, ..stage.looks[w.mat.to_u64()] }) } for i in 0..32u64] } else { [] }) }
     for k in scene.skins { for t in k.tris {
         let c = [k.verts[t.v[0].to_u64()], k.verts[t.v[1].to_u64()], k.verts[t.v[2].to_u64()]]
         corners.push(c)
@@ -107,8 +161,11 @@ pub fn picture(scene: sc.trace.Scene, room: sc.trace.Room, view: sc.trace.View, 
         stage.mats.push(std.num.min(t.mat.to_u64(), stage.looks.len() - 1).to_u16())
     } }
     if !scene.tints.is_empty() && scene.tints.len() != corners.len() { fail sc.err("a picture needs three tints for every triangle, or none at all") }
+    if (!scene.wraps.is_empty() || !scene.places.is_empty()) && scene.places.len() != corners.len() { fail sc.err("a picture with wraps needs three places for every triangle") }
+    if scene.wraps.any({ w => w.bumps.is_some() }) && scene.leans.len() != corners.len() { fail sc.err("a picture with bumps needs three directions for every triangle") }
     let bb = sc.Aabb.empty()
     for c in corners { for p in c { bb.include(p) } }
+    for t in scene.threads { bb.include(point(t.b)) }
     stage.rays = sc.bvh.rays(corners)
     stage.eps = 1e-7 * (if bb.is_valid() { bb.size().len() + bb.center().len() } else { 1.0 })
 
@@ -116,6 +173,8 @@ pub fn picture(scene: sc.trace.Scene, room: sc.trace.Room, view: sc.trace.View, 
     let right = forward.cross(view.up).normalized()
     if !(right.len() > 0.5) { fail sc.err("the camera must not look straight along its own up direction") }
     let up = right.cross(forward)
+    // Light goes through many hairs before it is spent.
+    let bounces = if stage.hair.is_empty() { how.bounces } else { std.num.max(how.bounces, 24) }
     let tall = std.f64.tan(sc.radians(view.angle_deg) * 0.5)
     let far = view.at.sub(view.eye).len()
     let rows = std.tasks.par_map_dynamic([y for y in 0..view.height], 4) { y =>
@@ -140,7 +199,7 @@ pub fn picture(scene: sc.trace.Scene, room: sc.trace.Room, view: sc.trace.View, 
                     o = o.add(shift)
                 }
                 let seen = Seen {}
-                let light = stage.follow(scene, room, o, dir.normalized(), how.bounces, mut dice, mut seen)
+                let light = stage.follow(scene, room, o, dir.normalized(), bounces, mut dice, mut seen)
                 sum.add(light.scale(room.exposure), seen)
             }
             line.push(sum.dot())
@@ -190,15 +249,34 @@ priv fn Slide.color_at(s: sc.trace.Slide, p: sc.V3) -> sc.V3 {
     let q = p.sub(s.corner)
     let x = sc.within(q.dot(s.across) / s.across.len_sq(), 0.0, 1.0) * s.width.to_f64() - 0.5
     let y = sc.within(q.dot(s.down) / s.down.len_sq(), 0.0, 1.0) * s.height.to_f64() - 0.5
+    spot(s.rgb, s.width, s.height, x, y)
+}
+/// The light of a picture between its pixels.
+fn spot(rgb: [u8], width: u64, height: u64, x: f64, y: f64) -> sc.V3 {
     let (x0, y0) = (sc.greater(std.f64.floor(x), 0.0), sc.greater(std.f64.floor(y), 0.0))
     let (fx, fy) = (sc.within(x - x0, 0.0, 1.0), sc.within(y - y0, 0.0, 1.0))
     let sum = sc.ZERO
     for k in 0..4u64 {
-        let i = std.num.min(x0.to_u64() + (k & 1), s.width - 1)
-        let j = std.num.min(y0.to_u64() + (k >> 1), s.height - 1)
+        let i = std.num.min(x0.to_u64() + (k & 1), width - 1)
+        let j = std.num.min(y0.to_u64() + (k >> 1), height - 1)
         let w = (if k & 1 == 1 { fx } else { 1.0 - fx }) * (if k >> 1 == 1 { fy } else { 1.0 - fy })
-        let at = (j * s.width + i) * 3
-        sum = sum.add(sc.v3(sc.trace.to_linear(s.rgb[at].to_f64() / 255.0), sc.trace.to_linear(s.rgb[at + 1].to_f64() / 255.0), sc.trace.to_linear(s.rgb[at + 2].to_f64() / 255.0)).scale(w))
+        let at = (j * width + i) * 3
+        sum = sum.add(sc.v3(sc.trace.to_linear(rgb[at].to_f64() / 255.0), sc.trace.to_linear(rgb[at + 1].to_f64() / 255.0), sc.trace.to_linear(rgb[at + 2].to_f64() / 255.0)).scale(w))
+    }
+    sum
+}
+
+/// The numbers of a picture between its pixels, 0 to 1, as they are and not as light.
+fn plain_spot(p: sc.Pixels, x: f64, y: f64) -> sc.V3 {
+    let (x, y) = ((x - std.f64.floor(x)) * p.width.to_f64() - 0.5, (y - std.f64.floor(y)) * p.height.to_f64() - 0.5)
+    let (x0, y0) = (sc.greater(std.f64.floor(x), 0.0), sc.greater(std.f64.floor(y), 0.0))
+    let (fx, fy) = (sc.within(x - x0, 0.0, 1.0), sc.within(y - y0, 0.0, 1.0))
+    let sum = sc.ZERO
+    for k in 0..4u64 {
+        let i = std.num.min(x0.to_u64() + (k & 1), p.width - 1)
+        let j = std.num.min(y0.to_u64() + (k >> 1), p.height - 1)
+        let at = (j * p.width + i) * 3
+        sum = sum.add(sc.v3(p.rgb[at].to_f64(), p.rgb[at + 1].to_f64(), p.rgb[at + 2].to_f64()).scale((if k & 1 == 1 { fx } else { 1.0 - fx }) * (if k >> 1 == 1 { fy } else { 1.0 - fy }) / 255.0))
     }
     sum
 }
@@ -211,10 +289,15 @@ priv fn Stage.follow(g: Stage, scene: sc.trace.Scene, room: sc.trace.Room, o: sc
     // How likely the last bounce was to go this way; 0 after the camera or a perfect mirror, which lamps cannot reach.
     let chance: f64 = 0.0
     let first = true
+    // How far a ray that leaves a hair goes before it can meet the next one, so that it does not meet the same again.
+    let clear_of: f64 = 0.0
     for turn in 0..bounces + 1 {
         let land = g.rays.first(o, dir, 0.0, std.f64.INFINITY)
         let t = if land is .Some(h) { h.t } else { std.f64.INFINITY }
         let on_floor = false
+        let strand: Option<Touch> = if g.hair.is_empty() { .None } else { g.hair.first(o, dir, clear_of, t, false) }
+        if strand is .Some(s) { t = s.t }
+        clear_of = 0.0
         if room.floor is .Some(z) {
             let tf = if dir.z < 0.0 { (z - g.eps * 4.0 - o.z) / dir.z } else { -1.0 }
             if tf > 0.0 && tf < t { t = tf; on_floor = true }
@@ -236,6 +319,34 @@ priv fn Stage.follow(g: Stage, scene: sc.trace.Scene, room: sc.trace.Room, o: sc
         if t == std.f64.INFINITY && !seen.done { seen = Seen { paint: room.backdrop, done: true } }
         if t == std.f64.INFINITY { return total.add(share.mul(if first { room.backdrop } else { room.sky(dir) })) }
         let p = o.add(dir.scale(t))
+        if strand is .Some(s) && !on_floor {
+            let h = g.hair.threads[s.id.to_u64()]
+            let look = g.looks[std.num.min(h.mat.to_u64(), g.looks.len() - 1)]
+            look.color = look.color.mul(wide(h.tint))
+            let along = h.along()
+            let back = dir.neg()
+            if !seen.done { seen = Seen { paint: look.color, facing: back.sub(along.scale(back.dot(along))).normalized(), done: true, hair: true } }
+            if turn == bounces { return total }
+            let fibre = fibre_of(look)
+            let (ty, tz) = frame_of(along)
+            let v = sc.v3(back.dot(along), back.dot(ty), back.dot(tz))
+            let past = 2.5 * h.r.to_f64()
+            total = total.add(share.mul(g.lit_hair(room, fibre, v, s.beside, (along, ty, tz), p, past, turn, mut dice)))
+            let (i, light, odds) = fibre.bounce(v, s.beside, mut dice)
+            if !(odds > 1e-9) { return total }
+            share = share.mul(light).scale(1.0 / odds)
+            dir = along.scale(i.x).add(ty.scale(i.y)).add(tz.scale(i.z)).normalized()
+            o = p
+            chance = odds
+            clear_of = past
+            first = false
+            if turn > 2 {
+                let keep = sc.lesser(sc.greater(share.x, sc.greater(share.y, share.z)), 0.95)
+                if dice.roll() >= keep { return total }
+                share = share.scale(1.0 / keep)
+            }
+            continue
+        }
         let look = g.ground
         let (n, side) = (sc.AXIS_Z, sc.AXIS_Z)
         if on_floor {
@@ -261,6 +372,33 @@ priv fn Stage.follow(g: Stage, scene: sc.trace.Scene, room: sc.trace.Room, o: sc
             let c = s.color_at(p)
             if s.glows > 0.0 { look.glow = c.scale(s.glows) } else { look.color = look.color.mul(c) }
         }
+        if !scene.wraps.is_empty() && !on_floor { if land is .Some(h) {
+            let i = h.tri.to_u64()
+            let k = g.wraps[g.mats[i].to_u64()].to_u64()
+            if k > 0 {
+                let t = scene.places[i]
+                let across: fn([[f32; 2]; 3], u64, f64, f64) -> f64 = { t, c, u, v => t[0][c].to_f64() * (1.0 - u - v) + t[1][c].to_f64() * u + t[2][c].to_f64() * v }
+                // Texture coordinates count from the bottom of the picture, its rows from the top.
+                let (x, y) = (across(t, 0, h.u, h.v), 1.0 - across(t, 1, h.u, h.v))
+                let w: view sc.trace.Wrap = scene.wraps[k - 1]
+                if w.surface is .Some(s) {
+                    let d = plain_spot(s, x, y)
+                    let from = look
+                    look = g.grades[k - 1][std.f64.round(d.y * 31.0).to_u64()]
+                    look.color = from.color
+                    look.metal = d.z
+                }
+                if w.bumps is .Some(s) {
+                    let d = plain_spot(s, x, y).scale(2.0).sub(sc.V3.splat(1.0))
+                    let l = scene.leans[i]
+                    let along: fn([[f32; 4]; 3], f64, f64) -> sc.V3 = { l, u, v => let c: fn([f32; 4]) -> sc.V3 = { q => sc.v3(q[0].to_f64(), q[1].to_f64(), q[2].to_f64()) }; c(l[0]).scale(1.0 - u - v).add(c(l[1]).scale(u)).add(c(l[2]).scale(v)) }
+                    let a = along(l, h.u, h.v)
+                    n = a.scale(d.x).add(n.cross(a).scale(d.y * l[0][3].to_f64())).add(n.scale(d.z)).normalized()
+                    if n.dot(side) < 0.02 { n = n.add(side.scale(0.02 - n.dot(side))).normalized() }
+                }
+                look = look.tinted(spot(w.look.rgb, w.look.width, w.look.height, (x - std.f64.floor(x)) * w.look.width.to_f64() - 0.5, (y - std.f64.floor(y)) * w.look.height.to_f64() - 0.5))
+            }
+        } }
         if !scene.tints.is_empty() && !on_floor { if land is .Some(h) {
             let c = scene.tints[h.tri.to_u64()]
             look = look.tinted(c[0].scale(1.0 - h.u - h.v).add(c[1].scale(h.u)).add(c[2].scale(h.v)))
@@ -359,8 +497,33 @@ priv fn Stage.lit(g: Stage, room: sc.trace.Room, look: Look, v: sc.V3, f: (sc.V3
         let picked = d * d / face / (if all { 1.0 } else { count.to_f64() })
         let rival = d * d / face / count.to_f64()
         let w = rival * rival / (rival * rival + by_bounce * by_bounce)
-        if g.rays.blocked(from, dir, 0.0, d * (1.0 - 1e-9)) || (if room.floor is .Some(z) { dir.z < 0.0 && from.z + dir.z * d < z } else { false }) { continue }
+        if g.dark(from, dir, 0.0, d * (1.0 - 1e-9)) || (if room.floor is .Some(z) { dir.z < 0.0 && from.z + dir.z * d < z } else { false }) { continue }
         sum = sum.add(calm(sent.mul(l.light).scale(w / picked), turn))
+    }
+    sum
+}
+
+/// Whether anything stands between `from` and what is `d` away.
+priv fn Stage.dark(g: Stage, from: sc.V3, dir: sc.V3, past: f64, d: f64) -> bool { g.rays.blocked(from, dir, 0.0, d) || (!g.hair.is_empty() && g.hair.first(from, dir, past, d, true).is_some()) }
+/// Light from the lamps that a hair sends straight on towards `v`. `f` is the frame of the hair, which runs along its first axis.
+priv fn Stage.lit_hair(g: Stage, room: sc.trace.Room, hair: Fibre, v: sc.V3, beside: f64, f: (sc.V3, sc.V3, sc.V3), from: sc.V3, past: f64, turn: u64, mut dice: Dice) -> sc.V3 {
+    let count = room.lamps.len()
+    let sum = sc.ZERO
+    if count == 0 { return sum }
+    let all = turn == 0
+    let pick = std.num.min((dice.roll() * count.to_f64()).to_u64(), count - 1)
+    for i in (if all { 0 } else { pick })..(if all { count } else { pick + 1 }) {
+        let l = room.lamps[i]
+        let to = l.corner.add(l.across.scale(dice.roll())).add(l.down.scale(dice.roll())).sub(from)
+        let d = to.len()
+        let dir = to.scale(1.0 / d)
+        let face = -dir.dot(l.across.cross(l.down))
+        if face <= 0.0 || (if room.floor is .Some(z) { from.z + to.z < z } else { false }) { continue }
+        let (sent, by_bounce) = hair.sends(v, beside, sc.v3(dir.dot(f.0), dir.dot(f.1), dir.dot(f.2)))
+        let picked = d * d / face / (if all { 1.0 } else { count.to_f64() })
+        let rival = d * d / face / count.to_f64()
+        if g.dark(from, dir, past, d * (1.0 - 1e-9)) { continue }
+        sum = sum.add(calm(sent.mul(l.light).scale(rival * rival / (rival * rival + by_bounce * by_bounce) / picked), turn))
     }
     sum
 }

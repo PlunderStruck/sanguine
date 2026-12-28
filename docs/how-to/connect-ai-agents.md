@@ -52,15 +52,16 @@ The server tells a new agent in a few lines how to work. After that, each answer
 
 - **`eval`** names each part that changed, how far its skin went out or in and where, and how many holes it has now. It tells a new flaw once, then only counts it, and says when it is solved. One small picture shows the change in red and blue, and that place before and after. It costs a model about 600 tokens. `"inline": false` leaves it out.
 - **`look`** goes on from the last picture: `zoom` and `pick` take its pixels. `"before": "last"` compares with the state before the last change, or give the tag of a checkpoint.
+- **Bones, poses and movements** are told in the same way. `eval` shows new poses at once and says what is wrong in them, such as a wrist that bends too far or a foot below the ground. `look` with `"pose": ["walk"]` checks a whole movement, and `"game": true` puts the light version for a game beside the full model.
 - **`tx`** says what came back.
-- **`export`** and `inspect` end with `unfinished:` when there are parts that nobody has looked at from near, sides that nobody has seen, or flaws that are open.
+- **`export`** and `inspect` end with `unfinished:` when there are parts that nobody has looked at from near, sides that nobody has seen, poses and movements that nobody has seen, or flaws that are open.
 
 ### Work well with the tools
 
 1. **Make a whole part in one or two calls of `eval`.** Numbers, functions and parts stay known for the next call. When a call fails, the scene goes back to what it was before, so there is nothing to clean up.
 2. **Then correct it in small steps, and look at each.** `inspect` with `{"topic": "look"}` explains how.
 3. **Set checkpoints only for experiments.** `tx` with `{"action": "checkpoint", "tag": "base"}` keeps a state. `{"action": "rollback", "tag": "base"}` goes back to it, and `{"action": "undo"}` takes back the last change.
-4. **Read more of the language only when you need it.** `inspect` with `{"topic": "forms"}` explains exact shapes. The other topics are `patterns`, `look`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib` and `limits`.
+4. **Read more of the language only when you need it.** `inspect` with `{"topic": "forms"}` explains exact shapes. The other topics are `patterns`, `look`, `deform`, `curves`, `hair`, `rig`, `uv`, `remesh`, `scene`, `stdlib` and `limits`.
 5. **Make a photo at the end.** `"mode": "photo"` takes longer than the other pictures.
 
 `--log calls.jsonl` writes every call to a file. `sanguine ledger calls.jsonl` sums it up.

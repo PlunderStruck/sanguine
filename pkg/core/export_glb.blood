@@ -81,6 +81,35 @@ fn Buffer.add_colors(mut b: Buffer, rows: [[u16; 4]]) -> u64 {
     for r in rows { for k in 0..4u64 { b.bytes.push_u16_le(r[k]) } }
     b.end_accessor(start, VERTEX_DATA, "VEC4", U16, rows.len, true, .None)
 }
+fn Buffer.add_joints(mut b: Buffer, rows: [[u16; 4]]) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.reserve(rows.len * 8)
+    for r in rows { for k in 0..4u64 { b.bytes.push_u16_le(r[k]) } }
+    b.end_accessor(start, VERTEX_DATA, "VEC4", U16, rows.len, false, .None)
+}
+/// Four by four numbers each, column after column.
+fn Buffer.add_mat4(mut b: Buffer, rows: [[f32; 16]]) -> u64 {
+    let start = b.bytes.len()
+    b.bytes.reserve(rows.len * 64)
+    for r in rows { b.push_floats(r) }
+    b.end_accessor(start, 0, "MAT4", F32, rows.len, false, .None)
+}
+/// Moments of a movement in seconds, which must say their first and last.
+fn Buffer.add_times(mut b: Buffer, times: [f32]) -> u64 requires times.len > 0 {
+    let start = b.bytes.len()
+    b.push_floats(times)
+    let view_id = b.end_view(start, 0)
+    b.accessors.begin_object()
+    b.accessors.field_u64("bufferView", view_id)
+    b.accessors.field_u64("componentType", F32)
+    b.accessors.field_u64("count", times.len)
+    b.accessors.field_str("type", "SCALAR")
+    put_f32s(mut b.accessors, "min", [times[0]])
+    put_f32s(mut b.accessors, "max", [times[times.len - 1]])
+    b.accessors.end_object()
+    b.accessor_count += 1
+    b.accessor_count - 1
+}
 /// Triangle corners, in 16 bits where that is enough. 65535 itself means "restart" in glTF, so it is never used.
 fn Buffer.add_triangles(mut b: Buffer, tris: [[u32; 3]], vertices: u64) -> u64 {
     let start = b.bytes.len()
@@ -144,6 +173,8 @@ pub struct GlbWriter {
     decals: Vec<str> = []
     cameras: Vec<str> = []
     lights: Vec<str> = []
+    skins: Vec<str> = []
+    movements: Vec<str> = []
     approximate: bool = false
     /// Keep materials no face uses, so a single part keeps its whole palette.
     whole_palette: bool = false
@@ -158,10 +189,10 @@ fn GlbWriter.space(w: GlbWriter) -> Space { Space { yup: w.options.yup, metres: 
 /// Add the geometry of `m` and return its index for `add_node`, or `.None` when it has no triangle to draw.
 pub fn GlbWriter.add_mesh(mut w: GlbWriter, m: sc.Mesh, name: str) -> Option<u64> needs { std.tasks.Tasks } fails { sc.Error } {
     let prims = pack(m, w.space(), w.options.by_corner)?
-    w.add_packed(m, prims, name)?
+    w.add_packed(m, prims, name, [])?
 }
 /// Add a mesh that is packed already.
-fn GlbWriter.add_packed(mut w: GlbWriter, m: sc.Mesh, prims: [Prim], name: str) -> Option<u64> fails { sc.Error } {
+fn GlbWriter.add_packed(mut w: GlbWriter, m: sc.Mesh, prims: [Prim], name: str, grips: [sc.rig.Grip]) -> Option<u64> fails { sc.Error } {
     if prims.is_empty() { return .None }
     let codes: Vec<i64> = Vec.filled(m.surfaces.len(), 0)
     let surfaces: Vec<str> = []
@@ -180,6 +211,10 @@ fn GlbWriter.add_packed(mut w: GlbWriter, m: sc.Mesh, prims: [Prim], name: str) 
         if p.uvs.len() > 0 { body.field_u64("TEXCOORD_0", w.bin.add_vec2(p.uvs, VERTEX_DATA)) }
         if p.tangents.len() > 0 { body.field_u64("TANGENT", w.bin.add_vec4(p.tangents, VERTEX_DATA)) }
         if p.colors.len() > 0 { body.field_u64("COLOR_0", w.bin.add_colors(p.colors)) }
+        if grips.len > 0 {
+            body.field_u64("JOINTS_0", w.bin.add_joints([grips[i.to_u64()].bones for i in p.from]))
+            body.field_u64("WEIGHTS_0", w.bin.add_vec4([grips[i.to_u64()].share for i in p.from], VERTEX_DATA))
+        }
         body.end_object()
         body.field_u64("indices", w.bin.add_triangles(p.tris, p.points.len()))
         if slot is .Some(i) { body.field_u64("material", i) }
@@ -207,21 +242,22 @@ fn GlbWriter.add_packed(mut w: GlbWriter, m: sc.Mesh, prims: [Prim], name: str) 
 priv fn GlbWriter.add_material(mut w: GlbWriter, m: sc.Mesh, p: Prim) -> Option<u64> {
     if m.materials.is_empty() {
         if !p.see_through { return .None }
-        return .Some(w.materials.ensure(material_json(blend_material(), true, .None, .None, mut w.used), ()))
+        return .Some(w.materials.ensure(material_json(blend_material(), true, Maps {}, mut w.used), ()))
     }
     let mat = m.materials[p.slot]
-    let base: Option<u64> = .None
-    let glow: Option<u64> = .None
+    let maps = Maps {}
     // Without texture coordinates there is nothing to look the picture up with.
     if p.uvs.len() > 0 {
-        if mat.base_color_tex is .Some(t) { base = .Some(w.images.texture(t, mut w.bin)) }
-        if mat.emissive_tex is .Some(t) { glow = .Some(w.images.texture(t, mut w.bin)) }
+        if mat.base_color_tex is .Some(t) { maps.base = .Some(w.images.texture(t, mut w.bin)) }
+        if mat.emissive_tex is .Some(t) { maps.glow = .Some(w.images.texture(t, mut w.bin)) }
+        if mat.normal_tex is .Some(t) { maps.bumps = .Some(w.images.texture(t, mut w.bin)) }
+        if mat.surface_tex is .Some(t) { maps.surface = .Some(w.images.texture(t, mut w.bin)) }
     }
-    .Some(w.materials.ensure(material_json(mat, p.see_through, base, glow, mut w.used), ()))
+    .Some(w.materials.ensure(material_json(mat, p.see_through, maps, mut w.used), ()))
 }
 priv fn GlbWriter.add_unused(mut w: GlbWriter, m: sc.Mesh, mut from: u64, to: u64) {
     while from < to {
-        let _ = w.materials.ensure(material_json(m.materials[from], false, .None, .None, mut w.used), ())
+        let _ = w.materials.ensure(material_json(m.materials[from], false, Maps {}, mut w.used), ())
         from += 1
     }
 }

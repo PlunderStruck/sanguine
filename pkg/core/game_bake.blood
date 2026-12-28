@@ -1,0 +1,297 @@
+/// Writing the look of the full model into the textures of its light version.
+namespace sc.game
+
+/// A part of the full model as the light one asks it: where its skin is, which way it looks, and what it is made of.
+priv struct Fine {
+    tris: Vec<[sc.V3; 3]>
+    normals: Vec<[sc.V3; 3]>
+    mats: Vec<u16>
+    /// Colours of the corners, as they are shown. Empty when the part has none.
+    tints: Vec<[sc.V3; 3]>
+    places: Vec<[[f32; 2]; 3]>
+    looks: Vec<sc.Material>
+    pictures: Vec<Option<sc.Pixels>>
+    rays: sc.bvh.Rays
+    tree: sc.bvh.Tree
+}
+priv fn v3_of(c: [f32]) -> sc.V3 { sc.v3(c[0].to_f64(), c[1].to_f64(), c[2].to_f64()) }
+priv fn fine_of(m: sc.Mesh, space: sc.export.Space) -> Fine needs { std.tasks.Tasks } {
+    let looks = m.materials.clone()
+    looks.push(sc.Material.standard())
+    let pictures: Vec<Option<sc.Pixels>> = []
+    for k in looks {
+        let p: Option<sc.Pixels> = .None
+        if k.base_color_tex is .Some(t) { if (try sc.picture_pixels(t.data)) is .Ok(x) { p = .Some(x) } }
+        pictures.push(move p)
+    }
+    let f = Fine { tris: [], normals: [], mats: [], tints: [], places: [], looks, pictures, rays: sc.bvh.rays([]), tree: sc.bvh.build([]) }
+    let shading = m.corner_normals_parallel()
+    let (tinted, wrapped) = (m.faces.any({ x => x.has_colors() }), f.pictures.any({ p => p.is_some() }))
+    let cuts: Vec<[u64; 3]> = []
+    for i in 0..m.faces.len() {
+        let face = m.faces[i]
+        let ring = face.ring.view()
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(i, mut cuts) }
+        let n = shading.of(i)
+        for c in cuts {
+            let p = [space.point(m.verts[ring[c[0]]]), space.point(m.verts[ring[c[1]]]), space.point(m.verts[ring[c[2]]])]
+            let flat = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+            if flat.len_sq() <= 0.0 { continue }
+            let lean: fn(sc.V3, sc.V3) -> sc.V3 = { n, flat => if n.len_sq() > 0.25 && n.dot(flat) > 0.0 { n } else { flat } }
+            let side = flat.normalized()
+            f.tris.push(p)
+            f.normals.push([lean(space.dir(n[c[0]]), side), lean(space.dir(n[c[1]]), side), lean(space.dir(n[c[2]]), side)])
+            f.mats.push(std.num.min(face.mat_id.to_u64(), m.materials.len()).to_u16())
+            if tinted { f.tints.push(if face.has_colors() { [v3_of(face.colors[c[0]]), v3_of(face.colors[c[1]]), v3_of(face.colors[c[2]])] } else { [sc.V3.splat(1.0); 3] }) }
+            if wrapped { f.places.push(if face.has_uvs() { [face.uvs[c[0]], face.uvs[c[1]], face.uvs[c[2]]] } else { [[0.0f32; 2]; 3] }) }
+        }
+    }
+    f.rays = sc.bvh.rays(f.tris)
+    f.tree = sc.bvh.build_wide([sc.tri_box(t) for t in f.tris])
+    f
+}
+/// The place on the full skin that belongs to a place on the light one: the nearest along its direction that looks the same way,
+/// or else the nearest at all.
+priv fn Fine.meet(f: Fine, p: sc.V3, n: sc.V3, reach: f64) -> Option<sc.bvh.Land> {
+    let o = p.add(n.scale(reach))
+    let down = n.scale(-1.0)
+    let best: Option<sc.bvh.Land> = .None
+    let from = 0.0
+    for _ in 0..16 {
+        let .Some(l) = f.rays.first(o, down, from, 2.0 * reach) else { break }
+        let t = f.tris[l.tri.to_u64()]
+        let off = std.f64.abs(l.t - reach)
+        if best is .Some(b) { if off >= std.f64.abs(b.t - reach) { break } }
+        if t[1].sub(t[0]).cross(t[2].sub(t[0])).dot(n) > 0.0 { best = .Some(l) }
+        from = l.t + 1e-7 * reach
+    }
+    if best.is_some() { return best }
+    let near = f.tree.nearest(p, 6.0 * reach) { k =>
+        let t = f.tris[k]
+        let d = sc.closest_on_triangle(p, t[0], t[1], t[2]).sub(p).len_sq()
+        if t[1].sub(t[0]).cross(t[2].sub(t[0])).dot(n) > 0.0 { d } else { 9.0 * d + reach * reach }
+    }
+    let .Some(h) = near else { return .None }
+    let w = if sc.closest_weights(p, f.tris[h.item]) is .Some(x) { x.1 } else { [1.0f64, 0.0, 0.0] }
+    .Some(sc.bvh.Land { t: reach, tri: h.item.to_u32(), u: w[1], v: w[2] })
+}
+@inline priv fn Fine.at(f: Fine, l: sc.bvh.Land) -> sc.V3 { mixed(f.tris[l.tri.to_u64()], l.u, l.v) }
+@inline priv fn Fine.side(f: Fine, l: sc.bvh.Land) -> sc.V3 { mixed(f.normals[l.tri.to_u64()], l.u, l.v).normalized() }
+@inline priv fn mixed(c: [sc.V3; 3], u: f64, v: f64) -> sc.V3 { c[0].scale(1.0 - u - v).add(c[1].scale(u)).add(c[2].scale(v)) }
+
+/// What one pixel shows. Colour and glow are light, the direction is against the light model's skin.
+@derive(Copy) priv struct Dab { color: sc.V3 = sc.ZERO, glow: sc.V3 = sc.ZERO, lean: sc.V3 = sc.ZERO, rough: f64 = 0.0, metal: f64 = 0.0, n: f64 = 0.0 }
+priv fn Fine.dab(f: Fine, l: sc.bvh.Land) -> Dab {
+    let i = l.tri.to_u64()
+    let m = f.mats[i].to_u64()
+    let k: view sc.Material = f.looks[m]
+    let light: fn(sc.V3) -> sc.V3 = { c => sc.v3(sc.trace.to_linear(c.x), sc.trace.to_linear(c.y), sc.trace.to_linear(c.z)) }
+    let shown = v3_of([k.color[0], k.color[1], k.color[2]])
+    if !f.tints.is_empty() { shown = shown.mul(mixed(f.tints[i], l.u, l.v)) }
+    let color = light(shown)
+    if f.pictures[m] is .Some(p) {
+        let t = f.places[i]
+        let across: fn([[f32; 2]; 3], u64, f64, f64) -> f64 = { t, c, u, v => t[0][c].to_f64() * (1.0 - u - v) + t[1][c].to_f64() * u + t[2][c].to_f64() * v }
+        let (x, y) = (across(t, 0, l.u, l.v), 1.0 - across(t, 1, l.u, l.v))
+        color = color.mul(sc.trace.spot(p.rgb, p.width, p.height, (x - std.f64.floor(x)) * p.width.to_f64() - 0.5, (y - std.f64.floor(y)) * p.height.to_f64() - 0.5))
+    }
+    let glow = if k.has_emissive() { light(v3_of([k.emissive[0], k.emissive[1], k.emissive[2]])).scale(k.emissive_strength.to_f64()) } else { sc.ZERO }
+    Dab { color, glow, rough: k.roughness.to_f64(), metal: k.metallic.to_f64(), n: 1.0 }
+}
+
+/// A triangle of the light model on the texture page.
+@derive(Copy) priv struct Tile { uv: [[f64; 2]; 3], p: [sc.V3; 3], n: [sc.V3; 3], t: [sc.V3; 3], hand: f64, part: u32, group: u32 }
+@derive(Copy) priv struct Hit { tile: u32, u: f64, v: f64 }
+priv const NOBODY: Hit = Hit { tile: 0xFFFFFFFF, u: 0.0, v: 0.0 }
+/// Rows of the page worked on by one thread.
+priv const BAND: u64 = 16
+/// Which tile lies under each place of a band of the page, on a grid `fine` times as dense as its pixels.
+priv fn cover(tiles: [Tile], here: [u32], first_row: u64, width: u64, fine: u64) -> Vec<Hit> {
+    let (w, h) = (width * fine, BAND * fine)
+    let out: Vec<Hit> = Vec.filled(w * h, NOBODY)
+    let (top, size) = ((first_row * fine).to_f64(), w.to_f64())
+    for id in here {
+        let t = tiles[id.to_u64()].uv
+        let x = [t[0][0] * size - 0.5, t[1][0] * size - 0.5, t[2][0] * size - 0.5]
+        let y = [t[0][1] * size - 0.5 - top, t[1][1] * size - 0.5 - top, t[2][1] * size - 0.5 - top]
+        let twice = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])
+        if std.f64.abs(twice) < 1e-12 { continue }
+        let least: fn([f64; 3]) -> f64 = { v => std.f64.min(v[0], std.f64.min(v[1], v[2])) }
+        let most: fn([f64; 3]) -> f64 = { v => std.f64.max(v[0], std.f64.max(v[1], v[2])) }
+        let (x0, x1) = (std.f64.max(std.f64.ceil(least(x)), 0.0).to_u64(), std.f64.min(std.f64.floor(most(x)), size - 1.0))
+        let (y0, y1) = (std.f64.max(std.f64.ceil(least(y)), 0.0).to_u64(), std.f64.min(std.f64.floor(most(y)), h.to_f64() - 1.0))
+        if x1 < 0.0 || y1 < 0.0 { continue }
+        for j in y0..y1.to_u64() + 1 { for i in x0..x1.to_u64() + 1 {
+            let (px, py) = (i.to_f64(), j.to_f64())
+            let u = ((px - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (py - y[0])) / twice
+            let v = ((x[1] - x[0]) * (py - y[0]) - (px - x[0]) * (y[1] - y[0])) / twice
+            if u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 { out[j * w + i] = Hit { tile: id, u, v } }
+        } }
+    }
+    out
+}
+/// The tiles that reach into each band.
+priv fn bands(tiles: [Tile], width: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = [Vec<u32>.new() for _ in 0..(width + BAND - 1) / BAND]
+    for i in 0..tiles.len {
+        let t = tiles[i].uv
+        let row: fn(f64, u64) -> u64 = { y, width => std.f64.clamp(y * width.to_f64(), 0.0, width.to_f64() - 1.0).to_u64() / BAND }
+        for b in row(std.f64.min(t[0][1], std.f64.min(t[1][1], t[2][1])) - 1.0 / width.to_f64(), width)..row(std.f64.max(t[0][1], std.f64.max(t[1][1], t[2][1])) + 1.0 / width.to_f64(), width) + 1 { out[b].push(i.to_u32()) }
+    }
+    out
+}
+
+/// For each pixel the one whose look it takes: itself where something lies, else one near by, so that no foreign colour
+/// seeps in when a program blurs the page.
+priv fn spread(there: [bool], width: u64, steps: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let from: Vec<u32> = [if there[i] { i.to_u32() } else { 0xFFFFFFFF } for i in 0..there.len]
+    for _ in 0..steps {
+        let rows = std.tasks.par_map_dynamic(sc.shares(width, 32), 1) { q =>
+            let out: Vec<u32> = Vec.with_capacity((q.1 - q.0) * width)
+            for y in q.0..q.1 { for x in 0..width {
+                let i = y * width + x
+                let k = from[i]
+                if k == 0xFFFFFFFF && x > 0 { k = from[i - 1] }
+                if k == 0xFFFFFFFF && x + 1 < width { k = from[i + 1] }
+                if k == 0xFFFFFFFF && y > 0 { k = from[i - width] }
+                if k == 0xFFFFFFFF && y + 1 < width { k = from[i + width] }
+                out.push(k)
+            } }
+            out
+        }
+        from = []
+        for r in rows { from.append_copy(r) }
+    }
+    from
+}
+
+/// How far a place looks for what takes its light away, in shares of the model's size, and how many ways it looks.
+priv const SHADE_REACH: f64 = 0.07
+priv const SHADE_WAYS: u64 = 40
+/// How much light reaches each place, on a page half as wide.
+priv fn shade(tiles: [Tile], fines: [Option<Fine>], walls: [(str, sc.bvh.Rays)], width: u64, size: f64, reach: f64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let lists = bands(tiles, width)
+    let ways = [sc.v3(std.f64.sqrt((k.to_f64() + 0.5) / SHADE_WAYS.to_f64()) * std.f64.cos(k.to_f64() * 2.399963229728653), std.f64.sqrt((k.to_f64() + 0.5) / SHADE_WAYS.to_f64()) * std.f64.sin(k.to_f64() * 2.399963229728653), std.f64.sqrt(1.0 - (k.to_f64() + 0.5) / SHADE_WAYS.to_f64())) for k in 0..SHADE_WAYS]
+    let far = SHADE_REACH * size
+    let runs = std.tasks.par_map_dynamic([b for b in 0..lists.len()], 1) { b =>
+        let hits = cover(tiles, lists[b], b * BAND, width, 1)
+        let out: Vec<f32> = Vec.with_capacity(hits.len())
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.tile == NOBODY.tile { out.push(-1.0); continue }
+            let t = tiles[h.tile.to_u64()]
+            if fines[t.part.to_u64()] is .Some(f) {
+                let n = mixed(t.n, h.u, h.v).normalized()
+                if f.meet(mixed(t.p, h.u, h.v), n, reach) is .Some(l) {
+                    let up = f.side(l)
+                    let o = f.at(l).add(up.scale(2e-4 * size))
+                    let (a, c) = frame_at(up)
+                    // Each pixel looks round from another start, and a soft blur later evens them out.
+                    let turn = ((b * BAND * width + i) * 2654435761 % 4294967296).to_f64() / 4294967296.0 * std.f64.TAU
+                    let (cos, sin) = (std.f64.cos(turn), std.f64.sin(turn))
+                    let dark = 0.0
+                    let w: view sc.bvh.Rays = walls[t.group.to_u64()].1
+                    for d in ways {
+                        let (x, y) = (d.x * cos - d.y * sin, d.x * sin + d.y * cos)
+                        if w.first(o, a.scale(x).add(c.scale(y)).add(up.scale(d.z)), 0.0, far) is .Some(q) { let e = 1.0 - q.t / far; dark += e }
+                    }
+                    out.push((1.0 - dark / SHADE_WAYS.to_f64()).to_f32())
+                    continue
+                }
+            }
+            out.push(1.0)
+        }
+        out
+    }
+    let all: Vec<f32> = []
+    for r in runs { all.append_copy(r) }
+    all.truncate(width * width)
+    // Even out over the nearest pixels of the same piece.
+    let there = [x >= 0.0 for x in all]
+    let soft: Vec<f32> = Vec.with_capacity(all.len())
+    for y in 0..width { for x in 0..width {
+        let i = y * width + x
+        if !there[i] { soft.push(1.0); continue }
+        let (sum, n) = (0.0f64, 0.0f64)
+        for dy in 0..3u64 { for dx in 0..3u64 {
+            if y + dy == 0 || x + dx == 0 || y + dy > width || x + dx > width { continue }
+            let k = (y + dy - 1) * width + x + dx - 1
+            if there[k] { sum += all[k].to_f64(); n += 1.0 }
+        } }
+        soft.push((sum / n).to_f32())
+    } }
+    let from = spread(there, width, 4)
+    [if k == 0xFFFFFFFF { 1.0f32 } else { soft[k.to_u64()] } for k in from]
+}
+
+/// The three textures of a light model, or four when something glows.
+pub struct Look { pub color: sc.Texture, pub bumps: sc.Texture, pub surface: sc.Texture, pub glow: Option<(sc.Texture, f64)> }
+@inline priv fn byte(x: f64) -> u8 { std.f64.round(255.0 * std.f64.clamp(x, 0.0, 1.0)).to_u8() }
+/// Paint the page. `size` is the model's size and `coarse` how far the light skin may lie from the full one.
+priv fn painted(tiles: [Tile], fines: [Option<Fine>], walls: [(str, sc.bvh.Rays)], width: u64, size: f64, coarse: f64) -> Look needs { std.tasks.Tasks } fails { sc.Error } {
+    let reach = coarse * size
+    let half = std.num.max(width / 2, 32)
+    let open = shade(tiles, fines, walls, half, size, reach)
+    let lists = bands(tiles, width)
+    let runs = std.tasks.par_map_dynamic([b for b in 0..lists.len()], 1) { b =>
+        let hits = cover(tiles, lists[b], b * BAND, width, 2)
+        let out: Vec<Dab> = Vec.with_capacity(BAND * width)
+        for y in 0..BAND { for x in 0..width {
+            let sum = Dab {}
+            for k in 0..4u64 {
+                let h = hits[(2 * y + (k >> 1)) * 2 * width + 2 * x + (k & 1)]
+                if h.tile == NOBODY.tile { continue }
+                let t = tiles[h.tile.to_u64()]
+                let .Some(f) = fines[t.part.to_u64()] else { continue }
+                let n = mixed(t.n, h.u, h.v)
+                let .Some(l) = f.meet(mixed(t.p, h.u, h.v), n.normalized(), reach) else { continue }
+                let d = f.dab(l)
+                // Programs put a direction together as x * tangent + y * bitangent + z * normal, so it is taken apart that way.
+                let a = mixed(t.t, h.u, h.v)
+                let c = n.cross(a).scale(t.hand)
+                let s = f.side(l)
+                let det = a.dot(c.cross(n))
+                let lean = if std.f64.abs(det) > 1e-9 { sc.v3(s.dot(c.cross(n)) / det, a.dot(s.cross(n)) / det, a.dot(c.cross(s)) / det).normalized() } else { sc.v3(0.0, 0.0, 1.0) }
+                if lean.z < 0.05 { lean = sc.v3(lean.x, lean.y, 0.05).normalized() }
+                sum = Dab { color: sum.color.add(d.color), glow: sum.glow.add(d.glow), lean: sum.lean.add(lean), rough: sum.rough + d.rough, metal: sum.metal + d.metal, n: sum.n + 1.0 }
+            }
+            out.push(sum)
+        } }
+        out
+    }
+    let all: Vec<Dab> = Vec.with_capacity(width * width)
+    for r in runs { all.append_copy(r) }
+    let glow = 0.0
+    for d in all { if d.n > 0.0 { glow = std.f64.max(glow, std.f64.max(d.glow.x, std.f64.max(d.glow.y, d.glow.z)) / d.n) } }
+    let from = spread([all[i].n > 0.0 for i in 0..width * width], width, std.num.max(width / 128, 4))
+    let page: Vec<Vec<u8>> = [Vec.with_capacity(4 * width * width) for _ in 0..4u64]
+    for i in 0..width * width {
+        let k = from[i]
+        if k == 0xFFFFFFFF { for j in 0..4u64 { page[j].append_copy(if j == 1 { [128u8, 128, 255, 255] } else if j == 2 { [255u8, 200, 0, 255] } else if j == 0 { [90u8, 90, 90, 255] } else { [0u8, 0, 0, 255] }) }; continue }
+        let d = all[k.to_u64()]
+        let c = d.color.scale(1.0 / d.n)
+        page[0].append_copy([byte(sc.trace.to_display(c.x)), byte(sc.trace.to_display(c.y)), byte(sc.trace.to_display(c.z)), 255])
+        let n = d.lean.normalized()
+        page[1].append_copy([byte(0.5 + 0.5 * n.x), byte(0.5 + 0.5 * n.y), byte(0.5 + 0.5 * n.z), 255])
+        let o = between(open, half, (k.to_u64() % width).to_f64() + 0.5, (k.to_u64() / width).to_f64() + 0.5, width)
+        page[2].append_copy([byte(o), byte(d.rough / d.n), byte(d.metal / d.n), 255])
+        if glow > 0.0 { let g = d.glow.scale(1.0 / (d.n * glow)); page[3].append_copy([byte(sc.trace.to_display(g.x)), byte(sc.trace.to_display(g.y)), byte(sc.trace.to_display(g.z)), 255]) }
+    }
+    let count = if glow > 0.0 { 4u64 } else { 3 }
+    let files = std.tasks.par_map_dynamic([j for j in 0..count], 1) { j => try sc.render.Picture { w: width, h: width, rgba: page[j].clone(), transparent: false }.encode(.Png) }
+    let names = ["color", "bumps", "surface", "glow"]
+    let made: Vec<sc.Texture> = []
+    for f in move files { made.push(sc.Texture { name: names[made.len()].clone(), mime: "image/png", data: (move f)?, sampler: [9729, 9987, 33071, 33071] }) }
+    Look { color: made[0].clone(), bumps: made[1].clone(), surface: made[2].clone(), glow: if glow > 0.0 { .Some((made[3].clone(), glow)) } else { .None } }
+}
+/// A smaller page between its pixels.
+priv fn between(page: [f32], half: u64, x: f64, y: f64, width: u64) -> f64 {
+    let k = half.to_f64() / width.to_f64()
+    let (x, y) = (std.f64.clamp(x * k - 0.5, 0.0, half.to_f64() - 1.0), std.f64.clamp(y * k - 0.5, 0.0, half.to_f64() - 1.0))
+    let (i, j) = (std.f64.floor(x).to_u64(), std.f64.floor(y).to_u64())
+    let (u, v) = (x - i.to_f64(), y - j.to_f64())
+    let (i1, j1) = (std.num.min(i + 1, half - 1), std.num.min(j + 1, half - 1))
+    let at: fn([f32], u64) -> f64 = { p, i => p[i].to_f64() }
+    (at(page, j * half + i) * (1.0 - u) + at(page, j * half + i1) * u) * (1.0 - v) + (at(page, j1 * half + i) * (1.0 - u) + at(page, j1 * half + i1) * u) * v
+}

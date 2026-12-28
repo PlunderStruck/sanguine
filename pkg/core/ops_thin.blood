@@ -1,0 +1,193 @@
+namespace sc.ops
+
+/// A skin on its way to a light one for a game. Unlike [`decimate_mesh`] it keeps no edge for its colour or its sharpness,
+/// because a texture will show those, and it remembers what bones every corner follows. Places are in shares of the model.
+pub struct Thin {
+    pub verts: Vec<sc.V3>
+    pub grips: Vec<sc.rig.Grip>
+    pub tris: Vec<[u64; 3]>
+    /// Which triangles are still there, and how many.
+    pub on: Vec<bool>
+    pub live: u64
+    priv around: Vec<Vec<u64>>
+    priv quadrics: Vec<Quadric>
+    /// How far the bones that a corner follows have slipped.
+    priv slip: Vec<f64>
+    priv alive: Vec<bool>
+    priv age: Vec<u64>
+    priv next: Cheapest
+    /// Errors count this many times.
+    priv weight: f64
+    /// The dearest step so far.
+    priv spent: f64
+}
+/// How far corners go astray when a joint bends that they do not follow quite right, against the way between them.
+priv const BEND: f64 = 0.35
+
+/// `weight` above 1 keeps more of this skin than of others.
+pub fn thin_of(move verts: Vec<sc.V3>, tris: [[u64; 3]], move grips: Vec<sc.rig.Grip>, weight: f64) -> sc.ops.Thin {
+    let n = verts.len()
+    let t = sc.ops.Thin { verts: move verts, grips: move grips, tris: [], on: [], live: 0, around: [Vec.with_capacity(8) for _ in 0..n], quadrics: Vec.filled(n, NO_PLANES), slip: Vec.filled(n, 0.0), alive: Vec.filled(n, true), age: Vec.filled(n, 0), next: Cheapest { rungs: [] }, weight: weight * weight, spent: 0.0 }
+    for ids in tris {
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] { continue }
+        for v in ids { t.around[v].push(t.tris.len()) }
+        t.tris.push(ids)
+        t.on.push(true)
+    }
+    t.live = t.tris.len()
+    for i in 0..t.tris.len() {
+        let ids = t.tris[i]
+        let across = tri_normal(t.verts, ids)
+        let q = plane_quadric(across.normalized(), t.verts[ids[0]], 0.5 * across.len())
+        for v in ids { t.quadrics[v] = quadric_sum(t.quadrics[v], q) }
+        // An open border may slide along itself, but not off.
+        for k in 0..3u64 {
+            let (a, b) = (ids[k], ids[(k + 1) % 3])
+            if t.beside(a, b) != 1 { continue }
+            let along = t.verts[b].sub(t.verts[a])
+            let e = plane_quadric(along.cross(across).normalized(), t.verts[a], along.len_sq())
+            t.quadrics[a] = quadric_sum(t.quadrics[a], e)
+            t.quadrics[b] = quadric_sum(t.quadrics[b], e)
+        }
+    }
+    let first: Vec<Cheap> = []
+    for i in 0..t.tris.len() { for k in 0..3u64 {
+        let e = sc.edge_key(t.tris[i][k], t.tris[i][(k + 1) % 3])
+        if !(t.around[e.0].find({ x => corner_at(t.tris[x], e.1).is_some() }) == .Some(i)) { continue }
+        first.push(Cheap { cost: t.meet(e.0, e.1).cost, u: e.0, v: e.1, age: 0 })
+    } }
+    t.next = cheapest([first])
+    t
+}
+/// How many triangles there are at an edge.
+priv fn Thin.beside(t: sc.ops.Thin, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for x in t.around[a] { if corner_at(t.tris[x], b).is_some() { n += 1 } }
+    n
+}
+priv fn unlike(a: sc.rig.Grip, b: sc.rig.Grip) -> f64 {
+    let sum = 0.0
+    for k in 0..4u64 { if a.share[k] > 0.0 { let o = 0.0; for j in 0..4u64 { if b.share[j] > 0.0 && b.bones[j] == a.bones[k] { o = b.share[j].to_f64() } }; sum += std.f64.max(a.share[k].to_f64() - o, 0.0) } }
+    sum
+}
+/// The best place for both ends of an edge, what it costs, and how far along the edge it is.
+priv struct Meet { cost: f64, at: sc.V3, along: f64, slip: f64 }
+priv fn Thin.meet(t: sc.ops.Thin, u: u64, v: u64) -> Meet {
+    let (a, b) = (t.verts[u], t.verts[v])
+    let q = quadric_sum(t.quadrics[u], t.quadrics[v])
+    let way = b.sub(a)
+    let long = way.len_sq()
+    let best = Meet { cost: quadric_at(q, a), at: a, along: 0.0, slip: 0.0 }
+    let other: fn(mut Meet, Quadric, sc.V3, f64) -> () = { best, q, p, along => let c = quadric_at(q, p); if c < best.cost { best = Meet { cost: c, at: p, along, slip: 0.0 } } }
+    other(mut best, q, b, 1.0)
+    other(mut best, q, a.lerp(b, 0.5), 0.5)
+    if quadric_best(q) is .Some(p) {
+        let along = std.f64.clamp(p.sub(a).dot(way) / std.f64.max(long, 1e-300), 0.0, 1.0)
+        if a.add(way.scale(along)).sub(p).len_sq() <= long { other(mut best, q, p, along) }
+    }
+    let apart = unlike(t.grips[u], t.grips[v])
+    best.slip = std.f64.max(t.slip[u], t.slip[v]) + BEND * apart * std.f64.sqrt(long) * std.f64.max(best.along, 1.0 - best.along)
+    let area = q.xx + q.yy + q.zz
+    best.cost = t.weight * (best.cost + area * best.slip * best.slip + 1e-7 * area * long + 1e-14 * long)
+    best
+}
+/// Whether the skin stays a proper skin when the ends of an edge meet.
+priv fn Thin.joins(t: sc.ops.Thin, u: u64, v: u64, mut near_u: Vec<(u64, u64)>, mut near_v: Vec<(u64, u64)>) -> bool {
+    let around: fn(sc.ops.Thin, u64, mut Vec<(u64, u64)>) -> () = { t, a, near =>
+        near.clear()
+        for x in t.around[a] { for w in t.tris[x] { if w != a { if near.find_index({ y => y.0 == w }) is .Some(i) { near[i].1 += 1 } else { near.push((w, 1)) } } } }
+    }
+    around(t, u, mut near_u)
+    around(t, v, mut near_v)
+    let sides = if near_u.find_index({ y => y.0 == v }) is .Some(i) { near_u[i].1 } else { 0 }
+    if sides == 0 || sides > 2 { return false }
+    let common: u64 = 0
+    for x in near_u { if x.0 != v && near_v.any({ y => y.0 == x.0 }) { common += 1 } }
+    if common != sides { return false }
+    // Two borders must not grow together, and a pyramid must not fold flat.
+    if sides == 2 && near_u.any({ x => x.1 == 1 }) && near_v.any({ x => x.1 == 1 }) { return false }
+    !(near_u.len() == 3 && near_v.len() == 3)
+}
+priv fn Thin.keeps_sides(t: sc.ops.Thin, u: u64, v: u64, to: sc.V3) -> bool {
+    for end in [u, v] { for x in t.around[end] {
+        let ids = t.tris[x]
+        if corner_at(ids, u).is_some() && corner_at(ids, v).is_some() { continue }
+        let p = [if w == end { to } else { t.verts[w] } for w in ids]
+        let new = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        let old = tri_normal(t.verts, ids)
+        let long = std.f64.max(p[1].sub(p[0]).len_sq(), std.f64.max(p[2].sub(p[1]).len_sq(), p[0].sub(p[2]).len_sq()))
+        if new.dot(old) <= 0.2 * new.len() * old.len() || new.len() < 0.02 * long && new.len() * long < old.len() * long { return false }
+    } }
+    true
+}
+/// Take the cheapest steps until the next one costs more than `most`. `steps` gets the price of each, never falling, and how
+/// many triangles it took away.
+pub fn Thin.run(mut t: sc.ops.Thin, most: f64, mut steps: Vec<(f64, u64)>) {
+    let (near_u, near_v): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+    while pop_cheapest(mut t.next) is .Some(e) {
+        let (u, v) = (e.u, e.v)
+        if !t.alive[u] || !t.alive[v] || t.age[u] + t.age[v] != e.age { continue }
+        if e.cost > most { add_cheap(mut t.next, e); return }
+        if !t.joins(u, v, mut near_u, mut near_v) { continue }
+        let s = t.meet(u, v)
+        if !t.keeps_sides(u, v, s.at) { continue }
+        t.spent = std.f64.max(t.spent, e.cost)
+        let sum: Vec<(u64, f64)> = []
+        t.grips[u].pour(1.0 - s.along, mut sum)
+        t.grips[v].pour(s.along, mut sum)
+        t.grips[u] = sc.rig.grip_of(move sum)
+        let gone: u64 = 0
+        let list = t.around[v].clone()
+        for x in list {
+            if corner_at(t.tris[x], u).is_some() {
+                t.on[x] = false
+                gone += 1
+                for w in t.tris[x] { if w != v { drop_from(mut t.around[w], x) } }
+            } else {
+                let k = corner_at(t.tris[x], v) ?? 0
+                t.tris[x][k] = u
+                t.around[u].push(x)
+            }
+        }
+        t.around[v] = []
+        t.alive[v] = false
+        t.verts[u] = s.at
+        t.slip[u] = s.slip
+        t.quadrics[u] = quadric_sum(t.quadrics[u], t.quadrics[v])
+        t.age[u] += 1
+        t.live -= gone
+        steps.push((t.spent, gone))
+        t.renew(u, near_u, near_v, v)
+    }
+}
+/// Price the edges at a corner that has moved.
+priv fn Thin.renew(mut t: sc.ops.Thin, u: u64, near_u: [(u64, u64)], near_v: [(u64, u64)], gone: u64) {
+    for k in 0..near_u.len + near_v.len {
+        let w = if k < near_u.len { near_u[k].0 } else { near_v[k - near_u.len].0 }
+        if w == u || w == gone || k >= near_u.len && near_u.any({ y => y.0 == w }) || !t.alive[w] { continue }
+        let e = sc.edge_key(u, w)
+        add_cheap(mut t.next, Cheap { cost: t.meet(e.0, e.1).cost, u: e.0, v: e.1, age: t.age[u] + t.age[w] })
+    }
+}
+/// The highest price at which all of these together come down to `goal` triangles, or without end when they cannot.
+pub fn price_for(skins: [sc.ops.Thin], goals: [u64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let runs = std.tasks.par_map_dynamic([i for i in 0..skins.len], 1) { i =>
+        let steps: Vec<(f64, u64)> = []
+        let t = skins[i].clone()
+        t.run(std.f64.INFINITY, mut steps)
+        steps
+    }
+    let all: Vec<(f64, u64)> = []
+    for r in runs { all.append_copy(r) }
+    all.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let start: u64 = 0
+    for t in skins { start += t.live }
+    let out: Vec<f64> = []
+    for goal in goals {
+        let left = start
+        let price = 0.0
+        for s in all { if left <= goal { break }; left -= s.1; price = s.0 }
+        out.push(price)
+    }
+    out
+}

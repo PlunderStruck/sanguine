@@ -96,6 +96,16 @@ There are two ways to make a picture, and both run on the processor.
 - `pkg/core/render` draws previews and SVG drawings: quick, with edges, a ruler or a cut.
 - `pkg/core/trace` makes photos. It follows light from the camera through the scene, many paths for each pixel. Glass, metal, wax and soft shadows come from that. More paths mean less grain and more time. At the end `clean.blood` takes out the grain that is left: each pixel becomes a mean of the ones around it that look the same but for their grain.
 
+## Bones and games
+
+`rig.blood` holds what a script says: bones, what follows them, poses, movements. `rig_pose.blood` works out where the bones go. Hands and feet that must be somewhere bend the limb above them, and a thing that is held turns the hand.
+
+**Which skin follows which bone.** Each place on the skin takes warmth from the bone it can see through the inside of the body, and the warmth spreads along the skin. Thick limbs reach farther, so a belly follows the spine and not the arm beside it. A place follows up to four bones, as game engines want it, and what a fifth would have is taken from all, so that nothing jumps. Long triangles round a joint are split first.
+
+**What is wrong in a pose.** `rig_checks.blood` compares each pose with the model at rest: skin that is pulled, folds or crumples, parts that go into each other or come apart, joints past what a body can do, feet off the ground.
+
+**The light version.** `game.blood` drops what nobody can see in any pose, then takes away edges, the cheapest first, over all parts at once. Joints keep enough triangles to bend. `game_bake.blood` then looks up from each point of the light mesh to the full one and writes colour, bumps, shadow, roughness and metal into one set of textures.
+
 ## Programs
 
 - `sanguine` runs a script in its own process and ends.

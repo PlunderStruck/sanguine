@@ -43,6 +43,7 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--report-disjoint` | off | Also list pairs that do not touch |
 | `--pivot WHERE` | `origin` | Origin of the parts in a GLB file: `origin`, `center` or `base` |
 | `--smooth DEG` | 35 | Edges flatter than this look round. 0 shows all edges |
+| `--game` | off | Write the light version that `game()` in the script describes, as `.glb` with bones and movements, and `NAME_lod1.glb` and so on for far away |
 | `--callouts` | off | Write bores and hole circles into the drawing |
 | `--fit SPEC` | none | Write a fit next to a bore, as `H7` or `20=H7`. Can be repeated |
 | `--no-fs` | files may be read | Scripts read nothing from the disk |
@@ -58,6 +59,8 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--size PX` or `WxH` | 512 | Size in pixels, such as `800` or `1200x800`. Each side from 128 to 2048 |
 | `--mode MODE` | `shaded` | See below |
 | `--paths N` | 64 | Only for photos: paths of light for each pixel. The grain that is left is taken out at the end. With more paths, fine detail in dark and glossy places gets truer |
+| `--light LIGHT` | `studio` | Only for photos. `studio` is bright and even, with lamps that stand round the whole model. `portrait` is soft light from beside the camera, a bright edge from behind and a dark background. It goes where the camera goes, so it suits people, animals and close-ups |
+| `--pose POSE` | at rest | The model in a pose, or at one moment of a movement such as `walk@0.4` |
 | `--aa` | off | Smoother edges in the modes other than `photo` |
 | `--camera FILE` | none | Only `render`: a camera from a JSON file |
 | `--turntable N` | none | Only `render`: N pictures around the model, into the folder `--out` |
@@ -106,6 +109,13 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--at X,Y,Z`, `--span LEN` | The middle of the picture, and how much it shows |
 | `--pick X,Y` | Which part is at this pixel, where, and the way its skin looks. May be given more than once |
 | `--before OLD.sang` | Three rows: before, after, and what moved, red out and blue in |
+| `--photo FILE` | A PNG or JPEG of the real thing: the photo, the model seen the same way, and both in one with the model's edges in red. Takes one `--from`. All pixels, also those of `--zoom` and `--pick`, are then pixels of the photo |
+| `--match PX,PY,X,Y,Z` | The same place in the photo and on the model. Two or more lay the model over the photo. The answer says how far off each is, and the `by=` that moves it there |
+| `--line PX,PY` | A place on a line drawn along an edge in the photo, such as a jaw or a roof. Give it once for each place, in order. The answer says how far the model's edge is from the line at each, where that is on the model, and the `by=` that closes the gap |
+| `--lay SCALE,ROLL,X,Y` | Lays the model over the photo as an earlier answer did, without `--match` |
+| `--pose NAMES` | Poses, movements (four moments each) or single moments such as `walk@0.4`, one beside the other. Says what is wrong in them |
+| `--bones`, `--weights BONE`, `--strain` | Paints which skin follows which bone, how much of it follows this one, or where it is stretched. Goes with `--pose` |
+| `--game` | The full model beside the light versions that `game()` describes, and their triangles |
 | `--part NAME` | One part alone |
 | `--color`, `--wire` | With its own colours, or with its triangles |
 | `--size PX` | Width of each view |
@@ -134,7 +144,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 
 ## `spec`
 
-`sanguine spec` prints the language on one page. `sanguine spec TOPIC` or `--topic TOPIC` prints a chapter: `patterns`, `look`, `deform`, `curves`, `forms`, `uv`, `remesh`, `scene`, `stdlib` or `limits`. `--dialect compact` prints the short dialect, and `--gbnf` a grammar for [language models whose output can be held to one](../how-to/connect-ai-agents.md#hold-a-local-model-to-the-grammar).
+`sanguine spec` prints the language on one page. `sanguine spec TOPIC` or `--topic TOPIC` prints a chapter: `patterns`, `look`, `deform`, `curves`, `forms`, `hair`, `rig`, `uv`, `remesh`, `scene`, `stdlib` or `limits`. `--dialect compact` prints the short dialect, and `--gbnf` a grammar for [language models whose output can be held to one](../how-to/connect-ai-agents.md#hold-a-local-model-to-the-grammar).
 
 ## Exit codes
 

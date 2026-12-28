@@ -1,0 +1,336 @@
+/// What is wrong with a skeleton or a pose, said so that it can be mended: what, where, and what to write instead.
+namespace sc.rig
+
+/// A model with its skeleton, ready to be posed.
+pub struct Figure { pub rig: sc.rig.Rig, pub parts: Vec<sc.render.Shown>, pub skin: sc.rig.Skin }
+pub fn Rig.figure(r: sc.rig.Rig, move parts: Vec<sc.render.Shown>) -> sc.rig.Figure needs { std.tasks.Tasks } fails { sc.Error } {
+    let finer = std.tasks.par_map_dynamic([i for i in 0..parts.len()], 1) { i => try r.bendable(parts[i].name, parts[i].mesh) }
+    let i: u64 = 0
+    for one in move finer { if (move one)? is .Some(m) { parts[i].mesh = m.clone() }; i += 1 }
+    let skin = r.skin(parts)?
+    sc.rig.Figure { rig: r.clone(), parts: move parts, skin: move skin }
+}
+pub fn Figure.posed(f: sc.rig.Figure, s: sc.rig.Stand) -> Vec<sc.render.Shown> needs { std.tasks.Tasks } {
+    [sc.render.Shown { name: f.parts[i].name.clone(), mesh: f.rig.carried(f.parts[i].mesh, f.skin.grips[i], s) } for i in 0..f.parts.len()]
+}
+
+priv fn place(f: sc.rig.Figure, p: sc.V3) -> str { sc.render.point_text(p, 0.002 * f.rig.height()) }
+priv fn size(f: sc.rig.Figure, x: f64) -> str { sc.render.length_text(x, 0.001 * f.rig.height()) }
+priv fn bone_list(r: sc.rig.Rig, bones: [(u64, f64)]) -> str {
+    let shown = [b for b in bones if b.1 >= 0.05]
+    if shown.len() == 1 { return r.bones[shown[0].0].name.clone() }
+    let out = std.text.join(["${r.bones[shown[i].0].name} ${sc.num(std.f64.round(100.0 * shown[i].1))}%" for i in 0..std.num.min(shown.len(), 4)], ", ")
+    if shown.len() > 4 { "$out, +${shown.len() - 4} more" } else { out }
+}
+/// All triangles of some parts, and which part each is of.
+priv struct Wall { rays: sc.bvh.Rays, tree: sc.bvh.Tree, tris: Vec<[sc.V3; 3]> }
+priv fn wall_of(move tris: Vec<[sc.V3; 3]>) -> Wall { Wall { rays: sc.bvh.rays(tris), tree: sc.bvh.build([sc.tri_box(t) for t in tris]), tris: move tris } }
+priv fn facing(t: [sc.V3; 3]) -> sc.V3 { t[1].sub(t[0]).cross(t[2].sub(t[0])) }
+/// How far out of the solid a point lies along a ray, or `.None` when it is not inside.
+priv fn Wall.out(w: Wall, p: sc.V3, dir: sc.V3) -> Option<f64> {
+    if w.rays.first(p, dir, 1e-9, std.f64.INFINITY) is .Some(h) && facing(w.tris[h.tri.to_u64()]).dot(dir) > 0.0 { .Some(h.t) } else { .None }
+}
+priv fn Wall.inside(w: Wall, p: sc.V3) -> bool {
+    let votes: u64 = 0
+    for d in [sc.v3(0.13, 0.98, 0.11), sc.v3(-0.97, 0.12, 0.2), sc.v3(0.21, -0.17, 0.96)] { if w.out(p, d).is_some() { votes += 1 } }
+    votes >= 2
+}
+priv fn Wall.nearest(w: Wall, p: sc.V3) -> (f64, sc.V3, u64) {
+    let near = w.tree.nearest(p, std.f64.INFINITY) { k => sc.closest_on_triangle(p, w.tris[k][0], w.tris[k][1], w.tris[k][2]).sub(p).len_sq() }
+    let .Some(h) = near else { return (std.f64.INFINITY, p, 0) }
+    let t = w.tris[h.item]
+    let q = sc.closest_on_triangle(p, t[0], t[1], t[2])
+    (q.sub(p).len(), q, h.item)
+}
+/// Below zero inside.
+priv fn Wall.apart(w: Wall, p: sc.V3) -> f64 { let (d, q, k) = w.nearest(p); if p.sub(q).dot(facing(w.tris[k])) < 0.0 { -d } else { d } }
+
+priv fn Rig.children(r: sc.rig.Rig, i: u64) -> u64 { [b.name.clone() for b in r.bones if b.parent == .Some(i)].len() }
+/// How a skeleton sits in its model.
+pub fn Figure.notes(f: sc.rig.Figure) -> Vec<str> {
+    let r = f.rig
+    let out: Vec<str> = []
+    if r.bones.is_empty() { return out }
+    for b in r.binds { if !f.parts.any({ p => p.name == b.part }) { out.push("bind(\"${b.part}\", ..): there is no part '${b.part}', so it does nothing") } }
+    for h in f.skin.held { if h.guessed { out.push("'${h.part}' has no bind(), guessed: ${bone_list(r, h.bones)}") } }
+    let all: Vec<[sc.V3; 3]> = []
+    for p in f.parts { if p.mesh.hairs == 0 { let (t, _) = corners_of(p.mesh); all.append_move(move t) } }
+    if all.is_empty() { return out }
+    let w = wall_of(move all)
+    for i in 0..r.bones.len() {
+        let b = r.bones[i]
+        // A bone that carries a thing may turn anywhere.
+        if b.held || !f.skin.held.any({ h => h.bones.any({ x => x.0 == i && x.1 >= 0.05 }) }) { continue }
+        let .Some(up) = b.parent else { continue }
+        if !w.inside(b.from) {
+            let (d, q, k) = w.nearest(b.from)
+            let in = facing(w.tris[k]).normalized().neg()
+            let deep = w.out(q.add_scaled(in, 1e-6 * r.height()), in) ?? 0.0
+            if d > 0.01 * r.height() { out.push("the joint of '${b.name}' at ${place(f, b.from)} is ${size(f, d)} outside the body; the middle of the nearest limb is at ${place(f, q.add_scaled(in, 0.5 * deep))}") }
+            continue
+        }
+        // Along a limb the joint belongs in the middle. Where limbs meet a body there is no middle to speak of.
+        if r.bones[up].parent.is_none() || r.children(up) != 1 { continue }
+        let way = b.to.sub(b.from).normalized().add(r.bones[up].to.sub(r.bones[up].from).normalized())
+        if way.len() < 1e-6 { continue }
+        let u = sc.ortho_ref_dir(way.normalized(), .None)
+        let v = way.normalized().cross(u)
+        let (off, wide, whole, thin, thick) = (sc.ZERO, 0.0f64, true, std.f64.INFINITY, 0.0f64)
+        for k in 0..6u64 {
+            let a = std.f64.PI * k.to_f64() / 6.0
+            let d = u.scale(std.f64.cos(a)).add(v.scale(std.f64.sin(a)))
+            if w.out(b.from, d) is .Some(x) && w.out(b.from, d.neg()) is .Some(y) { off = off.add_scaled(d, (x - y) / 6.0); wide += (x + y) / 12.0; thin = std.f64.min(thin, x + y); thick = std.f64.max(thick, x + y) } else { whole = false }
+        }
+        if whole && thick < 1.8 * thin && off.len() > 0.45 * wide { out.push("the joint of '${b.name}' at ${place(f, b.from)} is near the skin; the middle of the limb is at ${place(f, b.from.add(off))}") }
+    }
+    out
+}
+/// Where the bone above `i` should point so that `i` need not bend. A hand round a bar may come to it from any side, so then it is
+/// the nearest of those.
+fn Rig.easier(r: sc.rig.Rig, s: sc.rig.Stand, i: u64, limb: sc.V3) -> sc.V3 {
+    let straight = s.turns[i].turn(limb)
+    let .Some(h) = r.bones.find_index({ b => b.held && b.parent == .Some(i) }) else { return straight }
+    let bar = s.turns[h].turn(r.bones[h].to.sub(r.bones[h].from)).normalized()
+    let now = s.turns[r.bones[i].parent ?? i].turn(limb)
+    let side = now.sub(bar.scale(now.dot(bar)))
+    let along = straight.dot(bar)
+    if side.len() < 1e-6 { straight } else { bar.scale(along).add(side.normalized().scale(std.f64.sqrt(std.f64.max(1.0 - along * along, 0.0)))) }
+}
+
+/// Something wrong in a pose. The larger `bad`, the worse; `key` tells which findings are the same at other moments.
+pub struct Flaw { pub key: str, pub bad: f64, pub text: str, pub at: sc.V3 }
+/// How the corners of a part are pulled: 1 is as at rest, 2 twice as long, 0 flat.
+priv fn pull(rest: [sc.V3; 3], now: [sc.V3; 3]) -> (f64, f64) {
+    let long = 0.0
+    for k in 0..3u64 { let a = rest[(k + 1) % 3].sub(rest[k]).len(); if a > 0.0 { long = std.f64.max(long, now[(k + 1) % 3].sub(now[k]).len() / a) } }
+    let a = facing(rest).len()
+    (long, if a > 0.0 { facing(now).len() / a } else { 1.0 })
+}
+/// How far a posed triangle leans from where the bones turn it: 1 not at all, 0 a right angle.
+priv fn off_shade(s: sc.rig.Stand, grips: [sc.rig.Grip], ids: [u64; 3], rest: [sc.V3; 3], now: [sc.V3; 3]) -> f64 {
+    let (n, m) = (facing(rest), facing(now))
+    if !(n.len_sq() > 0.0) || !(m.len_sq() > 0.0) { return 1.0 }
+    let to = sc.ZERO
+    for v in ids { let g = grips[v]; for j in 0..4u64 { if g.share[j] > 0.0 { to = to.add_scaled(s.turns[g.bones[j].to_u64()].turn(n), g.share[j].to_f64()) } } }
+    if to.len_sq() > 0.0 { to.normalized().dot(m.normalized()) } else { 1.0 }
+}
+/// By how much the side that grows the most gets longer.
+fn grown(rest: [sc.V3; 3], now: [sc.V3; 3]) -> f64 {
+    let most = 0.0
+    for k in 0..3u64 { most = std.f64.max(most, now[(k + 1) % 3].sub(now[k]).len() - rest[(k + 1) % 3].sub(rest[k]).len()) }
+    most
+}
+/// How strained each corner of a part is: 0 at rest, 1 at twice the length or folded flat.
+pub fn strain(rest: sc.Mesh, now: sc.Mesh) -> Vec<f64> {
+    let (a, ids) = corners_of(rest)
+    let sum: Vec<(f64, f64)> = Vec.filled(rest.verts.len(), (0.0, 0.0))
+    for i in 0..a.len() {
+        let t = [now.verts[ids[i][0]], now.verts[ids[i][1]], now.verts[ids[i][2]]]
+        let (long, flat) = pull(a[i], t)
+        let area = facing(a[i]).len()
+        let s = std.f64.clamp(std.f64.max(long - 1.15, 0.6 - flat), 0.0, 1.0)
+        for k in ids[i] { sum[k].0 += s * area; sum[k].1 += area }
+    }
+    [if s.1 > 0.0 { s.0 / s.1 } else { 0.0 } for s in sum]
+}
+/// Look for what a pose does wrong: skin pulled or folded, parts pushed into each other or torn apart, feet off the ground.
+pub fn Figure.flaws(f: sc.rig.Figure, s: sc.rig.Stand, now: [sc.render.Shown]) -> Vec<sc.rig.Flaw> needs { std.tasks.Tasks } {
+    let r = f.rig
+    let tall = r.height()
+    let out: Vec<sc.rig.Flaw> = []
+    let main: fn(sc.rig.Rig, sc.rig.Grip) -> str = { r, g => if g.share[1] >= 0.15 { "${r.bones[g.bones[0].to_u64()].name}, ${r.bones[g.bones[1].to_u64()].name}" } else { r.bones[g.bones[0].to_u64()].name.clone() } }
+    for i in 0..f.parts.len() {
+        if f.parts[i].mesh.hairs > 0 { continue }
+        let (a, ids) = corners_of(f.parts[i].mesh)
+        let (long_area, flat_area, long, flat, long_at, flat_at) = (0.0f64, 0.0f64, 0.0f64, 1.0f64, 0u64, 0u64)
+        let pulled = 0.0
+        let (rough_area, rough, rough_at) = (0.0f64, 0.0f64, 0u64)
+        for k in 0..a.len() {
+            let t = [now[i].mesh.verts[ids[k][0]], now[i].mesh.verts[ids[k][1]], now[i].mesh.verts[ids[k][2]]]
+            let (x, y) = pull(a[k], t)
+            let area = 0.5 * facing(a[k]).len()
+            if x > 2.2 && grown(a[k], t) > 0.02 * tall { long_area += area; pulled += area * std.f64.min(x, 9.0); if area * x > long { long = area * x; long_at = k } }
+            if y < 0.12 { flat_area += area; if y < flat { flat = y; flat_at = k } }
+            let bent = off_shade(s, f.skin.grips[i], ids[k], a[k], t)
+            if bent < 0.5 { rough_area += area; if area * (1.0 - bent) > rough { rough = area * (1.0 - bent); rough_at = k } }
+        }
+        let name = f.parts[i].name
+        if long_area > 1e-3 * tall * tall {
+            let g = f.skin.grips[i][ids[long_at][0]]
+            let at = a[long_at][0].add(a[long_at][1]).add(a[long_at][2]).scale(1.0 / 3.0)
+            out.push(sc.rig.Flaw { key: "long:$name", bad: pulled / (tall * tall), at: s.of(r, g, at), text: "'$name' is pulled to ${sc.fixed(pulled / long_area, 1)} times its length at ${place(f, at)} (${main(r, g)})" })
+        }
+        if flat_area > 1.5e-3 * tall * tall {
+            let g = f.skin.grips[i][ids[flat_at][0]]
+            let at = a[flat_at][0]
+            out.push(sc.rig.Flaw { key: "flat:$name", bad: 0.5 * flat_area / (tall * tall), at: s.of(r, g, at), text: "'$name' folds flat at ${place(f, at)} (${main(r, g)})" })
+        }
+        if rough_area > 1.5e-3 * tall * tall {
+            let g = f.skin.grips[i][ids[rough_at][0]]
+            let at = a[rough_at][0]
+            out.push(sc.rig.Flaw { key: "rough:$name", bad: 0.5 * rough_area / (tall * tall), at: s.of(r, g, at), text: "'$name' crumples at ${place(f, at)} (${main(r, g)}); look close with color weights:${r.bones[g.bones[0].to_u64()].name} and even it out with weight()" })
+        }
+    }
+    for i in 0..r.bones.len() {
+        let b = r.bones[i]
+        let .Some(p) = b.parent else { continue }
+        let q = s.local(r, i)
+        let deg: fn(f64) -> f64 = { x => std.f64.abs(x) * 180.0 / std.f64.PI }
+        let whole: fn(f64) -> str = { x => sc.num(std.f64.round(x)) }
+        if b.held {
+            // A round handle may spin in the grip. It slips when it leaves its own line.
+            let (_, off) = sc.rig.twist_and_bend(q, b.to.sub(b.from).normalized())
+            if deg(off) > 6.0 { out.push(sc.rig.Flaw { key: "slip:${b.name}", bad: 0.05 + deg(off) / 1000.0, at: s.joints[i], text: "'${b.name}' turns ${whole(deg(off))} degrees in the grip of ${r.bones[p].name}, so it slips; use aim= for it instead of turn=" }) }
+            continue
+        }
+        let ends = ["Hand", "Foot", "Head", "Neck"].any({ e => b.name.ends_with(e) })
+        let limb = r.bones[p].to.sub(r.bones[p].from).normalized()
+        let (twist, bend) = sc.rig.twist_and_bend(q, limb)
+        let most = if b.name.ends_with("Hand") { 50.0 } else if ends { 65.0 } else { 155.0 }
+        if deg(bend) > most {
+            let best = r.easier(s, i, limb)
+            out.push(sc.rig.Flaw { key: "bend:${b.name}", bad: 0.1 + deg(bend) / 500.0, at: s.joints[i], text: "${b.name} is bent ${whole(deg(bend))} degrees against ${r.bones[p].name}, and ${whole(most)} is about the most; aim ${r.bones[p].name} nearer to (${sc.fixed(best.x, 2)}, ${sc.fixed(best.y, 2)}, ${sc.fixed(best.z, 2)})" })
+        }
+        if ends && deg(twist) > 80.0 { out.push(sc.rig.Flaw { key: "twist:${b.name}", bad: 0.05 + deg(twist) / 1000.0, at: s.joints[i], text: "${b.name} is twisted ${whole(deg(twist))} degrees against ${r.bones[p].name}; roll ${r.bones[p].name} along with it" }) }
+    }
+    f.meetings(now, mut out)
+    let (low, was) = (std.f64.INFINITY, std.f64.INFINITY)
+    let (part, at, grip) = ("", sc.ZERO, sc.rig.Grip {})
+    for i in 0..now.len() { for k in 0..now[i].mesh.verts.len() {
+        was = std.f64.min(was, f.parts[i].mesh.verts[k].z)
+        if now[i].mesh.verts[k].z < low { low = now[i].mesh.verts[k].z; part = now[i].name.clone(); at = now[i].mesh.verts[k]; grip = f.skin.grips[i][k] }
+    } }
+    if low < was - 0.012 * tall { out.push(sc.rig.Flaw { key: "ground", bad: 0.2 + (was - low) / tall, at, text: "'$part' (${main(r, grip)}) goes ${size(f, was - low)} below the ground; reach= holds a foot in place" }) }
+    if low > was + 0.012 * tall { out.push(sc.rig.Flaw { key: "air", bad: 0.0005, at, text: "nothing touches the ground, the lowest is ${size(f, low - was)} above it (right in a jump)" }) }
+    out.sort_by { (a: sc.rig.Flaw, b: sc.rig.Flaw) -> Ordering => if a.bad != b.bad { if a.bad > b.bad { .Less } else { .Greater } } else { a.key.cmp(b.key) } }
+    out
+}
+/// The place a point of the resting skin goes to.
+pub fn Stand.of(s: sc.rig.Stand, r: sc.rig.Rig, g: sc.rig.Grip, p: sc.V3) -> sc.V3 { r.carry(s, g, p) }
+
+/// So many corners of a part are asked about.
+priv const ASKED: u64 = 1500
+/// Of one piece: how many places touch something at rest, how many of them let go, and the farthest.
+@derive(Copy) priv struct Loose { near: u64 = 0, lost: u64 = 0, far: f64 = 0.0, by: u64 = 0, at: u64 = 0 }
+/// Parts that run into each other or come apart, against how they are at rest.
+priv fn Figure.meetings(f: sc.rig.Figure, now: [sc.render.Shown], mut out: Vec<sc.rig.Flaw>) needs { std.tasks.Tasks } {
+    let tall = f.rig.height()
+    let solid = [i for i in 0..f.parts.len() if f.parts[i].mesh.hairs == 0 && !f.parts[i].mesh.faces.is_empty()]
+    let walls = std.tasks.par_map_dynamic(solid, 1) { i =>
+        let (a, _) = corners_of(f.parts[i].mesh)
+        let (b, _) = corners_of(now[i].mesh)
+        (wall_of(move a), wall_of(move b), f.parts[i].mesh.aabb(), now[i].mesh.aabb())
+    }
+    let found = std.tasks.par_map_dynamic([k for k in 0..solid.len()], 1) { x =>
+        let i = solid[x]
+        let m: view sc.Mesh = f.parts[i].mesh
+        let p: view sc.Mesh = now[i].mesh
+        let asked = [k * (m.verts.len() / ASKED + 1) for k in 0..ASKED if k * (m.verts.len() / ASKED + 1) < m.verts.len()]
+        let slack = 0.012 * tall
+        let deep: Vec<(f64, u64, u64)> = []
+        // Each loose piece by itself: a ring that was put into the wrong part flies off alone.
+        let (piece, pieces) = piece_of(m)
+        let loose: Vec<Loose> = [Loose {} for _ in 0..pieces]
+        for y in 0..solid.len() {
+            if y == x { continue }
+            let w = walls[y]
+            // What of this part, bone by bone, touches the other at rest. It may slide along it.
+            let beside: Vec<bool> = Vec.filled(f.rig.bones.len(), false)
+            for v in asked {
+                let (a, b) = (m.verts[v], p.verts[v])
+                if !w.2.grown(slack).overlaps(sc.Aabb { min: a, max: a }, 0.0) { continue }
+                let d = w.0.apart(a)
+                if d <= slack { beside[f.skin.grips[i][v].bones[0].to_u64()] = true }
+                if std.f64.abs(d) <= slack {
+                    let e = w.1.nearest(b).0
+                    let l = loose[piece[v]]
+                    l.near += 1
+                    if e > slack + 0.03 * tall { l.lost += 1; if e > l.far { l.far = e; l.by = y; l.at = v } }
+                    loose[piece[v]] = l
+                }
+            }
+            let worst = (0.0f64, y, 0u64)
+            for v in asked {
+                let b = p.verts[v]
+                if !w.3.overlaps(sc.Aabb { min: b, max: b }, 0.0) { continue }
+                let e = -w.1.apart(b)
+                let least = if beside[f.skin.grips[i][v].bones[0].to_u64()] { 0.12 * tall } else { 0.025 * tall }
+                if e > least && e > worst.0 && e + w.0.apart(m.verts[v]) > least && w.1.inside(b) { worst = (e, y, v) }
+            }
+            if worst.0 > 0.0 { deep.push(worst) }
+        }
+        let gone: Option<Loose> = .None
+        for l in loose { if l.near >= 8 && l.lost * 10 >= l.near * 7 && (gone.is_none() || gone is .Some(g) && l.far > g.far) { gone = .Some(l) } }
+        (deep, gone, pieces)
+    }
+    for x in 0..solid.len() {
+        let name = f.parts[solid[x]].name
+        for (d, y, v) in found[x].0 {
+            let other = f.parts[solid[y]].name
+            // Once for a pair is enough: from the side that is deeper in.
+            if found[y].0.any({ o => o.1 == x && (o.0 > d || o.0 == d && y < x) }) { continue }
+            let g = f.skin.grips[solid[x]][v]
+            out.push(sc.rig.Flaw { key: "in:$name:$other", bad: d / tall, at: now[solid[x]].mesh.verts[v], text: "'$name' (${f.rig.bones[g.bones[0].to_u64()].name}) goes ${size(f, d)} deep into '$other' at ${place(f, now[solid[x]].mesh.verts[v])}" })
+        }
+        if found[x].1 is .Some(l) {
+            let other = f.parts[solid[l.by]].name
+            let at = place(f, f.parts[solid[x]].mesh.verts[l.at])
+            let text = if found[x].2 > 1 { "a loose piece of '$name', at $at at rest, comes ${size(f, l.far)} away from '$other', which it touched; make it a part of its own that follows '$other', or bind(\"$name\", .., pieces=true)" } else { "'$name' comes ${size(f, l.far)} away from '$other', which it touched; bind(\"$name\", like=\"$other\") makes it follow" }
+            out.push(sc.rig.Flaw { key: "off:$name", bad: l.far / tall, at: now[solid[x]].mesh.verts[l.at], text })
+        }
+    }
+}
+
+/// So many moments of a movement are looked at.
+priv const MOMENTS: u64 = 12
+/// What is wrong in a movement, each thing at its worst moment, and how fast the feet go that stand.
+pub fn Figure.clip_notes(f: sc.rig.Figure, c: sc.rig.Clip, unit: str, most: u64) -> Vec<str> needs { std.tasks.Tasks } fails { sc.Error } {
+    let t = f.rig.track(c)?
+    let worst: Vec<(f64, sc.rig.Flaw)> = []
+    for k in 0..MOMENTS {
+        let at = t.long * k.to_f64() / (if c.loops { MOMENTS } else { MOMENTS - 1 }).to_f64()
+        let s = t.at(f.rig, at)
+        for w in move f.flaws(s, f.posed(s)) {
+            if worst.find_index({ x => x.1.key == w.key }) is .Some(i) { if w.bad > worst[i].1.bad { worst[i] = (at, move w) } } else { worst.push((at, move w)) }
+        }
+    }
+    worst.sort_by { (a: (f64, sc.rig.Flaw), b: (f64, sc.rig.Flaw)) -> Ordering => if a.1.bad != b.1.bad { if a.1.bad > b.1.bad { .Less } else { .Greater } } else { a.1.key.cmp(b.1.key) } }
+    let out = ["${c.name}@${sc.fixed(worst[i].0, 2)}: ${worst[i].1.text}" for i in 0..std.num.min(worst.len(), most)]
+    if worst.len() > most { out.push("${c.name}: ${worst.len() - most} smaller things") }
+    if c.loops && f.rig.pace(t) is .Some((v, uneven)) {
+        let speed = v.len()
+        out.push("${c.name}: a standing foot moves by ${sc.render.point_text(v, 0.01 * f.rig.height())} $unit a second${if uneven { ", but unevenly, so it will seem to slide; give the foot equal steps in equal times while it stands" } else { "; it does not slide when the game moves the figure ${sc.render.length_text(speed, 0.001 * f.rig.height())} $unit a second the other way" }}")
+    }
+    out
+}
+/// What is wrong in some poses and movements. A movement is looked at in many moments, not only in those that are shown.
+pub fn Figure.told(f: sc.rig.Figure, names: [str], unit: str, most: u64) -> Vec<str> needs { std.tasks.Tasks } fails { sc.Error } {
+    let out: Vec<str> = []
+    for n in names {
+        if f.rig.clips.find_index({ c => c.name == n }) is .Some(i) && f.rig.pose_named(n).is_none() { out.append_move(f.clip_notes(f.rig.clips[i], unit, most)?) }
+        else { out.append_move(f.said(f.rig.frames([n.clone()])?, most)) }
+    }
+    out
+}
+/// How the feet that stand move along the ground, and whether that is uneven.
+fn Rig.pace(r: sc.rig.Rig, t: sc.rig.Track) -> Option<(sc.V3, bool)> {
+    let feet = [i for i in 0..r.bones.len() if r.is_foot(i) && r.bones[i].parent is .Some(p) && !r.is_foot(p)]
+    let n: u64 = 48
+    let steps: Vec<sc.V3> = []
+    let stands = [t.at(r, t.long * k.to_f64() / n.to_f64()) for k in 0..n + 1]
+    for i in feet {
+        let low = std.f64.INFINITY
+        for s in stands { low = std.f64.min(low, s.joints[i].z) }
+        for k in 0..n {
+            let (a, b) = (stands[k].joints[i], stands[k + 1].joints[i])
+            if std.f64.max(a.z, b.z) < low + 0.012 * r.height() { steps.push(sc.v3(b.x - a.x, b.y - a.y, 0.0).scale(n.to_f64() / t.long)) }
+        }
+    }
+    if steps.len() < 8 { return .None }
+    let mean = sc.ZERO
+    for s in steps { mean = mean.add_scaled(s, 1.0 / steps.len().to_f64()) }
+    if mean.len() < 0.05 * r.height() { return .None }
+    let off = 0.0
+    for s in steps { off += s.sub(mean).len() / steps.len().to_f64() }
+    .Some((mean, off > 0.35 * mean.len()))
+}

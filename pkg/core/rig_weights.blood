@@ -1,0 +1,376 @@
+/// Which skin follows which bone. Every bone warms the skin nearest to it, and the warmth spreads along the skin, so that
+/// a sleeve follows its own arm and not the belly it hangs beside, and a joint bends softly.
+namespace sc.rig
+
+/// Up to four bones that a point follows, and how much. The shares add up to 1, the largest first.
+@derive(Copy, Eq, Show) pub struct Grip { pub bones: [u16; 4] = [0, 0, 0, 0], pub share: [f32; 4] = [1.0, 0.0, 0.0, 0.0] }
+/// What a part follows. `guessed` when the author did not say.
+@derive(Eq, Show) pub struct Held { pub part: str, pub bones: Vec<(u64, f64)>, pub guessed: bool }
+/// The grips of every corner of every part.
+@derive(Eq) pub struct Skin { pub grips: Vec<Vec<sc.rig.Grip>>, pub held: Vec<sc.rig.Held> }
+
+/// A guess leaves out bones that less of the skin than this is nearest to.
+priv const LEAST: f64 = 0.02
+/// A part this much of which is nearest to one bone is stiff, as a helmet is.
+priv const STIFF: f64 = 0.9
+
+pub fn grip_of(move all: Vec<(u64, f64)>) -> sc.rig.Grip {
+    all.sort_by { (a: (u64, f64), b: (u64, f64)) -> Ordering => if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } } else { a.0.cmp(b.0) } }
+    // What a fifth bone has is taken from all, so that the skin does not jump where one bone gives way to another.
+    let least = std.f64.max(if all.len() > 4 { all[4].1 } else { 0.0 }, 0.002)
+    if all.is_empty() || all[0].1 <= least { least = 0.0 }
+    let g = sc.rig.Grip { share: [0.0, 0.0, 0.0, 0.0] }
+    let sum = 0.0
+    let n: u64 = 0
+    for x in all { if n < 4 && x.1 > least { sum += x.1 - least; n += 1 } }
+    if !(sum > 0.0) { return sc.rig.Grip { bones: [if all.is_empty() { 0 } else { all[0].0.to_u16() }, 0, 0, 0] } }
+    for k in 0..n { g.bones[k] = all[k].0.to_u16(); g.share[k] = ((all[k].1 - least) / sum).to_f32() }
+    g
+}
+fn Grip.pour(g: sc.rig.Grip, times: f64, mut into: Vec<(u64, f64)>) {
+    for k in 0..4u64 {
+        if g.share[k] <= 0.0 { continue }
+        let (b, x) = (g.bones[k].to_u64(), times * g.share[k].to_f64())
+        if into.find_index({ y => y.0 == b }) is .Some(i) { into[i].1 += x } else { into.push((b, x)) }
+    }
+}
+
+/// A part made ready: its triangles, and points at one place counted as one.
+priv struct Body { tris: Vec<[sc.V3; 3]>, ids: Vec<[u64; 3]>, same: Vec<u64>, area: Vec<f64> }
+priv fn body_of(m: sc.Mesh) -> Body {
+    let seen: Map<(u64, u64, u64), ()> = Map.new()
+    let bits: fn(f64) -> u64 = { x => if x == 0.0 { 0 } else { x.to_bits() } }
+    let same = [seen.ensure((bits(p.x), bits(p.y), bits(p.z)), ()) for p in m.verts]
+    let b = Body { tris: [], ids: [], same: move same, area: Vec.filled(m.verts.len(), 0.0) }
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+        for c in cuts {
+            let t = [ring[c[0]], ring[c[1]], ring[c[2]]]
+            let p = [m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]]
+            let a = p[1].sub(p[0]).cross(p[2].sub(p[0])).len() / 6.0
+            for k in 0..3u64 { b.area[b.same[t[k]]] += a }
+            b.tris.push(p)
+            b.ids.push([b.same[t[0]], b.same[t[1]], b.same[t[2]]])
+        }
+    }
+    b
+}
+/// The lines that stand for each bone. A bone also reaches to the joints that hang from it: the hips are as wide as the legs
+/// stand apart.
+priv struct Reaches { ways: Vec<(u64, sc.V3, sc.V3)>, thick: Vec<f64> }
+priv fn Rig.reaches(r: sc.rig.Rig, bones: [u64], thick: Vec<f64>) -> Reaches {
+    let out = Reaches { thick: thick.clone(), ways: [(b, r.bones[b].from, r.bones[b].to) for b in bones] }
+    for b in bones {
+        if r.bones[b].held { continue }
+        if r.bones[b].parent is .Some(up) && bones.any({ x => x == up }) {
+            let (a, z) = (r.bones[up].from, r.bones[b].from)
+            // Joints in line, as a knee under a thigh, add nothing.
+            if z.sub(sc.closest_on_segment(z, a, r.bones[up].to)).len() > 0.01 * r.height() { out.ways.push((up, a, z)) }
+        }
+    }
+    out
+}
+priv fn Reaches.near(w: Reaches, b: u64, p: sc.V3) -> sc.V3 {
+    let (best, least) = (p, std.f64.INFINITY)
+    for x in w.ways { if x.0 == b { let q = sc.closest_on_segment(p, x.1, x.2); let d = q.sub(p).len_sq(); if d < least { least = d; best = q } } }
+    best
+}
+/// For each place the nearest of `bones` that it sees through the inside of the part, else the nearest, and how far it is.
+/// At a joint two bones are as near, and share.
+priv fn Rig.nearest_bones(r: sc.rig.Rig, spots: [sc.V3], rays: Option<sc.bvh.Rays>, bones: [u64], thick: Vec<f64>) -> Vec<(f64, Vec<u64>)> needs { std.tasks.Tasks } {
+    let small = 1e-4 * r.height()
+    let ways = r.reaches(bones, thick)
+    let runs = std.tasks.par_map_dynamic(sc.shares(spots.len(), 256), 1) { s =>
+        let out: Vec<(f64, Vec<u64>)> = []
+        for i in s.0..s.1 {
+            let p = spots[i]
+            let far = [(p.sub(ways.near(b, p)).len(), b) for b in bones]
+            // A belly is far from the spine and yet does not follow the arm beside it: thick limbs reach farther.
+            let k: fn((f64, u64), Vec<f64>) -> f64 = { x, thick => x.0 / std.f64.sqrt(thick[x.1]) }
+            far.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering => { let (x, y) = (k(a, ways.thick), k(b, ways.thick)); if x != y { if x < y { .Less } else { .Greater } } else { a.1.cmp(b.1) } } }
+            let best: Option<f64> = .None
+            if rays is .Some(t) {
+                for x in far {
+                    let q = ways.near(x.1, p)
+                    let way = q.sub(p)
+                    if x.0 <= 3.0 * small || !t.blocked(p, way.scale(1.0 / x.0), small, x.0 - small) { best = .Some(x.0); break }
+                }
+            }
+            let d = best ?? far[0].0
+            out.push((std.f64.max(d, small), [x.1 for x in far if std.f64.abs(x.0 - d) <= small]))
+        }
+        out
+    }
+    let all: Vec<(f64, Vec<u64>)> = Vec.with_capacity(spots.len())
+    for run in move runs { all.append_move(move run) }
+    all
+}
+/// How the warmth of a part flows: along each edge, and out of each place to its bones.
+priv struct Flow { first: Vec<u64>, to: Vec<u32>, by: Vec<f64>, hold: Vec<f64>, sum: Vec<f64>, near: Vec<Vec<u64>> }
+priv fn flow_of(b: Body, n: u64, move near: Vec<(f64, Vec<u64>)>) -> Flow {
+    // The cotangent of the angle across an edge; flat triangles must not count without end, nor blunt ones below zero.
+    let links: Vec<(u64, f64)> = Vec.with_capacity(6 * b.ids.len())
+    for i in 0..b.ids.len() {
+        let (t, p) = (b.ids[i], b.tris[i])
+        for k in 0..3u64 {
+            let (u, v) = (t[(k + 1) % 3], t[(k + 2) % 3])
+            if u == v { continue }
+            let (x, y) = (p[(k + 1) % 3].sub(p[k]), p[(k + 2) % 3].sub(p[k]))
+            let cot = std.f64.clamp(x.dot(y) / std.f64.max(x.cross(y).len(), 1e-300), 0.02, 20.0)
+            links.push(((u << 32) | v, 0.5 * cot))
+            links.push(((v << 32) | u, 0.5 * cot))
+        }
+    }
+    links.sort_by { (x: (u64, f64), y: (u64, f64)) -> Ordering => x.0.cmp(y.0) }
+    let f = Flow { first: Vec.with_capacity(n + 1), to: [], by: [], hold: Vec.with_capacity(n), sum: Vec.filled(n, 0.0), near: Vec.with_capacity(n) }
+    let last: u64 = 0xFFFFFFFFFFFFFFFF
+    for (key, c) in links {
+        let (u, v) = (key >> 32, key & 0xFFFFFFFF)
+        while f.first.len() <= u { f.first.push(f.to.len()) }
+        if key == last { f.by[f.by.len() - 1] += c } else { f.to.push(v.to_u32()); f.by.push(c); last = key }
+        f.sum[u] += c
+    }
+    while f.first.len() <= n { f.first.push(f.to.len()) }
+    let i: u64 = 0
+    for x in move near { f.hold.push(std.f64.max(b.area[i], 1e-300) / (x.0 * x.0)); f.near.push(x.1.clone()); i += 1 }
+    for i in 0..n { f.sum[i] += f.hold[i] }
+    f
+}
+/// How warm each place gets from bone `bone`, between 0 and 1.
+priv fn Flow.warmth(f: Flow, bone: u64) -> Vec<f64> {
+    let n = f.hold.len()
+    let x: Vec<f64> = [if q.contains(bone) { 1.0 / q.len().to_f64() } else { 0.0 } for q in f.near]
+    if x.all({ v => v == 0.0 }) || x.all({ v => v == 1.0 }) { return x }
+    // Conjugate gradients, each place scaled by its own sum.
+    let times: fn(Flow, Vec<f64>, mut Vec<f64>) -> () = { f, v, out =>
+        for i in 0..out.len() {
+            let s = f.sum[i] * v[i]
+            for k in f.first[i]..f.first[i + 1] { s -= f.by[k] * v[f.to[k].to_u64()] }
+            out[i] = s
+        }
+    }
+    let ap: Vec<f64> = Vec.filled(n, 0.0)
+    times(f, x, mut ap)
+    let left: Vec<f64> = [f.hold[i] * x[i] - ap[i] for i in 0..n]
+    let p: Vec<f64> = [left[i] / f.sum[i] for i in 0..n]
+    let rz = 0.0
+    for i in 0..n { rz += left[i] * p[i] }
+    let stop = 1e-10 * std.f64.max(rz, 1e-300)
+    for _ in 0..600 {
+        if rz <= stop { break }
+        times(f, p, mut ap)
+        let pap = 0.0
+        for i in 0..n { pap += p[i] * ap[i] }
+        if !(pap > 0.0) { break }
+        let a = rz / pap
+        let next = 0.0
+        for i in 0..n { x[i] += a * p[i]; left[i] -= a * ap[i]; next += left[i] * left[i] / f.sum[i] }
+        let b = next / rz
+        for i in 0..n { p[i] = left[i] / f.sum[i] + b * p[i] }
+        rz = next
+    }
+    for i in 0..n { x[i] = std.f64.clamp(x[i], 0.0, 1.0) }
+    x
+}
+
+/// How far the skin is from each bone, seen from inside.
+priv fn Rig.thickness(r: sc.rig.Rig, parts: [sc.render.Shown]) -> Vec<f64> {
+    let all: Vec<[sc.V3; 3]> = []
+    for p in parts { if p.mesh.hairs == 0 { let (t, _) = corners_of(p.mesh); all.append_move(move t) } }
+    let out: Vec<f64> = Vec.filled(r.bones.len(), 0.05 * r.height())
+    if all.is_empty() { return out }
+    let rays = sc.bvh.rays(all)
+    for i in 0..r.bones.len() {
+        let b = r.bones[i]
+        let way = b.to.sub(b.from).normalized()
+        let u = sc.ortho_ref_dir(way, .None)
+        let v = way.cross(u)
+        let seen: Vec<f64> = []
+        for k in 0..5u64 {
+            let p = b.from.lerp(b.to, 0.1 + 0.2 * k.to_f64())
+            for j in 0..8u64 {
+                let a = std.f64.PI * j.to_f64() / 4.0
+                if rays.first(p, u.scale(std.f64.cos(a)).add(v.scale(std.f64.sin(a))), 1e-9, 0.5 * r.height()) is .Some(h) { seen.push(h.t) }
+            }
+        }
+        if seen.len() < 8 { continue }
+        seen.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        out[i] = std.f64.max(seen[seen.len() / 2], 1e-3 * r.height())
+    }
+    out
+}
+/// Bones that a guess may use: not things that are held.
+fn Rig.body_bones(r: sc.rig.Rig) -> Vec<u64> {
+    let out = [i for i in 0..r.bones.len() if !r.bones[i].held]
+    if out.is_empty() { [i for i in 0..r.bones.len()] } else { out }
+}
+priv fn spots_of(m: sc.Mesh, b: Body) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = []
+    for i in 0..m.verts.len() { if b.same[i] == out.len() { out.push(m.verts[i]) } }
+    out
+}
+/// Work out what every corner of every part follows.
+pub fn Rig.skin(r: sc.rig.Rig, parts: [sc.render.Shown]) -> sc.rig.Skin needs { std.tasks.Tasks } fails { sc.Error } {
+    let out = sc.rig.Skin { grips: [Vec<sc.rig.Grip>.new() for _ in parts], held: [sc.rig.Held { part: p.name.clone(), bones: [], guessed: false } for p in parts] }
+    if r.bones.is_empty() { return out }
+    let thick = r.thickness(parts)
+    let later: Vec<(u64, u64)> = []
+    let flows: Vec<(u64, Vec<u64>, Vec<u64>, Flow)> = []
+    for i in 0..parts.len() {
+        let bind = r.binds.find_index({ b => b.part == parts[i].name })
+        let bones: Vec<u64> = []
+        if bind is .Some(k) {
+            if !r.binds[k].like.is_empty() { later.push((i, k)); continue }
+            for name in r.binds[k].bones { let b = r.need(name)?; if !bones.any({ x => x == b }) { bones.push(b) } }
+        }
+        let guessed = bones.is_empty()
+        if bones.len() == 1 { out.grips[i] = Vec.filled(parts[i].mesh.verts.len(), sc.rig.Grip { bones: [bones[0].to_u16(), 0, 0, 0] }); continue }
+        out.held[i].guessed = guessed
+        if guessed { bones = r.body_bones() }
+        let m = parts[i].mesh
+        let b = body_of(m)
+        let spots = spots_of(m, b)
+        let near = r.nearest_bones(spots, .Some(sc.bvh.rays(b.tris)), bones, thick)
+        if guessed {
+            let share: Vec<f64> = Vec.filled(r.bones.len(), 0.0)
+            let whole = 0.0
+            for k in 0..near.len() { for q in near[k].1 { share[q] += b.area[k] / near[k].1.len().to_f64() }; whole += b.area[k] }
+            let top = bones[0]
+            for q in bones { if share[q] > share[top] { top = q } }
+            if share[top] >= STIFF * whole { out.grips[i] = Vec.filled(m.verts.len(), sc.rig.Grip { bones: [top.to_u16(), 0, 0, 0] }); continue }
+            let kept = [q for q in bones if share[q] >= LEAST * whole]
+            if kept.len() < bones.len() { near = r.nearest_bones(spots, .Some(sc.bvh.rays(b.tris)), kept, thick) }
+            bones = move kept
+        }
+        flows.push((i, move bones, b.same.clone(), flow_of(b, spots.len(), move near)))
+    }
+    let jobs: Vec<(u64, u64)> = []
+    for k in 0..flows.len() { for b in flows[k].1 { jobs.push((k, b)) } }
+    let warm = std.tasks.par_map_dynamic(jobs, 1) { j => flows[j.0].3.warmth(j.1) }
+    for k in 0..flows.len() {
+        let mine = [j for j in 0..jobs.len() if jobs[j].0 == k]
+        let by_spot = [grip_of([(jobs[j].1, warm[j][s]) for j in mine]) for s in 0..flows[k].3.hold.len()]
+        out.grips[flows[k].0] = [by_spot[s] for s in flows[k].2]
+    }
+    // A part that copies another waits until that one is done; two that copy each other are guessed by nobody.
+    while !later.is_empty() {
+        let wait: Vec<(u64, u64)> = []
+        for (i, k) in later {
+            let .Some(j) = parts.find_index({ p => p.name == r.binds[k].like }) else { fail sc.err("bind(\"${parts[i].name}\", like=\"${r.binds[k].like}\"): there is no part '${r.binds[k].like}'") }
+            if out.grips[j].is_empty() && !parts[j].mesh.verts.is_empty() { wait.push((i, k)); continue }
+            out.grips[i] = copied(parts[i].mesh, parts[j].mesh, out.grips[j])
+        }
+        if wait.len() == later.len() { fail sc.err("bind(\"${parts[wait[0].0].name}\", like=..): these parts take their bones from each other") }
+        later = move wait
+    }
+    for i in 0..parts.len() { r.touch_up(parts[i], mut out.grips[i])? }
+    for i in 0..parts.len() { if r.binds.any({ b => b.part == parts[i].name && b.pieces }) { out.grips[i] = piece_by_piece(parts[i].mesh, out.grips[i]) } }
+    for i in 0..parts.len() {
+        let sum: Vec<(u64, f64)> = []
+        for g in out.grips[i] { g.pour(1.0 / out.grips[i].len().to_f64(), mut sum) }
+        sum.sort_by { (a: (u64, f64), b: (u64, f64)) -> Ordering => if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } } else { a.0.cmp(b.0) } }
+        out.held[i].bones = move sum
+    }
+    out
+}
+/// Each corner follows what the nearest skin of another part follows.
+priv fn copied(m: sc.Mesh, from: sc.Mesh, grips: [sc.rig.Grip]) -> Vec<sc.rig.Grip> needs { std.tasks.Tasks } {
+    let (tris, ids) = corners_of(from)
+    if tris.is_empty() { return Vec.filled(m.verts.len(), sc.rig.Grip {}) }
+    let tree = sc.bvh.build_wide([sc.tri_box(t) for t in tris])
+    let runs = std.tasks.par_map_dynamic(sc.shares(m.verts.len(), 512), 1) { s =>
+        let out: Vec<sc.rig.Grip> = []
+        for i in s.0..s.1 {
+            let p = m.verts[i]
+            let sum: Vec<(u64, f64)> = []
+            let near = tree.nearest(p, std.f64.INFINITY) { k => sc.closest_on_triangle(p, tris[k][0], tris[k][1], tris[k][2]).sub(p).len_sq() }
+            if near is .Some(h) {
+                let w = if sc.closest_weights(p, tris[h.item]) is .Some(x) { x.1 } else { [1.0f64, 0.0, 0.0] }
+                for c in 0..3u64 { grips[ids[h.item][c]].pour(w[c], mut sum) }
+            }
+            out.push(grip_of(move sum))
+        }
+        out
+    }
+    let all: Vec<sc.rig.Grip> = []
+    for run in runs { all.append_copy(run) }
+    all
+}
+/// The triangles of a mesh and the numbers of their corners.
+fn corners_of(m: sc.Mesh) -> (Vec<[sc.V3; 3]>, Vec<[u64; 3]>) {
+    let tris: Vec<[sc.V3; 3]> = []
+    let ids: Vec<[u64; 3]> = []
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+        for c in cuts { let t = [ring[c[0]], ring[c[1]], ring[c[2]]]; ids.push(t); tris.push([m.verts[t[0]], m.verts[t[1]], m.verts[t[2]]]) }
+    }
+    (tris, ids)
+}
+/// Corrections by hand, in the order they were made. A stiff part stays stiff unless it is named.
+priv fn Rig.touch_up(r: sc.rig.Rig, part: sc.render.Shown, mut grips: Vec<sc.rig.Grip>) fails { sc.Error } {
+    let stiff = r.binds.any({ b => b.part == part.name && b.bones.len() == 1 }) || !grips.is_empty() && grips.all({ g => g.share[1] <= 0.0 && g.bones[0] == grips[0].bones[0] })
+    for t in r.touches {
+        if t.part != part.name && (stiff || !t.part.is_empty()) { continue }
+        let bone = r.need(t.bone)?
+        for i in 0..grips.len() {
+            let d = part.mesh.verts[i].sub(t.at).len() / t.r
+            if d >= 1.0 { continue }
+            // Full in the inner half, and then softly out.
+            let e = std.f64.clamp(2.0 - 2.0 * d, 0.0, 1.0)
+            let k = e * e * (3.0 - 2.0 * e)
+            let sum: Vec<(u64, f64)> = []
+            grips[i].pour(1.0, mut sum)
+            let old = 0.0
+            for x in sum { if x.0 == bone { old = x.1 } }
+            let new = old + (t.to - old) * k
+            let rest = 1.0 - old
+            for x in mut sum { x.1 = if x.0 == bone { new } else if rest > 1e-9 { x.1 * (1.0 - new) / rest } else { 0.0 } }
+            if !sum.any({ x => x.0 == bone }) { sum.push((bone, new)) }
+            // Nothing else to follow: the bone above takes what is given up.
+            if rest <= 1e-9 && new < 1.0 && r.bones[bone].parent is .Some(up) { sum.push((up, 1.0 - new)) }
+            grips[i] = grip_of(move sum)
+        }
+    }
+}
+/// Number the separate pieces of a mesh.
+fn piece_of(m: sc.Mesh) -> (Vec<u64>, u64) {
+    let up: Vec<u64> = [i for i in 0..m.verts.len()]
+    let top: fn(mut Vec<u64>, u64) -> u64 = { up, i =>
+        let at = i
+        while up[at] != at { up[at] = up[up[at]]; at = up[at] }
+        at
+    }
+    for f in m.faces { let ring = f.ring.view(); for k in 1..ring.len() { let (a, b) = (top(mut up, ring[0]), top(mut up, ring[k])); if a != b { up[std.num.max(a, b)] = std.num.min(a, b) } } }
+    let number: Vec<u64> = Vec.filled(up.len(), up.len())
+    let out: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..up.len() { let a = top(mut up, i); if a == i { number[i] = n; n += 1 }; out.push(number[a]) }
+    (out, n)
+}
+priv fn piece_by_piece(m: sc.Mesh, grips: [sc.rig.Grip]) -> Vec<sc.rig.Grip> {
+    let (of, n) = piece_of(m)
+    let sums: Vec<Vec<(u64, f64)>> = [Vec<(u64, f64)>.new() for _ in 0..n]
+    for i in 0..of.len() { grips[i].pour(1.0, mut sums[of[i]]) }
+    let each = [grip_of(s.clone()) for s in sums]
+    [each[k] for k in of]
+}
+
+/// A part as it is in a pose.
+pub fn Rig.carried(r: sc.rig.Rig, m: sc.Mesh, grips: [sc.rig.Grip], s: sc.rig.Stand) -> sc.Mesh needs { std.tasks.Tasks } {
+    let out = m.clone()
+    let runs = std.tasks.par_map_dynamic(sc.shares(m.verts.len(), 4096), 1) { q => [r.carry(s, grips[i], m.verts[i]) for i in q.0..q.1] }
+    out.verts = []
+    for run in runs { out.verts.append_copy(run) }
+    out
+}
+@inline pub fn Rig.carry(r: sc.rig.Rig, s: sc.rig.Stand, g: sc.rig.Grip, p: sc.V3) -> sc.V3 {
+    let out = sc.ZERO
+    for k in 0..4u64 { if g.share[k] > 0.0 { out = out.add_scaled(s.carry(r, g.bones[k].to_u64(), p), g.share[k].to_f64()) } }
+    out
+}

@@ -1,6 +1,6 @@
 ---
 name: sanguine
-description: Make, change, check, convert and photograph 3D models with Sanguine, from short scripts and without a GPU. Use it for machine parts, brackets, gears, threads, enclosures, products with rounded edges, animals, plants and props, for STEP, GLB, 3MF, STL and OBJ files, for converting or repairing meshes, for preview pictures and photos of models, and for drawings with measures.
+description: Make, change, check, convert and photograph 3D models with Sanguine, from short scripts and without a GPU. Use it for machine parts, brackets, gears, threads, enclosures, products with rounded edges, animals, plants, props and game characters with bones and movements, for STEP, GLB, 3MF, STL and OBJ files, for converting or repairing meshes, for preview pictures and photos of models, and for drawings with measures.
 ---
 
 # Sanguine
@@ -11,7 +11,7 @@ Sanguine runs a short script and gives back 3D parts. Every part is checked: it 
 
 - **MCP, if you have its tools:** `eval`, `look`, `inspect`, `check`, `tx` and `export` of the server `sanguine`. They do everything on this page. The description of `eval` has the whole language in short, and the scene stays between calls.
 - **Shell, if you do not:** the same with `sanguine eval`, `sanguine look`, `sanguine inspect` and so on. `sanguine spec` prints the language on one page. Read it before your first script.
-- **More on one subject:** `sanguine spec TOPIC` or `inspect` with `topic`: `look`, `forms`, `patterns`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib`, `limits`.
+- **More on one subject:** `sanguine spec TOPIC` or `inspect` with `topic`: `look`, `forms`, `hair`, `rig`, `patterns`, `deform`, `curves`, `uv`, `remesh`, `scene`, `stdlib`, `limits`.
 
 If both are missing, [the documentation](https://github.com/PlunderStruck/sanguine/blob/HEAD/docs/README.md#install) says how to install them. `sanguine setup` connects the MCP server to the agents on a computer.
 
@@ -72,6 +72,23 @@ Then start again at 1. Go from large to small: outline and proportions, then the
 
 **You are done when** a fresh look at the whole and close-ups of every important place show nothing that you would correct. For something alive, a product or a vehicle, that takes ten rounds or more. For a part made to given sizes, `assert` proves the sizes, and one or two rounds with `look` find what is missing, buried or on the wrong side: nudge nothing there. Read every `WARN` line, and fix it or know why it is fine.
 
+## Characters that move, and models for a game
+
+Read the topic `rig` first. Finish the look of the model before you begin, standing at rest: it looks towards `-y`, arms a little away from the body, legs apart, hard things and things in the hand as parts of their own. Then go in this order, and **look after each step**:
+
+| Step | In the script | Look | Go on when |
+| --- | --- | --- | --- |
+| 1 Bones | `human_bones(..)`, `bone("Tail", [..], parent="Hips")`, `bone("Axe", [grip, tip], parent="RightHand", held=true)` | `look {"color": "bones", "from": ["front", "90,0"]}` | each bone runs through the middle of its limb |
+| 2 What follows | `bind("helmet", "Head")`, `bind("coat", [..])`, `weight(..)` | the same, and `"color": "weights:Hips"` | hard things follow one bone, no part is guessed wrongly |
+| 3 Poses | `pose("ready", aim=[..], turn=[..], reach=[..])` | `look {"pose": ["ready", "strike"], "from": ["35,10", "160,10"]}`, then zoom in on hands, shoulders, hips and feet | nothing tears, hands hold what they hold, feet stand |
+| 4 Movements | `animate("walk", [(0, "step"), ..], loop=true)` | `look {"pose": ["walk"]}`, and moments between the poses such as `"walk@0.4"` | the answer names nothing you would not want |
+| 5 Light version | `game(faces=20000, texture=2048, lods=2, keep=[("head", 2)])` | `look {"game": true}`, close at the face, and once with a pose | it looks like the full model from where a player sees it |
+| 6 File | | `export {"path": "hero.glb", "game": true}` | no `unfinished:` is left |
+
+In a shell: `sanguine look hero.sang --bones`, `--pose ready,strike`, `--pose walk`, `--weights Hips`, `--strain`, `--game`, and `sanguine eval --scene --game --out hero.glb hero.sang`.
+
+**The answers say what is wrong and what to do.** Work through them from the top, because the worst comes first. A line about a joint outside the body, a bent wrist, a foot below the ground or a part that comes away is a real fault. A small touch between two parts, or `nothing touches the ground` in a jump, may stay. No list finds everything: look at the pictures too, and ask of each pose whether its outline alone tells what the figure does.
+
 ## Checks that are required, by need
 
 Find every row that fits the job, and run its check on the final model. Fix what it finds, or say in your answer why it may stay. Do not claim that something fits, prints or holds without it.
@@ -88,7 +105,9 @@ Find every row that fits the job, and run its check on the final model. Fix what
 | has to carry a load | `check` with `"stress"`, the material, the side that is held and the force | `sanguine-fem check part.stl MATERIAL FIXED_SIDE LOAD_SIDE FX FY FZ` |
 | goes out as STEP | read how many faces are flat and round, and why some are flat where round ones belong | `sanguine-cad inspect-step part.step` |
 | starts from a loaded file | look at it and `inspect` it before you change it, and `repair()` when it is not closed | `sanguine inspect file.glb` |
-| is for a game or the web | count the faces in the report against the budget | `sanguine inspect part.glb` |
+| is for a game | `game()` in the script, `look {"game": true}`, then `export` with `"game": true` | `sanguine look --game`, `sanguine eval --scene --game --out a.glb` |
+| has bones | look at every pose and movement, and put right what the answers name | `sanguine look --pose NAME` |
+| is for the web | count the faces in the report against the budget | `sanguine inspect part.glb` |
 | is to be shown to people | a photo with `"mode": "photo"`, looked at close up, because materials and light show faults that clay hides | `--mode photo` |
 
 `check` without `kind` tells what each one takes.
@@ -188,6 +207,10 @@ sanguine convert --unit mm part.glb part.3mf
 | `is a form, which is not a scene part` | Add `\| mesh()`, or start the name with `_` |
 | more than 200,000 faces | A larger `smallest`, or make the fine detail a part of its own, or `--max-faces` |
 | Thin walls or tips are missing | A smaller `smallest` |
+| `'coat' is pulled`, `crumples` or `folds flat` | `weight()` at that place, or bend the pose less |
+| `goes 2 deep into` | Move the limb, or let the outer part follow that bone more |
+| `comes away from` | `bind(part, like="other")`, or make the loose piece a part of its own |
+| `stays 3 away from where reach= wants it` | The limb is too short for that: a nearer target, or `move=` the body |
 | `GRAZING_GAP` | Let the parts touch, or leave more room |
 | `SANGUINE_BOOLEAN_APPROXIMATE` | Move the tool a little, so faces do not lie almost on each other |
 

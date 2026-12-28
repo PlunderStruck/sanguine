@@ -19,6 +19,13 @@ pub struct Engine {
     known: Vec<Known>
     /// What the squares of the last picture show, so that pixels in it can be named.
     sheet: Option<sc.render.Sheet> = .None
+    /// The photo that was looked at last, and how the model lay over it.
+    beside: Option<(str, sc.render.Pose)> = .None
+    /// The last picture, when it showed poses.
+    posed: Option<Posed> = .None
+    stances: Vec<Stance> = []
+    /// What the light version was made of when it was compared with the full model.
+    compared: Option<(Option<sc.game.Settings>, Vec<sc.Print>)> = .None
     glimpses: Vec<Glimpse> = []
     /// The lint lines that were told already.
     flaws: Vec<str> = []
@@ -46,6 +53,7 @@ priv fn Engine.run(mut e: Engine, tool: str, args: std.json.Value, again: bool, 
             let w = wanted(args, paths)?
             e.stage.scene.strict_manifold = strict(args)?
             e.stage.scene.begin_watch()
+            let bones = e.stage.scene.now.rig.clone()
             let seen = e.stage.eval(e.table, .Pipe, code) catch { x => {
                 e.stage.scene.end_watch(false)
                 fail sc.err(shorter(x.text()))
@@ -53,13 +61,18 @@ priv fn Engine.run(mut e: Engine, tool: str, args: std.json.Value, again: bool, 
             said.changed = true
             let lines: Vec<str> = [seen.text.clone()]
             // Whoever asks for a picture has chosen what to see.
-            e.tell_change(w.inline && !paths.any({ p => sc.render.Format.of_path(p).is_some() }), mut lines, mut said)?
+            let picture = w.inline && !paths.any({ p => sc.render.Format.of_path(p).is_some() })
+            e.tell_change(picture, mut lines, mut said)?
+            if e.tell_rig(bones, picture, mut lines, mut said)? { lines.retain({ l => l != UNCHANGED }) }
             e.tell_flaws(mut lines)
             if again { e.saw_all(w) }
             if w.paths.is_empty() || again { said.text = std.text.join(lines, "\n") } else { e.write_all(w, move lines, mut said) }
         }
         "inspect" => { said.text = e.show(look(args)?)? }
-        "look" => e.look(close(args)?, mut said)?
+        "look" => {
+            let c = close(args)?
+            if c.game { e.look_light(c, mut said)? } else if e.is_posed(c) { e.look_posed(c, mut said)? } else { e.look(c, mut said)? }
+        }
         "check" => e.check(check_of(args)?, mut said)?
         "tx" => {
             said.text = e.turn(step(args)?)?
@@ -104,21 +117,26 @@ priv fn Engine.turn(mut e: Engine, s: Step) -> str needs { std.tasks.Tasks } fai
         }
         "rollback" => {
             let before = e.stage.scene.measures()
+            let bones = e.stage.scene.now.rig.clone()
             e.stage.scene.begin_watch()
             let tag = e.back_to(s.tag) catch { x => { e.stage.scene.end_watch(false); fail sc.err(x.text()) } }
-            "OK rolled back to '$tag'\n${e.taken_back(move before)?}"
+            "OK rolled back to '$tag'\n${e.taken_back(move before, bones)?}"
         }
         "undo" => {
             let before = e.stage.scene.measures()
+            let bones = e.stage.scene.now.rig.clone()
             e.stage.scene.begin_watch()
             e.stage.scene.undo() catch { x => { e.stage.scene.end_watch(false); fail sc.err(x.text()) } }
-            "OK undo\n${e.taken_back(move before)?}"
+            "OK undo\n${e.taken_back(move before, bones)?}"
         }
         "reset" => {
             e.stage = sc.script.Stage.on(e.rules.scene())
             e.sheet = .None
             e.glimpses = []
             e.flaws = []
+            e.posed = .None
+            e.stances = []
+            e.compared = .None
             "OK scene reset"
         }
         _ => fail sc.err("unknown tx action '${s.action}' (valid: checkpoint, rollback, undo, reset)")
@@ -131,10 +149,14 @@ priv fn Engine.back_to(mut e: Engine, tag: Option<str>) -> str fails { sc.scene.
     t.clone()
 }
 /// What going back did. The scene it leads to was seen before, so there is no picture.
-priv fn Engine.taken_back(mut e: Engine, move before: Vec<(str, sc.scene.Measure)>) -> str needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn Engine.taken_back(mut e: Engine, move before: Vec<(str, sc.scene.Measure)>, bones: sc.rig.Rig) -> str needs { std.tasks.Tasks } fails { sc.Error } {
     let lines: Vec<str> = [e.stage.scene.observe(0.0, .Some(move before)).text]
     let none = Said { text: "" }
     e.tell_change(false, mut lines, mut none)?
+    if e.stage.scene.now.rig.news(bones).text(e.stage.scene.now.rig) is .Some(t) {
+        lines.retain({ l => l != UNCHANGED })
+        lines.push(t)
+    }
     e.tell_flaws(mut lines)
     std.text.join(lines, "\n")
 }
@@ -158,7 +180,7 @@ priv fn Engine.write_all(mut e: Engine, w: Wanted, move lines: Vec<str>, mut sai
         }
     }
     if !said.bad {
-        e.stage.scene.left_out(w, mut lines)
+        if !w.game { e.stage.scene.left_out(w, mut lines) }
         if w.paths.any({ p => sc.render.Format.of_path(p).is_none() }) && e.unfinished() is .Some(t) { lines.push(t) }
     }
     said.text = std.text.join(lines, "\n")
@@ -181,11 +203,12 @@ priv fn sc.scene.Scene.left_out(s: sc.scene.Scene, w: Wanted, mut lines: Vec<str
 priv fn Engine.write_one(mut e: Engine, w: Wanted, path: str) -> (str, Option<Picture>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
     let dir = (std.path.parent(path) ?? "")
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { x => fail sc.err(sc.stdio.io_text(x.kind)) } }
+    if w.game { return e.write_light(path)? }
     let what: sc.scene.Pick = if w.scene { .All } else if w.part is .Some(p) { .One { name: p.clone() } } else { .Newest }
     let started = std.perf.now_ns()
     let parts = e.stage.scene.part_names().len()
     if sc.render.Format.of_path(path) is .Some(format) {
-        let drawn = e.stage.scene.picture(what, w.view, sc.render.Options { size: w.size, mode: w.mode, height: w.extra.height, aa: w.extra.aa, paths: w.extra.paths, transparent: w.extra.transparent }) catch { x => fail sc.err(x.text()) }
+        let drawn = e.stage.scene.picture(what, w.view, sc.render.Options { size: w.size, mode: w.mode, height: w.extra.height, aa: w.extra.aa, paths: w.extra.paths, light: w.extra.light, pose: w.extra.pose.clone(), transparent: w.extra.transparent }) catch { x => fail sc.err(x.text()) }
         let bytes = drawn.encode(format)?
         save(path, bytes)?
         e.stage.scene.mark_rendered()

@@ -209,6 +209,8 @@ Outlines are `form_rect(w, h, r=0, at=(x, y))`, `form_disc(r, at=(x, y))`, `form
 | `mirror` | `x`, `y` or `z`: the same on the other side |
 | `detail` | Longest side of the triangles there |
 
+`hair(guides, width, where=form, locks=, hairs=)` grows hair or fur on a mesh and gives it back as a part of its own. A photo shows every single hair; other pictures and files hold the locks. `sanguine spec hair` explains guides, partings, curls and colours.
+
 ```sanguine
 units("mm")
 _body = form_slab(form_rect(60, 40, 8), 10, top=2, bottom=2) | cut(form_rod(6, 30), round=1)
@@ -263,6 +265,22 @@ Tests can use:
 | `slide_clear(moving, other, dir=, dist=)` | nothing is hit while it slides |
 
 `section(p, z)` and `features(p)` print what they find into the report.
+
+## Bones, poses and movements
+
+These lines come after the parts. They change nothing in the model itself. [Make a character that moves](../how-to/game-characters.md) shows them in use, and `sanguine spec rig` has all details.
+
+| Line | Meaning |
+| --- | --- |
+| `human_bones(hips=, neck=, head=, top=, shoulder=, elbow=, wrist=, hand=, hip=, knee=, ankle=, ball=)` | the 22 bones of anything built like a person. `toe=` and `fingers=` are free. One point is the left side, and the right mirrors it |
+| `bone(name, [joint, end], parent=, held=false)` | one bone. More points make a chain. `held=true` is a thing in the grip of its parent |
+| `bind(parts, bones, like=, pieces=false)` | what parts follow: one bone holds them stiff, several bend them, `like=` moves them as another part, `pieces=true` keeps each loose piece stiff |
+| `weight(bone, at=, r=, to=1, part=, mirror=false)` | corrects how much the skin round a place follows a bone |
+| `pose(name, aim=, turn=, reach=, move=, on=, mirror=)` | remembers a pose |
+| `animate(name, [(seconds, pose), ...], loop=false)` | a movement from pose to pose. `"rest"` is the model as it stands |
+| `game(faces=20000, texture=2048, lods=0, keep=)` | how light the version for a game is, which `--game` writes |
+
+A GLB file of the whole scene then holds the skeleton and the movements. In every other format the model stands at rest.
 
 ## The report
 

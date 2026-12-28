@@ -10,7 +10,7 @@ All interfaces run the same language and give the same report. [Language, units 
 - **Protocol versions:** `2024-11-05`, `2025-06-18` and `2025-11-25`. The server answers with the one the client asks for. For any other it answers `2024-11-05`.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`. `notifications/cancelled` stops a running script. The scene is then as it was before.
 - **Prompts:** `print-ready-part`, `visual-review`, `assembly-check`.
-- **Resources:** `sanguine://spec`, and `sanguine://spec/` with `patterns`, `look`, `deform`, `curves`, `forms`, `uv`, `normals`, `remesh`, `scene`, `stdlib` or `limits`.
+- **Resources:** `sanguine://spec`, and `sanguine://spec/` with `patterns`, `look`, `deform`, `curves`, `forms`, `hair`, `rig`, `uv`, `normals`, `remesh`, `scene`, `stdlib` or `limits`.
 - **Longest message:** 16 MiB. A longer one gets error `-32600`, and the session goes on.
 
 The scene lives in a second process. When a script brings that process down, the call gets an error and the scene is built again.
@@ -20,11 +20,11 @@ The scene lives in a second process. When a script brings that process down, the
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `eval` | `code`, `strict`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it |
-| `look` | `from`, `zoom`, `pick`, `at`, `span`, `before`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or tells what is at a pixel of the last picture |
+| `look` | `from`, `zoom`, `pick`, `at`, `span`, `photo`, `match`, `line`, `before`, `pose`, `game`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or in poses and movements, tells what is at a pixel of the last picture, or lays the scene over a photo |
 | `inspect` | `part`, `lint`, `profile`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts, by the rules of `profile`. `topic`: a chapter of the language description |
 | `check` | `kind`, `part`, `with` | The work of the four programs below, on the open scene. Without arguments it lists the kinds and what each takes in `with` |
 | `tx` | `action`, `tag` | `checkpoint`, `rollback`, `undo` or `reset`. `tag` is `default` when you give none |
-| `export` | `path` or `paths`, `part`, `scene`, `size`, `view`, `mode`, `inline`, `options` | Writes files or pictures of the scene as it is |
+| `export` | `path` or `paths`, `game`, `part`, `scene`, `size`, `view`, `mode`, `inline`, `options` | Writes files or pictures of the scene as it is |
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
@@ -37,13 +37,18 @@ The scene lives in a second process. When a script brings that process down, the
 | `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene. `export` also takes `camera:NAME` |
 | `mode` | text | `shaded`, `section`, `wire`, `scale` or `photo` |
 | `inline` | yes or no | send pictures along with the answer. On when not given |
-| `options` | object | pictures: `paths` of light for a photo, `aa`, `height`, `transparent`. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
+| `options` | object | pictures: `paths` of light for a photo, `light` (`studio` or `portrait`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
 | `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
 | `zoom` | 4 numbers | the box of the last picture that is to fill the new one: left, top, right, bottom |
 | `pick` | list of points | pixels of the last picture. The answer has the part, the point on its skin and the way it looks |
 | `at`, `span` | 3 numbers, number | the middle of the picture and how much it shows, in units of the model |
+| `photo` | text | a PNG or JPEG of the real thing. The picture shows the photo, the model seen the same way, and both in one. `zoom` and `pick` are then pixels of the photo |
+| `match` | list of 5 numbers each | the same place in the photo and on the model: photo x, photo y, model x, y, z. Two or more lay the model over the photo, and the server remembers how |
+| `line` | list of points | pixels of the photo along an edge, such as a jaw or a roof. The answer says how far the model's edge is from the line at each place |
 | `before` | text | compare with `last`, the state before the last change, or with a checkpoint |
-| `color` | text | `clay`, `own` or `wire`. `clay` when not given |
+| `pose` | list of texts | poses, movements (four moments each) or moments such as `"walk@0.4"`, one beside the other. The answer says what is wrong in them |
+| `game` | yes or no | `look`: the full model beside its light versions. `export`: writes the light version that `game()` describes, with bones and movements |
+| `color` | text | `clay`, `own` or `wire`, and for a model with bones `bones`, `strain` or `weights:BONE`. `clay` when not given |
 
 An unknown argument or a value of the wrong type is refused before anything runs. The scene and the files stay as they were.
 

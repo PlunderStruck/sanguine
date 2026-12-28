@@ -1,0 +1,411 @@
+/// Hair, fur and beards: thin locks that grow out of a skin. A mesh holds the locks, which is light enough for a game.
+/// A photo splits each of them into many single hairs.
+namespace sc.ops
+
+pub struct Hair {
+    /// Lines from the root to the tip that the locks follow. Without any, all locks lean towards `comb`.
+    pub guides: Vec<Vec<sc.V3>> = []
+    /// Only skin inside this grows hair.
+    pub area: Option<sc.solid.Solid> = .None
+    /// A line on the skin from the middle of the forehead round one side to the middle of the nape. Hair grows above it, on both sides.
+    pub hairline: Vec<sc.V3> = []
+    /// Skin inside this grows hair as well, also below the hairline and outside the area. One patch has no seam between sideburn and beard.
+    pub beard: Option<sc.solid.Solid> = .None
+    /// Within this of the edge of the area hair gets rarer and shorter.
+    pub fade: f64 = 0.0
+    pub locks: u64 = 1500
+    /// Single hairs in each lock of a photo.
+    pub hairs: u32 = 40
+    /// Width of a lock at its widest.
+    pub width: f64
+    /// How long a lock is, without guides.
+    pub length: f64 = 0.0
+    pub comb: Option<sc.V3> = .None
+    /// How much hair without guides stands up: 0 lies flat, 1 is upright.
+    pub stand: f64 = 0.3
+    /// How wide each single hair coils, in widths of a lock.
+    pub kink: f64 = 0.0
+    /// Locks lie in layers up to this high above the skin.
+    pub depth: f64 = 0.0
+    /// How far locks swing to the side or round, and how often.
+    pub wave: f64 = 0.0
+    pub curl: f64 = 0.0
+    pub turns: f64 = 3.0
+    /// How far tips stray, as a share of the length.
+    pub frizz: f64 = 0.03
+    /// How much shorter than the guides some locks are, as a share.
+    pub vary: f64 = 0.15
+    pub segs: u64 = 8
+    pub seed: u64 = 1
+    /// More faces than this are refused; 0 is no limit.
+    pub most: u64 = 0
+}
+/// The hair, and how far the root of a guide was from the skin at most, and which guide that was.
+pub struct Grown { pub mesh: sc.Mesh, pub off: f64, pub worst: u64 }
+
+/// Points round a lock. `sc.trace` takes locks apart again and counts on this.
+pub const LOCK_SIDES: u64 = 5
+/// A lock is flatter than it is wide.
+priv const FLAT: f64 = 0.4
+
+/// Numbers from 0 to 1 that look random, the same for the same place in a list.
+@overflow(wrap) priv fn chance(seed: u64, i: u64, what: u64) -> f64 {
+    let z = seed * 0x9E3779B97F4A7C15 + i * 0xD6E8FEB86659FD93 + what * 0xA24BAED4963EE407
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    ((z ^ (z >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+/// `n + 1` points along a line, all equally far apart, counted from its start.
+priv fn evenly(line: [sc.V3], n: u64) -> Vec<sc.V3> {
+    let far: Vec<f64> = [0.0]
+    for i in 1..line.len() { far.push(far[i - 1] + line[i].sub(line[i - 1]).len()) }
+    let all = far[far.len() - 1]
+    let out: Vec<sc.V3> = [sc.ZERO]
+    let at: u64 = 1
+    for k in 1..n + 1 {
+        let want = all * k.to_f64() / n.to_f64()
+        while at + 1 < line.len() && far[at] < want { at += 1 }
+        let side = far[at] - far[at - 1]
+        let t = if side > 0.0 { sc.within((want - far[at - 1]) / side, 0.0, 1.0) } else { 0.0 }
+        out.push(line[at - 1].lerp(line[at], t).sub(line[0]))
+    }
+    out
+}
+/// `rim` runs from 0 at the edge of the area to 1 where it no longer fades.
+priv struct Root { at: sc.V3, up: sc.V3, rim: f64 = 1.0 }
+/// `count` places on the skin. `sums` is its area up to each triangle.
+priv fn spread(skin: Pelt, sums: Vec<f64>, all: f64, count: u64, seed: u64) -> Vec<Root> {
+    let out: Vec<Root> = Vec.with_capacity(count)
+    let k: u64 = 0
+    for i in 0..count {
+        let want = (i.to_f64() + chance(seed, i, 0)) / count.to_f64() * all
+        while k + 1 < sums.len() && sums[k] < want { k += 1 }
+        let t = skin.tris[k]
+        let (a, b) = (std.f64.sqrt(chance(seed, i, 1)), chance(seed, i, 2))
+        out.push(Root { at: t[0].scale(1.0 - a).add(t[1].scale(a * (1.0 - b))).add(t[2].scale(a * b)), up: t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized() })
+    }
+    out
+}
+/// A hairline laid out flat: how far round the head each of its points is, and how high.
+priv struct Hairline { mid: sc.V3, front: sc.V3, spots: Vec<(f64, f64)>, uneven: f64 }
+priv fn hairline_of(line: Vec<sc.V3>, uneven: f64) -> Hairline fails { sc.Error } {
+    if line.len() < 3 { fail sc.err("hairline needs at least three points, from the middle of the forehead round one side to the middle of the nape") }
+    for p in line { if !p.is_finite() { fail sc.err("hairline has a non-finite point") } }
+    let (a, b) = (line[0], line[line.len() - 1])
+    let ahead = sc.v3(a.x - b.x, a.y - b.y, 0.0)
+    if !(ahead.len() > 0.0) { fail sc.err("hairline must run from the forehead to the nape, and its ends are above each other") }
+    let out = Hairline { mid: a.add(b).scale(0.5), front: ahead.normalized(), spots: [], uneven }
+    for i in 0..line.len() {
+        let (turn, _) = out.around(line[i])
+        if i > 0 && turn <= out.spots[i - 1].0 { fail sc.err("hairline point ${i + 1} does not lie further round the head than the one before it") }
+        out.spots.push((turn, line[i].z))
+    }
+    out
+}
+/// How far round the head from the front a point is, from 0 to pi on either side, and how far from the middle.
+priv fn Hairline.around(l: Hairline, p: sc.V3) -> (f64, f64) {
+    let q = sc.v3(p.x - l.mid.x, p.y - l.mid.y, 0.0)
+    (std.f64.atan2(q.cross(l.front).len(), q.dot(l.front)), q.len())
+}
+/// How far a point of the skin is outside the hairline; below 0 inside.
+priv fn Hairline.beyond(l: Hairline, p: sc.V3) -> f64 {
+    let (turn, r) = l.around(p)
+    let s = l.spots
+    let k: u64 = 0
+    while k + 2 < s.len() && s[k + 1].0 < turn { k += 1 }
+    let high = s[k].1 + (s[k + 1].1 - s[k].1) * sc.within((turn - s[k].0) / (s[k + 1].0 - s[k].0), 0.0, 1.0)
+    let near = std.f64.INFINITY
+    for i in 0..s.len() - 1 {
+        let (a, b) = (sc.v3((s[i].0 - turn) * r, s[i].1 - p.z, 0.0), sc.v3((s[i + 1].0 - turn) * r, s[i + 1].1 - p.z, 0.0))
+        let e = b.sub(a)
+        near = sc.lesser(near, a.add(e.scale(sc.within(-a.dot(e) / sc.greater(e.len_sq(), 1e-300), 0.0, 1.0))).len())
+    }
+    // No hairline is drawn with a ruler.
+    let x = turn * r / sc.greater(3.0 * l.uneven, 1e-300)
+    let wander = 0.4 * l.uneven * (std.f64.sin(1.3 * x + (if p.x < l.mid.x { 2.0 } else { 0.0 })) + 0.7 * std.f64.sin(2.9 * x + 1.0) + 0.5 * std.f64.sin(6.1 * x))
+    (if p.z > high { -near } else { near }) + wander
+}
+/// Those roots that lie in the area.
+priv fn inside(area: Option<sc.solid.Solid>, line: Option<Hairline>, beard: Option<sc.solid.Solid>, roots: Vec<Root>, fade: f64, seed: u64) -> Vec<Root> needs { std.tasks.Tasks } {
+    let far: Vec<f64> = if area is .Some(a) { a.distances([r.at for r in roots]) } else { [-std.f64.INFINITY for _ in roots] }
+    if line is .Some(l) { for i in 0..roots.len() { far[i] = sc.greater(far[i], l.beyond(roots[i].at)) } }
+    if beard is .Some(b) {
+        let more = b.distances([r.at for r in roots])
+        for i in 0..roots.len() { far[i] = sc.lesser(far[i], more[i]) }
+    }
+    let rim = [if fade > 0.0 { sc.within(-d / fade, 0.0, 1.0) } else { 1.0 } for d in far]
+    [Root { at: roots[i].at, up: roots[i].up, rim: rim[i] } for i in 0..roots.len() if far[i] < 0.0 && (rim[i] == 1.0 || chance(seed, i, 3) < 0.35 + 0.65 * rim[i])]
+}
+/// Places on the skin that keep their distance from each other, or hair would stand in tufts with bald spots between.
+priv fn roots_on(skin: Pelt, h: sc.ops.Hair) -> Vec<Root> needs { std.tasks.Tasks } fails { sc.Error } {
+    let sums: Vec<f64> = Vec.with_capacity(skin.tris.len())
+    let all = 0.0
+    for t in skin.tris { all += 0.5 * t[1].sub(t[0]).cross(t[2].sub(t[0])).len(); sums.push(all) }
+    if !(all > 0.0) { fail sc.err("the mesh has no skin for hair") }
+    let share = 1.0
+    let line: Option<Hairline> = if h.hairline.is_empty() { .None } else { .Some(hairline_of(h.hairline, 0.3 * sc.lesser(h.fade, h.width))?) }
+    let bounded = h.area.is_some() || line.is_some()
+    if bounded {
+        // A first try tells how much of the skin is inside.
+        let tries: u64 = 20000
+        share = inside(h.area, line, h.beard, spread(skin, sums, all, tries, h.seed + 1), 0.0, 0).len().to_f64() / tries.to_f64()
+        if share == 0.0 { fail sc.err("no skin lies inside where=, so there is nothing for hair to grow on") }
+        if h.locks.to_f64() / share > 2_000_000.0 { fail sc.err("where= covers too little of the skin (${sc.fixed(100.0 * share, 2)}%); grow hair on a smaller mesh") }
+    }
+    let places = spread(skin, sums, all, std.num.max((6.0 * h.locks.to_f64() / share).to_u64(), 1), h.seed)
+    if bounded { places = inside(h.area, line, h.beard, places, h.fade, h.seed) }
+    apart(places, h.locks, 0.8 * std.f64.sqrt(all * share / h.locks.to_f64()), h.seed)
+}
+/// `count` of the places, first only such that are `far` from each other, then nearer and nearer ones. Those at the rim keep more distance.
+priv fn apart(places: Vec<Root>, count: u64, far: f64, seed: u64) -> Vec<Root> {
+    let order = [i for i in 0..places.len()]
+    order.sort_by { a, b => chance(seed, a, 4).cmp(chance(seed, b, 4)) }
+    let out: Vec<Root> = Vec.with_capacity(count)
+    let taken: Vec<bool> = Vec.filled(places.len(), false)
+    let boxes: Map<(i64, i64, i64), u64> = Map.new()
+    let held: Vec<Vec<sc.V3>> = []
+    let near = far
+    let box: fn(sc.V3, f64) -> (i64, i64, i64) = { p, far => (std.f64.floor(p.x / far).to_i64(), std.f64.floor(p.y / far).to_i64(), std.f64.floor(p.z / far).to_i64()) }
+    for round in 0..12u64 {
+        for i in order {
+            if out.len() == count { return out }
+            if taken[i] { continue }
+            let p = places[i].at
+            let own = near * (1.0 + 0.6 * (1.0 - places[i].rim))
+            let (x, y, z) = box(p, 1.6 * far)
+            let free = round == 11
+            if !free {
+                free = true
+                for dx in -1..2i64 { for dy in -1..2i64 { for dz in -1..2i64 {
+                    if (try boxes.get((x + dx, y + dy, z + dz))) is .Ok(b) { for q in held[b] { if q.sub(p).len_sq() < own * own { free = false } } }
+                } } }
+            }
+            if !free { continue }
+            taken[i] = true
+            if (try boxes.get((x, y, z))) is .Ok(b) { held[b].push(p) } else { let _ = boxes.insert((x, y, z), held.len()); held.push([p]) }
+            out.push(Root { at: p, up: places[i].up, rim: places[i].rim })
+        }
+        near *= 0.8
+    }
+    out
+}
+
+/// Grow hair on a mesh. The answer is the hair alone.
+pub fn hair(m: sc.Mesh, h: sc.ops.Hair, op: u32) -> sc.ops.Grown needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.faces.is_empty() { fail sc.err("empty mesh") }
+    if !(h.width > 0.0 && std.f64.is_finite(h.width)) { fail sc.err("width must be above 0 (got ${sc.num(h.width)})") }
+    if h.locks == 0 || h.locks > 100_000 { fail sc.err("locks must be from 1 to 100000 (got ${h.locks})") }
+    if h.segs < 2 || h.segs > 64 { fail sc.err("segs must be from 2 to 64 (got ${h.segs})") }
+    let faces = h.locks * (LOCK_SIDES * h.segs + 1)
+    if h.most > 0 && faces > h.most { fail sc.err("${h.locks} locks of ${h.segs} segs make $faces faces, more than the limit of ${h.most}. Take fewer locks and more hairs= in each: photos show single hairs") }
+    for x in [h.length, h.depth, h.wave, h.curl, h.turns, h.frizz, h.vary, h.stand, h.kink, h.fade] { if !std.f64.is_finite(x) || x < 0.0 { fail sc.err("lengths and shares of hair must be 0 or more") } }
+    for v in m.verts { if !v.is_finite() { fail sc.err("a point of the mesh has a non-finite position") } }
+    let skin = pelt_of(m)
+    let (off, worst) = (0.0f64, 0u64)
+    let lines: Vec<Strand> = []
+    for i in 0..h.guides.len() {
+        let g = h.guides[i]
+        if g.len() < 2 { fail sc.err("guide ${i + 1} needs at least two points, from the root to the tip") }
+        for p in g { if !p.is_finite() { fail sc.err("guide ${i + 1} has a non-finite point") } }
+        let q = skin.nearest(g[0]) ?? g[0]
+        if q.sub(g[0]).len() > off { off = q.sub(g[0]).len(); worst = i }
+        let way = evenly(g, h.segs)
+        if !(way[h.segs].len() > 0.0) { fail sc.err("guide ${i + 1} ends where it starts") }
+        lines.push(Strand { root: q, way })
+    }
+    if lines.is_empty() && !(h.length > 0.0) { fail sc.err("give guides=[[root, .., tip], ..] or length=") }
+    let roots = roots_on(skin, h)?
+    if roots.is_empty() { fail sc.err("no skin lies inside where=, so there is nothing for hair to grow on") }
+    let grown = std.tasks.par_map_dynamic([i for i in 0..roots.len()], 16) { i => lock(skin, lines, roots[i], h, i) }
+    let out = sc.Mesh { smooth: sc.Smooth { angle_deg: .Some(80.0), weighted: false }, placement_count: roots.len(), hairs: h.hairs, hair_frizz: h.frizz.to_f32(), hair_kink: h.kink.to_f32() }
+    let n = LOCK_SIDES
+    for r in roots { out.hair_rims.push(r.rim.to_f32()) }
+    for (verts, parting) in move grown {
+        out.partings.push(parting)
+        let at = out.verts.len()
+        out.verts.append_copy(verts)
+        let _ = out.add_face([at + n - 1 - k for k in 0..n], op, "root")
+        for s in 0..h.segs - 1 { for k in 0..n {
+            let (a, b) = (at + s * n + k, at + s * n + (k + 1) % n)
+            let _ = out.add_face([a, b, b + n, a + n], op, "side")
+        } }
+        let tip = at + h.segs * n
+        for k in 0..n { let _ = out.add_face([tip - n + k, tip - n + (k + 1) % n, tip], op, "tip") }
+    }
+    sc.ops.Grown { mesh: move out, off, worst }
+}
+/// A guide: its root on the skin, and the way from there to each of its points.
+priv struct Strand { root: sc.V3, way: Vec<sc.V3> }
+
+/// The way of a lock from its root on, how much of its guide is left from there, and how far the parting is.
+priv struct Course { way: Vec<sc.V3>, part: f64 = 1.0, parting: f64 = std.f64.INFINITY }
+/// The way of a lock: a blend of the guides near it. A guide that runs elsewhere than the nearest one is on
+/// the other side of a parting and has no say.
+priv fn along_guides(skin: Pelt, lines: Vec<Strand>, root: Root, h: sc.ops.Hair) -> Course {
+    let tip = h.segs
+    if lines.is_empty() { return Course { way: over_skin(skin, root, h) } }
+    // Hair that grows below a guide joins it where it passes by, and ends where it ends.
+    let joins = [g.passes(root.at) for g in lines]
+    let rival: Option<u64> = .None
+    let near: u64 = 0
+    for i in 0..joins.len() { if joins[i].1 < joins[near].1 { near = i } }
+    let least = sc.greater(joins[near].1, 1e-12)
+    let main = lines[near].from(joins[near].0, tip)
+    let (ends, starts) = (main[tip].normalized(), main[1].normalized())
+    let sum = 0.0
+    let way: Vec<sc.V3> = [sc.ZERO for _ in 0..tip + 1]
+    for i in 0..lines.len() {
+        let d = joins[i].1 / least
+        let own = lines[i].from(joins[i].0, tip)
+        if own[1].normalized().dot(starts) < 0.3 && (rival is .None || joins[i].1 < joins[rival ?? 0].1) { rival = .Some(i) }
+        // Too far off to matter.
+        if d > 100.0 { continue }
+        if own[tip].normalized().dot(ends) < 0.5 || own[1].normalized().dot(starts) < 0.3 { continue }
+        // Guides that go to different sides of the head have no way between them but through it.
+        let apart = false
+        for k in 1..tip { if own[k].dot(main[k]) < 0.6 * own[k].len() * main[k].len() { apart = true } }
+        if apart { continue }
+        let w = 1.0 / (d * d + 0.05)
+        sum += w
+        for k in 0..tip + 1 { way[k] = way[k].add_scaled(own[k], w) }
+    }
+    // The parting runs where guides that go apart are equally near. Look for it back along the way of the lock.
+    let parting = std.f64.INFINITY
+    if rival is .Some(i) {
+        let (g, o) = (lines[near].clone(), lines[i].clone())
+        let (low, high) = (0.0f64, 2.0 * std.f64.sqrt(joins[i].1))
+        let past: fn(Strand, Strand, sc.V3) -> bool = { g, o, p => o.passes(p).1 <= g.passes(p).1 }
+        if past(g, o, root.at.sub(starts.scale(high))) {
+            for _ in 0..20u64 {
+                let mid = 0.5 * (low + high)
+                if past(g, o, root.at.sub(starts.scale(mid))) { high = mid } else { low = mid }
+            }
+            parting = high
+        }
+    }
+    Course { way: [p.scale(1.0 / sum) for p in way], part: 1.0 - joins[near].0 / tip.to_f64(), parting }
+}
+/// Where a guide passes `p`, counted in its pieces, and how far from it, squared. Its last third is hair that hangs free.
+priv fn Strand.passes(g: Strand, p: sc.V3) -> (f64, f64) {
+    let best = (0.0f64, std.f64.INFINITY)
+    let q = p.sub(g.root)
+    for k in 0..std.num.max(1, 2 * (g.way.len() - 1) / 3) {
+        let e = g.way[k + 1].sub(g.way[k])
+        let t = sc.within(q.sub(g.way[k]).dot(e) / sc.greater(e.len_sq(), 1e-300), 0.0, 1.0)
+        let d = q.sub(g.way[k].add_scaled(e, t)).len_sq()
+        if d < best.1 { best = (k.to_f64() + t, d) }
+    }
+    best
+}
+/// The place `x` pieces on from the root, seen from there.
+priv fn Strand.at(g: Strand, x: f64) -> sc.V3 {
+    let k = std.num.min(x.to_u64(), g.way.len() - 2)
+    g.way[k].lerp(g.way[k + 1], x - k.to_f64())
+}
+/// The way from `at` to the tip in `n` steps.
+priv fn Strand.from(g: Strand, at: f64, n: u64) -> Vec<sc.V3> {
+    let last = g.way.len() - 1
+    let start = g.at(at)
+    // Small steps near the root, where hair bends over the skin.
+    [g.at(at + (last.to_f64() - at) * std.f64.pow(k.to_f64() / n.to_f64(), 1.4)).sub(start) for k in 0..n + 1]
+}
+
+/// The way of a lock that no guide leads: over the skin, where the comb pushes it, and straight on where the skin ends.
+priv fn over_skin(skin: Pelt, root: Root, h: sc.ops.Hair) -> Vec<sc.V3> {
+    let out: Vec<sc.V3> = [sc.ZERO]
+    let step = h.length / h.segs.to_f64()
+    let (p, up) = (root.at, root.up)
+    // It keeps going its way, or it would turn about where the comb points straight into the skin.
+    let on = sc.ZERO
+    for k in 0..h.segs {
+        let t = k.to_f64() / h.segs.to_f64()
+        let dir = up
+        if h.comb is .Some(c) {
+            let to = c.normalized().add(on)
+            let flat = to.sub(up.scale(to.dot(up)))
+            let stand = sc.lesser(h.stand, 1.0) * (1.0 - 0.6 * t)
+            if flat.len() > 1e-9 { on = flat.normalized() }
+            if flat.len() > 1e-9 { dir = flat.normalized().scale(1.0 - stand).add(up.scale(stand)).normalized() }
+        }
+        p = p.add(dir.scale(step))
+        out.push(p.sub(root.at))
+        if h.comb.is_some() && skin.near(p) is .Some((q, n)) {
+            // Far off the skin it hangs as it was combed.
+            let near = 1.0 / (1.0 + p.sub(q).len() / (h.depth + 2.0 * h.width))
+            let turned = up.lerp(n, near)
+            if turned.len() > 1e-6 { up = turned.normalized() }
+        }
+    }
+    out
+}
+/// The points of one lock: rings from the root on, and the tip. And how far the parting is, in widths.
+priv fn lock(skin: Pelt, lines: Vec<Strand>, root: Root, h: sc.ops.Hair, i: u64) -> (Vec<sc.V3>, f32) {
+    let course = along_guides(skin, lines, root, h)
+    let way = course.way
+    let size = (1.0 - h.vary * chance(h.seed, i, 8 + 0)) * (if lines.is_empty() { 0.45 + 0.55 * root.rim } else { 1.0 })
+    let long = 0.0
+    for k in 1..way.len() { long += way[k].sub(way[k - 1]).len() * size }
+    let stray = sc.v3(chance(h.seed, i, 8 + 1) - 0.5, chance(h.seed, i, 8 + 2) - 0.5, chance(h.seed, i, 8 + 3) - 0.5).scale(2.0 * h.frizz * long)
+    let layer = h.depth * chance(h.seed, i, 8 + 4)
+    // Neighbours swing almost together, or many locks would add up to straight hair.
+    let q = root.at.scale(1.0 / (9.0 * h.width))
+    let phase = 1.6 * chance(h.seed, i, 8 + 5) + 1.7 * std.f64.sin(q.x + 0.7 * q.z) + 1.7 * std.f64.sin(q.y - 0.6 * q.z + 1.0)
+    let thick = 0.5 * FLAT * h.width
+    let axis: Vec<sc.V3> = []
+    let ups: Vec<sc.V3> = []
+    let up = root.up
+    for k in 0..h.segs + 1 {
+        let t = k.to_f64() / h.segs.to_f64()
+        let ahead = way[std.num.min(k + 1, h.segs)].sub(way[if k == 0 { 0 } else { k - 1 }])
+        let dir = if ahead.len() > 1e-12 { ahead.normalized() } else { root.up }
+        let p = root.at.add(way[k].scale(size)).add(stray.scale(t * t)).add(root.up.scale(layer * sc.lesser(1.0, 4.0 * t)))
+        // Hair lies flat at the scalp and its swings grow on the way down, waves later than curls.
+        let ramp: fn(f64) -> f64 = { x => let y = sc.lesser(1.0, x); y * y * (3.0 - 2.0 * y) }
+        let (waves, curls) = (h.wave * ramp(1.8 * t), h.curl * ramp(2.8 * t))
+        let side = dir.cross(up)
+        if side.len() > 1e-9 {
+            let a = phase + std.f64.TAU * h.turns * t * course.part
+            let s = side.normalized()
+            p = p.add(s.scale((waves + curls) * std.f64.sin(a))).add(s.cross(dir).scale(curls * std.f64.cos(a) + 0.7 * waves * std.f64.sin(a + 0.6)))
+        }
+        if k == 0 { p = root.at.sub(root.up.scale(0.3 * thick)) } else if skin.near(p) is .Some((q, n)) {
+            // Out of the skin, onto the layer of this lock.
+            let out = p.sub(q)
+            let clear = thick + layer * sc.lesser(1.0, 4.0 * t)
+            let high = if out.dot(n) >= 0.0 { out.len() } else { -out.len() }
+            if high < clear { p = q.add(n.scale(clear)) }
+            up = up.add(n.scale(0.6)).normalized()
+        }
+        axis.push(p)
+        ups.push(up)
+    }
+    let out: Vec<sc.V3> = Vec.with_capacity(LOCK_SIDES * h.segs + 1)
+    for k in 0..h.segs {
+        let t = k.to_f64() / h.segs.to_f64()
+        let ahead = axis[k + 1].sub(axis[if k == 0 { 0 } else { k - 1 }])
+        let dir = if ahead.len() > 1e-12 { ahead.normalized() } else { root.up }
+        // The first ring stands on the skin, even when the hair does too. A photo puts single roots all round this one, and they must not sink in.
+        if k == 0 {
+            let flat = dir.sub(root.up.scale(dir.dot(root.up)))
+            dir = if flat.len() > 0.05 { flat.normalized() } else { side_of_none(root.up) }
+        }
+        let side = dir.cross(ups[k])
+        let s = if side.len() > 1e-6 { side.normalized() } else { side_of_none(dir) }
+        let u = s.cross(dir)
+        let taper = if t < 0.15 { 0.8 + 0.2 * t / 0.15 } else { let x = (t - 0.15) / 0.85; 1.0 - 0.75 * x * x }
+        for j in 0..LOCK_SIDES {
+            let a = std.f64.TAU * j.to_f64() / LOCK_SIDES.to_f64()
+            out.push(axis[k].add(s.scale(0.5 * h.width * taper * std.f64.cos(a))).add(u.scale(thick * taper * std.f64.sin(a))))
+        }
+    }
+    out.push(axis[h.segs])
+    (out, sc.lesser(course.parting / h.width, 1e6).to_f32())
+}
+priv fn side_of_none(dir: sc.V3) -> sc.V3 { dir.cross(if std.f64.abs(dir.x) < 0.7 { sc.AXIS_X } else { sc.AXIS_Y }).normalized() }
+/// The nearest place of the skin and the way it looks there.
+priv fn Pelt.near(s: Pelt, p: sc.V3) -> Option<(sc.V3, sc.V3)> {
+    let near = s.tree.nearest(p, std.f64.INFINITY) { i => sc.closest_on_triangle(p, s.tris[i][0], s.tris[i][1], s.tris[i][2]).sub(p).len_sq() }
+    let .Some(h) = near else { return .None }
+    let t = s.tris[h.item]
+    .Some((sc.closest_on_triangle(p, t[0], t[1], t[2]), t[1].sub(t[0]).cross(t[2].sub(t[0])).normalized()))
+}

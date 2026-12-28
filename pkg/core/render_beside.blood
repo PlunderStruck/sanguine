@@ -1,0 +1,293 @@
+/// A photo beside the model, seen the same way, to copy a real thing by eye and by numbers.
+namespace sc.render
+
+/// How a photo shows the model: how it is turned, and where its origin lies. `x` and `y` are pixels of the photo.
+@derive(Copy, Eq, Show) pub struct Pose {
+    pub turn: f64
+    pub tilt: f64
+    /// Pixels of the photo for each unit of the model.
+    pub scale: f64
+    /// How far the photo is tipped over, clockwise in degrees.
+    pub roll: f64 = 0.0
+    pub x: f64
+    pub y: f64
+}
+/// The same place in the photo, in its pixels, and on the model.
+@derive(Copy, Eq, Show) pub struct Pin { pub x: f64, pub y: f64, pub at: sc.V3 }
+
+/// The largest file of a photo.
+pub const MAX_PHOTO: u64 = 67_108_864
+
+priv fn Pose.look(p: sc.render.Pose) -> sc.render.Look3 { sc.render.Look3 { turn: p.turn, tilt: p.tilt, at: sc.ZERO, span: 1.0 } }
+/// The pixel of the photo where a point of the model shows.
+pub fn Pose.pixel(p: sc.render.Pose, at: sc.V3) -> (f64, f64) {
+    let l = p.look()
+    let (a, b, r) = (at.dot(l.right()), -at.dot(l.up()), sc.radians(p.roll))
+    (p.x + p.scale * (a * std.f64.cos(r) - b * std.f64.sin(r)), p.y + p.scale * (a * std.f64.sin(r) + b * std.f64.cos(r)))
+}
+/// What a step of `(dx, dy)` pixels in the photo is in the model, without depth.
+pub fn Pose.step(p: sc.render.Pose, dx: f64, dy: f64) -> sc.V3 {
+    let (l, r) = (p.look(), sc.radians(p.roll))
+    let (a, b) = ((dx * std.f64.cos(r) + dy * std.f64.sin(r)) / p.scale, (dy * std.f64.cos(r) - dx * std.f64.sin(r)) / p.scale)
+    l.right().scale(a).sub(l.up().scale(b))
+}
+/// The point of the model's space that shows at a pixel, as deep as the origin.
+priv fn Pose.under(p: sc.render.Pose, x: f64, y: f64) -> sc.V3 { p.step(x - p.x, y - p.y) }
+
+/// A first guess: the model fills most of the photo.
+pub fn pose_filling(turn: f64, tilt: f64, box: sc.Aabb, photo: sc.Pixels) -> sc.render.Pose {
+    let l = sc.render.Look3 { turn, tilt, at: sc.ZERO, span: 1.0 }
+    let scale = std.num.min(photo.width, photo.height).to_f64() / l.fitting(box)
+    let p = sc.render.Pose { turn, tilt, scale, x: 0.0, y: 0.0 }
+    let (x, y) = p.pixel(box.center())
+    p.x = 0.5 * photo.width.to_f64() - x
+    p.y = 0.5 * photo.height.to_f64() - y
+    p
+}
+/// Lay the model over the photo so that the pins meet as well as they can: moved, sized and tipped, never bent.
+pub fn pose_of(turn: f64, tilt: f64, pins: [sc.render.Pin]) -> sc.render.Pose fails { sc.Error } {
+    if pins.len() < 2 { fail sc.err("it takes at least two matching places to lay the model over a photo") }
+    let l = sc.render.Look3 { turn, tilt, at: sc.ZERO, span: 1.0 }
+    let n = pins.len().to_f64()
+    let (px, py, qa, qb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for p in pins { px += p.x / n; py += p.y / n; qa += p.at.dot(l.right()) / n; qb -= p.at.dot(l.up()) / n }
+    let (along, over, size) = (0.0f64, 0.0f64, 0.0f64)
+    for p in pins {
+        let (x, y, a, b) = (p.x - px, p.y - py, p.at.dot(l.right()) - qa, -p.at.dot(l.up()) - qb)
+        along += a * x + b * y
+        over += a * y - b * x
+        size += a * a + b * b
+    }
+    let grown = std.f64.sqrt(along * along + over * over)
+    let scale = grown / size
+    if !(size > 0.0 && scale > 0.0 && std.f64.is_finite(scale)) { fail sc.err("the matching places lie on top of each other from this side; take some that are far apart") }
+    let r = std.f64.atan2(over, along)
+    sc.render.Pose {
+        turn, tilt, scale, roll: 180.0 / std.f64.PI * r
+        x: px - scale * (qa * std.f64.cos(r) - qb * std.f64.sin(r)), y: py - scale * (qa * std.f64.sin(r) + qb * std.f64.cos(r))
+    }
+}
+/// The skin that shows at a pixel of the photo.
+pub fn Pose.pick(p: sc.render.Pose, parts: [sc.render.Shown], x: f64, y: f64) -> Option<sc.render.Picked> {
+    let l = sc.render.Look3 { at: p.under(x, y), ..p.look() }
+    // The middle of a look is the point that it is at.
+    sc.render.pick(parts, l, 1.0, 1.0, 2)
+}
+/// How far off each pin is, and the step that would bring that place of the model to where the photo has it.
+pub fn Pose.report(p: sc.render.Pose, pins: [sc.render.Pin]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..pins.len() {
+        let (x, y) = p.pixel(pins[i].at)
+        let (dx, dy) = (pins[i].x - x, pins[i].y - y)
+        let off = std.f64.sqrt(dx * dx + dy * dy)
+        out.push("${i + 1}: ${sc.fixed(off, 1)} px off${if off < 1.0 { "" } else { "; moves there by=${sc.render.point_text(p.step(dx, dy), 0.2 / p.scale)}" }}")
+    }
+    out
+}
+
+/// How much deeper, in pixels, the next pixel must lie to count as behind an edge.
+priv const EDGE_JUMP: f64 = 8.0
+/// The model made ready for asking what lies under many pixels.
+priv struct Depth { rays: sc.bvh.Rays, far: f64, out: sc.V3 }
+priv fn depth_of(parts: [sc.render.Shown], p: sc.render.Pose) -> Depth {
+    let l = p.look()
+    let corners: Vec<[sc.V3; 3]> = []
+    let cuts: Vec<[u64; 3]> = []
+    for q in parts { for fi in 0..q.mesh.faces.len() {
+        let ring = q.mesh.faces[fi].ring.view()
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { q.mesh.triangulate_face_into(fi, mut cuts) }
+        for c in cuts { corners.push([q.mesh.verts[ring[c[0]]], q.mesh.verts[ring[c[1]]], q.mesh.verts[ring[c[2]]]]) }
+    } }
+    Depth { rays: sc.bvh.rays(corners), far: far_from(parts, l), out: l.out() }
+}
+/// How far from the viewer the skin under a pixel of the photo is, or infinite.
+priv fn Depth.deep(s: Depth, p: sc.render.Pose, x: f64, y: f64) -> f64 {
+    if s.rays.first(p.under(x, y).add_scaled(s.out, s.far), s.out.neg(), 0.0, std.f64.INFINITY) is .Some(h) { h.t } else { std.f64.INFINITY }
+}
+/// Hold the edges of the model against a line that was drawn on the photo. For each place on the line: how far the nearest
+/// edge is, where it is on the model, and the step that would bring it to the line.
+priv fn Depth.along(s: Depth, p: sc.render.Pose, line: [(f64, f64)]) -> Vec<str> {
+    let (lo, hi) = ((std.f64.INFINITY, std.f64.INFINITY), (-std.f64.INFINITY, -std.f64.INFINITY))
+    for (x, y) in line { lo = (std.f64.min(lo.0, x), std.f64.min(lo.1, y)); hi = (std.f64.max(hi.0, x), std.f64.max(hi.1, y)) }
+    let reach = std.f64.max(15.0, 0.15 * std.f64.max(hi.0 - lo.0, hi.1 - lo.1))
+    let fine = 0.5
+    let jump = EDGE_JUMP / p.scale
+    let out: Vec<str> = []
+    let (sum, worst, n) = (0.0f64, (0.0f64, 0u64), 0u64)
+    for i in 0..line.len() {
+        let (a, b) = (line[if i == 0 { 0 } else { i - 1 }], line[std.num.min(i + 1, line.len() - 1)])
+        let long = std.f64.sqrt((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1))
+        if !(long > 0.0) { continue }
+        let (nx, ny) = (-(b.1 - a.1) / long, (b.0 - a.0) / long)
+        let best: Option<(f64, f64)> = .None
+        let was = s.deep(p, line[i].0 - nx * reach, line[i].1 - ny * reach)
+        let steps = (2.0 * reach / fine).to_u64()
+        for j in 1..steps + 1 {
+            let off = j.to_f64() * fine - reach
+            let now = s.deep(p, line[i].0 + nx * off, line[i].1 + ny * off)
+            let apart = if was == now { 0.0 } else { std.f64.abs(now - was) }
+            if apart > jump {
+                let at = off - 0.5 * fine
+                if best is .None || (best is .Some(o) && std.f64.abs(at) < std.f64.abs(o.0)) { best = .Some((at, std.f64.min(now, was))) }
+            }
+            was = now
+        }
+        if best is .Some(e) {
+            let (x, y) = (line[i].0 + nx * e.0, line[i].1 + ny * e.0)
+            let at = p.under(x, y).add_scaled(s.out, s.far - e.1)
+            let gap = std.f64.abs(e.0)
+            sum += gap
+            n += 1
+            if gap > worst.0 { worst = (gap, i + 1) }
+            out.push("line ${i + 1}: ${sc.fixed(gap, 1)} px off${if gap < 1.0 { "" } else { "; at=${sc.render.point_text(at, 0.5 / p.scale)} by=${sc.render.point_text(p.step(-nx * e.0, -ny * e.0), 0.2 / p.scale)}" }}")
+        } else { out.push("line ${i + 1}: no edge of the model within ${sc.fixed(reach, 0)} px") }
+    }
+    if n > 0 { out.push("line: ${sc.fixed(sum / n.to_f64(), 1)} px off on average, at worst ${sc.fixed(worst.0, 1)} at ${worst.1}") }
+    out
+}
+
+/// Part of a photo in a square or box of `w` x `h`, between its pixels where it is made larger, and the mean where smaller.
+priv fn cropped(photo: sc.Pixels, box: [f64; 4], w: u64, h: u64) -> sc.render.Picture {
+    let out = sc.render.Picture { w, h, rgba: Vec.filled(w * h * 4, 255), transparent: false }
+    let k = (box[2] - box[0]) / w.to_f64()
+    let fine = std.num.clamp(std.f64.ceil(k).to_u64(), 1, 8)
+    let bytes: [u8] = photo.rgb
+    for y in 0..h { for x in 0..w {
+        let sum = [0.0f64; 3]
+        for j in 0..fine { for i in 0..fine {
+            let u = box[0] + (x.to_f64() + (i.to_f64() + 0.5) / fine.to_f64()) * k - 0.5
+            let v = box[1] + (y.to_f64() + (j.to_f64() + 0.5) / fine.to_f64()) * k - 0.5
+            if u < -0.5 || v < -0.5 || u > photo.width.to_f64() - 0.5 || v > photo.height.to_f64() - 0.5 { for c in 0..3u64 { sum[c] += 236.0 }; continue }
+            let (x0, y0) = (sc.greater(std.f64.floor(u), 0.0), sc.greater(std.f64.floor(v), 0.0))
+            let (fx, fy) = (sc.within(u - x0, 0.0, 1.0), sc.within(v - y0, 0.0, 1.0))
+            for c in 0..3u64 {
+                let at: fn([u8], u64, u64, u64, u64, u64) -> f64 = { b, w, h, x, y, c => b[(std.num.min(y, h - 1) * w + std.num.min(x, w - 1)) * 3 + c].to_f64() }
+                let (a, b) = (x0.to_u64(), y0.to_u64())
+                sum[c] += (1.0 - fy) * ((1.0 - fx) * at(bytes, photo.width, photo.height, a, b, c) + fx * at(bytes, photo.width, photo.height, a + 1, b, c)) + fy * ((1.0 - fx) * at(bytes, photo.width, photo.height, a, b + 1, c) + fx * at(bytes, photo.width, photo.height, a + 1, b + 1, c))
+            }
+        } }
+        for c in 0..3u64 { out.rgba[(y * w + x) * 4 + c] = (sum[c] / (fine * fine).to_f64() + 0.5).to_u8() }
+    } }
+    out
+}
+/// The photo, the model seen the same way, and both in one with the model's edges in red. Numbers along the edges are
+/// pixels of the photo in all three. `box` is the part of the photo to show, `widest` the width of the whole picture.
+priv fn beside(parts: [sc.render.Shown], photo: sc.Pixels, p: sc.render.Pose, box: [f64; 4], pins: [sc.render.Pin], line: [(f64, f64)], depth: Depth, coat: sc.render.Coat, widest: u64) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+    let (bw, bh) = (box[2] - box[0], box[3] - box[1])
+    if !(bw >= 4.0 && bh >= 4.0 && bw / bh < 8.0 && bh / bw < 8.0) { fail sc.err("the part of the photo to show must be a box [x0, y0, x1, y1] with some width and height") }
+    if !(p.scale > 0.0 && std.f64.is_finite(p.scale)) { fail sc.err("the photo has no size") }
+    let w = widest / 3
+    let h = (w.to_f64() * bh / bw).to_u64()
+    let most = std.num.max(w, 900)
+    if h > most { w = (most.to_f64() * bw / bh).to_u64(); h = most }
+    let k = w.to_f64() / bw
+    let l = p.look()
+    let middle = sc.render.bounds(parts)
+    let deep = if middle.is_valid() { l.out().scale(middle.center().dot(l.out())) } else { sc.ZERO }
+    let at = p.under(0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])).add(deep)
+    let far = far_from(parts, sc.render.Look3 { at, span: bh / p.scale, ..l })
+    let camera = sc.render.Camera { eye: at.add_scaled(l.out(), far).to_array(), target: at.to_array(), up: p.step(0.0, -1.0).normalized().to_array(), width: w, height: h, ortho_height: .Some(bh / p.scale) }
+    let dressed: Vec<sc.Mesh> = [if coat == .Clay { clay_of(q.mesh) } else { q.mesh.clone() } for q in parts]
+    let seen: Vec<view sc.Mesh> = []
+    for i in 0..dressed.len() { let v: view sc.Mesh = dressed[i]; seen.push(v) }
+    let how = sc.render.Options { mode: if coat == .Wire { .Wire } else { .Shaded }, aa: true }
+    let model = sc.render.camera_picture(seen, camera, how)?
+    // How deep the model lies under every pixel. Where that jumps there is an edge, also one in front of the model itself.
+    let bw_step = 1.0 / k
+    let depths = std.tasks.par_map_dynamic([y for y in 0..h], 8) { y => [depth.deep(p, box[0] + (x.to_f64() + 0.5) * bw_step, box[1] + (y.to_f64() + 0.5) * bw_step) for x in 0..w] }
+    let jump = EDGE_JUMP / (k * p.scale)
+    let left = cropped(photo, box, w, h)
+    let both = left.clone()
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        let d = depths[y][x]
+        let here = d < std.f64.INFINITY
+        // The edge belongs to what lies in front.
+        let edge = here && ((x + 1 < w && depths[y][x + 1] - d > jump) || (y + 1 < h && depths[y + 1][x] - d > jump) || (x > 0 && depths[y][x - 1] - d > jump) || (y > 0 && depths[y - 1][x] - d > jump))
+        for c in 0..3u64 {
+            let v = both.rgba[i * 4 + c].to_u64()
+            both.rgba[i * 4 + c] = if edge { [235u8, 30, 30][c] } else if here { ((v + model.rgba[i * 4 + c].to_u64()) / 2).to_u8() } else { v.to_u8() }
+        }
+    } }
+    let panels = [move left, move model, move both]
+    let out = sc.render.Picture { w: w * 3, h, rgba: Vec.with_capacity(w * h * 12), transparent: false }
+    for y in 0..h { for q in panels { for i in y * w * 4..(y + 1) * w * 4 { out.rgba.push(q.rgba[i]) } } }
+    for n in 0..3u64 {
+        let x0 = n * w
+        let all = Rect { x0: x0.to_i64(), y0: 0, x1: (x0 + w).to_i64(), y1: h.to_i64() }
+        if n > 0 { down(mut out, all.x0, 0, all.y1, DIVIDER, all) }
+        let step = std.f64.max(round_step(70.0 / k), 1.0)
+        let x = std.f64.ceil(box[0] / step) * step
+        while x < box[2] {
+            let to = all.x0 + ((x - box[0]) * k).to_i64()
+            down(mut out, to, 0, 9, RULER, all)
+            if to + 30 < all.x1 { write(mut out, to + 3, 2, sc.num(x), 2, RULER) }
+            x += step
+        }
+        let y = std.f64.ceil(box[1] / step) * step
+        while y < box[3] {
+            let to = ((y - box[1]) * k).to_i64()
+            across(mut out, all.x0, all.x0 + 9, to, RULER, all)
+            write(mut out, all.x0 + 2, to + 3, sc.num(y), 2, RULER)
+            y += step
+        }
+        out.label(x0 + 34, 20, ["PHOTO", "MODEL", "BOTH"][n])
+        // The line that was drawn, in green.
+        for i in 1..std.num.max(line.len(), 1) {
+            let ((ax, ay), (bx, by)) = (line[i - 1], line[i])
+            let steps = std.f64.ceil(1.0 + k * std.f64.max(std.f64.abs(bx - ax), std.f64.abs(by - ay))).to_u64()
+            for j in 0..steps + 1 {
+                let t = j.to_f64() / steps.to_f64()
+                let (u, v) = (((ax + (bx - ax) * t - box[0]) * k).to_i64(), ((ay + (by - ay) * t - box[1]) * k).to_i64())
+                for (du, dv) in [(0i64, 0i64), (1, 0), (0, 1)] { if u + du >= 0 && u + du < w.to_i64() { dot_at(mut out, all.x0 + u + du, v + dv, [20, 190, 60]) } }
+            }
+        }
+        for i in 0..pins.len() {
+            let (u, v) = if n == 1 { p.pixel(pins[i].at) } else { (pins[i].x, pins[i].y) }
+            if u > box[0] && v > box[1] && u < box[2] && v < box[3] { out.mark(x0.to_f64() + (u - box[0]) * k, (v - box[1]) * k, "${i + 1}") }
+        }
+    }
+    out
+}
+
+/// What to do with a photo: `pose` is how the model lay over it before, `pins` lay it anew.
+pub struct PhotoLook {
+    pub photo: sc.Pixels
+    pub side: Option<(f64, f64)> = .None
+    pub pose: Option<sc.render.Pose> = .None
+    pub pins: Vec<sc.render.Pin> = []
+    /// The part of the photo to show, in its pixels.
+    pub box: Option<[f64; 4]> = .None
+    /// Pixels of the photo at which to tell what the model has there.
+    pub picks: Vec<(f64, f64)> = []
+    /// A line drawn along an edge in the photo, to hold the model's edges against.
+    pub line: Vec<(f64, f64)> = []
+    pub coat: sc.render.Coat = .Clay
+    pub widest: u64 = 1536
+}
+/// The picture, what there is to say about it, and the pose for the next time.
+pub struct Laid { pub picture: sc.render.Picture, pub lines: Vec<str>, pub pose: sc.render.Pose }
+pub fn lay(parts: [sc.render.Shown], b: sc.render.PhotoLook, unit: str) -> sc.render.Laid needs { std.tasks.Tasks } fails { sc.Error } {
+    let whole = sc.render.bounds(parts)
+    if !whole.is_valid() { fail sc.err("there is nothing to look at yet") }
+    let lines: Vec<str> = []
+    let (turn, tilt) = b.side ?? if b.pose is .Some(p) { (p.turn, p.tilt) } else { (0.0f64, 0.0f64) }
+    let same = if b.pose is .Some(p) { p.turn == turn && p.tilt == tilt } else { false }
+    let pose = if !b.pins.is_empty() { pose_of(turn, tilt, b.pins)? } else if same { b.pose ?? pose_filling(turn, tilt, whole, b.photo) } else {
+        lines.push("The model only fills the photo so far. Name matching places to lay it over the photo: match=[[photo x, photo y, model x, y, z], ..], two or more, far apart. pick tells the model's points.")
+        pose_filling(turn, tilt, whole, b.photo)
+    }
+    for i in 0..b.picks.len() {
+        let (x, y) = b.picks[i]
+        lines.push(if pose.pick(parts, x, y) is .Some(h) { "photo ${sc.num(x)},${sc.num(y)}: ${h.name} at=${sc.render.point_text(h.at, 1.0 / pose.scale)} out=${sc.render.point_text(h.out, 0.1)}" } else { "photo ${sc.num(x)},${sc.num(y)}: beside the model" })
+    }
+    lines.append_move(pose.report(b.pins))
+    let depth = depth_of(parts, pose)
+    if b.line.len() == 1 { fail sc.err("a line on the photo takes at least two places") }
+    lines.append_move(depth.along(pose, b.line))
+    let box = b.box ?? [0.0, 0.0, b.photo.width.to_f64(), b.photo.height.to_f64()]
+    let clean = [std.f64.min(box[0], box[2]), std.f64.min(box[1], box[3]), std.f64.max(box[0], box[2]), std.f64.max(box[1], box[3])]
+    lines.push("photo ${b.photo.width}x${b.photo.height}, seen from ${sc.num(turn)},${sc.num(tilt)}; 1 px of the photo = ${sc.sci(1.0 / pose.scale, 2)} $unit${if std.f64.abs(pose.roll) >= 0.1 { ", tipped by ${sc.fixed(pose.roll, 1)} degrees" } else { "" }}")
+    sc.render.Laid { picture: beside(parts, b.photo, pose, clean, b.pins, b.line, depth, b.coat, b.widest)?, lines, pose }
+}

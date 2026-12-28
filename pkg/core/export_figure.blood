@@ -1,0 +1,126 @@
+/// A figure with bones as glTF writes it: a node for each bone, a skin that ties the parts to them, and the movements.
+namespace sc.export
+
+/// So many times a second a movement is written down. Between them programs go straight.
+priv const BEAT: f64 = 30.0
+
+/// Add the skeleton of a figure under a node called `Armature`, and the skin that ties meshes to it. Returns the node of the first bone.
+priv fn GlbWriter.add_bones(mut w: GlbWriter, r: sc.rig.Rig) -> u64 fails { sc.Error } {
+    let space = w.space()
+    w.nodes.push(Node { name: "Armature" })
+    let armature = w.nodes.len() - 1
+    w.roots.push(armature)
+    let first = w.nodes.len()
+    let back: Vec<[f32; 16]> = []
+    for b in r.bones {
+        let from = space.point(b.from)
+        let up = if b.parent is .Some(p) { space.point(r.bones[p].from) } else { sc.ZERO }
+        w.nodes.push(Node { name: b.name.clone(), at: sc.inst.Trs.from_translation(from.sub(up)) })
+        let id = w.nodes.len() - 1
+        w.nodes[if b.parent is .Some(p) { first + p } else { armature }].children.push(id)
+        let p = from.to_f32_array()
+        back.push([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -p[0], -p[1], -p[2], 1.0])
+    }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("name", "Armature")
+    j.field_u64("inverseBindMatrices", w.bin.add_mat4(back))
+    j.field_u64("skeleton", armature)
+    put_ids(mut j, "joints", [first + i for i in 0..r.bones.len()])
+    j.end_object()
+    w.skins.push(j.finish())
+    first
+}
+/// Add all parts of a figure, its skeleton and every movement of its rig.
+pub fn GlbWriter.add_figure(mut w: GlbWriter, f: sc.rig.Figure) needs { std.tasks.Tasks } fails { sc.Error } {
+    let r = f.rig
+    let space = w.space()
+    let first = w.add_bones(r)?
+    let by_corner = w.options.by_corner
+    let packed = std.tasks.par_map_dynamic([i for i in 0..f.parts.len()], 1) { i => try pack(f.parts[i].mesh, space, by_corner) }
+    let i: u64 = 0
+    for one in move packed {
+        let prims = (move one)?
+        if w.add_packed(f.parts[i].mesh, prims, f.parts[i].name, f.skin.grips[i])? is .Some(mesh) {
+            w.nodes.push(Node { name: f.parts[i].name.clone(), mesh: .Some(mesh), skin: .Some(w.skins.len() - 1) })
+            let id = w.nodes.len() - 1
+            w.roots.push(id)
+        }
+        i += 1
+    }
+    for c in r.clips { w.add_movement(r, c, first)? }
+}
+/// The same for a figure that was made light, or for a light model without bones.
+pub fn GlbWriter.add_dressed(mut w: GlbWriter, parts: [sc.game.Dressed], r: sc.rig.Rig) needs { std.tasks.Tasks } fails { sc.Error } {
+    let first = if r.is_empty() { 0 } else { w.add_bones(r)? }
+    for p in parts {
+        let none: Vec<sc.rig.Grip> = []
+        let .Some(mesh) = w.add_packed(p.mesh, p.prims, p.name, if r.is_empty() { none } else { p.grips })? else { continue }
+        w.nodes.push(Node { name: p.name.clone(), mesh: .Some(mesh), skin: if r.is_empty() { .None } else { .Some(w.skins.len() - 1) } })
+        w.roots.push(w.nodes.len() - 1)
+    }
+    for c in r.clips { w.add_movement(r, c, first)? }
+}
+/// Write a movement down beat by beat: a turn for each bone that turns, and the way of a bone that hangs from nothing.
+priv fn GlbWriter.add_movement(mut w: GlbWriter, r: sc.rig.Rig, c: sc.rig.Clip, first: u64) fails { sc.Error } {
+    let t = r.track(c)?
+    let space = w.space()
+    let n = std.num.max(std.f64.ceil(t.long * BEAT).to_u64(), 1)
+    let stands = [t.at(r, t.long * k.to_f64() / n.to_f64()) for k in 0..n + 1]
+    let times = w.bin.add_times([(t.long * k.to_f64() / n.to_f64()).to_f32() for k in 0..n + 1])
+    let samplers: Vec<u64> = []
+    let channels: Vec<(u64, str)> = []
+    for i in 0..r.bones.len() {
+        let turns: Vec<[f32; 4]> = []
+        let last = sc.inst.Quat {}
+        for s in stands {
+            let q = s.local(r, i)
+            let d = space.dir(sc.v3(q.x, q.y, q.z))
+            let g = sc.inst.Quat { x: d.x, y: d.y, z: d.z, w: q.w }
+            // Neighbours on the same side, or programs turn the long way round.
+            if g.x * last.x + g.y * last.y + g.z * last.z + g.w * last.w < 0.0 { g = sc.inst.Quat { x: -g.x, y: -g.y, z: -g.z, w: -g.w } }
+            last = g
+            turns.push(quat_f32(g))
+        }
+        if turns.any({ q => q != [0.0f32, 0.0, 0.0, 1.0] }) { samplers.push(w.bin.add_vec4(turns, 0)); channels.push((first + i, "rotation")) }
+        if r.bones[i].parent.is_some() { continue }
+        let ways = [space.point(s.joints[i]).to_f32_array() for s in stands]
+        if ways.any({ p => p != space.point(r.bones[i].from).to_f32_array() }) { samplers.push(w.bin.add_vec3(ways, 0, .None)); channels.push((first + i, "translation")) }
+    }
+    // A movement in which nothing moves still has to say something.
+    if channels.is_empty() { samplers.push(w.bin.add_vec4(Vec.filled(n + 1, [0.0f32, 0.0, 0.0, 1.0]), 0)); channels.push((first, "rotation")) }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("name", c.name)
+    j.key("samplers")
+    j.begin_array()
+    for s in samplers {
+        j.begin_object()
+        j.field_u64("input", times)
+        j.field_u64("output", s)
+        j.field_str("interpolation", "LINEAR")
+        j.end_object()
+    }
+    j.end_array()
+    j.key("channels")
+    j.begin_array()
+    for k in 0..channels.len() {
+        j.begin_object()
+        j.field_u64("sampler", k)
+        j.key("target")
+        j.begin_object()
+        j.field_u64("node", channels[k].0)
+        j.field_str("path", channels[k].1)
+        j.end_object()
+        j.end_object()
+    }
+    j.end_array()
+    if c.loops {
+        j.key("extras")
+        j.begin_object()
+        j.field_bool("loop", true)
+        j.end_object()
+    }
+    j.end_object()
+    w.movements.push(j.finish())
+}

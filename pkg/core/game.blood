@@ -1,0 +1,237 @@
+/// A light version of a finished model for games: few triangles, and everything finer in textures.
+namespace sc.game
+
+/// What the author asked for.
+@derive(Eq, Show) pub struct Settings {
+    /// Triangles of the whole model.
+    pub faces: u64 = 20000
+    /// Width and height of the textures in pixels.
+    pub texture: u64 = 2048
+    /// How many still lighter versions to make for when the model is far away.
+    pub lods: u64 = 0
+    /// Parts that matter more than others (above 1) or less.
+    pub keep: Vec<(str, f64)> = []
+}
+/// Each lighter version has this share of the triangles of the one before it, and textures half as wide.
+pub const LOD_STEP: f64 = 0.4
+
+/// One mesh of a light model. Things that are held are meshes of their own, so a game can take them away.
+pub struct Piece { pub name: str, pub mesh: sc.Mesh, pub grips: Vec<sc.rig.Grip>, of: Vec<u32>, pub clear: bool }
+/// A light model without its textures.
+pub struct Light { pub pieces: Vec<Piece>, pub faces: u64, pub texture: u64, pub charts: u64, pub used: f64 }
+/// What was made of the model, and what the author should know.
+pub struct Slimmed { pub levels: Vec<Light>, pub from: u64, pub notes: Vec<str> }
+
+/// A part on its way: `group` is 0 for the body, or 1 and the bone it is held by.
+priv struct Raw { part: u64, group: u64, clear: bool, thin: sc.ops.Thin }
+/// From the model's places to shares of its size, and back.
+@derive(Copy) priv struct Frame { mid: sc.V3, size: f64 }
+@inline priv fn Frame.out(f: Frame, p: sc.V3) -> sc.V3 { p.scale(f.size).add(f.mid) }
+
+fn is_clear(m: sc.Mesh) -> bool { m.materials.any({ k => k.is_alpha_blended() || k.transmission > 0.01 }) || m.faces.any({ f => f.has_colors() && f.colors.any({ c => c[3] < 0.99 }) }) }
+fn Settings.weight(s: sc.game.Settings, name: str) -> f64 { let w = 1.0; for k in s.keep { if k.0 == name { w = k.1 } }; w }
+
+priv fn raw_of(f: sc.rig.Figure, i: u64, frame: Frame, weight: f64) -> Raw {
+    let m: view sc.Mesh = f.parts[i].mesh
+    let bits: fn(f64) -> u64 = { x => if x == 0.0 { 0 } else { x.to_bits() } }
+    let seen: Map<(u64, u64, u64), ()> = Map.new()
+    let verts: Vec<sc.V3> = []
+    let grips: Vec<sc.rig.Grip> = []
+    let of: Vec<u64> = []
+    let bound = f.skin.grips[i].len() == m.verts.len()
+    for v in 0..m.verts.len() {
+        let p = m.verts[v]
+        let k = seen.ensure((bits(p.x), bits(p.y), bits(p.z)), ())
+        if k == verts.len() { verts.push(p.sub(frame.mid).scale(1.0 / frame.size)); grips.push(if bound { f.skin.grips[i][v] } else { sc.rig.Grip {} }) }
+        of.push(k)
+    }
+    let tris: Vec<[u64; 3]> = []
+    let cuts: Vec<[u64; 3]> = []
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+        for c in cuts { tris.push([of[ring[c[0]]], of[ring[c[1]]], of[ring[c[2]]]]) }
+    }
+    let group: u64 = 0
+    if bound && !grips.is_empty() && grips.all({ g => g.bones[0] == grips[0].bones[0] && g.share[0] > 0.99 }) && f.rig.bones[grips[0].bones[0].to_u64()].held { group = 1 + grips[0].bones[0].to_u64() }
+    Raw { part: i, group, clear: is_clear(m), thin: sc.ops.thin_of(move verts, tris, move grips, weight) }
+}
+/// Only what is still there, with the corners it needs, ready to go on.
+priv fn Raw.packed(r: Raw, weight: f64, keep: [bool]) -> Raw {
+    let number: Vec<u64> = Vec.filled(r.thin.verts.len(), r.thin.verts.len())
+    let (verts, grips, tris): (Vec<sc.V3>, Vec<sc.rig.Grip>, Vec<[u64; 3]>) = ([], [], [])
+    for i in 0..r.thin.tris.len() {
+        if !r.thin.on[i] || keep.len > 0 && !keep[i] { continue }
+        let ids = r.thin.tris[i]
+        for v in ids { if number[v] == r.thin.verts.len() { number[v] = verts.len(); verts.push(r.thin.verts[v]); grips.push(r.thin.grips[v]) } }
+        tris.push([number[ids[0]], number[ids[1]], number[ids[2]]])
+    }
+    Raw { part: r.part, group: r.group, clear: r.clear, thin: sc.ops.thin_of(move verts, tris, move grips, weight) }
+}
+
+/// Ways to look out from a place, spread evenly over the half before it. The third number is along the skin's outward side.
+priv fn outlooks(n: u64) -> Vec<sc.V3> {
+    [ {
+        let up = 1.0 - (k.to_f64() + 0.5) / n.to_f64()
+        let round = k.to_f64() * 2.399963229728653
+        let r = std.f64.sqrt(1.0 - up * up)
+        sc.v3(r * std.f64.cos(round), r * std.f64.sin(round), up)
+    } for k in 0..n]
+}
+fn frame_at(n: sc.V3) -> (sc.V3, sc.V3) { let a = sc.ortho_ref_dir(n, .None); (a, n.cross(a)) }
+
+/// Up to so many poses are tried to see what of the model shows, besides the middle of the first few movements. What only shows in a
+/// pose that was left out would be a hole in that pose.
+priv const POSES: u64 = 32
+priv fn moments(r: sc.rig.Rig) -> Vec<sc.rig.Stand> fails { sc.Error } {
+    let out: Vec<sc.rig.Stand> = [r.rest()]
+    let step = (r.poses.len() + POSES - 1) / POSES
+    for i in 0..r.poses.len() { if i % step == 0 { let (stand, _) = r.stand(r.poses[i])?; out.push(move stand) } }
+    for i in 0..std.num.min(r.clips.len(), 4) { let t = r.track(r.clips[i])?; out.push(t.at(r, 0.4 * t.long)) }
+    out
+}
+/// For each part, which of its triangles can be seen from outside at some moment. Held things do not hide the body, nor it them.
+priv fn seen_of(raws: [Raw], f: sc.rig.Figure, frame: Frame) -> Vec<Vec<bool>> needs { std.tasks.Tasks } fails { sc.Error } {
+    let shown: Vec<Vec<bool>> = [Vec.filled(r.thin.tris.len(), false) for r in raws]
+    let ways = outlooks(20)
+    let far = 4.0 * frame.size
+    for s in moments(f.rig)? {
+        let placed = std.tasks.par_map_dynamic([i for i in 0..raws.len], 1) { i =>
+            let t: view sc.ops.Thin = raws[i].thin
+            [if f.rig.is_empty() { frame.out(t.verts[v]) } else { f.rig.carry(s, t.grips[v], frame.out(t.verts[v])) } for v in 0..t.verts.len()]
+        }
+        let groups: Vec<u64> = []
+        for r in raws { if !groups.contains(r.group) { groups.push(r.group) } }
+        let walls = std.tasks.par_map_dynamic(groups, 1) { g =>
+            let tris: Vec<[sc.V3; 3]> = []
+            for i in 0..raws.len { if raws[i].group == g && !raws[i].clear { for k in 0..raws[i].thin.tris.len() { if raws[i].thin.on[k] { let t = raws[i].thin.tris[k]; tris.push([placed[i][t[0]], placed[i][t[1]], placed[i][t[2]]]) } } } }
+            sc.bvh.rays(tris)
+        }
+        let open: Vec<(u64, u64)> = []
+        for i in 0..raws.len { for k in 0..shown[i].len() { if raws[i].thin.on[k] && !shown[i][k] { open.push((i, k)) } } }
+        let runs = std.tasks.par_map_dynamic(sc.shares(open.len(), 256), 1) { q => [ {
+            let (i, k) = open[x]
+            let t = raws[i].thin.tris[k]
+            let p = [placed[i][t[0]], placed[i][t[1]], placed[i][t[2]]]
+            let w: view sc.bvh.Rays = walls[groups.find_index({ g => g == raws[i].group }) ?? 0]
+            raws[i].clear || looks_out(w, p, ways, far)
+        } for x in q.0..q.1] }
+        let x: u64 = 0
+        for run in runs { for yes in run { if yes { shown[open[x].0][open[x].1] = true }; x += 1 } }
+    }
+    // One more row round what shows, so that no gap opens when edges move.
+    for i in 0..raws.len {
+        let near: Vec<bool> = Vec.filled(raws[i].thin.verts.len(), false)
+        for k in 0..shown[i].len() { if shown[i][k] { for v in raws[i].thin.tris[k] { near[v] = true } } }
+        for k in 0..shown[i].len() { if raws[i].thin.on[k] && raws[i].thin.tris[k].any({ v => near[v] }) { shown[i][k] = true } }
+    }
+    shown
+}
+priv fn looks_out(w: sc.bvh.Rays, p: [sc.V3; 3], ways: [sc.V3], far: f64) -> bool {
+    let across = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+    if across.len() <= 0.0 { return false }
+    let n = across.normalized()
+    let (a, b) = frame_at(n)
+    let mid = p[0].add(p[1]).add(p[2]).scale(1.0 / 3.0)
+    for k in 0..4u64 {
+        let o = (if k == 3 { mid } else { mid.lerp(p[k], 0.8) }).add(n.scale(1e-5 * far))
+        for d in ways { if !w.blocked(o, a.scale(d.x).add(b.scale(d.y)).add(n.scale(d.z)), 0.0, far) { return true } }
+    }
+    false
+}
+
+/// More triangles than this many times the goal are first brought down to it, so that the rest goes fast.
+priv const FIRST_CUT: u64 = 8
+/// Make a figure, or a model without bones, light.
+pub fn slim(f: sc.rig.Figure, s: sc.game.Settings) -> sc.game.Slimmed needs { std.tasks.Tasks } fails { sc.Error } {
+    for k in s.keep { if !f.parts.any({ p => p.name == k.0 }) { fail sc.err("game(keep=..): there is no part '${k.0}'") } }
+    let box = sc.render.bounds(f.parts)
+    if !box.is_valid() { fail sc.err("there is nothing to make light yet") }
+    let frame = Frame { mid: box.center(), size: std.f64.max(box.size().len(), 1e-300) }
+    let notes: Vec<str> = []
+    let hair = [p.name.clone() for p in f.parts if p.mesh.hairs > 0]
+    if !hair.is_empty() { notes.push("hair made of strands (${std.text.join(hair, ", ")}) is too fine for a light model and will look ragged; sculpt it as a solid form instead") }
+    let work = [p.mesh.faces.len() for p in f.parts]
+    let order = sc.heaviest_first(work)
+    let raws = sc.put_back(order, std.tasks.par_map_dynamic(order, 1) { i => raw_of(f, i, frame, s.weight(f.parts[i].name)) })
+    let from: u64 = 0
+    for r in raws { from += r.thin.live }
+    if from > FIRST_CUT * s.faces {
+        let price = sc.ops.price_for([r.thin.clone() for r in raws], [FIRST_CUT * s.faces])[0]
+        raws = lower(move raws, price)
+    }
+    let shown = seen_of(raws, f, frame)?
+    raws = std.tasks.par_map_dynamic([i for i in 0..raws.len()], 1) { i => raws[i].packed(s.weight(f.parts[raws[i].part].name), shown[i]) }
+    let lost = [f.parts[r.part].name.clone() for r in raws if r.thin.live == 0]
+    if !lost.is_empty() { notes.push("left out, because nothing of it can be seen from outside: ${std.text.join(lost, ", ")}") }
+    let goals: Vec<u64> = []
+    let goal = s.faces.to_f64()
+    for _ in 0..s.lods + 1 { goals.push(std.num.max(goal.to_u64(), 4)); goal *= LOD_STEP }
+    let prices = sc.ops.price_for([r.thin.clone() for r in raws], goals)
+    let levels: Vec<Light> = []
+    for k in 0..goals.len() {
+        raws = lower(move raws, prices[k])
+        levels.push(assembled(raws, f, frame, s, std.num.max(s.texture >> k, 64))?)
+    }
+    if levels[0].faces > s.faces + s.faces / 10 { notes.push("the model has so many separate pieces that ${levels[0].faces} triangles is the least it can have, not ${s.faces}; join small pieces, or leave some out") }
+    sc.game.Slimmed { levels: move levels, from, notes: move notes }
+}
+priv fn lower(move raws: Vec<Raw>, price: f64) -> Vec<Raw> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic([i for i in 0..raws.len()], 1) { i =>
+        let r = raws[i].clone()
+        let steps: Vec<(f64, u64)> = []
+        r.thin.run(price, mut steps)
+        r
+    }
+}
+/// Edges sharper than this are cut in the texture and in the shading.
+priv const CREASE: f64 = 75.0
+/// The meshes of one light version, all on one texture page.
+priv fn assembled(raws: [Raw], f: sc.rig.Figure, frame: Frame, s: sc.game.Settings, texture: u64) -> Light needs { std.tasks.Tasks } fails { sc.Error } {
+    let pieces: Vec<Piece> = []
+    // The page is laid out for all at once. Parts that matter more get more room on it.
+    let page = sc.Mesh.new()
+    for r in raws {
+        if r.thin.live == 0 { continue }
+        let name = if r.clear { f.parts[r.part].name.clone() } else if r.group > 0 { f.rig.bones[r.group - 1].name.clone() } else if f.rig.is_empty() { "Model" } else { "Body" }
+        let at = pieces.find_index({ p => p.name == name && p.clear == r.clear }) ?? pieces.len()
+        if at == pieces.len() { pieces.push(Piece { name, mesh: sc.Mesh { smooth: sc.Smooth { angle_deg: .Some(CREASE), weighted: true } }, grips: [], of: [], clear: r.clear }) }
+        let room = std.f64.clamp(s.weight(f.parts[r.part].name), 0.5, 2.0)
+        let number: Vec<u64> = Vec.filled(r.thin.verts.len(), 0)
+        for i in 0..r.thin.tris.len() {
+            if !r.thin.on[i] { continue }
+            let ids: Vec<u64> = []
+            for v in r.thin.tris[i] {
+                if number[v] == 0 { pieces[at].mesh.verts.push(frame.out(r.thin.verts[v])); pieces[at].grips.push(r.thin.grips[v]); number[v] = pieces[at].mesh.verts.len() }
+                ids.push(number[v] - 1)
+            }
+            let _ = pieces[at].mesh.add_face(ids, 1, "")
+            pieces[at].of.push(r.part.to_u32())
+        }
+        if r.clear {
+            for m in f.parts[r.part].mesh.materials { if m.is_alpha_blended() || m.transmission > 0.01 { pieces[at].mesh.materials = [m.clone()]; break } }
+            continue
+        }
+        let first = page.verts.len()
+        let kept = r.packed(1.0, [])
+        for p in kept.thin.verts { page.verts.push(p.scale(room)) }
+        for t in kept.thin.tris { let _ = page.add_face([first + t[0], first + t[1], first + t[2]], 1, "") }
+    }
+    let out = Light { pieces: move pieces, faces: 0, texture, charts: 0, used: 0.0 }
+    for p in out.pieces { out.faces += p.mesh.faces.len() }
+    if page.faces.is_empty() { return out }
+    let stats = sc.uv.unwrap_lscm(mut page, CREASE, 4.0 / texture.to_f64())?
+    out.charts = stats.charts
+    out.used = stats.utilization
+    // Parts were laid out in the order they come in, and went into their pieces in the same order.
+    let next: Vec<u64> = Vec.filled(out.pieces.len(), 0)
+    let at: u64 = 0
+    for r in raws {
+        if r.thin.live == 0 || r.clear { continue }
+        let name = if r.group > 0 { f.rig.bones[r.group - 1].name.clone() } else if f.rig.is_empty() { "Model" } else { "Body" }
+        let k = out.pieces.find_index({ p => p.name == name && !p.clear }) ?? 0
+        for _ in 0..r.thin.live { out.pieces[k].mesh.faces[next[k]].uvs = page.faces[at].uvs.clone(); next[k] += 1; at += 1 }
+    }
+    out
+}

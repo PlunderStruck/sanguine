@@ -137,5 +137,6 @@ duck.sang
 
 ## See also
 
+- [Make a character that moves, for a game](game-characters.md)
 - `sanguine spec forms` explains all forms.
 - [Exact parts for CAD](exact-cad.md) uses the same forms for machine parts.

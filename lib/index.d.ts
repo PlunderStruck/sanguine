@@ -30,7 +30,7 @@ export type SanguineExportFormat =
 export type SanguineView = "quad" | "front" | "back" | "right" | "left" | "top" | "iso" | "camera" | `camera:${string}`;
 export type SanguineRenderView = SanguineView;
 export type SanguineRenderMode = "shaded" | "section" | "wire" | "scale" | "photo";
-export type SanguineTopic = "patterns" | "look" | "deform" | "curves" | "forms" | "uv" | "remesh" | "scene" | "stdlib" | "limits";
+export type SanguineTopic = "patterns" | "look" | "deform" | "curves" | "forms" | "hair" | "rig" | "uv" | "remesh" | "scene" | "stdlib" | "limits";
 
 export interface SanguineSyncStatus {
   rev: number;
@@ -309,7 +309,7 @@ export class SanguineEngine {
   constructor(instance: WebAssembly.Instance);
   /** Return the compact language reference or formal GBNF grammar. */
   spec(opts?: EngineSpecOptions): string;
-  /** Return an on-demand domain spec (`patterns|look|deform|curves|forms|uv|remesh|scene|stdlib|limits`). */
+  /** Return an on-demand domain spec (`patterns|look|deform|curves|forms|hair|rig|uv|remesh|scene|stdlib|limits`). */
   specTopic(topic: SanguineTopic | string): string;
   /** Create a new stateful modeling session. */
   createSession(): SanguineSession;
@@ -331,5 +331,5 @@ export function renderPng(code: string, size?: number, opts?: ExportOptions): Pr
 export function drawSvg(code: string, opts?: ExportOptions): Promise<string>;
 /** Return the compact language reference or formal GBNF grammar. */
 export function getSpec(opts?: SpecOptions): Promise<string>;
-/** Return an on-demand domain spec (`patterns|look|deform|curves|forms|uv|remesh|scene|stdlib|limits`). */
+/** Return an on-demand domain spec (`patterns|look|deform|curves|forms|hair|rig|uv|remesh|scene|stdlib|limits`). */
 export function getSpecTopic(topic: SanguineTopic | string, opts?: TopicOptions): Promise<string>;
