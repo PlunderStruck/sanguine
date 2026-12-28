@@ -232,7 +232,7 @@ Both ran on the same four cores of a Ryzen 9 7900, and this is the best of many 
 
 ## Known limits
 
-- A fillet or bevel too large for its place is refused, and the message says where. Fillets that run over other fillets can take minutes.
+- On an exact form, a fillet or bevel too large for its place is refused, and the message says where. On a mesh, `bevel()` gets narrower there. Fillets that run over other fillets can take minutes.
 - Two walls or holes that touch along one line, with no thickness between them, may be refused too.
 - Eggs, soft joints and bumps have no exact CAD surface, so STEP files hold them as facets. The rest of such a part stays exact with `mesh(exact=true)`.
 - About one in 200 of our random parts comes out in STEP as facets all over. Such a file is closed and right, but not exact.

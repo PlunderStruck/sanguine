@@ -65,7 +65,19 @@ priv fn blends(gaps: [f64], steps: u64, ring: bool) -> Vec<Blend> {
     let n = if ring { gaps.len() } else { gaps.len() + 1 }
     let sharp = gaps.any { g => g <= none }
     let out: Vec<Blend> = []
-    if ring && !sharp {
+    if ring && sharp {
+        // Cut open at a crease, it is a line from there round to the same place.
+        let cut = 0u64
+        while gaps[cut] > none { cut += 1 }
+        let open = blends([gaps[(cut + 1 + i) % n] for i in 0..n - 1], steps, false)
+        for b in open[..open.len() - 1] {
+            let w: Vec<f64> = Vec.filled(n, 0.0)
+            for k in 0..b.weights.len() { w[(cut + 1 + b.from + k) % n] += b.weights[k] }
+            out.push(Blend { from: 0, weights: move w })
+        }
+        return out
+    }
+    if ring {
         // Round once and a little more on both sides; only the middle is used.
         let pad = ROUND
         let around = [gaps[(i + (pad / n + 1) * n - pad) % n] for i in 0..n + 2 * pad]
@@ -88,7 +100,7 @@ priv fn blends(gaps: [f64], steps: u64, ring: bool) -> Vec<Blend> {
         let b = point_bends(t)
         for i in 0..end - first { for s in 0..steps { out.push(Blend { from: first, weights: weights_at(t, b, i, s.to_f64() / steps.to_f64()) }) } }
         // The next stretch starts in this place.
-        if end == last && !ring { out.push(Blend { from: end, weights: [1.0] }) }
+        if end == last { out.push(Blend { from: end, weights: [1.0] }) }
         first = end + 1
     }
     out
@@ -111,6 +123,167 @@ priv fn mixed(b: Blend, at: u64 -> sc.V3) -> sc.V3 {
     for k in 0..b.weights.len() { if b.weights[k] != 0.0 { p = p.add_scaled(at(b.from + k), b.weights[k]) } }
     p
 }
+/// The ways between neighbours along the rows and down the columns, each summed over the whole grid: one rhythm for all
+/// rows, or the surface would ripple between them.
+priv fn gaps_of(grid: [Vec<sc.V3>], wrap: bool) -> (Vec<f64>, Vec<f64>) {
+    let (rows, cols) = (grid.len(), grid[0].len())
+    let across = if wrap { cols } else { cols - 1 }
+    let way: fn(sc.V3, sc.V3) -> f64 = { a, b => std.f64.sqrt(b.sub(a).len()) }
+    let along: Vec<f64> = Vec.filled(across, 0.0)
+    for r in grid { for c in 0..across { along[c] += way(r[c], r[(c + 1) % cols]) } }
+    let down: Vec<f64> = Vec.filled(rows - 1, 0.0)
+    for r in 0..rows - 1 { for c in 0..cols { down[r] += way(grid[r][c], grid[r + 1][c]) } }
+    (along, down)
+}
+/// How strongly a point holds on to its own place, beside the pull of its neighbours. With this much, waves from one
+/// point to the next go away and longer ones, the shape itself, stay.
+priv const HOLD: f64 = 0.3
+/// Places between two points at which the surface is judged.
+priv const PER_GAP: u64 = 4
+
+/// For each place along a line the one it shares a point with, itself but where a point is repeated for a crease.
+priv fn owners(gaps: [f64], n: u64) -> Vec<u64> {
+    let total = 0.0
+    for g in gaps { total += g }
+    let same = [i for i in 0..n]
+    for i in 0..n - 1 { if gaps[i] <= 1e-9 * total { same[i + 1] = same[i] } }
+    if gaps.len() == n && gaps[n - 1] <= 1e-9 * total {
+        let last = same[n - 1]
+        for i in 0..n { if same[i] == last { same[i] = 0 } }
+    }
+    same
+}
+/// What pulls at one point of a grid: `near` is how much each step of a point, along its normal, adds, and `off` what is
+/// there before any of them moves. It may move by `most`. `rough` is how uneven the lines around it are.
+priv struct Pulls { near: Vec<(u64, f64)>, off: f64, most: f64, rough: f64 }
+/// Adds what one row or column of the smooth surface pulls at its points. Each four places in a line are seen square to
+/// the surface, and by how much the line turns more at the third than at the second is what should become less. It is 0 on
+/// anything round, however the points are spaced.
+priv fn pull_line(mut all: Vec<Pulls>, grid: [sc.V3], up: [sc.V3], at: [u64], fine: [Blend], ring: bool) {
+    let (n, m) = (at.len(), fine.len())
+    if m < 4 { return }
+    let p = [mixed(b, { k => grid[at[k]] }) for b in fine]
+    let out = [mixed(b, { k => up[at[k]] }) for b in fine]
+    // A place on a point that is there twice is a crease, and the line may turn there as it likes.
+    let twice = [false for _ in 0..n]
+    for i in 0..n { for j in 0..n { if i != j && at[i] == at[j] { twice[i] = true } } }
+    let crease: Vec<bool> = []
+    for b in fine {
+        let hit = false
+        for k in 0..b.weights.len() { if b.weights[k] == 1.0 && twice[b.from + k] { hit = true } }
+        crease.push(hit)
+    }
+    // Points that lie close together, or round a tight bend, may only move a little, or the surface would fold there.
+    for k in 0..(if ring { n } else { n - 1 }) {
+        let (i, j) = (at[k], at[(k + 1) % n])
+        if i == j { continue }
+        let near = 0.1 * grid[j].sub(grid[i]).len()
+        for q in [i, j] { all[q].most = std.f64.min(all[q].most, near) }
+    }
+    for f in 0..(if ring { m } else { m - 2 }) {
+        let mid = (f + 1) % m
+        if crease[mid] { continue }
+        let (u, v) = (p[mid].sub(p[f]), p[(f + 2) % m].sub(p[mid]))
+        let turn = std.f64.atan2(u.cross(v).len(), u.dot(v))
+        if turn < 1e-3 { continue }
+        let round = 0.1 * (u.len() + v.len()) / turn
+        let w = fine[mid]
+        for k in 0..w.weights.len() { if std.f64.abs(w.weights[k]) > 0.2 { all[at[w.from + k]].most = std.f64.min(all[at[w.from + k]].most, round) } }
+    }
+    let (a, b, rough) = (Vec.filled(n * n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    for f in 0..(if ring { m } else { m - 3 }) {
+        let i = [f, (f + 1) % m, (f + 2) % m, (f + 3) % m]
+        if crease[i[1]] || crease[i[2]] { continue }
+        let t = [0.0f64, 0.0, 0.0, 0.0]
+        for k in 1..4u64 { t[k] = t[k - 1] + p[i[k]].sub(p[i[k - 1]]).len() }
+        if t[1] <= 0.0 || t[2] <= t[1] || t[3] <= t[2] { continue }
+        let mid = p[i[2]].sub(p[i[1]]).normalized()
+        let sum = out[i[1]].add(out[i[2]])
+        let square = sum.add_scaled(mid, -sum.dot(mid)).normalized()
+        let wide = 6.0 * (t[3] / 3.0) * (t[3] / 3.0)
+        let off = 0.0
+        let g = Vec.filled(n, 0.0f64)
+        for k in 0..4u64 {
+            let d = 1.0
+            for j in 0..4u64 { if j != k { d *= t[k] - t[j] } }
+            off += wide / d * square.dot(p[i[k]].sub(p[i[0]]))
+            let w = fine[i[k]]
+            for j in 0..w.weights.len() { g[w.from + j] += wide / d * w.weights[j] }
+        }
+        let most = 0.0
+        for k in 0..n { g[k] *= square.dot(up[at[k]]); most = std.f64.max(most, std.f64.abs(g[k])) }
+        let used = [k for k in 0..n if std.f64.abs(g[k]) > 1e-4 * most]
+        for k in used {
+            b[k] += g[k] * off
+            if std.f64.abs(g[k]) > 0.05 * most { rough[k] += off * off }
+            for j in used { a[k * n + j] += g[k] * g[j] }
+        }
+    }
+    for k in 0..n {
+        all[at[k]].off += b[k]
+        all[at[k]].rough += rough[k]
+        for j in 0..n { if a[k * n + j] != 0.0 { all[at[k]].near.push((at[j], a[k * n + j])) } }
+    }
+}
+/// How far along its normal point `i` settles between its neighbours and its own place.
+priv fn rest(pulls: Pulls, step: [f64], i: u64) -> f64 {
+    let (stiff, pull) = (0.0f64, pulls.off)
+    for (j, w) in pulls.near { if j == i { stiff += w } else { pull += w * step[j] } }
+    if stiff > 0.0 { -pull / (stiff * (1.0 + HOLD)) } else { 0.0 }
+}
+/// So much of the unevenness around a point has to go away when that point alone is moved, or it is not called wrong.
+priv const ALONE: f64 = 0.75
+/// A point that seems to be wrong: with this one at `to`, further away than the limit, the surface around it would be even.
+/// `share` is how much of the unevenness goes away then.
+@derive(Copy) pub struct Stray { pub row: u64, pub col: u64, pub to: sc.V3, pub share: f64 }
+/// The grid after its points were moved, how far on average, and those that seem wrong, the clearest first.
+pub struct Fair { pub grid: Vec<Vec<sc.V3>>, pub moved: f64, pub strays: Vec<Stray> }
+/// The grid with every point moved by at most `within` along its normal, so that the smooth surface through it bends as
+/// evenly as that allows. Points read from a picture are off by a little, and paint shows each of them as a dent.
+pub fn fair_grid(grid: [Vec<sc.V3>], within: f64, wrap: bool) -> Fair fails { sc.Error } {
+    check_grid(grid, wrap)?
+    if !(std.f64.is_finite(within) && within > 0.0) { fail sc.err("sheet: within must be above 0, or left out for a surface through every point (got ${sc.num(within)})") }
+    let (rows, cols) = (grid.len(), grid[0].len())
+    if rows > 256 || cols > 256 { fail sc.err("a smooth sheet takes at most 256 rows and 256 points in a row (got $rows and $cols)") }
+    let (along, down) = gaps_of(grid, wrap)
+    let (line, post) = (owners(along, cols), owners(down, rows))
+    let (across, below) = (blends(along, PER_GAP, wrap), blends(down, PER_GAP, false))
+    let up = [d.normalized() for d in offset_dirs(grid, wrap)]
+    let flat = [grid[i / cols][i % cols] for i in 0..rows * cols]
+    let pulls = [Pulls { near: [], off: 0.0, most: within, rough: 0.0 } for _ in 0..rows * cols]
+    for r in 0..rows { if post[r] == r { pull_line(mut pulls, flat, up, [r * cols + line[c] for c in 0..cols], across, wrap) } }
+    for c in 0..cols { if line[c] == c { pull_line(mut pulls, flat, up, [post[r] * cols + c for r in 0..rows], below, false) } }
+    let step: Vec<f64> = Vec.filled(rows * cols, 0.0)
+    for _ in 0..std.num.clamp(2_000_000 / (rows * cols), 30, 3000) {
+        let moved = 0.0
+        for i in 0..step.len() {
+            if pulls[i].near.is_empty() { continue }
+            // A step half as long again gets there in far fewer rounds.
+            let next = std.num.clamp(step[i] + 1.5 * (rest(pulls[i], step, i) - step[i]), -pulls[i].most, pulls[i].most)
+            moved = std.f64.max(moved, std.f64.abs(next - step[i]))
+            step[i] = next
+        }
+        if moved < 1e-4 * within { break }
+    }
+    let none: Vec<f64> = Vec.filled(rows * cols, 0.0)
+    let out = Fair { grid: [], moved: 0.0, strays: [] }
+    for r in 0..rows {
+        let row: Vec<sc.V3> = []
+        for c in 0..cols {
+            let i = post[r] * cols + line[c]
+            out.moved += std.f64.abs(step[i]) / (rows * cols).to_f64()
+            row.push(grid[r][c].add_scaled(up[i], step[i]))
+            if i != r * cols + c || pulls[i].near.is_empty() { continue }
+            // Its neighbours gave way to it. Where it belongs shows beside them as they were.
+            let to = (1.0 + HOLD) * rest(pulls[i], none, i)
+            let share = if pulls[i].rough > 0.0 { std.f64.abs(to * pulls[i].off) / pulls[i].rough } else { 0.0 }
+            if std.f64.abs(to) > within && share > ALONE { out.strays.push(Stray { row: r, col: c, to: grid[r][c].add_scaled(up[i], to), share }) }
+        }
+        out.grid.push(move row)
+    }
+    out.strays.sort_by { a, b => b.share.cmp(a.share) }
+    out
+}
 /// A finer grid on the smooth surface that passes through every point of `grid`, with `steps` cells for each cell. Its
 /// curvature runs on without a break, as reflections on a car body need it. A row or column given twice is a crease. With
 /// `wrap` each row is a ring.
@@ -119,13 +292,7 @@ pub fn smooth_grid(grid: [Vec<sc.V3>], steps: u64, wrap: bool) -> Vec<Vec<sc.V3>
     if steps == 0 || steps > 64 { fail sc.err("sheet: steps must be from 1 to 64 (got $steps)") }
     let (rows, cols) = (grid.len(), grid[0].len())
     if rows > 256 || cols > 256 { fail sc.err("a smooth sheet takes at most 256 rows and 256 points in a row (got $rows and $cols)") }
-    let across = if wrap { cols } else { cols - 1 }
-    let way: fn(sc.V3, sc.V3) -> f64 = { a, b => std.f64.sqrt(b.sub(a).len()) }
-    // One rhythm for all rows, or the surface would ripple between them.
-    let along: Vec<f64> = Vec.filled(across, 0.0)
-    for r in grid { for c in 0..across { along[c] += way(r[c], r[(c + 1) % cols]) } }
-    let down: Vec<f64> = Vec.filled(rows - 1, 0.0)
-    for r in 0..rows - 1 { for c in 0..cols { down[r] += way(grid[r][c], grid[r + 1][c]) } }
+    let (along, down) = gaps_of(grid, wrap)
     let (us, vs) = (blends(along, steps, wrap), blends(down, steps, false))
     if us.len() * vs.len() > 65_536 { fail sc.err("sheet: ${vs.len()} x ${us.len()} points with steps=$steps are more than 65536. Take fewer steps") }
     let wide = [[mixed(b, { k => row[k] }) for b in us] for row in grid]

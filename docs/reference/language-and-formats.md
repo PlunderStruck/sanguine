@@ -79,7 +79,7 @@ A mesh is made of flat faces. All of these take `at=(x, y, z)` or a list of plac
 | `revolve([(r, z), ...], segs=32)` | turns an outline around Z. It closes itself at the axis. Repeat the first point to get a ring |
 | `extrude2d([(x, y), ...], d0, d1, holes=, plane="xy")` | an outline with thickness. `plane` can be `"xz"` or `"yz"` |
 | `loft([(z, [(x, y), ...]), ...])` | a skin over outlines at several heights |
-| `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals |
+| `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals. `within=2` lets a smooth surface pass up to 2 beside its points, which takes out the dents that points read from a picture leave in shiny paint, and names points that stand out |
 | `beam(points, dir=(0, 1, 0), before=, behind=)` | a solid that covers an outline as it is seen from one side, to cut lamps and windows. `width=` takes a line. `eye=` or `camera=` see it with perspective. Pixels that slip past an edge and show something far behind are named, and taken to be as deep as the others |
 | `facets(points, faces, t=)` | a solid from corners and faces |
 | `tube([(x, y, z), ...], r=)` | a round tube along points |
@@ -144,12 +144,12 @@ rail = tube(nurbs([(0, 0, 0), (10, 0, 8), (20, 0, -8), (30, 0, 0)]), r=1) | move
 | Faces | `extrude(faces, d)`, `inset(faces, amount, depth=0)`. `grid_on(faces, du=, dv=)` gives a grid of bars that lies on the face, without the part |
 | Walls | `shell(t, open_top=true)`, `solidify(t)` |
 | Copies | `mirror(x)`, `array(n, (dx, dy, dz))`, `radial(n, r=, axis=z)` |
-| Place | `move(x, y, z)`, `rot(rx, ry, rz)`, `scale(sx, sy, sz)`, `align(x, center, 0)`, `align_z0(z)`, `on(base, gap=0)` |
+| Place | `move(x, y, z)`, `rot(rx, ry, rz)` and `scale(sx, sy, sz)`, both with `about=(x, y, z)` for another point than the origin, `align(x, center, 0)`, `align_z0(z)`, `on(base, gap=0)` |
 | Shape | `deform("bend")` and others, `subsurf(levels=1, crease=false)`, `map_surface(target, mode="wrap")` |
 | Mesh | `repair()`, `remesh(voxel_size=)`, `decimate(ratio=)`, `bisect(normal=, offset=)` |
 | Look | `mat(name, color=, ...)`, `color(r, g, b)`, `smooth(angle)`, `flat()`, `vcolor()`, `unwrap()`, `tangents()` |
 
-- **Edges** for `bevel`: `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `sharp:30`, `seam`, `between(top, sides)`, `on(top)`, `all`.
+- **Edges** for `bevel`: `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `sharp:30`, `seam`, `between(top, sides)`, `on(top)`, `all`. Where a place has no room for the whole `width`, only that place gets less, and a warning says how much and where.
 - **Faces** for `extrude`, `inset` and `mat`: `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all`.
 - `on(base)` only sets the height: the lowest point of the part comes to the highest point of `base`. It does not centre the part.
 - `deform` takes `"bend"`, `"twist"`, `"taper"`, `"shear"`, `"curve"`, `"lattice"` and `"noise"`. `sanguine spec deform` has the arguments.

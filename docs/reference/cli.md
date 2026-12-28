@@ -75,6 +75,7 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `wire` | the mesh |
 | `scale` | a view without perspective, with a ruler |
 | `photo` | the model as in a photo studio, with real light, glass and metal |
+| `stripes` | the skin under striped light, as car makers check a body. On an even surface the stripes run in long calm lines. They bend, pinch or close to rings at every dent, also at dents too small to see in the other pictures. Takes no longer than `shaded` |
 
 A camera file:
 
@@ -125,7 +126,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--bones`, `--weights BONE`, `--strain` | Paints which skin follows which bone, how much of it follows this one, or where it is stretched. Goes with `--pose` |
 | `--game` | The full model beside the light versions that `game()` describes, and their triangles |
 | `--part NAME` | One part alone |
-| `--color`, `--wire` | With its own colours, or with its triangles |
+| `--color`, `--wire`, `--stripes` | With its own colours, with its triangles, or under striped light that shows dents |
 | `--size PX` | Width of each view |
 
 ## `convert`
@@ -139,6 +140,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--to-unit`, `--unit`, `-u UNIT` | Unit of the output |
 | `--from-up`, `--to-up` | Which way is up: `auto`, `y` or `z` |
 | `--max-faces N` | Most faces of the input. 2,000,000 when not given |
+| `--max-import-bytes N` | Largest input. 536,870,912 when not given |
 | `--merge` | Make one mesh of all parts |
 | `--repair` | Join points, close holes, turn faces |
 | `--ascii`, `--binary` | Kind of STL and PLY files. Binary when not given |
@@ -149,7 +151,7 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 
 ## `inspect`
 
-`sanguine inspect [--unit UNIT] [--yup|--no-yup] [--max-faces N] [--json] FILE`. It never fails on a broken mesh, it reports it. It reads up to 2,000,000 faces when `--max-faces` is not given. Sizes are in metres unless you give `--unit`.
+`sanguine inspect [--unit UNIT] [--yup|--no-yup] [--max-faces N] [--max-import-bytes N] [--json] FILE`. It never fails on a broken mesh, it reports it. It reads up to 2,000,000 faces and 536,870,912 bytes when you do not say otherwise. Sizes are in metres unless you give `--unit`.
 
 ## `spec`
 

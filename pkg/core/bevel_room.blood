@@ -6,6 +6,8 @@ namespace sc.bevel
 /// `vanish` is the part of the asked size at which the first edge shrinks to nothing, `strike` the one at which a
 /// corner of a face hits another part of its border. A bevel may fill all the room up to `vanish`, never up to `strike`.
 @derive(Copy) priv struct Room { vanish: f64, strike: f64 }
+/// A place where the asked size does not fit: the part of it that does, and the old vertices there.
+@derive(Copy) priv struct Tight { t: f64, at: [u64; 3] }
 
 /// The points of the new skin: old vertices first, then the new spots.
 priv fn node_spot(m: sc.Mesh, k: Skin, id: u64) -> Spot { if id < m.verts.len() { Spot { v: id, base: m.verts[id], shift: sc.ZERO } } else { k.spots[id - m.verts.len()] } }
@@ -56,11 +58,29 @@ priv fn across(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, regions: Regio
 /// A corner of a flat loop: where it starts, how it moves, and the old vertex it belongs to.
 @derive(Copy) priv struct Runner { v: u64, p: sc.V2, d: sc.V2 }
 
-priv fn room_in(loops: [Vec<Runner>], tol: f64) -> Room {
+priv fn room_in(loops: [Vec<Runner>], tol: f64) -> (Room, Vec<Tight>) {
     let out = Room { vanish: std.f64.INFINITY, strike: std.f64.INFINITY }
+    let tight: Vec<Tight> = []
+    for r in loops { for i in 0..r.len() {
+        let next = r[if i + 1 == r.len() { 0 } else { i + 1 }]
+        if r[i].v == next.v { continue }
+        let t = vanishes(r[i], next)
+        out.vanish = std.f64.min(out.vanish, t)
+        if t < 1.0 { tight.push(Tight { t, at: [r[i].v, next.v, next.v] }) }
+    } }
+    for (t, p, side) in hits_in(loops, tol) {
+        out.strike = std.f64.min(out.strike, t)
+        let r: view Vec<Runner> = loops[side.0]
+        if t < 1.0 { tight.push(Tight { t, at: [loops[p.0][p.1].v, r[side.1].v, r[if side.1 + 1 == r.len() { 0 } else { side.1 + 1 }].v] }) }
+    }
+    (out, tight)
+}
+/// Which corners reach which sides, and when. Both are given by their loop and place in it.
+priv fn hits_in(loops: [Vec<Runner>], tol: f64) -> Vec<(f64, (u64, u64), (u64, u64))> {
     let sides: Vec<(Runner, Runner)> = []
-    for r in loops { for i in 0..r.len() { sides.push((r[i], r[if i + 1 == r.len() { 0 } else { i + 1 }])) } }
-    for s in sides { if s.0.v != s.1.v { out.vanish = std.f64.min(out.vanish, vanishes(s.0, s.1)) } }
+    let at: Vec<(u64, u64)> = []
+    for l in 0..loops.len() { for i in 0..loops[l].len() { sides.push((loops[l][i], loops[l][if i + 1 == loops[l].len() { 0 } else { i + 1 }])); at.push((l, i)) } }
+    let out: Vec<(f64, (u64, u64), (u64, u64))> = []
     let boxes = [sc.Aabb.of([flat3(s.0, 0.0), flat3(s.0, 1.0), flat3(s.1, 0.0), flat3(s.1, 1.0)]) for s in sides]
     let still = sc.v2(0.0, 0.0)
     let tree: Option<sc.bvh.Tree> = if sides.len() > 64 { .Some(sc.bvh.build(boxes.clone())) } else { .None }
@@ -71,7 +91,8 @@ priv fn room_in(loops: [Vec<Runner>], tol: f64) -> Room {
         for j in near {
             let (a, b) = sides[j]
             if a.v == b.v || p.v == a.v || p.v == b.v || (p.d == still && a.d == still && b.d == still) { continue }
-            out.strike = std.f64.min(out.strike, strikes(p, a, b, tol))
+            let t = strikes(p, a, b, tol)
+            if t < std.f64.INFINITY { out.push((t, at[i], at[j])) }
         }
     }
     out
@@ -125,7 +146,7 @@ priv fn strikes(p: Runner, a: Runner, b: Runner, tol: f64) -> f64 {
 }
 
 /// The room for the whole plan, over every region that changes and along every strip.
-priv fn room_for(m: sc.Mesh, k: Skin, regions: Regions, loops: [Vec<Vec<u64>>], picked: Picked, tol: f64) -> Room needs { std.tasks.Tasks } {
+priv fn room_for(m: sc.Mesh, k: Skin, regions: Regions, loops: [Vec<Vec<u64>>], picked: Picked, tol: f64) -> (Room, Vec<Tight>) needs { std.tasks.Tasks } {
     let out = Room { vanish: std.f64.INFINITY, strike: std.f64.INFINITY }
     let rooms = std.tasks.par_map_dynamic([id for id in 0..loops.len], REGIONS) { id =>
         let n = regions.normal[id]
@@ -134,11 +155,14 @@ priv fn room_for(m: sc.Mesh, k: Skin, regions: Regions, loops: [Vec<Vec<u64>>], 
         let origin = if loops[id].is_empty() || loops[id][0].is_empty() { sc.ZERO } else { node_spot(m, k, loops[id][0][0]).base }
         room_in([[runner(node_spot(m, k, i), origin, x, y) for i in r] for r in loops[id]], tol)
     }
+    let tight: Vec<Tight> = []
     for r in rooms {
-        out.vanish = std.f64.min(out.vanish, r.vanish)
-        out.strike = std.f64.min(out.strike, r.strike)
+        out.vanish = std.f64.min(out.vanish, r.0.vanish)
+        out.strike = std.f64.min(out.strike, r.0.strike)
+        tight.append_copy(r.1)
     }
     for e in 0..picked.keys.len() {
+        let worst = std.f64.INFINITY
         let u = m.verts[picked.keys[e].0]
         let along = m.verts[picked.keys[e].1].sub(u)
         let lanes = k.low[e].marks.len()
@@ -146,17 +170,18 @@ priv fn room_for(m: sc.Mesh, k: Skin, regions: Regions, loops: [Vec<Vec<u64>>], 
             let p = k.spots[k.low[e].ids[k.low[e].marks[i]]].shift
             let q = k.spots[k.high[e].ids[k.high[e].marks[lanes - 1 - i]]].shift
             let short = p.sub(q).dot(along)
-            if short > 0.0 { out.vanish = std.f64.min(out.vanish, along.len_sq() / short) }
+            if short > 0.0 { out.vanish = std.f64.min(out.vanish, along.len_sq() / short); worst = std.f64.min(worst, along.len_sq() / short) }
         }
         // Where the two ends of a strip run out over the faces beyond, the points in between may come closer.
         for i in 0..lanes - 1 {
             let j = lanes - 2 - i
             if k.low[e].marks[i + 1] == k.low[e].marks[i] + 1 && k.high[e].marks[j + 1] == k.high[e].marks[j] + 1 { continue }
             let short = furthest(k, k.low[e], i, along) + furthest(k, k.high[e], j, along.neg())
-            if short > 0.0 { out.strike = std.f64.min(out.strike, along.len_sq() / short) }
+            if short > 0.0 { out.strike = std.f64.min(out.strike, along.len_sq() / short); worst = std.f64.min(worst, along.len_sq() / short) }
         }
+        if worst < 1.0 { tight.push(Tight { t: worst, at: [picked.keys[e].0, picked.keys[e].1, picked.keys[e].1] }) }
     }
-    out
+    (out, tight)
 }
 /// How far lane `i` starts from the end of its edge along `way`, at most.
 priv fn furthest(k: Skin, e: End, i: u64, way: sc.V3) -> f64 {

@@ -36,7 +36,7 @@ The scene lives in a second process. When a script brings that process down, the
 | `scene` | yes or no | all named parts together |
 | `size` | whole number | width and height of a picture in pixels, 128 to 2048. 512 when not given |
 | `view` | text | `quad`, `front`, `back`, `right`, `left`, `top`, `iso` or `camera`, which is the last `camera()` of the scene. `export` also takes `camera:NAME` |
-| `mode` | text | `shaded`, `section`, `wire`, `scale` or `photo` |
+| `mode` | text | `shaded`, `section`, `wire`, `scale`, `photo` or `stripes` |
 | `inline` | yes or no | send pictures along with the answer. On when not given |
 | `options` | object | pictures: `paths` of light for a photo, `light` (`studio`, `portrait` or `overcast`) for a photo, `aa`, `height`, `transparent`, `pose` such as `"walk@0.4"`, `beside`, a photo to put next to the picture, seen by the camera that `look` found for it, and `crop` such as `[[100,200,500,600]]`, boxes of the photo. Drawings: `callouts`, and `fit` such as `["20=H7"]` |
 | `from` | list of texts | sides: `front`, `right`, `back`, `left`, `top`, `bottom`, `iso`, degrees to turn and tilt such as `"35,10"`, or the name of a camera |
@@ -49,7 +49,7 @@ The scene lives in a second process. When a script brings that process down, the
 | `before` | text | compare with `last`, the state before the last change, or with a checkpoint |
 | `pose` | list of texts | poses, movements (four moments each) or moments such as `"walk@0.4"`, one beside the other. The answer says what is wrong in them |
 | `game` | yes or no | `look`: the full model beside its light versions. `export`: writes the light version that `game()` describes, with bones and movements |
-| `color` | text | `clay`, `own` or `wire`, and for a model with bones `bones`, `strain` or `weights:BONE`. `clay` when not given |
+| `color` | text | `clay`, `own`, `wire` or `stripes`, and for a model with bones `bones`, `strain` or `weights:BONE`. `clay` when not given |
 
 An unknown argument or a value of the wrong type is refused before anything runs. The scene and the files stay as they were.
 

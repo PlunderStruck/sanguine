@@ -1,0 +1,455 @@
+namespace sc.bevel
+
+// Where a bevel does not fit, it gets narrower there and keeps its size elsewhere. In every flat face the border moves
+// inwards from the selected edges. A short side that the borders beside it close in on is used up: its strip ends in the
+// point where they meet, as if the side were not there. Where borders from across the face meet, those edges get less.
+
+/// How much of the asked size each selected edge gets at its lower and higher vertex, and how far the strip of a side that
+/// is used up reaches into a region. `even` is the part that all of them could have alike.
+priv struct Fit { share: Vec<[f64; 2]>, full: Vec<f64>, over: Map<(u64, u64), f64>, even: f64 }
+/// A side of the border of a region, from vertex `a` to `b`, with the place of its edge in the list of the selected ones.
+@derive(Copy) priv struct Side2 { a: u64, b: u64, edge: u64, p: sc.V2, dir: sc.V2, len: f64 }
+/// An edge that has to get smaller at one end, and what is left of it there.
+@derive(Copy) priv struct Less { edge: u64, high: bool, to: f64 }
+/// What came of one region: less at these edges, or room for all with these sides used up.
+priv struct Fitted { less: Vec<Less>, over: Vec<(u64, f64)> }
+
+/// How much of its room a narrowed edge takes.
+priv const FILL: f64 = 0.9
+/// How often edges are made smaller before the whole bevel is.
+priv const ROUNDS: u64 = 40
+/// The part of the asked size below which a strip is not worth having.
+priv const LEAST: f64 = 0.02
+/// The most a strip gets wider for each unit along its edge.
+priv const FLARE: f64 = 0.5
+
+priv fn into(s: Side2) -> sc.V2 { sc.v2(-s.dir.y, s.dir.x) }
+priv fn reach_in(fit: Fit, s: Side2, v: u64) -> f64 { if s.edge == NONE { 0.0 } else { fit.full[s.edge] * share_at(fit, s, v) } }
+
+/// The border loops of a region as flat sides, with the inside to their left.
+priv fn sides_of(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, regions: Regions, id: u64) -> Vec<Vec<Side2>> {
+    let n = regions.normal[id]
+    let x = sc.ortho_ref_dir(n, .None)
+    let y = n.cross(x)
+    let origin = m.verts[m.faces[regions.faces[id][0]].ring.at(0)]
+    let out: Vec<Vec<Side2>> = []
+    let done: Map<(u64, u64), bool> = Map.new()
+    for f0 in regions.faces[id] { for i0 in 0..m.faces[f0].ring.len() {
+        if done.contains((f0, i0)) || across(m, adj, picked, regions, f0, i0).is_some() { continue }
+        let loop_: Vec<Side2> = []
+        let (f, i) = (f0, i0)
+        loop {
+            done.insert((f, i), true)
+            let (a, b) = (m.faces[f].ring.at(i), m.faces[f].ring.after(i))
+            let p = m.verts[a].sub(origin)
+            let d = m.verts[b].sub(m.verts[a])
+            let flat = sc.v2(d.dot(x), d.dot(y))
+            loop_.push(Side2 { a, b, edge: if adj.find(a, b) is .Some(e) { picked.at[e] } else { NONE }, p: sc.v2(p.dot(x), p.dot(y)), dir: flat.scale(1.0 / std.f64.max(flat.len(), 1e-300)), len: flat.len() })
+            i = place_on(m, f, i)
+            while across(m, adj, picked, regions, f, i) is .Some(other) { f = other.0; i = place_on(m, f, other.1) }
+            if (f == f0 && i == i0) || done.contains((f, i)) { break }
+        }
+        out.push(move loop_)
+    } }
+    out
+}
+priv fn place_on(m: sc.Mesh, f: u64, i: u64) -> u64 { if i + 1 == m.faces[f].ring.len() { 0 } else { i + 1 } }
+
+/// Where the corner between two sides moves to, for the reach of each. None where they turn straight back.
+priv fn corner_way(p: Side2, q: Side2, rp: f64, rq: f64) -> Option<sc.V2> {
+    let turn = p.dir.cross(q.dir)
+    if std.f64.abs(turn) < 1e-6 { return if p.dir.dot(q.dir) > 0.0 { .Some(into(p).scale(0.5 * (rp + rq))) } else { .None } }
+    // The point at both distances: d.into(p) = rp and d.into(q) = rq.
+    .Some(q.dir.scale(rp / turn).sub(p.dir.scale(rq / turn)))
+}
+
+/// Find what does not fit in one region. Sides that others close in on are used up as long as that works.
+priv fn fitted_in(loops: [Vec<Side2>], id: u64, fit: Fit, tol: f64) -> Fitted {
+    let out = Fitted { less: [], over: [] }
+    let runners: Vec<Vec<Runner>> = []
+    let used: Vec<Vec<bool>> = []
+    for l in loops {
+        let n = l.len()
+        if n < 3 { runners.push([]); used.push([]); continue }
+        let gone = Vec.filled(n, false)
+        let ends = Vec.filled(n, sc.v2(0.0, 0.0))
+        for _ in 0..n {
+            // Every corner's way, with the used up sides beside it going to one point.
+            let left = [i for i in 0..n if !gone[i]]
+            if left.len() < 3 { return Fitted { less: every_side(l, fit), over: [] } }
+            let worst: Option<(f64, u64)> = .None
+            for k in 0..left.len() {
+                let (i, j) = (left[k], left[if k + 1 == left.len() { 0 } else { k + 1 }])
+                let meet = borders_meet(l, i, j, fit)
+                let at = i
+                loop {
+                    at = if at + 1 == n { 0 } else { at + 1 }
+                    ends[at] = if meet is .Some(p) { p } else { l[at].p }
+                    if at == j { break }
+                }
+            }
+            let closing: Vec<(f64, u64)> = []
+            for i in left {
+                let now = ends[if i + 1 == n { 0 } else { i + 1 }].sub(ends[i]).dot(l[i].dir)
+                if now < -tol { closing.push((l[i].len / (l[i].len - now), i)) }
+            }
+            // Of sides that close at the same moment the first one counts, however the part is turned.
+            for c in closing { if worst is .None || (worst is .Some(w) && c.0 < w.0 * (1.0 - 1e-6)) { worst = .Some(c) } }
+            let .Some((t, i)) = worst else { break }
+            gone[i] = true
+            if used_up(l, i, gone, fit) { continue }
+            gone[i] = false
+            // The sides beside it run at each other: they get less there. So do those beside the ones that close with it.
+            for c in closing { if c.0 <= 1.05 * t {
+                let (p, q) = (kept_before(gone, c.1), kept_after(gone, c.1))
+                if !make_room(mut out.less, fit, [(l[p], l[p].b), (l[q], l[q].a)], FILL * c.0) { let _ = make_room(mut out.less, fit, [(l[c.1], l[c.1].a), (l[c.1], l[c.1].b)], FILL * c.0) }
+            } }
+            return out
+        }
+        for i in 0..n { if gone[i] {
+            let r = ends[i].sub(l[i].p).dot(into(l[i]))
+            out.over.push((l[i].edge, r))
+        } }
+        runners.push([Runner { v: l[i].a, p: l[i].p, d: ends[i].sub(l[i].p) } for i in 0..n])
+        used.push(move gone)
+    }
+    for hit in hits_in(runners, tol) {
+        let (t, at, side) = hit
+        // Sides that are used up end exactly in one point, which is no hit.
+        if t >= 1.0 - 1e-6 { continue }
+        let (l, i) = at
+        let n = loops[l].len()
+        let last = if i == 0 { n - 1 } else { i - 1 }
+        let before = loops[l][if used[l][last] { kept_before(used[l], last) } else { last }]
+        let after = loops[l][if used[l][i] { kept_after(used[l], i) } else { i }]
+        let across = loops[side.0][side.1]
+        let _ = make_room(mut out.less, fit, [(before, before.b), (after, after.a), (across, across.a), (across, across.b)], FILL * t)
+    }
+    out
+}
+/// Take from the edges that run at each other, given with the vertex where they do. Those with more than all could have
+/// alike give first. False when none of them is an edge that is bevelled.
+priv fn make_room(mut less: Vec<Less>, fit: Fit, who: [(Side2, u64)], by: f64) -> bool {
+    let most = 0.0
+    for x in who { if x.0.edge != NONE { most = std.f64.max(most, share_at(fit, x.0, x.1)) } }
+    let rich = most > fit.even * (1.0 + 1e-6)
+    for x in who { if x.0.edge != NONE {
+        let now = share_at(fit, x.0, x.1)
+        if rich && now <= fit.even * (1.0 + 1e-6) { continue }
+        less.push(Less { edge: x.0.edge, high: x.1 != std.num.min(x.0.a, x.0.b), to: if rich { std.f64.max(now * std.f64.min(by, FILL), fit.even) } else { now * std.f64.min(by, FILL) } })
+    } }
+    most > 0.0
+}
+priv fn share_at(fit: Fit, s: Side2, v: u64) -> f64 { fit.share[s.edge][if v == std.num.min(s.a, s.b) { 0u64 } else { 1u64 }] }
+priv fn every_side(l: [Side2], fit: Fit) -> Vec<Less> {
+    let out: Vec<Less> = []
+    for s in l { for v in [s.a, s.b] { let _ = make_room(mut out, fit, [(s, v)], 0.7) } }
+    out
+}
+priv fn kept_before(gone: [bool], i: u64) -> u64 { let k = i; loop { k = if k == 0 { gone.len() - 1 } else { k - 1 }; if !gone[k] || k == i { return k } } }
+priv fn kept_after(gone: [bool], i: u64) -> u64 { let k = i; loop { k = if k + 1 == gone.len() { 0 } else { k + 1 }; if !gone[k] || k == i { return k } } }
+
+/// Where the borders of sides `i` and `j` meet, when the ones between them are used up.
+priv fn borders_meet(l: [Side2], i: u64, j: u64, fit: Fit) -> Option<sc.V2> {
+    let (p, q) = (l[i], l[j])
+    if p.b == q.a { return if corner_way(p, q, reach_in(fit, p, p.b), reach_in(fit, q, q.a)) is .Some(d) { .Some(q.p.add(d)) } else { .None } }
+    let turn = p.dir.cross(q.dir)
+    if std.f64.abs(turn) < 1e-9 { return .None }
+    // Both borders as lines: a place on each, and its way.
+    let a = p.p.add(into(p).scale(reach_in(fit, p, p.b)))
+    let b = q.p.add(into(q).scale(reach_in(fit, q, q.a)))
+    .Some(a.add(p.dir.scale(b.sub(a).cross(q.dir) / turn)))
+}
+/// Whether side `i`, with the used up ones beside it, really ends in the point where its neighbours meet.
+priv fn used_up(l: [Side2], i: u64, gone: [bool], fit: Fit) -> bool {
+    let (p, q) = (kept_before(gone, i), kept_after(gone, i))
+    if p == i || q == i || p == q || kept_after(gone, q) == p { return false }
+    let turn = 0.0
+    let k = p
+    while k != q {
+        let next = if k + 1 == l.len() { 0 } else { k + 1 }
+        turn += std.f64.atan2(l[k].dir.cross(l[next].dir), l[k].dir.dot(l[next].dir))
+        k = next
+    }
+    if turn < 0.05 || turn > 3.05 { return false }
+    let .Some(x) = borders_meet(l, p, q, fit) else { return false }
+    k = if p + 1 == l.len() { 0 } else { p + 1 }
+    while k != q {
+        if l[k].edge == NONE { return false }
+        let r = x.sub(l[k].p).dot(into(l[k]))
+        // Its neighbours meet about where its own border is.
+        let own = fit.full[l[k].edge] * std.f64.max(share_at(fit, l[k], l[k].a), share_at(fit, l[k], l[k].b))
+        if !(r > 0.5 * own && r < 2.5 * own) { return false }
+        k = if k + 1 == l.len() { 0 } else { k + 1 }
+    }
+    true
+}
+
+/// Make edges narrower where there is no room for the asked size, until everything fits. None when that does not end,
+/// or when all of them come out alike, which is a smaller bevel all over.
+priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f64, start: [[f64; 2]]) -> Option<Fit> needs { std.tasks.Tasks } {
+    let n = w.picked.keys.len()
+    let fit = Fit { share: if start.is_empty() { Vec.filled(n, [1.0, 1.0]) } else { start.to_vec() }, full: Vec.filled(n, amount), over: Map.new(), even }
+    if w.form.by_radius { for e in 0..n {
+        let (a, b) = (m.face_normal(w.picked.first[e].face.to_u64()), m.face_normal(w.picked.second[e].face.to_u64()))
+        fit.full[e] = amount * std.f64.tan(std.f64.atan2(a.cross(b).len(), a.dot(b)) / 2.0)
+    } }
+    let borders = std.tasks.par_map_dynamic([id for id in 0..w.regions.faces.len()], REGIONS) { id => sides_of(m, adj, w.picked, w.regions, id) }
+    // The regions beside each edge, and the edges at each vertex.
+    let beside: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for id in 0..borders.len() { for l in borders[id] { for s in l { if s.edge != NONE { beside[s.edge].push(id) } } } }
+    let at: Map<u64, Vec<u64>> = Map.new()
+    for e in 0..n { for v in [w.picked.keys[e].0, w.picked.keys[e].1] {
+        let list = at.get(v) ?? []
+        list.push(e)
+        at.insert(v, move list)
+    } }
+    let todo = [id for id in 0..borders.len() if !borders[id].is_empty()]
+    let over: Vec<Vec<(u64, f64)>> = [[] for _ in borders]
+    for _ in 0..ROUNDS {
+        if todo.is_empty() {
+            for id in 0..over.len() { for o in over[id] { fit.over.insert((o.0, id), o.1) } }
+            let (low, high) = (1.0f64, 0.0f64)
+            for s in fit.share { low = std.f64.min(low, std.f64.min(s[0], s[1])); high = std.f64.max(high, std.f64.max(s[0], s[1])) }
+            return if fit.over.is_empty() && high - low < 0.02 { .None } else { .Some(move fit) }
+        }
+        let found = std.tasks.par_map_dynamic(todo.clone(), REGIONS) { id => fitted_in(borders[id], id, fit, w.size_tol) }
+        let less: Vec<Less> = []
+        for i in 0..todo.len() {
+            over[todo[i]] = found[i].over.clone()
+            for x in found[i].less { less.push(x) }
+        }
+        let touched: Map<u64, bool> = Map.new()
+        for x in less { narrow(m, w.picked, at, mut fit, x.edge, if x.high { 1 } else { 0 }, x.to, mut touched) }
+        // Where next to nothing is left the strips end in a point, which always fits.
+        for e in 0..n { for k in 0..2u64 { if fit.share[e][k] > 0.0 && fit.share[e][k] < LEAST {
+            let v = if k == 0 { w.picked.keys[e].0 } else { w.picked.keys[e].1 }
+            for o in at.get(v) ?? [] { narrow(m, w.picked, at, mut fit, o, if w.picked.keys[o].0 == v { 0 } else { 1 }, 0.0, mut touched) }
+        } } }
+        let next: Map<u64, bool> = Map.new()
+        for e in touched.keys() { for id in beside[e] { next.insert(id, true) } }
+        todo = next.keys()
+        todo.sort()
+    }
+    .None
+}
+/// Give an edge this share at one end. The edge that runs on from there in nearly the same way gets the same, none at a
+/// corner of three or more is wider than all the others, and no strip widens faster than `FLARE`.
+priv fn narrow(m: sc.Mesh, picked: Picked, at: Map<u64, Vec<u64>>, mut fit: Fit, edge: u64, end: u64, share: f64, mut touched: Map<u64, bool>) {
+    let todo: Vec<(u64, u64, f64)> = [(edge, end, share)]
+    while todo.try_pop() is .Some(t) {
+        let (e, k, to) = t
+        if to >= fit.share[e][k] - 1e-12 { continue }
+        fit.share[e][k] = to
+        touched.insert(e, true)
+        let key = picked.keys[e]
+        let (v, far) = if k == 0 { (key.0, key.1) } else { (key.1, key.0) }
+        let way = m.verts[far].sub(m.verts[v])
+        todo.push((e, 1 - k, to + FLARE * way.len() / fit.full[e]))
+        // One strip that is wider than all others at its corner would leave a lip there.
+        let (widest, first, second, n) = (e, 0.0f64, 0.0f64, 0u64)
+        for o in at.get(v) ?? [] {
+            let key = picked.keys[o]
+            let side = if key.0 == v { 0u64 } else { 1u64 }
+            let wide = fit.full[o] * fit.share[o][side]
+            n += 1
+            if wide > first { second = first; first = wide; widest = o } else if wide > second { second = wide }
+            if o == e { continue }
+            let on = m.verts[if key.0 == v { key.1 } else { key.0 }].sub(m.verts[v])
+            if on.normalized().dot(way.normalized()) < -0.8 { todo.push((o, side, to * fit.full[e] / fit.full[o])) }
+        }
+        if n > 2 { todo.push((widest, if picked.keys[widest].0 == v { 0u64 } else { 1u64 }, second / fit.full[widest])) }
+    }
+}
+/// The reach of every selected edge in the measure of the form.
+fn reaches(f: Fit, w: Work, amount: f64) -> Vec<(Reach, Reach)> {
+    let out: Vec<(Reach, Reach)> = []
+    for e in 0..w.picked.keys.len() {
+        let own = Reach { low: amount * f.share[e][0], high: amount * f.share[e][1] }
+        let k = amount / f.full[e]
+        let one = f.over.get((e, w.regions.of[w.picked.first[e].face.to_u64()])) ?? -1.0
+        let two = f.over.get((e, w.regions.of[w.picked.second[e].face.to_u64()])) ?? -1.0
+        out.push((if one > 0.0 { Reach { low: one * k, high: one * k } } else { own }, if two > 0.0 { Reach { low: two * k, high: two * k } } else { own }))
+    }
+    out
+}
+/// Every edge in its full size.
+priv fn all_of(w: Work, amount: f64) -> Fit { Fit { share: Vec.filled(w.picked.keys.len(), [1.0, 1.0]), full: Vec.filled(w.picked.keys.len(), amount), over: Map.new(), even: 1.0 } }
+/// The edges with room for a good part of the asked size, and the ones to leave out. Those may only be a small part of
+/// all, since a thin plate is better off with a small bevel all round, and none that a bevelled line runs on over.
+priv fn without_narrow(m: sc.Mesh, picked: Picked, fit: Fit) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let (kept, out) = ([(0u64, 0u64) for _ in 0..0u64], [(0u64, 0u64) for _ in 0..0u64])
+    let ways: Map<u64, Vec<sc.V3>> = Map.new()
+    for key in picked.keys { for (v, far) in [(key.0, key.1), (key.1, key.0)] {
+        let list = ways.get(v) ?? []
+        list.push(m.verts[far].sub(m.verts[v]).normalized())
+        ways.insert(v, move list)
+    } }
+    let (all, narrow_len) = (0.0f64, 0.0f64)
+    for e in 0..picked.keys.len() {
+        let (a, b) = picked.keys[e]
+        let way = m.verts[b].sub(m.verts[a])
+        all += way.len()
+        let runs_on = (ways.get(a) ?? []).any({ w => w.dot(way) < -0.8 * way.len() }) || (ways.get(b) ?? []).any({ w => w.dot(way) > 0.8 * way.len() })
+        if std.f64.max(fit.share[e][0], fit.share[e][1]) < 0.3 && !runs_on { out.push((a, b)); narrow_len += way.len() } else { kept.push((a, b)) }
+    }
+    if narrow_len > 0.25 * all { (kept, []) } else { (kept, out) }
+}
+/// What was made narrower or left out, for the one who asked.
+priv fn told_of(f: Fit, m: sc.Mesh, now: Picked, picked: Picked, left: [(u64, u64)], asked: str, amount: f64) -> Option<str> {
+    let (n, least, most, where) = (0u64, 1.0f64, 0.0f64, sc.ZERO)
+    for e in 0..f.share.len() {
+        let both = f.share[e]
+        if std.f64.min(both[0], both[1]) > 0.999 { continue }
+        n += 1
+        most = std.f64.max(most, std.f64.max(both[0], both[1]))
+        for k in 0..2u64 { if both[k] < least { least = both[k]; where = m.verts[if k == 0 { now.keys[e].0 } else { now.keys[e].1 }] } }
+    }
+    let said: Vec<str> = []
+    let all = picked.keys.len()
+    let size: fn(f64) -> str = { x => sc.num(std.num.parse_f64(sc.sci(x, 3)) ?? x) }
+    if n > 0 { said.push("has no room at $n of the $all edges: it is ${size(amount * least)}${if most > 1.02 * least { " to ${size(amount * most)}" } else { "" }} there, least near ${place(where)}") }
+    if !left.is_empty() { said.push("${if n > 0 { "" } else { "has no room at ${left.len()} of the $all edges: " }}${left.len()} ${if left.len() == 1 { "stays" } else { "stay" }} sharp, the first near ${place(m.verts[left[0].0])}") }
+    if said.is_empty() { return .None }
+    .Some("bevel: $asked ${std.text.join(said, "; ")}")
+}
+/// The area that the strips take, about, and the least share.
+priv fn worth(m: sc.Mesh, picked: Picked, fit: Fit) -> (f64, f64) {
+    let (all, least) = (0.0f64, 1.0f64)
+    for e in 0..picked.keys.len() {
+        let s = fit.share[e]
+        all += m.verts[picked.keys[e].0].sub(m.verts[picked.keys[e].1]).len() * fit.full[e] * (s[0] + s[1])
+        least = std.f64.min(least, std.f64.min(s[0], s[1]))
+    }
+    (all, least)
+}
+/// The part with a new point on every selected edge that gets wide over a longer way than it has to, so that only a short
+/// stretch beside a tight place is narrow. With the edges and their shares. None when there is no such edge.
+priv fn short_tapers(m: sc.Mesh, picked: Picked, fit: Fit) -> Option<(sc.Mesh, Vec<(u64, u64)>, Vec<[f64; 2]>)> {
+    let out = m.clone()
+    let edges: Vec<(u64, u64)> = []
+    let share: Vec<[f64; 2]> = []
+    // The new points of an edge, from its lower vertex on.
+    let new: Map<(u64, u64), Vec<(u64, f64)>> = Map.new()
+    for e in 0..picked.keys.len() {
+        let (a, b) = picked.keys[e]
+        let len = m.verts[a].sub(m.verts[b]).len()
+        let (s, full) = (fit.share[e], fit.full[e])
+        // How far from each end a strip has its full size.
+        let ways = [(1.0 - s[0]) * full / FLARE, (1.0 - s[1]) * full / FLARE]
+        let at: Vec<(u64, f64)> = []
+        if fit.over.keys().all({ o => o.0 != e }) && ways[0] + ways[1] < 0.8 * len {
+            for (t, k) in [(ways[0] / len, 0u64), (1.0 - ways[1] / len, 1u64)] { if s[k] < 0.95 {
+                out.verts.push(m.verts[a].lerp(m.verts[b], t))
+                at.push((out.verts.len() - 1, t))
+            } }
+        }
+        let from = (a, s[0])
+        let wide = !at.is_empty()
+        for x in at { edges.push((from.0, x.0)); share.push([from.1, 1.0]); from = (x.0, 1.0) }
+        // A new point has a higher number than any old one, and the share of the lower one comes first.
+        edges.push((b, from.0))
+        share.push(if wide { [s[1], from.1] } else { s })
+        if wide { new.insert((a, b), move at) }
+    }
+    if new.is_empty() { return .None }
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.ring.len()
+        let ring: Vec<u64> = []
+        let (uvs, colors) = (f.uvs.clone(), f.colors.clone())
+        uvs.clear()
+        colors.clear()
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let (a, b) = (f.ring.at(i), f.ring.at(j))
+            ring.push(a)
+            if f.has_uvs() { uvs.push(f.uvs[i]) }
+            if f.has_colors() { colors.push(f.colors[i]) }
+            let on = new.get((std.num.min(a, b), std.num.max(a, b))) ?? []
+            for k in 0..on.len() {
+                let x = on[if a < b { k } else { on.len() - 1 - k }]
+                let t = if a < b { x.1 } else { 1.0 - x.1 }
+                ring.push(x.0)
+                if f.has_uvs() { uvs.push(sc.lerp_uv(f.uvs[i], f.uvs[j], t)) }
+                if f.has_colors() { colors.push(sc.lerp_color(f.colors[i], f.colors[j], t)) }
+            }
+        }
+        if ring.len() == n { continue }
+        out.faces[fi].ring = sc.Ring.from(ring)
+        out.faces[fi].uvs = move uvs
+        out.faces[fi].colors = move colors
+    }
+    out.clear_certs()
+    .Some((move out, move edges, move share))
+}
+/// The shares with a little less for all edges at the vertices where the plan did not fit.
+priv fn less_at(m: sc.Mesh, picked: Picked, fit: Fit, bad: [Tight]) -> Vec<[f64; 2]> {
+    let by: Map<u64, f64> = Map.new()
+    for x in bad { for v in x.at { if v != NONE { by.insert(v, std.f64.min(by.get(v) ?? 1.0, if x.t <= 0.0 { 0.0 } else { std.f64.clamp(FILL * x.t, 0.3, FILL) })) } } }
+    [[fit.share[e][0] * (by.get(picked.keys[e].0) ?? 1.0), fit.share[e][1] * (by.get(picked.keys[e].1) ?? 1.0)] for e in 0..picked.keys.len()]
+}
+
+/// How long a side has to be, as a part of the bevel's size, to be worth a strip of its own. The second one is for when
+/// that does not come out.
+priv const SLIVERS: [f64; 2] = [0.02, 0.1]
+/// The part without sides so short that no strip can follow them, where facets of round parts are cut at a slant, say.
+/// Points on the selected edges are joined with ones next to them, sharp corners stay where they are. With the selected
+/// edges in the new part. None when there is nothing to join or the part does not stay whole.
+priv fn without_slivers(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, tol: f64) -> Option<(sc.Mesh, Vec<(u64, u64)>)> needs { std.tasks.Tasks } {
+    let near: Map<u64, Vec<u64>> = Map.new()
+    let ways: Map<u64, Vec<sc.V3>> = Map.new()
+    for key in picked.keys { for (v, far) in [(key.0, key.1), (key.1, key.0)] {
+        let list = ways.get(v) ?? []
+        list.push(m.verts[far].sub(m.verts[v]).normalized())
+        ways.insert(v, move list)
+    } }
+    for e in 0..adj.len() {
+        let key = adj.key(e)
+        if m.verts[key.0].sub(m.verts[key.1]).len() > tol || (!ways.contains(key.0) && !ways.contains(key.1)) { continue }
+        for (v, far) in [(key.0, key.1), (key.1, key.0)] {
+            let list = near.get(v) ?? []
+            list.push(far)
+            near.insert(v, move list)
+        }
+    }
+    if near.is_empty() { return .None }
+    // Corners first, then the points where a line hardly turns.
+    let order: Vec<(f64, u64)> = []
+    for v in near.keys() {
+        let list = ways.get(v) ?? []
+        order.push((if list.is_empty() { 3.0 } else if list.len() == 2 { -list[0].cross(list[1]).len() - (if list[0].dot(list[1]) > 0.0 { 1.0 } else { 0.0 }) } else { -2.0 }, v))
+    }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let to = [v for v in 0..m.verts.len()]
+    let set: Map<u64, bool> = Map.new()
+    let joined: u64 = 0
+    for (_, lead) in order {
+        if set.contains(lead) { continue }
+        set.insert(lead, true)
+        let todo: Vec<u64> = [lead]
+        while todo.try_pop() is .Some(at) { for v in near.get(at) ?? [] {
+            if set.contains(v) || m.verts[v].sub(m.verts[lead]).len() > tol { continue }
+            set.insert(v, true)
+            to[v] = lead
+            joined += 1
+            todo.push(v)
+        } }
+    }
+    if joined == 0 { return .None }
+    let out = m.clone()
+    out.lead_corners(to)
+    out.clear_certs()
+    if m.is_closed_solid() && !out.is_closed_solid() { return .None }
+    if sc.check.has_self_intersections(out) && !sc.check.has_self_intersections(m) { return .None }
+    let links = out.build_adjacency()
+    let edges: Vec<(u64, u64)> = []
+    for key in picked.keys {
+        let (a, b) = (to[key.0], to[key.1])
+        if a == b { continue }
+        let e = (std.num.min(a, b), std.num.max(a, b))
+        if links.find(a, b).is_some() && !edges.contains(e) { edges.push(e) }
+    }
+    if edges.is_empty() { return .None }
+    .Some((move out, move edges))
+}
