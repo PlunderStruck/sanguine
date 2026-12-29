@@ -1,0 +1,191 @@
+/// `sanguine solve`: automatically optimize scalar variables or 3D grid entries of a script against calibrated photos.
+namespace sc.cli
+
+priv struct SolveCmd {
+    job: Job
+    photos: str = ""
+    vars: Vec<(str, Option<f64>, Option<f64>, Option<f64>)> = []
+    targets: Vec<sc.script.DimTarget> = []
+    iters: u64 = 15
+    ridge: f64 = 0.001
+    write_in_place: bool = false
+    out_script: str = ""
+    out_pic: str = ""
+}
+
+/// Parse `--var name=lo..hi` or `--var name` (auto bounds around current value).
+priv fn parse_var_spec(spec: str) -> (str, Option<f64>, Option<f64>, Option<f64>) fails { sc.stdio.Stop } {
+    if !spec.contains("=") { return (spec.trim().clone(), .None, .None, .None) }
+    let .Ok(sp) = (try spec.split_once("=")) else { fail misused("--var expects NAME=LO..HI or NAME (got '$spec')") }
+    let name = sp.before.trim().clone()
+    let rhs = sp.after.trim()
+    if !rhs.contains("..") { fail misused("--var expects NAME=LO..HI (got '$spec')") }
+    let .Ok(rng) = (try rhs.split_once("..")) else { fail misused("--var expects NAME=LO..HI (got '$spec')") }
+    let lo = finite(rng.before.trim()) ?? { fail misused("--var bad lower bound in '$spec'") }
+    let hi = finite(rng.after.trim()) ?? { fail misused("--var bad upper bound in '$spec'") }
+    if !(hi > lo) { fail misused("--var upper bound must exceed lower bound in '$spec'") }
+    (name, .Some(lo), .Some(hi), .None)
+}
+
+/// Parse `--target part:size_x=1946` or `--target part.size_x=1946` (optional `@weight`).
+priv fn parse_dim_target(spec: str) -> sc.script.DimTarget fails { sc.stdio.Stop } {
+    let .Ok(c2) = (try spec.split_once("=")) else { fail misused("--target expects PART:METRIC=VALUE or PART.METRIC=VALUE (e.g. body:size_x=1946)") }
+    let lhs = c2.before.trim()
+    let (part, metric) = if lhs.contains(":") {
+        let .Ok(c1) = (try lhs.split_once(":")) else { fail misused("--target expects PART:METRIC=VALUE") }
+        (c1.before.trim().clone(), c1.after.trim().clone())
+    } else if lhs.contains(".") {
+        let .Ok(c1) = (try lhs.split_once(".")) else { fail misused("--target expects PART.METRIC=VALUE") }
+        (c1.before.trim().clone(), c1.after.trim().clone())
+    } else {
+        fail misused("--target expects PART:METRIC=VALUE or PART.METRIC=VALUE (e.g. body:size_x=1946)")
+    }
+    let weight = 1.0f64
+    let val_str = c2.after.trim().clone()
+    if val_str.contains("@") {
+        let .Ok(wsp) = (try val_str.split_once("@")) else { fail misused("--target bad weight in '$spec'") }
+        val_str = wsp.before.trim().clone()
+        weight = finite(wsp.after.trim()) ?? { fail misused("--target bad weight in '$spec'") }
+    }
+    let val = finite(val_str) ?? { fail misused("--target bad value in '$spec'") }
+    sc.script.DimTarget { part, metric, value: val, weight }
+}
+
+fn solve_cmd(move w: Words) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.stdio.Stop } {
+    let s = SolveCmd { job: Job { verb: .Eval, rules: sc.stdio.Rules.from_env().remembering(), scene: true } }
+    loop {
+        let word = w.next() ?? { break }
+        match word {
+            "--photos" => s.photos = w.value("--photos requires a JSON file")?
+            "--var" => s.vars.push(parse_var_spec(w.value("--var requires NAME=LO..HI or NAME")?)?)
+            "--target" => s.targets.push(parse_dim_target(w.value("--target requires PART:METRIC=VALUE")?)?)
+            "--iters" => {
+                let v = numbers_after(mut w, word, 1, "an iteration count 1 to 60")?
+                s.iters = std.num.clamp(std.f64.round(v[0]).to_u64(), 1, 60)
+            }
+            "--ridge" => {
+                let v = numbers_after(mut w, word, 1, "a non-negative ridge weight")?
+                if !(v[0] >= 0.0) { fail misused("--ridge must be >= 0") }
+                s.ridge = v[0]
+            }
+            "--write" => s.write_in_place = true
+            "--out-script" => s.out_script = w.value("--out-script requires a .sang file path")?
+            "--out" | "-o" => s.out_pic = w.value("--out requires a .png/.jpg path")?
+            _ => {
+                if s.job.model_option(word, mut w)? { continue }
+                if word.starts_with("-") && word != "-" { fail misused("unknown flag '$word' for `sanguine solve`") }
+                s.job.take_input(word)?
+            }
+        }
+    }
+    if s.photos.is_empty() { fail misused("`sanguine solve` requires `--photos lines.json`") }
+    if s.vars.is_empty() { fail misused("`sanguine solve` requires at least one `--var NAME=LO..HI`") }
+    if !s.out_pic.is_empty() && sc.render.Format.of_path(s.out_pic).is_none() { fail misused("--out expects a .png, .jpg or .jpeg path (got '${s.out_pic}')") }
+    if s.write_in_place {
+        let .Some(in_path) = s.job.input else { fail misused("--write requires a script file path (cannot overwrite stdin)") }
+        if in_path == "-" { fail misused("--write requires a script file path (cannot overwrite stdin)") }
+    }
+    for dt in s.targets {
+        if !sc.script.validate_dim_metric(dt.metric) { fail misused("--target: unknown metric '${dt.metric}' (valid: size_x, width, size_y, length, depth, size_z, height, volume)") }
+    }
+    let text = match try read_input(s.job.input) { .Ok(t) => t, .Err(e) => fail failed(e.msg) }
+    // Evaluate once to resolve cameras and unit.
+    let base_scene = s.job.scene_for()
+    let st = sc.script.Stage.on(base_scene.clone())
+    let _ = match try st.eval(sc.lang.TABLE, .Pipe, text, s.job.unit) { .Ok(o) => o, .Err(e) => fail failed(e.text()) }
+    let cameras = st.scene.now.cameras.clone()
+    let unit = st.scene.now.unit.symbol()
+
+    let ptext = match try read_input(.Some(s.photos.clone())) { .Ok(t) => t, .Err(e) => fail failed(e.msg) }
+    let list = std.json.Value.parse(ptext) catch { _ => fail failed("photos '${s.photos}': not valid JSON") }
+    let all = match try sc.render.traced_of(list) { .Ok(a) => move a, .Err(e) => fail failed("photos '${s.photos}': ${e.msg}") }
+    all = [t.clone() for t in all if !t.is_empty()]
+    let parts_of = s.photos.split("/")
+    let folder = s.photos[..s.photos.len() - parts_of[parts_of.len() - 1].len()].clone()
+    let pixels: Vec<sc.Pixels> = []
+    let poses: Vec<sc.render.Pose> = []
+    for t in all {
+        let file = if t.photo.starts_with("/") { t.photo.clone() } else { "$folder${t.photo}" }
+        let bytes = match try sc.stdio.read_file(file, sc.render.MAX_PHOTO, sc.err("larger than ${sc.render.MAX_PHOTO >> 20} MiB")) { .Ok(b) => move b, .Err(e) => fail failed("photo '$file': ${e.msg}") }
+        let photo = match try sc.picture_pixels(bytes) { .Ok(p) => move p, .Err(e) => fail failed("photo '$file': ${e.msg}") }
+        let k = cameras.find_index({ c => c.name == t.camera }) ?? { fail failed("photo '${t.photo}': unknown camera '${t.camera}'") }
+        poses.push((match try sc.render.pose_of_named(cameras[k], photo.width, photo.height) { .Ok(p) => p, .Err(e) => fail failed(e.msg) }) ?? { fail failed("camera '${t.camera}' size does not match '${t.photo}'") })
+        pixels.push(move photo)
+    }
+
+    let fit_vars: Vec<sc.render.FitVar> = []
+    let seen_names: Vec<str> = []
+    for (name, lo_opt, hi_opt, step_opt) in s.vars {
+        if seen_names.contains(name) { fail misused("--var duplicate variable '$name'") }
+        seen_names.push(name.clone())
+        let init = match try sc.script.validate_solve_var(text, name) { .Ok(v) => v, .Err(e) => fail failed(e.msg) }
+        let span = sc.greater(std.f64.abs(init) * 0.5, 5.0)
+        let lo = lo_opt ?? (init - span)
+        let hi = hi_opt ?? (init + span)
+        if init < lo || init > hi {
+            fail failed("solve: starting value of '$name' (${sc.num(init)}) is outside bounds [${sc.num(lo)}, ${sc.num(hi)}]; widen --var bounds to include it")
+        }
+        let step = step_opt ?? sc.lesser(sc.greater(0.01 * (hi - lo), sc.lesser(0.005 * std.f64.abs(init), 0.05 * (hi - lo))), 0.25 * (hi - lo))
+        if !(step > 0.0) { step = 1e-12 }
+        fit_vars.push(sc.render.FitVar { name: name.clone(), initial: init, lo, hi, step })
+    }
+
+    let outcome = match try sc.script.solve_script(sc.script.SolveRequest {
+        script: text, vars: fit_vars, traced: all.clone(), pixels: pixels.clone(), poses: poses.clone()
+        targets: s.targets, max_iters: s.iters, ridge: s.ridge, unit: s.job.unit, rules_scene: base_scene.clone()
+    }) { .Ok(o) => move o, .Err(e) => fail failed(e.msg) }
+
+    // Render output picture BEFORE writing in-place so a render/format failure never modifies the input script.
+    let pic_bytes: Option<Vec<u8>> = if !s.out_pic.is_empty() {
+        let st2 = sc.script.Stage.on(base_scene)
+        let _ = match try st2.eval(sc.lang.TABLE, .Pipe, outcome.script, s.job.unit) { .Ok(o) => o, .Err(e) => fail failed(e.text()) }
+        let base_parts = st2.scene.shown_finished()
+        let models: Vec<Vec<sc.render.Shown>> = []
+        for sname in sc.render.stances_of(all).0 { models.push(if sname.is_empty() { base_parts.clone() } else { match try st2.scene.shown_posed(.All, sname) { .Ok(p) => move p, .Err(e) => fail failed(e.msg) } }) }
+        let seen = match try sc.render.see_photos(models, mut all, pixels, poses, unit, WIDEST) { .Ok(v) => move v, .Err(e) => fail failed(e.msg) }
+        let .Some(fmt) = sc.render.Format.of_path(s.out_pic) else { fail misused("--out expects .png/.jpg") }
+        let bytes = match try seen.picture.encode(fmt) { .Ok(b) => move b, .Err(e) => fail failed(e.msg) }
+        .Some(move bytes)
+    } else { .None }
+    // Verify output parent directories exist BEFORE writing any files, and write secondary outputs
+    // (`--out`, `--out-script`) BEFORE mutating the input file in-place (`--write`), so a missing/unwritable
+    // output path never modifies the input script.
+    if !s.out_pic.is_empty() {
+        let pdir = if std.path.parent_view(s.out_pic) is .Some(dir) && !dir.is_empty() { dir.to_owned() } else { "" }
+        if !pdir.is_empty() && !(std.sys.Fs.exists(pdir) ?? false) {
+            fail failed("write ${s.out_pic}: directory '$pdir' does not exist")
+        }
+    }
+    if !s.out_script.is_empty() {
+        let sdir = if std.path.parent_view(s.out_script) is .Some(dir) && !dir.is_empty() { dir.to_owned() } else { "" }
+        if !sdir.is_empty() && !(std.sys.Fs.exists(sdir) ?? false) {
+            fail failed("write ${s.out_script}: directory '$sdir' does not exist")
+        }
+    }
+    if pic_bytes is .Some(bytes) {
+        sc.io.write_file(s.out_pic, bytes) catch { e => fail failed("write ${s.out_pic}: ${sc.stdio.io_text(e.kind)}") }
+    }
+    if !s.out_script.is_empty() {
+        sc.io.write_file(s.out_script, std.bytes.of_str(outcome.script)) catch { e => fail failed("write ${s.out_script}: ${sc.stdio.io_text(e.kind)}") }
+    }
+    if s.write_in_place {
+        let .Some(in_path) = s.job.input else { fail misused("--write requires a script file path (cannot overwrite stdin)") }
+        sc.io.write_file(in_path, std.bytes.of_str(outcome.script)) catch { e => fail failed("write $in_path: ${sc.stdio.io_text(e.kind)}") }
+    }
+    if s.job.json {
+        let items = [SolveVarJson { name: sv.0.clone(), before: sv.1, after: sv.2 } for sv in outcome.solved]
+        let payload = SolveJson {
+            initial_rms: outcome.initial_rms, final_rms: outcome.final_rms, initial_max: outcome.initial_max, final_max: outcome.final_max
+            iters: outcome.iters, evals: outcome.evals, reason: outcome.reason.clone(), vars: move items, warnings: outcome.warnings.clone()
+        }
+        return done(say(std.json.encode(payload))?)
+    }
+    done(say(std.text.join(outcome.lines, "\n"))?)
+}
+
+@derive(std.Json) priv struct SolveVarJson { name: str, before: f64, after: f64 }
+@derive(std.Json) priv struct SolveJson {
+    initial_rms: f64, final_rms: f64, initial_max: f64, final_max: f64
+    iters: u64, evals: u64, reason: str, vars: Vec<SolveVarJson>
+    @std.Json(omit_empty) warnings: Vec<str>
+}

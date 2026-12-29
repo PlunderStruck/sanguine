@@ -1,0 +1,131 @@
+namespace sc.script
+
+priv fn run_sang(code: str) -> sc.scene.Scene needs { std.sys.Fs, std.tasks.Tasks } fails { sc.lang.Error } {
+    let st = Stage.on(sc.scene.Scene.new())
+    let _ = st.eval(sc.lang.TABLE, .Pipe, code)?
+    st.scene
+}
+
+test "point_on, normal_on, and mount work on both meshes and forms and follow parent changes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = run_sang("""
+            units("mm")
+            ball = sphere(20, segs=32)
+            _p = point_on(ball, at=(30, 0, 0))
+            _n = normal_on(ball, at=(30, 0, 0))
+            assert abs(_p[0] - 20) < 0.2
+            assert abs(_n[0] - 1) < 0.05
+            # Mount a cylinder flush onto the 45-degree shoulder of the sphere
+            peg = cyl(2, 10) | mount(ball, at=(30, 0, 30), offset=0, anchor="base")
+            # Embedded pin into an exact form
+            _fball = form_ball(20)
+            _fp = point_on(_fball, at=(0, -40, 0), dir=(0, 1, 0))
+            assert abs(_fp[1] + 20) < 0.01
+            stud = form_rod(2, 8) | mount(_fball, at=(0, -40, 0), dir=(0, 1, 0), offset=-1) | mesh(tol=0.1)
+        """)?
+        let peg = s.get_part("peg")?
+        let peg_inv = sc.check.compute(peg)
+        std.test.assert_eq("peg watertight", peg_inv.watertight, true)
+        // Base at 45 deg on R=20 sphere sits at (14.14, 0, 14.14); tip extends +10 along (0.707, 0, 0.707) to ~(21.2, 0, 21.2).
+        let bb = peg.aabb()
+        std.test.assert_eq("peg extends outward along +x", bb.max.x > 20.0 && bb.max.x < 24.0, true)
+        std.test.assert_eq("peg extends outward along +z", bb.max.z > 20.0 && bb.max.z < 24.0, true)
+        let stud = s.get_part("stud")?
+        let stud_inv = sc.check.compute(stud)
+        std.test.assert_eq("form stud watertight", stud_inv.watertight, true)
+        // Embedded 1 mm into y=-20 facing -y -> extends from y=-19 to y=-27.
+        let sbb = stud.aabb()
+        std.test.assert_eq("stud embedded to y=-19", sbb.max.y > -19.5 && sbb.max.y < -18.5, true)
+        std.test.assert_eq("stud sticks out to y=-27", sbb.min.y < -26.5 && sbb.min.y > -27.5, true)
+    }
+}
+
+test "rim builds a watertight rolled lip and closed seal directly on a curved skin" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = run_sang("""
+            units("mm")
+            # Gently domed bonnet-like skin
+            _grid = [[(x, y, 40 - 0.002*(x*x + y*y)) for x in [-60, -30, 0, 30, 60]] for y in [-60, -30, 0, 30, 60]]
+            skin = sheet(_grid, t=2, smooth=true, steps=6)
+            # Open rolled scoop lip hugging the skin (replaces 20 lines of hardcoded 3D tables)
+            _edge = [(-25, -20, 40), (-15, 0, 40), (0, 10, 40), (15, 0, 40), (25, -20, 40)]
+            lip = rim(_edge, on=skin, profile=[(6, 0), (3, -0.8), (0.5, -3), (0, -8), (2, -16)], t=1.4, steps=4)
+            # Closed bezel ring lying cleanly on the curved dome
+            _ring = [(18*cos(2*pi*i/12), 18*sin(2*pi*i/12), 45) for i in range(12)]
+            seal = rim(_ring, on=skin, profile=[(-2, 1.5), (2, 1.5), (2, -1.5), (-2, -1.5)], closed=true, dir=(0, 0, -1), steps=2)
+        """)?
+        let lip = s.get_part("lip")?
+        let linv = sc.check.compute(lip)
+        std.test.assert_eq("rolled lip watertight", linv.watertight, true)
+        assert linv.non_manifold_edges == 0
+        assert !sc.check.has_self_intersections(lip)
+        let seal = s.get_part("seal")?
+        let sinv = sc.check.compute(seal)
+        std.test.assert_eq("closed seal watertight", sinv.watertight, true)
+        assert sinv.non_manifold_edges == 0
+        assert !sc.check.has_self_intersections(seal)
+    }
+}
+
+test "mount flip=true points inward and 6-point closed rim stays smooth instead of hexagonal" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = run_sang("""
+            units("mm")
+            plate = box(80, 80, 10, z0=-10)
+            inward = cyl(3, 12) | mount(on=plate, at=(0, 0, 5), dir=(0, 0, -1), offset=0, anchor="base", flip=true)
+            # 6-point closed bezel at R=20: smooth curve (corner=85 default) stays circular, not a flat hexagon!
+            _hex = [(20*cos(2*pi*i/6), 20*sin(2*pi*i/6), 0) for i in range(6)]
+            bezel = rim(_hex, on=plate, profile=[(-1, 2), (1, 2), (1, 0), (-1, 0)], closed=true, steps=8)
+        """)?
+        let inw = s.get_part("inward")?
+        std.test.assert_eq("flipped mount extends inward to z=-12 (min.z=${inw.aabb().min.z})", inw.aabb().min.z < -11.0 && inw.aabb().max.z < 1.0, true)
+        let bez = s.get_part("bezel")?
+        std.test.assert_eq("6-point closed bezel watertight", sc.check.compute(bez).watertight, true)
+        // Check a point along angle 30 deg (midpoint between vertex 0 and 1): a flat hexagon would have r <= 20*cos(30)+1 = 18.32;
+        // a smooth closed Catmull-Rom curve bulges smoothly out to ~20+1 = 21.0!
+        let max_r_mid = 0.0f64
+        for v in bez.verts {
+            let a = std.f64.atan2(v.y, v.x)
+            if std.f64.abs(a - std.f64.PI / 6.0) < 0.08 { max_r_mid = sc.greater(max_r_mid, std.f64.hypot(v.x, v.y)) }
+        }
+        std.test.assert_eq("bezel mid-edge stayed circular (r=$max_r_mid)", max_r_mid > 19.8, true)
+    }
+}
+
+test "open solid rim caps wind cleanly, coincident rim points fail safely, flip mount keeps outward offset, and exact SDF point_on finds true nearest" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Open bar profile (t=0, closed=false) must be watertight and consistently wound for both flip=false and flip=true.
+        let s = run_sang("""
+            units("mm")
+            plate = box(80, 80, 10, z0=-10)
+            bar_a = rim([(-20, 0, 5), (20, 0, 5)], on=plate, profile=[(-2, 0), (2, 0), (2, 4), (-2, 4)], t=0, closed=false, dir=(0, 0, -1))
+            bar_b = rim([(-20, 15, 5), (20, 15, 5)], on=plate, profile=[(-2, 0), (2, 0), (2, 4), (-2, 4)], t=0, closed=false, flip=true, dir=(0, 0, -1))
+            # Mount with flip=true and offset=+2 lifts outward to z=+2 (not -2).
+            pin_up = cyl(2, 6) | mount(on=plate, at=(0, -20, 5), dir=(0, 0, -1), offset=2, anchor="base", flip=true)
+            fpin_up = form_rod(2, 6) | mount(on=plate, at=(10, -20, 5), dir=(0, 0, -1), offset=2, anchor="base", flip=true) | mesh(tol=0.2)
+            # Exact form_join of two radius-10 spheres at x=+-5 queried from (1,0,0) returns true nearest (dist ~8.72, not 11.66).
+            _u = form_join([form_ball(10, at=(-5, 0, 0)), form_ball(10, at=(5, 0, 0))])
+            _np = point_on(_u, at=(1, 0, 0))
+            assert dist(_np, (1, 0, 0)) < 9.0
+        """)?
+        for name in ["bar_a", "bar_b"] {
+            let inv = sc.check.compute(s.get_part(name)?)
+            std.test.assert_eq("$name watertight", inv.watertight, true)
+            std.test.assert_eq("$name consistent winding", inv.consistent_winding, true)
+            std.test.assert_eq("$name boundary=0", inv.boundary_edges, 0)
+        }
+        // pin_up base at z=+2 pointing inward (-Z) -> z in [-4, +2]
+        let pbb = s.get_part("pin_up")?.aabb()
+        std.test.assert_eq("flipped mesh mount offset=+2 reaches z=+2 (max.z=${pbb.max.z})", std.f64.abs(pbb.max.z - 2.0) < 0.2, true)
+        let fbb = s.get_part("fpin_up")?.aabb()
+        std.test.assert_eq("flipped form mount offset=+2 reaches z=+2 (max.z=${fbb.max.z})", std.f64.abs(fbb.max.z - 2.0) < 0.3, true)
+
+        // Distinct points projecting to the same point on on= fail cleanly instead of panicking.
+        let coinc = try run_sang("""
+            units("mm")
+            plate = box(40, 40, 10, z0=-10)
+            bad = rim([(0, 0, 5), (0, 0, 15)], on=plate, profile=[(-1, 0), (1, 0), (1, 2), (-1, 2)], dir=(0, 0, -1))
+        """)
+        std.test.assert_eq("coincident projected rim fails cleanly", coinc is .Err(_), true)
+    }
+}

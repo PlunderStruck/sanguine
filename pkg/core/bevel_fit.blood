@@ -16,12 +16,16 @@ priv struct Fitted { less: Vec<Less>, over: Vec<(u64, f64)> }
 
 /// How much of its room a narrowed edge takes.
 priv const FILL: f64 = 0.9
+/// Tighter bullnose fill used in Fusion-style smooth mode so opposing edges of a thin wall meet smoothly.
+priv const FILL_SMOOTH: f64 = 0.95
 /// How often edges are made smaller before the whole bevel is.
 priv const ROUNDS: u64 = 40
 /// The part of the asked size below which a strip is not worth having.
 priv const LEAST: f64 = 0.02
 /// The most a strip gets wider for each unit along its edge.
 priv const FLARE: f64 = 0.5
+/// Gentler width grading used in Fusion-style smooth mode to avoid sharp corner pinches.
+priv const FLARE_SMOOTH: f64 = 0.28
 
 priv fn into(s: Side2) -> sc.V2 { sc.v2(-s.dir.y, s.dir.x) }
 priv fn reach_in(fit: Fit, s: Side2, v: u64) -> f64 { if s.edge == NONE { 0.0 } else { fit.full[s.edge] * share_at(fit, s, v) } }
@@ -187,8 +191,9 @@ priv fn used_up(l: [Side2], i: u64, gone: [bool], fit: Fit) -> bool {
 
 /// Make edges narrower where there is no room for the asked size, until everything fits. None when that does not end,
 /// or when all of them come out alike, which is a smaller bevel all over.
-priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f64, start: [[f64; 2]]) -> Option<Fit> needs { std.tasks.Tasks } {
+priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f64, start: [[f64; 2]], smooth: bool = false) -> Option<Fit> needs { std.tasks.Tasks } {
     let n = w.picked.keys.len()
+    let flare = if smooth { FLARE_SMOOTH } else { FLARE }
     let fit = Fit { share: if start.is_empty() { Vec.filled(n, [1.0, 1.0]) } else { start.to_vec() }, full: Vec.filled(n, amount), over: Map.new(), even }
     if w.form.by_radius { for e in 0..n {
         let (a, b) = (m.face_normal(w.picked.first[e].face.to_u64()), m.face_normal(w.picked.second[e].face.to_u64()))
@@ -220,11 +225,11 @@ priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f6
             for x in found[i].less { less.push(x) }
         }
         let touched: Map<u64, bool> = Map.new()
-        for x in less { narrow(m, w.picked, at, mut fit, x.edge, if x.high { 1 } else { 0 }, x.to, mut touched) }
+        for x in less { narrow(m, w.picked, at, mut fit, x.edge, if x.high { 1 } else { 0 }, x.to, flare, mut touched) }
         // Where next to nothing is left the strips end in a point, which always fits.
         for e in 0..n { for k in 0..2u64 { if fit.share[e][k] > 0.0 && fit.share[e][k] < LEAST {
             let v = if k == 0 { w.picked.keys[e].0 } else { w.picked.keys[e].1 }
-            for o in at.get(v) ?? [] { narrow(m, w.picked, at, mut fit, o, if w.picked.keys[o].0 == v { 0 } else { 1 }, 0.0, mut touched) }
+            for o in at.get(v) ?? [] { narrow(m, w.picked, at, mut fit, o, if w.picked.keys[o].0 == v { 0 } else { 1 }, 0.0, flare, mut touched) }
         } } }
         let next: Map<u64, bool> = Map.new()
         for e in touched.keys() { for id in beside[e] { next.insert(id, true) } }
@@ -234,8 +239,8 @@ priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f6
     .None
 }
 /// Give an edge this share at one end. The edge that runs on from there in nearly the same way gets the same, none at a
-/// corner of three or more is wider than all the others, and no strip widens faster than `FLARE`.
-priv fn narrow(m: sc.Mesh, picked: Picked, at: Map<u64, Vec<u64>>, mut fit: Fit, edge: u64, end: u64, share: f64, mut touched: Map<u64, bool>) {
+/// corner of three or more is wider than all the others, and no strip widens faster than `flare`.
+priv fn narrow(m: sc.Mesh, picked: Picked, at: Map<u64, Vec<u64>>, mut fit: Fit, edge: u64, end: u64, share: f64, flare: f64, mut touched: Map<u64, bool>) {
     let todo: Vec<(u64, u64, f64)> = [(edge, end, share)]
     while todo.try_pop() is .Some(t) {
         let (e, k, to) = t
@@ -245,7 +250,7 @@ priv fn narrow(m: sc.Mesh, picked: Picked, at: Map<u64, Vec<u64>>, mut fit: Fit,
         let key = picked.keys[e]
         let (v, far) = if k == 0 { (key.0, key.1) } else { (key.1, key.0) }
         let way = m.verts[far].sub(m.verts[v])
-        todo.push((e, 1 - k, to + FLARE * way.len() / fit.full[e]))
+        todo.push((e, 1 - k, to + flare * way.len() / fit.full[e]))
         // One strip that is wider than all others at its corner would leave a lip there.
         let (widest, first, second, n) = (e, 0.0f64, 0.0f64, 0u64)
         for o in at.get(v) ?? [] {
@@ -295,23 +300,30 @@ priv fn without_narrow(m: sc.Mesh, picked: Picked, fit: Fit) -> (Vec<(u64, u64)>
     }
     if narrow_len > 0.25 * all { (kept, []) } else { (kept, out) }
 }
-/// What was made narrower or left out, for the one who asked.
-priv fn told_of(f: Fit, m: sc.Mesh, now: Picked, picked: Picked, left: [(u64, u64)], asked: str, amount: f64) -> Option<str> {
+priv struct FitDiag { note: Option<str>, cramped: bool, min_share: f64, spot: Option<sc.V3> }
+
+/// What was made narrower or left out, plus cramped/pinched metrics for immediate quality feedback.
+priv fn told_of_diag(f: Fit, m: sc.Mesh, now: Picked, picked: Picked, left: [(u64, u64)], asked: str, amount: f64) -> FitDiag {
     let (n, least, most, where) = (0u64, 1.0f64, 0.0f64, sc.ZERO)
+    let has_spot = false
     for e in 0..f.share.len() {
         let both = f.share[e]
         if std.f64.min(both[0], both[1]) > 0.999 { continue }
         n += 1
         most = std.f64.max(most, std.f64.max(both[0], both[1]))
-        for k in 0..2u64 { if both[k] < least { least = both[k]; where = m.verts[if k == 0 { now.keys[e].0 } else { now.keys[e].1 }] } }
+        for k in 0..2u64 { if both[k] < least { least = both[k]; where = m.verts[if k == 0 { now.keys[e].0 } else { now.keys[e].1 }]; has_spot = true } }
     }
     let said: Vec<str> = []
     let all = picked.keys.len()
     let size: fn(f64) -> str = { x => sc.num(std.num.parse_f64(sc.sci(x, 3)) ?? x) }
     if n > 0 { said.push("has no room at $n of the $all edges: it is ${size(amount * least)}${if most > 1.02 * least { " to ${size(amount * most)}" } else { "" }} there, least near ${place(where)}") }
-    if !left.is_empty() { said.push("${if n > 0 { "" } else { "has no room at ${left.len()} of the $all edges: " }}${left.len()} ${if left.len() == 1 { "stays" } else { "stay" }} sharp, the first near ${place(m.verts[left[0].0])}") }
-    if said.is_empty() { return .None }
-    .Some("bevel: $asked ${std.text.join(said, "; ")}")
+    if !left.is_empty() {
+        if !has_spot { where = m.verts[left[0].0]; has_spot = true }
+        said.push("${if n > 0 { "" } else { "has no room at ${left.len()} of the $all edges: " }}${left.len()} ${if left.len() == 1 { "stays" } else { "stay" }} sharp, the first near ${place(m.verts[left[0].0])}")
+    }
+    let note: Option<str> = if said.is_empty() { .None } else { .Some("bevel: $asked ${std.text.join(said, "; ")}") }
+    let cramped = !left.is_empty() || least < 0.35 || (n > 0 && most > 3.5 * sc.greater(least, 1e-6))
+    FitDiag { note, cramped, min_share: if !left.is_empty() { sc.lesser(least, 0.02) } else { least }, spot: if has_spot { .Some(where) } else { .None } }
 }
 /// The area that the strips take, about, and the least share.
 priv fn worth(m: sc.Mesh, picked: Picked, fit: Fit) -> (f64, f64) {
@@ -393,10 +405,32 @@ priv fn less_at(m: sc.Mesh, picked: Picked, fit: Fit, bad: [Tight]) -> Vec<[f64;
 /// How long a side has to be, as a part of the bevel's size, to be worth a strip of its own. The second one is for when
 /// that does not come out.
 priv const SLIVERS: [f64; 2] = [0.02, 0.1]
+/// Extended sliver thresholds for Fusion-style smooth mode (swallows narrow adjacent steps while protecting thin walls).
+priv const SLIVERS_SMOOTH: [f64; 4] = [0.02, 0.1, 0.25, 0.45]
+
+/// True if edge `(a, b)` bridges two opposite-facing faces (e.g. the thickness of a thin wall, fender, or shelled tray),
+/// meaning collapsing `(a, b)` would crush a wall rather than dissolve a narrow surface step.
+priv fn spans_thin_wall(m: sc.Mesh, v_faces: [Vec<u64>], a: u64, b: u64) -> bool {
+    let fa = v_faces[a].view_of()
+    let fb = v_faces[b].view_of()
+    for i in fa {
+        if fb.any({ x => x == i }) { continue }
+        let na = m.face_normal(i)
+        if na.len_sq() < 1e-18 { continue }
+        for j in fb {
+            if fa.any({ x => x == j }) { continue }
+            let nb = m.face_normal(j)
+            if nb.len_sq() < 1e-18 { continue }
+            if na.dot(nb) < -0.35 { return true }
+        }
+    }
+    false
+}
+
 /// The part without sides so short that no strip can follow them, where facets of round parts are cut at a slant, say.
 /// Points on the selected edges are joined with ones next to them, sharp corners stay where they are. With the selected
 /// edges in the new part. None when there is nothing to join or the part does not stay whole.
-priv fn without_slivers(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, tol: f64) -> Option<(sc.Mesh, Vec<(u64, u64)>)> needs { std.tasks.Tasks } {
+priv fn without_slivers(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, tol: f64, guard_walls: bool = false) -> Option<(sc.Mesh, Vec<(u64, u64)>)> needs { std.tasks.Tasks } {
     let near: Map<u64, Vec<u64>> = Map.new()
     let ways: Map<u64, Vec<sc.V3>> = Map.new()
     for key in picked.keys { for (v, far) in [(key.0, key.1), (key.1, key.0)] {
@@ -404,9 +438,17 @@ priv fn without_slivers(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, tol: 
         list.push(m.verts[far].sub(m.verts[v]).normalized())
         ways.insert(v, move list)
     } }
+    let v_faces: Vec<Vec<u64>> = if guard_walls {
+        let vf: Vec<Vec<u64>> = [[] for _ in 0..m.verts.len()]
+        for fi in 0..m.faces.len() {
+            for vi in m.faces[fi].ring.view() { if vi < vf.len() { vf[vi].push(fi) } }
+        }
+        move vf
+    } else { [] }
     for e in 0..adj.len() {
         let key = adj.key(e)
         if m.verts[key.0].sub(m.verts[key.1]).len() > tol || (!ways.contains(key.0) && !ways.contains(key.1)) { continue }
+        if guard_walls && spans_thin_wall(m, v_faces, key.0, key.1) { continue }
         for (v, far) in [(key.0, key.1), (key.1, key.0)] {
             let list = near.get(v) ?? []
             list.push(far)
@@ -441,6 +483,13 @@ priv fn without_slivers(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, tol: 
     out.lead_corners(to)
     out.clear_certs()
     if m.is_closed_solid() && !out.is_closed_solid() { return .None }
+    if guard_walls {
+        let inv_before = sc.check.compute(m)
+        let inv_after = sc.check.compute(out)
+        if inv_before.watertight && (!inv_after.watertight || inv_after.components != inv_before.components || inv_after.genus != inv_before.genus || (inv_before.signed_volume > 1e-12 && inv_after.signed_volume < 0.90 * inv_before.signed_volume)) {
+            return .None
+        }
+    }
     if sc.check.has_self_intersections(out) && !sc.check.has_self_intersections(m) { return .None }
     let links = out.build_adjacency()
     let edges: Vec<(u64, u64)> = []

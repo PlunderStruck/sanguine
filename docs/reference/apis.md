@@ -6,7 +6,7 @@ All interfaces run the same language and give the same report. [Language, units 
 
 `sanguine-mcp [--root DIR]... [--log FILE] [--max-faces N] [--max-import-bytes N]` speaks JSON-RPC 2.0 on standard input and output, one message on each line.
 
-- **Name and version:** `sanguine-mcp`, `0.7.3`.
+- **Name and version:** `sanguine-mcp`, `0.8.0`.
 - **Protocol versions:** `2024-11-05`, `2025-06-18` and `2025-11-25`. The server answers with the one the client asks for. For any other it answers `2024-11-05`.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`. `notifications/cancelled` stops a running script. The scene is then as it was before.
 - **Prompts:** `print-ready-part`, `visual-review`, `assembly-check`.
@@ -17,8 +17,8 @@ All interfaces run the same language and give the same report. [Language, units 
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `eval` | `code`, `strict`, `brief`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it |
-| `look` | `from`, `zoom`, `pick`, `at`, `span`, `photo`, `match`, `fov`, `line`, `snap`, `grid`, `before`, `pose`, `game`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or in poses and movements, tells what is at a pixel of the last picture, or lays the scene over a photo |
+| `eval` | `code`, `file`, `draft`, `strict`, `brief`, `out`, `part`, `scene`, `size`, `view`, `mode`, `inline` | Runs a script (inline `code` or disk `file`) on the scene and reports [what changed](../how-to/connect-ai-agents.md#what-an-agent-gets-back), with a small picture of it (or a magenta fault close-up on strict rollback) |
+| `look` | `from`, `zoom`, `pick`, `at`, `span`, `photo`, `match`, `fov`, `line`, `snap`, `trace`, `trace_closed`, `trace_band`, `grid`, `before`, `pose`, `game`, `part`, `color`, `size` | Shows the scene from up to 4 sides next to each other, or in poses and movements, tells what is at a pixel of the last picture (including reflections and what lies behind glass), or lays the scene over a photo |
 | `inspect` | `part`, `lint`, `profile`, `topic` | Without arguments: the scene. `part`: planes, bores, symmetry and walls of one part. `lint: true`: warnings and contacts, by the rules of `profile`. `topic`: a chapter of the language description, `functions` for a list of all operations, or the name of one |
 | `check` | `kind`, `part`, `with` | The work of the four programs below, on the open scene, and [bumps, places and jobs](#check). Without arguments it lists the kinds and what each takes in `with` |
 | `tx` | `action`, `tag` | `checkpoint`, `rollback`, `undo` or `reset`. `tag` is `default` when you give none |
@@ -26,7 +26,9 @@ All interfaces run the same language and give the same report. [Language, units 
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `code` | text | the script. Needed for `eval` |
+| `code` | text | inline script source for `eval` (alternative to `file`) |
+| `file` | text | path to a `.sang` script file on disk for `eval` (resolves `include()` relative to its directory) |
+| `draft` | yes or no | relaxed sculpt mode for `eval`: keep faulty parts with warnings instead of rolling back |
 | `strict` | yes or no | refuse parts that are not closed solids. On when not given |
 | `brief` | yes or no | report only parts that are new, changed or faulty |
 | `out`, `paths` | list of texts | files to write. The ending of the name chooses the format |
@@ -61,6 +63,9 @@ An unknown argument or a value of the wrong type is refused before anything runs
 | `hidden` | `from` | the parts of which nothing shows from outside, whichever way the model is turned, what lies before each, and a picture of these alone |
 | `probe` | `points`, up to 500 | one line for each place: the nearest part, the distance, the point on its skin and the kind of surface there |
 | `photos` | `photos`: a list of `{"photo", "from", "line", "part", "match", "same", "mirror", "pose"}`, or the path of a JSON file with it. `"line": []` alone forgets a photo. Without it, the lines and places of every photo looked at so far | how far the model is from all of them, for each photo, curve and place, what each was at the last check, a better camera where the one of a photo stands wrong, which line has no edge of the model near it, and one picture of all. `part` holds the lines beside it against that part alone, as `look` does with `part`. `same` names places and edges that two photos or more show, as [in a shell](cli.md#look): the answer says where they lie in space. `pose` is the `pose()` that a photo shows the thing in |
+| `epipolar` | `from` (camera A), `at` (`[px, py]`), `to` (camera B), `photo` (file B), optional `zoom` | projects a pixel from photo A as a cyan epipolar guide line onto photo B and lists top edge crossings with triangulated 3D points |
+| `solve` | `vars` (`{name: [lo, hi]}`), optional `photos`, `script`/`file`, `targets`, `iters`, `ridge`, `apply` | runs damped Levenberg-Marquardt optimization over script scalar variables or indexed 3D grid entries (e.g. `"_rows[2][3].z"`) against all calibrated photos and optionally rewrites/evaluates the scene |
+| `appearance` | `photo`, `from`, `light`, `floor`, `soft`, `paths`, `size` | compares a path-traced photo render against the reference photo per visible part (brightness, contrast, clipped glare, crushed blacks, color tint) with a 3-panel diff image |
 | `job` | `id`, `wait` in seconds, up to 50 | a photo that is still being drawn, or how long it has been going. Without `id` all of them |
 
 A photo that is not done after 45 seconds goes on as a job, so that no client gives up waiting. Modelling goes on meanwhile: the photo shows the scene as it was when you asked. The next answer after it is done says so.
@@ -156,7 +161,7 @@ After a crash inside the engine (`WebAssembly.RuntimeError`) its sessions are go
 
 | Request | Answer |
 | --- | --- |
-| `GET /health` | `{"status":"ok","version":"0.7.3","workers":4}` |
+| `GET /health` | `{"status":"ok","version":"0.8.0","workers":4}` |
 | `GET /spec` | the language description. `?topic=NAME` gives a chapter, `?gbnf=1` the grammar, `?dialect=compact` the short dialect |
 | `POST /v1/eval` | runs a script |
 | `POST /v1/process` | converts one mesh |

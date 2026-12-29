@@ -47,9 +47,9 @@ priv fn gridded(mut out: sc.render.Picture, box: [f64; 4], k: f64) {
     let part: fn(f64, f64) -> f64 = { at, step => if std.f64.abs(std.f64.round(at / step) * step - at) < 1e-6 { 0.4 } else { 0.16 } }
     let (w, h) = (out.w.to_i64(), out.h.to_i64())
     let x = first(box[0], fine)
-    while x < box[2] { let u = ((x - box[0]) * k).to_i64(); for v in 0..h { shaded(mut out, u, v, part(x, step)) }; x += fine }
+    while x < box[2] { let u = ((x - box[0]) * k).to_i64(); if u >= 0 && u < w { for v in 0..h { shaded(mut out, u, v, part(x, step)) } }; x += fine }
     let y = first(box[1], fine)
-    while y < box[3] { let v = ((y - box[1]) * k).to_i64(); for u in 0..w { shaded(mut out, u, v, part(y, step)) }; y += fine }
+    while y < box[3] { let v = ((y - box[1]) * k).to_i64(); if v >= 0 && v < h { for u in 0..w { shaded(mut out, u, v, part(y, step)) } }; y += fine }
 }
 /// The room beside and between the panels, and above and below them.
 priv const SIDE: u64 = 44
@@ -98,6 +98,7 @@ priv fn framed(panels: [sc.render.Picture], names: [str], box: [f64; 4], k: f64)
 }
 /// Makes a pixel darker, or lighter where the picture is dark, so that a line shows on any ground.
 priv fn shaded(mut p: sc.render.Picture, x: i64, y: i64, part: f64) {
+    if x < 0 || y < 0 || x >= p.w.to_i64() || y >= p.h.to_i64() { return }
     let i = (y.to_u64() * p.w + x.to_u64()) * 4
     let dark = p.rgba[i].to_u64() + 2 * p.rgba[i + 1].to_u64() + p.rgba[i + 2].to_u64() < 440
     let c: u8 = if dark { 255 } else { 0 }
@@ -292,11 +293,20 @@ pub struct PhotoLook {
     pub line: Vec<Vec<(f64, f64)>> = []
     /// Move each line onto the edge that the photo has within so many pixels of it.
     pub snap: f64 = 0.0
+    /// Anchor click lists to trace along the strongest edges of the photo (magnetic lasso / Livewire).
+    pub trace: Vec<Vec<(f64, f64)>> = []
+    /// Close each traced edge back to its first anchor.
+    pub trace_closed: bool = false
+    /// Search corridor half-width in photo pixels for `trace`.
+    pub trace_band: f64 = 40.0
     /// Find the outline of the thing in the photo, which stands before a plain ground, and hold the model's against it.
     pub outline: bool = false
     /// Lines across the pictures to read pixels of the photo from.
     pub grid: bool = false
     pub coat: sc.render.Coat = .Clay
+    pub light: sc.render.Light = .Studio
+    pub floor: Option<f64> = .None
+    pub soft: f64 = 1.0
     pub widest: u64 = 1536
 }
 /// The part of the photo to show, with its corners in order.
@@ -315,6 +325,12 @@ priv fn PhotoLook.curves(b: PhotoLook, several: bool, mut lines: Vec<str>) -> Ve
             out[i] = move on.curve
         }
     }
+    for i in 0..b.trace.len() {
+        let name = if several || b.trace.len() > 1 { "trace ${i + 1}" } else { "trace" }
+        let traced = trace_edge(b.photo, b.trace[i], b.trace_closed, b.trace_band, name)?
+        lines.append_move(move traced.lines)
+        out.push(move traced.curve)
+    }
     out
 }
 /// The picture, what there is to say about it, and the pose for the next time.
@@ -323,7 +339,7 @@ pub struct Laid { pub picture: sc.render.Picture, pub lines: Vec<str>, pub pose:
 priv fn photo_alone(b: sc.render.PhotoLook) -> sc.render.Laid needs { std.tasks.Tasks } fails { sc.Error } {
     if !b.pins.is_empty() || !b.picks.is_empty() || b.outline { fail sc.err("there is no model yet to lay over the photo. Without one, look shows the photo alone, with zoom, grid, line and snap") }
     let lines: Vec<str> = []
-    let curves = b.curves(b.line.len() > 1, mut lines)?
+    let curves = b.curves(b.line.len() + b.trace.len() > 1, mut lines)?
     let box = b.shown()
     let (w, h) = panel_for(box, std.num.max(b.widest * 2 / 3, 4 * SIDE) - 2 * SIDE)?
     let out = cropped(b.photo, box, w, h)
@@ -392,11 +408,16 @@ pub fn lay(parts: [sc.render.Shown], b: sc.render.PhotoLook, unit: str) -> sc.re
     let depth = depth_of(parts, pose)
     for i in 0..b.picks.len() {
         let (x, y) = b.picks[i]
-        lines.push(if skin_at(depth, parts, x, y) is .Some(h) { "photo ${sc.num(x)},${sc.num(y)}: ${h.name} at=${sc.render.point_text(h.at, 1.0 / pose.scale)} out=${sc.render.point_text(h.out, 0.1)}" } else { "photo ${sc.num(x)},${sc.num(y)}: beside the model" })
+        lines.push(if skin_at(depth, parts, x, y) is .Some(h) {
+            let eye = if pose.lens > 0.0 { depth.eye } else { h.at.add_scaled(depth.sides.out, depth.far) }
+            let refl = pick_reflection(parts, b.light, b.floor, b.soft, eye, h.at, h.out, h.name)
+            let extra = if refl.is_empty() { "" } else { "; $refl" }
+            "photo ${sc.num(x)},${sc.num(y)}: ${h.name} at=${sc.render.point_text(h.at, 1.0 / pose.scale)} out=${sc.render.point_text(h.out, 0.1)}$extra"
+        } else { "photo ${sc.num(x)},${sc.num(y)}: beside the model" })
     }
     lines.append_move(pose.report(b.pins))
     let marks: Vec<Flag> = []
-    let several = b.line.len() + (if b.outline { 1 } else { 0 }) > 1
+    let several = b.line.len() + b.trace.len() + (if b.outline { 1 } else { 0 }) > 1
     let curves = b.curves(several, mut lines)?
     let drawn = [thinned_line(c) for c in curves]
     for i in 0..curves.len() {

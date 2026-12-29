@@ -16,13 +16,69 @@ fn Stage.op_offset(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.ta
 }
 fn Stage.op_bevel(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op_id = st.scene.next_op()
-    let sel = said(try sc.sel.Edge.parse(a.text("edges")?))?
-    let how = sc.bevel.Options { segments: a.count("segs")?, shape: a.num("shape")?, op_id }
-    let (m, note) = said(try sc.bevel.edges_with_warning(st.scene.held(a.mesh("mesh")?), sel, a.num("w")?, how))?
-    if note is .Some(text) {
+    let edge_str = a.text("edges")?
+    let sel = said(try sc.sel.Edge.parse(edge_str))?
+    let do_smooth = a.flag("smooth")?
+    let segs = if do_smooth && !a.given("segs") { 4u64 } else { a.count("segs")? }
+    let shape = a.num("shape")?
+    let width = a.num("w")?
+    let allow_clamp = a.flag("clamp")?
+    let mid = a.mesh("mesh")?
+    // Guarantee `op_id` never collides with any existing face `op_id` (even on meshes retrieved from cache after undo/rollback).
+    let max_op = 0u32
+    for f in st.scene.held(mid).faces { if f.op_id > max_op { max_op = f.op_id } }
+    while op_id <= max_op { op_id = st.scene.next_op() }
+    let bvh = hash_u64(hash_u64(hash_f64(hash_f64(hash_u64(hash_str(hash_mesh(st.scene.held(mid)), edge_str), segs), shape), width), if do_smooth { 1 } else { 0 }), if allow_clamp { 1 } else { 0 })
+    let bvkey = "bevel:$bvh"
+    let pname = a.target ?? "bevel"
+    if st.cache_get(bvkey, 0) is .Some((cached, note)) {
+        if note is .Some(text) {
+            st.scene.warnings.push(if a.target is .Some(part) { "line ${a.line} ('$part'): $text" } else { "line ${a.line}: $text" })
+        }
+        let bf_hit: Option<(str, sc.V3)> = if st.pending_bevel_faults.lookup(bvkey) is .Some(v) { .Some(v) } else { st.bevel_fault_cache.lookup(bvkey) }
+        if bf_hit is .Some((why, spot)) {
+            st.last_bevel_fault = .Some(sc.render.Fault { part: pname.clone(), reason: why, mesh: cached.clone(), spots: [spot], unit: st.scene.now.unit.symbol() })
+        }
+        return st.give(move cached)
+    }
+    let how = sc.bevel.Options { segments: segs, shape, op_id, smooth: do_smooth, clamp: allow_clamp }
+    let rep = match try sc.bevel.edges_report(st.scene.held(mid), sel, width, how) {
+        .Ok(r) => move r
+        .Err(e) => {
+            let blocked_clamp = e.msg.contains("blocked (clamp=false)")
+            let spots = parse_bevel_spot(e.msg)
+            let geom_fault = blocked_clamp || e.msg.contains("folds faces") || e.msg.contains("open surface")
+            if geom_fault && (!spots.is_empty() || !st.scene.held(mid).is_closed_solid()) {
+                let base_m = st.scene.held(mid).to_owned()
+                st.last_fault = .Some(sc.render.Fault { part: pname.clone(), reason: e.msg.clone(), mesh: move base_m, spots, unit: st.scene.now.unit.symbol() })
+            }
+            if blocked_clamp {
+                fail sc.lang.Error.Invariant { context: "line ${a.line}", part: pname.clone(), reason: e.msg }
+            }
+            fail sc.lang.bad(e.msg)
+        }
+    }
+    st.cache_put(bvkey, rep.mesh, rep.note.clone())
+    if rep.note is .Some(text) {
         st.scene.warnings.push(if a.target is .Some(part) { "line ${a.line} ('$part'): $text" } else { "line ${a.line}: $text" })
     }
-    st.give(move m)
+    if rep.cramped && rep.cramped_at is .Some(spot) {
+        let why = rep.quality_note ?? "cramped/pinched bevel (pass smooth=true to solve over narrow faces cleanly, or clamp=false to block)"
+        st.pending_bevel_faults.insert(bvkey.clone(), (why.clone(), spot))
+        st.last_bevel_fault = .Some(sc.render.Fault { part: pname.clone(), reason: move why, mesh: rep.mesh.clone(), spots: [spot], unit: st.scene.now.unit.symbol() })
+    }
+    st.give(move rep.mesh)
+}
+/// Extract the `(x, y, z)` spot printed by bevel errors (`near (x, y, z)`) so fault close-ups zoom straight onto it.
+priv fn parse_bevel_spot(msg: str) -> Vec<sc.V3> {
+    let .Ok(i) = (try msg.find("near (")) else { return [] }
+    let tail = msg[i + 6..].clone()
+    let .Ok(j) = (try tail.find(")")) else { return [] }
+    let sub = tail[..j].clone()
+    let parts = sub.split(",")
+    if parts.len() != 3 { return [] }
+    let (ox, oy, oz) = (try std.num.parse_f64(parts[0].trim()), try std.num.parse_f64(parts[1].trim()), try std.num.parse_f64(parts[2].trim()))
+    if ox is .Ok(x) && oy is .Ok(y) && oz is .Ok(z) && x.is_finite() && y.is_finite() && z.is_finite() { [sc.v3(x, y, z)] } else { [] }
 }
 fn Stage.op_shell(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op = st.scene.next_op()

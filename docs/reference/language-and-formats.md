@@ -80,6 +80,11 @@ A mesh is made of flat faces. All of these take `at=(x, y, z)` or a list of plac
 | `extrude2d([(x, y), ...], d0, d1, holes=, plane="xy")` | an outline with thickness. `plane` can be `"xz"` or `"yz"` |
 | `loft([(z, [(x, y), ...]), ...])` | a skin over outlines at several heights |
 | `sheet([[(x, y, z), ...], ...], t=0.02)` | a surface through a grid of points, with thickness. `smooth=true` curves it through a coarse grid, `steps=6` pieces between two points. `shift=` moves it along its normals. `within=2` lets a smooth surface pass up to 2 beside its points, which takes out the dents that points read from a picture leave in shiny paint, and names points that stand out. Points that swing to and fro from row to row are slid along the surface. Without `within=` they are only named |
+| `patch(north, south, east, west, inner=, t=0.02, steps=12, corner=85)` | a Coons/Gordon boundary-curve surface smoothly blending 4 (or 3, `south=[]` or `[apex]`) 3D boundary curves and optional internal guide curves into a watertight thickened shell |
+| `carve([(cam, poly_or_photo), ...], res=48, box=, smooth=true)` | multi-view visual-hull carving from 2+ calibrated `camera()` silhouettes into a watertight starter volume |
+| `rim(points, on=body, profile=, t=0, closed=false, camera=, corner=85)` | sweeps a 2D cross-section locked to the normal frame of `on=` along a 3D or photo-projected curve: `t=0` sweeps a closed profile loop as a solid bar/ring; `t>0` thickens an open profile into rolled lips, seals, bezels or recessed troughs |
+| `starter("head"|"body"|"car"|"bottle"|"grip", ...)` | watertight parametric starter bases with semantic sliders (`width`, `height`, `length`, `jaw`, `wheelbase`, `curve`, ...); defaults are cm for `head`/`body` and mm for `car`/`bottle`/`grip`, and passing `height=` or `length=` alone scales omitted dimensions proportionally |
+| `cbore_hole`, `heatset_boss`, `snap_hook`, `gusset`, `pip_hinge_leaf`, `living_hinge_cuts`, `d_shaft`, `oring_groove` | built-in watertight mechanical standard-library parts and cutters |
 | `beam(points, dir=(0, 1, 0), before=, behind=)` | a solid that covers an outline as it is seen from one side, to cut lamps and windows. `width=` takes a line. `eye=` or `camera=` see it with perspective. Pixels that slip past an edge and show something far behind are named, and taken to be as deep as the others. With `follow=true, on=body` it takes the curve of the skin of `body`, and `before` and `behind` count from there: a lamp glass, a trim strip, or with `cut` a groove of even depth. A warning names the place where the skin drops by more than the strip is deep |
 | `facets(points, faces, t=)` | a solid from corners and faces |
 | `tube([(x, y, z), ...], r=)` | a round tube along points |
@@ -140,11 +145,11 @@ rail = tube(nurbs([(0, 0, 0), (10, 0, 8), (20, 0, -8), (30, 0, 0)]), r=1) | move
 | --- | --- |
 | Together | `add(b, at=)`, `cut(b, at=)`, `intersect(b)`, `union([a, b])`. `at` can be a list. `merge([a, b])` puts meshes side by side without joining them |
 | Soft | `smooth_add(b, r)`, `smooth_cut(b, r)`, `smooth_intersect(b, r)`. For better results use [forms](#forms) |
-| Edges | `bevel(edges, width, segs=1)`, with more `segs` it gets round |
+| Edges | `bevel(edges, width, segs=1, smooth=false, clamp=true)`, with more `segs` it gets round; `smooth=true` uses mesh-native smooth solve-over (defaults `segs=4`, preserves UVs/tags/thin walls); `clamp=false` blocks severely pinched bevels |
 | Faces | `extrude(faces, d)`, `inset(faces, amount, depth=0)`. `grid_on(faces, du=, dv=)` gives a grid of bars that lies on the face, without the part |
 | Walls | `shell(t, open_top=true)`, `solidify(t)` |
 | Copies | `mirror(x)`, `array(n, (dx, dy, dz))`, `radial(n, r=, axis=z)` |
-| Place | `move(x, y, z)`, `rot(rx, ry, rz)` and `scale(sx, sy, sz)`, both with `about=(x, y, z)` for another point than the origin, `align(x, center, 0)`, `align_z0(z)`, `on(base, gap=0)` |
+| Place | `move(x, y, z)`, `rot(rx, ry, rz)` and `scale(sx, sy, sz)`, both with `about=(x, y, z)` for another point than the origin, `align(x, center, 0)`, `align_z0(z)`, `on(base, gap=0)`, `mount(on=body, at=p, dir=d, offset=0, anchor="base", spin=0, flip=false)` (seats a part flush to `on=`'s surface frame; negative `offset` embeds; query with `point_on`/`normal_on`) |
 | Shape | `deform("bend")` and others, `subsurf(levels=1, crease=false)`, `map_surface(target, mode="wrap")` |
 | Mesh | `repair()`, `remesh(voxel_size=)`, `decimate(ratio=)`, `bisect(normal=, offset=)` |
 | Look | `mat(name, color=, ...)`, `color(r, g, b)`, `smooth(angle)`, `flat()`, `vcolor()`, `unwrap()`, `tangents()` |
@@ -169,9 +174,9 @@ half = sphere(5) | bisect(normal=(0, 0, 1), offset=0) | mirror(x) | move(120, 50
 
 ### Materials
 
-`mat(name, color=(r, g, b), metallic=0, roughness=0.5, alpha=1, transmission=0, ior=1.5, emissive=(r, g, b), emissive_strength=1, double_sided=false, soak=0, film=0, film_strength=1, specular=1, faces=)`
+`mat(name, color=(r, g, b), metallic=0, roughness=0.5, alpha=1, transmission=0, ior=1.5, emissive=(r, g, b), emissive_strength=1, double_sided=false, soak=0, film=0, film_strength=1, specular=1, pattern="", pattern_scale=1, pattern_contrast=0.35, faces=)`
 
-Colours go from 0 to 1, as on a screen, or are codes such as `"#b01818"`. `alpha` below 1 shows what is behind, as if a part of the surface were missing. `transmission=1` makes glass, which mirrors and bends light, and lets its own colour through. Glass is clear unless you give it a `roughness`: 0.2 blurs what is seen through it, and 0.5 is frosted glass. Only photos show the blur. `soak` lets light into the surface, as in skin and wax, and only shows in photos. `film` is the thickness in nanometres of a thin coat on glass. It mirrors in rainbow bands, as soap bubbles, lenses and headlights do: 200 gives broad bands, 500 narrow and paler ones. `film_strength` weakens these colours, from 1 down to 0. `specular` does the same with the shine of everything that is not metal, so `specular=0.3` keeps black trim black in bright light. `faces=top` colours only some faces.
+Colours go from 0 to 1, as on a screen, or are codes such as `"#b01818"`. `alpha` below 1 shows what is behind, as if a part of the surface were missing. `transmission=1` makes glass, which mirrors and bends light, and lets its own colour through. Glass is clear unless you give it a `roughness`: 0.2 blurs what is seen through it, and 0.5 is frosted glass. Only photos show the blur. `soak` lets light into the surface, as in skin and wax, and only shows in photos. `film` is the thickness in nanometres of a thin coat on glass. It mirrors in rainbow bands, as soap bubbles, lenses and headlights do: 200 gives broad bands, 500 narrow and paler ones. `film_strength` weakens these colours, from 1 down to 0. `specular` does the same with the shine of everything that is not metal, so `specular=0.3` keeps black trim black in bright light. `pattern` adds deterministic triplanar procedural detail in photos with no external image files: `"weave"` (2x2 twill carbon fiber), `"brushed"`, `"knurl"`, `"grid"`, `"hex"`, `"wood"`, `"fabric"`, or `"noise"`, with `pattern_scale` in model units and `pattern_contrast` from 0 to 1. `faces=top` colours only some faces.
 
 ## Forms
 

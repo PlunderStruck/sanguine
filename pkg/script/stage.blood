@@ -31,6 +31,18 @@ pub struct Stage {
     priv drafts: Map<u64, sc.solid.Solid>
     priv next_draft: u64 = 0
     priv coats: Vec<sc.Material> = [sc.Material {}]
+    /// Most recent geometry fault captured before strict rollback, for visual error close-ups.
+    pub last_fault: Option<sc.render.Fault> = .None
+    /// Most recent severely cramped/pinched bevel, for immediate close-up quality feedback in MCP eval.
+    pub last_bevel_fault: Option<sc.render.Fault> = .None
+    /// Bounded content-addressed geometry cache for expensive surfacing/carving/boolean/beam ops.
+    priv mesh_cache: Map<str, (sc.Mesh, Option<str>)>
+    /// Staged cache entries written during an in-flight eval; merged only if the eval succeeds (prevents rollback poisoning).
+    priv pending_cache: Map<str, (sc.Mesh, Option<str>)>
+    /// Cached cramped-bevel quality diagnostics `(reason, spot)` keyed by bevel cache key so warm hits replay close-ups.
+    priv bevel_fault_cache: Map<str, (str, sc.V3)>
+    priv pending_bevel_faults: Map<str, (str, sc.V3)>
+    priv cache_bytes: u64 = 0
 }
 /// Why a shape passes through itself. It was seen at `places`, or it is not known where, and a fault within `reach` of one of
 /// them comes from there. `line` is where the script makes the shape.
@@ -40,7 +52,154 @@ const CAUSES: u64 = 12
 /// The first `mat("steel")` of a name, and where it stands.
 priv struct Named { line: u64, material: sc.Material }
 
-pub fn Stage.on(move scene: sc.scene.Scene) -> Stage { Stage { scene: move scene, drafts: Map.new(), unread: Map.new(), evened: Map.new() } }
+pub fn Stage.on(move scene: sc.scene.Scene) -> Stage { Stage { scene: move scene, drafts: Map.new(), unread: Map.new(), evened: Map.new(), mesh_cache: Map.new(), pending_cache: Map.new(), bevel_fault_cache: Map.new(), pending_bevel_faults: Map.new() } }
+
+/// FNV-1a 64-bit hash step for deterministic geometry cache keys.
+@overflow(wrap) fn hash_u64(h: u64, x: u64) -> u64 { (h ^ x) * 0x100000001b3 }
+@overflow(wrap) fn hash_f64(h: u64, x: f64) -> u64 { hash_u64(h, x.to_bits()) }
+@overflow(wrap) fn hash_v3(h: u64, p: sc.V3) -> u64 { hash_f64(hash_f64(hash_f64(h, p.x), p.y), p.z) }
+@overflow(wrap) fn hash_str(h: u64, s: str) -> u64 {
+    let cur = hash_u64(h, s.len())
+    for i in 0..s.len() { cur = hash_u64(cur, s.byte(i).to_u64()) }
+    cur
+}
+@overflow(wrap) priv fn hash_tex(h: u64, tex: Option<sc.Texture>) -> u64 {
+    let .Some(t) = tex else { return hash_u64(h, 0) }
+    let cur = hash_str(hash_str(hash_u64(h, 1), t.name), t.mime)
+    for s in t.sampler { cur = hash_u64(cur, s.to_u64()) }
+    cur = hash_u64(cur, t.data.len())
+    for b in t.data { cur = hash_u64(cur, b.to_u64()) }
+    cur
+}
+@overflow(wrap) priv fn hash_smooth(h: u64, s: sc.Smooth) -> u64 {
+    let cur = hash_u64(h, if s.weighted { 1 } else { 0 })
+    match s.angle_deg { .None => hash_u64(cur, 0), .Some(a) => hash_f64(hash_u64(cur, 1), a) }
+}
+/// Deterministic complete content hash of a mesh's geometry, face tags, UVs, colors, relative op_id seams,
+/// smoothing, surfaces, decals, hair settings, and all material & texture fields (invariant across absolute `op_id` counters).
+fn hash_mesh(m: sc.Mesh) -> u64 {
+    let fp = m.fingerprint()
+    let h = hash_u64(hash_u64(hash_u64(0xcbf29ce484222325u64, fp.hi), fp.lo), m.materials.len())
+    h = hash_smooth(h, m.smooth)
+    h = hash_u64(h, m.smooth_spans.len())
+    for sp in m.smooth_spans { h = hash_smooth(hash_u64(h, sp.face_end), sp.smooth) }
+    h = match m.pivot {
+        .None => hash_u64(h, 0)
+        .Some(.Origin) => hash_u64(h, 1)
+        .Some(.Center) => hash_u64(h, 2)
+        .Some(.Base) => hash_u64(h, 3)
+        .Some(.Point(at)) => hash_v3(hash_u64(h, 4), at)
+    }
+    h = match m.tangent_mode {
+        .None => hash_u64(h, 0)
+        .Some(.Mikk) => hash_u64(h, 1)
+        .Some(.Radial { origin, axis }) => hash_v3(hash_v3(hash_u64(h, 2), origin), axis)
+    }
+    h = hash_u64(h, m.decals.len())
+    for d in m.decals {
+        h = hash_v3(hash_v3(hash_v3(hash_v3(hash_str(h, d.name), d.origin), d.normal), d.up), d.size)
+        if d.mode is .Some(dm) { h = hash_str(hash_u64(h, 1), dm) } else { h = hash_u64(h, 0) }
+    }
+    h = hash_u64(hash_u64(h, m.surfaces.len()), m.hairs.to_u64())
+    h = hash_f64(hash_f64(h, m.hair_frizz.to_f64()), m.hair_kink.to_f64())
+    h = hash_u64(h, m.intents.len())
+    for it in m.intents { h = hash_str(h, it) }
+    if m.exact is .Some(ex) {
+        h = hash_u64(hash_u64(hash_u64(h, 1), ex.of.hi), ex.of.lo)
+        h = hash_u64(h, ex.normals.len())
+    } else { h = hash_u64(h, 0) }
+    // Hash relative `op_id` equivalence classes so seam boundaries are exact while remaining invariant across eval runs.
+    let op_map: Map<u32, u64> = Map.new()
+    let next_op_class = 1u64
+    let (prev_op, prev_oc) = (0u32, 0u64)
+    let has_prev = false
+    for f in m.faces {
+        let oc = if has_prev && f.op_id == prev_op { prev_oc } else if op_map.lookup(f.op_id) is .Some(k) {
+            prev_op = f.op_id; prev_oc = k; has_prev = true; k
+        } else {
+            let k = next_op_class
+            next_op_class += 1
+            op_map.insert(f.op_id, k)
+            prev_op = f.op_id; prev_oc = k; has_prev = true; k
+        }
+        h = hash_u64(hash_u64(hash_u64(h, f.mat_id.to_u64()), oc), f.tags.len())
+        for ti in 0..f.tags.len() {
+            let t = f.tags.at(ti)
+            h = hash_u64(h, t.len())
+            for bi in 0..t.len() { h = hash_u64(h, t.byte(bi).to_u64()) }
+        }
+        h = hash_u64(h, f.uvs.len())
+        for uv in f.uvs { h = hash_f64(hash_f64(h, uv[0].to_f64()), uv[1].to_f64()) }
+        h = hash_u64(h, f.colors.len())
+        for col in f.colors { for ch in col { h = hash_f64(h, ch.to_f64()) } }
+        h = if f.surface is .Some(sr) { hash_u64(hash_u64(h, 1), sr.id.to_u64()) } else { hash_u64(h, 0) }
+    }
+    for mat in m.materials {
+        h = hash_str(h, mat.name)
+        for c in mat.color { h = hash_f64(h, c.to_f64()) }
+        for e in mat.emissive { h = hash_f64(h, e.to_f64()) }
+        h = hash_f64(hash_f64(hash_f64(h, mat.metallic.to_f64()), mat.roughness.to_f64()), mat.transmission.to_f64())
+        h = hash_f64(hash_f64(hash_f64(h, mat.emissive_strength.to_f64()), mat.ior.to_f64()), mat.soak.to_f64())
+        h = hash_f64(hash_f64(hash_f64(h, mat.film.to_f64()), mat.film_strength.to_f64()), mat.specular.to_f64())
+        h = hash_f64(hash_f64(hash_str(h, mat.pattern), mat.pattern_scale.to_f64()), mat.pattern_contrast.to_f64())
+        h = hash_u64(h, if mat.double_sided { 1 } else { 0 })
+        h = hash_tex(hash_tex(hash_tex(hash_tex(h, mat.base_color_tex), mat.emissive_tex), mat.normal_tex), mat.surface_tex)
+    }
+    h
+}
+
+/// Approximate resident byte cost of caching `m` (verts, faces, UVs, vertex colors, textures).
+priv fn mesh_cache_bytes(m: sc.Mesh) -> u64 {
+    let bytes = 256 + m.verts.len() * 24 + m.faces.len() * 80 + m.surfaces.len() * 64
+    for f in m.faces { bytes += f.uvs.len() * 8 + f.colors.len() * 16 }
+    for mat in m.materials {
+        if mat.base_color_tex is .Some(t) { bytes += t.data.len() }
+        if mat.emissive_tex is .Some(t) { bytes += t.data.len() }
+        if mat.normal_tex is .Some(t) { bytes += t.data.len() }
+        if mat.surface_tex is .Some(t) { bytes += t.data.len() }
+    }
+    bytes
+}
+
+/// Look up a cached mesh + optional diagnostic note by content key (checks in-flight staged entries, then committed cache).
+/// When `op != 0` (single-op primitives), re-stamps face `op_id` to preserve exact lineage;
+/// when `op == 0` (composite ops like booleans/bevels/nudges), preserves existing per-face seam `op_id`s.
+fn Stage.cache_get(st: Stage, key: str, op: u32) -> Option<(sc.Mesh, Option<str>)> {
+    let entry = st.pending_cache.lookup(key) ?? st.mesh_cache.lookup(key)?
+    let out = entry.0.clone()
+    if op != 0 { for f in mut out.faces { f.op_id = op } }
+    .Some((move out, entry.1.clone()))
+}
+/// Stage a built mesh (and optional note) for caching; committed into `st.mesh_cache` only when `Stage.eval` succeeds.
+fn Stage.cache_put(mut st: Stage, key: str, m: sc.Mesh, note: Option<str> = .None) {
+    let bytes = mesh_cache_bytes(m)
+    if bytes > 33_554_432 || st.pending_cache.len() >= 4096 { return }
+    st.pending_cache.insert(key.clone(), (m.clone(), note.clone()))
+}
+/// Commit staged cache entries after a successful eval, enforcing aggregate entry (4096) and byte (256 MiB) budgets.
+priv fn Stage.commit_cache(mut st: Stage) {
+    if !st.pending_cache.is_empty() {
+        let keys = st.pending_cache.keys()
+        for k in keys {
+            let .Some(val) = st.pending_cache.remove(k) else { continue }
+            let b = mesh_cache_bytes(val.0)
+            if st.mesh_cache.len() >= 4096 || st.cache_bytes + b > 268_435_456 {
+                st.mesh_cache = Map.new()
+                st.bevel_fault_cache = Map.new()
+                st.cache_bytes = 0
+            }
+            st.mesh_cache.insert(k.clone(), move val)
+            st.cache_bytes += b
+        }
+    }
+    if !st.pending_bevel_faults.is_empty() {
+        let fkeys = st.pending_bevel_faults.keys()
+        for k in fkeys {
+            let .Some(fval) = st.pending_bevel_faults.remove(k) else { continue }
+            st.bevel_fault_cache.insert(k.clone(), move fval)
+        }
+    }
+}
 
 /// Run a script, all of it or nothing, and report on the scene after it. `unit` is the unit it starts with; without one it
 /// goes on in the unit the scene has.
@@ -50,11 +209,20 @@ pub fn Stage.eval(
     let started = std.perf.now_ns()
     let before = st.scene.measures()
     st.unit = unit
+    st.last_fault = .None
+    st.last_bevel_fault = .None
+    st.pending_cache = Map.new()
+    st.pending_bevel_faults = Map.new()
     let cell = std.sync.Shared.new_mutex(std.mem.replace(mut st, Stage.on(sc.scene.Scene.new())))
     let done = try { provide { OnStage(cell.share()) } { sc.lang.run_script(table, dialect, text)? } }
     std.sync.Shared.with_mutex(cell) { mut held => std.mem.swap(mut held, mut st) }
     std.sync.Shared.release_mutex(move cell)
-    done?
+    if done is .Err(e) {
+        st.pending_cache = Map.new()
+        st.pending_bevel_faults = Map.new()
+        fail e
+    }
+    st.commit_cache()
     let ms = (std.perf.now_ns() - started).to_f64() / 1e6
     let seen = st.scene.observe(ms, .Some(before))
     let _ = st.scene.take_notes()
@@ -139,7 +307,18 @@ fn Stage.part(mut st: Stage, name: str) -> u64 fails { sc.lang.Error } {
     st.scene.hold_part(name) catch { e => fail sc.lang.bad(e.text()) }
 }
 fn Stage.store(mut st: Stage, name: str, mesh: u64, origin: sc.lang.Origin) needs { std.tasks.Tasks } fails { sc.lang.Error } {
-    st.scene.set_part_held(name, mesh) catch { e => fail st.with_crossings(refused(origin.ctx, e)) }
+    st.scene.set_part_held(name, mesh) catch { e => {
+        if st.trying.is_none() && e is .InvariantViolation { part, reason } {
+            let spots: Vec<sc.V3> = []
+            if near_in(reason) is .Some(p) { spots.push(p) }
+            for c in st.crossings { for p in c.places { if spots.len() < 16 { spots.push(p) } } }
+            st.last_fault = .Some(sc.render.Fault {
+                part: part.clone(), reason: reason.clone(), mesh: st.scene.held(mesh).to_owned()
+                spots, unit: st.scene.now.unit.symbol()
+            })
+        }
+        fail st.with_crossings(refused(origin.ctx, e))
+    } }
     let was = st.unread.get(name) ?? ""
     if !was.is_empty() { st.scene.warnings.push("${origin.ctx} ('$name'): this replaces the part of $was, which nothing has used. Two parts need two names") }
     st.unread.insert(name.clone(), origin.ctx.clone())

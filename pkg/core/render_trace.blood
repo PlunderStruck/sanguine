@@ -1,0 +1,509 @@
+/// Magnetic-lasso (Livewire) edge tracing: walks the strongest photo edge along a rough anchor guide.
+/// Uses a full-resolution corridor parameterized along the anchor polyline, Weber-Fechner shadow-boosted
+/// gradients (so dark glass/carbon against black backgrounds are never drowned out by bright paint),
+/// 1-pixel Non-Maximum Suppression ridge sharpening, and sub-pixel parabolic peak refinement.
+namespace sc.render
+
+/// Result of tracing an edge between anchor pixels: the full path along the edge, compact waypoints for scripts,
+/// and what share of the traced path lay on a clear edge of the photo.
+pub struct TracedEdge {
+    pub curve: Vec<(f64, f64)>
+    pub waypoints: Vec<(f64, f64)>
+    pub strong_share: f64
+    pub lines: Vec<str>
+}
+
+/// Min-heap entry for Dijkstra search: `(cost, node_index)`.
+@derive(Copy) priv struct StepNode { cost: f64, id: u64 }
+
+priv fn heap_push(mut h: Vec<StepNode>, item: StepNode) {
+    h.push(item)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p].cost <= h[i].cost { break }
+        let tmp = h[p]
+        h[p] = h[i]
+        h[i] = tmp
+        i = p
+    }
+}
+priv fn heap_pop(mut h: Vec<StepNode>) -> Option<StepNode> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h.try_pop() ?? top
+    if h.is_empty() { return .Some(top) }
+    h[0] = last
+    let (i, n) = (0u64, h.len())
+    loop {
+        let (l, r, s) = (2 * i + 1, 2 * i + 2, i)
+        if l < n && h[l].cost < h[s].cost { s = l }
+        if r < n && h[r].cost < h[s].cost { s = r }
+        if s == i { break }
+        let tmp = h[i]
+        h[i] = h[s]
+        h[s] = tmp
+        i = s
+    }
+    .Some(top)
+}
+
+/// Bilinearly sample RGB `[0..255]` from `p` at floating-point pixel `(x, y)`.
+@inline priv fn sample_rgb(p: sc.Pixels, x: f64, y: f64) -> [f64; 3] {
+    let fx = sc.within(x, 0.0, (p.width - 1).to_f64())
+    let fy = sc.within(y, 0.0, (p.height - 1).to_f64())
+    let x0 = std.f64.floor(fx).to_u64()
+    let y0 = std.f64.floor(fy).to_u64()
+    let x1 = std.num.min(x0 + 1, p.width - 1)
+    let y1 = std.num.min(y0 + 1, p.height - 1)
+    let (tx, ty) = (fx - x0.to_f64(), fy - y0.to_f64())
+    let (w00, w10, w01, w11) = ((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty)
+    let (i00, i10, i01, i11) = ((y0 * p.width + x0) * 3, (y0 * p.width + x1) * 3, (y1 * p.width + x0) * 3, (y1 * p.width + x1) * 3)
+    [
+        w00 * p.rgb[i00].to_f64() + w10 * p.rgb[i10].to_f64() + w01 * p.rgb[i01].to_f64() + w11 * p.rgb[i11].to_f64()
+        w00 * p.rgb[i00 + 1].to_f64() + w10 * p.rgb[i10 + 1].to_f64() + w01 * p.rgb[i01 + 1].to_f64() + w11 * p.rgb[i11 + 1].to_f64()
+        w00 * p.rgb[i00 + 2].to_f64() + w10 * p.rgb[i10 + 2].to_f64() + w01 * p.rgb[i01 + 2].to_f64() + w11 * p.rgb[i11 + 2].to_f64()
+    ]
+}
+
+/// Shadow-boosted perceptual luminance (Weber-Fechner log curve) so dark glass/carbon against black
+/// produces a strong, crisp gradient without amplifying sensor noise below ~3 RGB levels.
+@inline fn perceptual_luma(r: f64, g: f64, b: f64) -> f64 {
+    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    62.0 * std.f64.ln(1.0 + l / 5.5)
+}
+
+/// Shadow-boosted + multi-channel Sobel gradient `(ux, uy, mag)` at integer pixel `(x, y)` of `p`.
+pub fn perceptual_sobel(p: sc.Pixels, x: u64, y: u64) -> (f64, f64, f64) {
+    let (w, h) = (p.width, p.height)
+    let (xm, xp) = (if x > 0 { x - 1 } else { 0 }, std.num.min(x + 1, w - 1))
+    let (ym, yp) = (if y > 0 { y - 1 } else { 0 }, std.num.min(y + 1, h - 1))
+    let at: fn(sc.Pixels, u64, u64, u64) -> f64 = { p, ax, ay, c => p.rgb[(ay * p.width + ax) * 3 + c].to_f64() }
+    let pl: fn(sc.Pixels, u64, u64) -> f64 = { p, ax, ay =>
+        let idx = (ay * p.width + ax) * 3
+        perceptual_luma(p.rgb[idx].to_f64(), p.rgb[idx + 1].to_f64(), p.rgb[idx + 2].to_f64())
+    }
+    let (gx_best, gy_best, g2_sum) = (0.0f64, 0.0f64, 0.0f64)
+    let best_c2 = -1.0f64
+    for c in 0..3u64 {
+        let gx = -at(p, xm, ym, c) + at(p, xp, ym, c) - 2.0 * at(p, xm, y, c) + 2.0 * at(p, xp, y, c) - at(p, xm, yp, c) + at(p, xp, yp, c)
+        let gy = -at(p, xm, ym, c) - 2.0 * at(p, x, ym, c) - at(p, xp, ym, c) + at(p, xm, yp, c) + 2.0 * at(p, x, yp, c) + at(p, xp, yp, c)
+        let mag2 = gx * gx + gy * gy
+        g2_sum += mag2
+        if mag2 > best_c2 { best_c2 = mag2; gx_best = gx; gy_best = gy }
+    }
+    let raw_mag = std.f64.sqrt(g2_sum) * 0.25
+    let lgx = -pl(p, xm, ym) + pl(p, xp, ym) - 2.0 * pl(p, xm, y) + 2.0 * pl(p, xp, y) - pl(p, xm, yp) + pl(p, xp, yp)
+    let lgy = -pl(p, xm, ym) - 2.0 * pl(p, x, ym) - pl(p, xp, ym) + pl(p, xm, yp) + 2.0 * pl(p, x, yp) + pl(p, xp, yp)
+    let log_mag = std.f64.hypot(lgx, lgy) * 0.25
+    if log_mag > raw_mag {
+        let l = std.f64.hypot(lgx, lgy)
+        return if l > 1e-9 { (lgx / l, lgy / l, log_mag) } else { (0.0, 0.0, log_mag) }
+    }
+    let g_len = std.f64.hypot(gx_best, gy_best)
+    if g_len > 1e-9 { (gx_best / g_len, gy_best / g_len, raw_mag) } else { (0.0, 0.0, raw_mag) }
+}
+
+/// Resample the rough anchor polyline at uniform arc-length steps `du`, returning `(px, py, nx, ny)`
+/// where `(nx, ny)` is a smooth unit normal perpendicular to the local polyline tangent.
+priv fn corridor_spine(anchors: [(f64, f64)], closed: bool, du: f64) -> Vec<(f64, f64, f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    for a in anchors {
+        if pts.is_empty() || std.f64.hypot(a.0 - pts[pts.len() - 1].0, a.1 - pts[pts.len() - 1].1) > 1e-6 { pts.push(a) }
+    }
+    if closed && pts.len() >= 3 && std.f64.hypot(pts[0].0 - pts[pts.len() - 1].0, pts[0].1 - pts[pts.len() - 1].1) > 1.0 {
+        pts.push(pts[0])
+    }
+    if pts.len() < 2 { return [] }
+    // Lightly smooth interior polyline waypoints with a smooth Hermite/Catmull curve so sharp rough-click
+    // kinks do not fold the corridor normal frame.
+    let fine = drawn_curve(pts)
+    let cum: Vec<f64> = [0.0]
+    for i in 1..fine.len() { cum.push(cum[i - 1] + std.f64.hypot(fine[i].0 - fine[i - 1].0, fine[i].1 - fine[i - 1].1)) }
+    let total = cum[cum.len() - 1]
+    if total < 1.5 { return [] }
+    let n_u = std.num.max(2u64, std.f64.round(total / du).to_u64() + 1)
+    let raw_p: Vec<(f64, f64)> = Vec.with_capacity(n_u)
+    let k = 0u64
+    for i in 0..n_u {
+        let s = total * i.to_f64() / (n_u - 1).to_f64()
+        while k + 1 < cum.len() && cum[k + 1] < s { k += 1 }
+        let span = sc.greater(cum[std.num.min(k + 1, cum.len() - 1)] - cum[k], 1e-9)
+        let t = sc.within((s - cum[k]) / span, 0.0, 1.0)
+        let (a, b) = (fine[k], fine[std.num.min(k + 1, fine.len() - 1)])
+        raw_p.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)))
+    }
+    // Smooth tangents over a +/- 4-step window so corridor cross-sections never self-cross on turns.
+    let out: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(n_u)
+    let win = std.num.min(4u64, n_u / 2)
+    for i in 0..n_u {
+        let i0 = if i > win { i - win } else { 0 }
+        let i1 = std.num.min(i + win, n_u - 1)
+        let tx = raw_p[i1].0 - raw_p[i0].0
+        let ty = raw_p[i1].1 - raw_p[i0].1
+        let l = std.f64.hypot(tx, ty)
+        let (nx, ny): (f64, f64) = if l > 1e-9 { (-ty / l, tx / l) } else { (0.0, 1.0) }
+        out.push((raw_p[i].0, raw_p[i].1, nx, ny))
+    }
+    out
+}
+
+priv struct TraceStats {
+    curve: Vec<(f64, f64)>
+    strong: u64
+    total: u64
+    gap_px: f64
+    gap_a: (f64, f64)
+    gap_b: (f64, f64)
+    wall_px: f64
+    wall_a: (f64, f64)
+    wall_b: (f64, f64)
+}
+
+/// Trace the optimal edge ridge across the full-resolution curvilinear corridor around `anchors`.
+/// Unlike per-segment axis-aligned bounding boxes, interior rough clicks only steer the corridor
+/// centerline instead of forcing bogus detours into flat background when a rough click sits off the edge.
+priv fn trace_corridor(photo: sc.Pixels, anchors: [(f64, f64)], closed: bool, band: f64) -> TraceStats {
+    let raw_len = 0.0f64
+    for i in 1..anchors.len() { raw_len += std.f64.hypot(anchors[i].0 - anchors[i - 1].0, anchors[i].1 - anchors[i - 1].1) }
+    if closed && anchors.len() >= 3 { raw_len += std.f64.hypot(anchors[0].0 - anchors[anchors.len() - 1].0, anchors[0].1 - anchors[anchors.len() - 1].1) }
+    // Keep 1-pixel longitudinal sampling up to 1800 px; beyond that use 1.5-2.0 px steps.
+    let du = if raw_len <= 1800.0 { 1.0 } else { sc.lesser(raw_len / 1600.0, 2.0) }
+    let spine = corridor_spine(anchors, closed, du)
+    let nu = spine.len()
+    if nu < 2 { return TraceStats { curve: anchors.to_vec(), strong: 0, total: 1, gap_px: 0.0, gap_a: (0.0, 0.0), gap_b: (0.0, 0.0), wall_px: 0.0, wall_a: (0.0, 0.0), wall_b: (0.0, 0.0) } }
+
+    let half_v = std.num.clamp(std.f64.round(band).to_u64(), 8, 200)
+    let nv = 2 * half_v + 1
+    let n = nu * nv
+
+    // 1. Sample 4-channel strip: R, G, B, and shadow-boosted perceptual luma (full 1-px cross-resolution!).
+    let ch0 = Vec.filled(n, 0.0f64)
+    let ch1 = Vec.filled(n, 0.0f64)
+    let ch2 = Vec.filled(n, 0.0f64)
+    let chl = Vec.filled(n, 0.0f64)
+    for u in 0..nu {
+        let (sx, sy, nx, ny) = spine[u]
+        let base = u * nv
+        for vi in 0..nv {
+            let v = vi.to_f64() - half_v.to_f64()
+            let rgb = sample_rgb(photo, sx + nx * v, sy + ny * v)
+            let k = base + vi
+            ch0[k] = rgb[0]
+            ch1[k] = rgb[1]
+            ch2[k] = rgb[2]
+            chl[k] = perceptual_luma(rgb[0], rgb[1], rgb[2])
+        }
+    }
+
+    // 2. Separable [1, 2, 1]/4 pre-blur along `v` and `u` suppresses JPEG/sensor grain while keeping 1-px silhouettes sharp.
+    let blur: fn([f64], u64, u64) -> Vec<f64> = { src, nu, nv =>
+        let tmp = Vec.filled(nu * nv, 0.0f64)
+        for u in 0..nu {
+            let b = u * nv
+            for v in 0..nv {
+                let vm = if v > 0 { v - 1 } else { 0 }
+                let vp = std.num.min(v + 1, nv - 1)
+                tmp[b + v] = 0.25 * src[b + vm] + 0.5 * src[b + v] + 0.25 * src[b + vp]
+            }
+        }
+        let dst = Vec.filled(nu * nv, 0.0f64)
+        for u in 0..nu {
+            let um = if u > 0 { u - 1 } else { 0 }
+            let up = std.num.min(u + 1, nu - 1)
+            let (bm, bc, bp) = (um * nv, u * nv, up * nv)
+            for v in 0..nv { dst[bc + v] = 0.25 * tmp[bm + v] + 0.5 * tmp[bc + v] + 0.25 * tmp[bp + v] }
+        }
+        dst
+    }
+    let s0 = blur(ch0, nu, nv)
+    let s1 = blur(ch1, nu, nv)
+    let s2 = blur(ch2, nu, nv)
+    let sl = blur(chl, nu, nv)
+
+    // 3. Scharr gradient in curvilinear `(u, v)` coordinates:
+    //    `gv` measures contrast ACROSS the corridor (true tangent-following edges have large |gv| and small |gu|!).
+    let gmag = Vec.filled(n, 0.0f64)
+    let g_align = Vec.filled(n, 0.0f64)
+    let gv_signed = Vec.filled(n, 0.0f64)
+    for u in 0..nu {
+        let um = if u > 0 { u - 1 } else { 0 }
+        let up = std.num.min(u + 1, nu - 1)
+        let (bm, bc, bp) = (um * nv, u * nv, up * nv)
+        for v in 0..nv {
+            let vm = if v > 0 { v - 1 } else { 0 }
+            let vp = std.num.min(v + 1, nv - 1)
+            let scharr: fn([f64], u64, u64, u64, u64, u64, u64) -> (f64, f64) = { a, bm, bc, bp, vm, v, vp =>
+                let du_v = 3.0 * (a[bp + vm] - a[bm + vm]) + 10.0 * (a[bp + v] - a[bm + v]) + 3.0 * (a[bp + vp] - a[bm + vp])
+                let dv_v = 3.0 * (a[bm + vp] - a[bm + vm]) + 10.0 * (a[bc + vp] - a[bc + vm]) + 3.0 * (a[bp + vp] - a[bp + vm])
+                (du_v / 32.0, dv_v / 32.0)
+            }
+            let (u0, v0) = scharr(s0, bm, bc, bp, vm, v, vp)
+            let (u1, v1) = scharr(s1, bm, bc, bp, vm, v, vp)
+            let (u2, v2) = scharr(s2, bm, bc, bp, vm, v, vp)
+            let (ul, vl) = scharr(sl, bm, bc, bp, vm, v, vp)
+            let raw_m = std.f64.sqrt(u0 * u0 + v0 * v0 + u1 * u1 + v1 * v1 + u2 * u2 + v2 * v2) * 0.72
+            let log_m = std.f64.hypot(ul, vl) * 1.15
+            let k = bc + v
+            if log_m >= raw_m {
+                gmag[k] = log_m
+                g_align[k] = if log_m > 1e-9 { std.f64.abs(vl) * 1.15 / log_m } else { 0.0 }
+                gv_signed[k] = vl
+            } else {
+                let (bu, bv) = if u0 * u0 + v0 * v0 >= u1 * u1 + v1 * v1 && u0 * u0 + v0 * v0 >= u2 * u2 + v2 * v2 { (u0, v0) }
+                    else if u1 * u1 + v1 * v1 >= u2 * u2 + v2 * v2 { (u1, v1) } else { (u2, v2) }
+                let bl = std.f64.hypot(bu, bv)
+                gmag[k] = raw_m
+                g_align[k] = if bl > 1e-9 { std.f64.abs(bv) / bl } else { 0.0 }
+                gv_signed[k] = vl
+            }
+        }
+    }
+
+    // 4. Adaptive noise floor from strip 25th-percentile gradient, plus 1-pixel NMS ridge sharpening across `v`.
+    let sample_g: Vec<f64> = []
+    let step_s = std.num.max(1u64, n / 2048)
+    let idx_s = 0u64
+    while idx_s < n { sample_g.push(gmag[idx_s]); idx_s += step_s }
+    sample_g.sort_by { a, b => a.cmp(b) }
+    let noise_floor = sc.within(sample_g[sample_g.len() / 4] * 1.35 + 2.0, 3.0, 12.0)
+
+    let ridge = Vec.filled(n, 0.0f64)
+    for u in 0..nu {
+        let b = u * nv
+        for v in 0..nv {
+            let m = gmag[b + v]
+            if m <= noise_floor { continue }
+            let left_m = if v > 0 { gmag[b + v - 1] } else { 0.0 }
+            let right_m = if v + 1 < nv { gmag[b + v + 1] } else { 0.0 }
+            let is_peak = m >= left_m && m >= right_m
+            // Fast-saturating edge response: once clearly above sensor noise, dark carbon/glass silhouettes
+            // (m-noise ~ 15..25 -> s = 0.88..0.97) compete on equal footing with loud bright paint seams (s = 1.0).
+            let s = sc.within(1.0 - std.f64.exp(-(m - noise_floor) / 7.0), 0.0, 1.0)
+            ridge[b + v] = if is_peak { s } else { 0.56 * s }
+        }
+    }
+
+    // 5. Shortest-path dynamic programming along `u = 0 .. nu-1` with smooth multi-step slope & polarity consistency!
+    //    Allows stepping dv in -2..=+2 per u-step (covers slopes up to 63 deg smoothly without stair-stepping!),
+    //    and permits start/end anywhere within a tight snap window around `v = half_v` so slightly rough
+    //    endpoint clicks snap cleanly onto the real silhouette ridge without pulling off-edge.
+    let dp = Vec.filled(n, std.f64.INFINITY)
+    let parent = Vec.filled(n, std.u64.MAX)
+    let end_snap = std.num.min(half_v, std.num.max(4u64, half_v / 2))
+    let v_lo = half_v - end_snap
+    let v_hi = half_v + end_snap
+    for v in v_lo..v_hi + 1 {
+        let d_end = std.f64.abs(v.to_f64() - half_v.to_f64())
+        // Prefer starting on a real edge ridge near the first anchor.
+        dp[v] = 0.22 * d_end + 1.8 * (1.0 - ridge[v])
+    }
+
+    for u in 1..nu {
+        let prev_b = (u - 1) * nv
+        let cur_b = u * nv
+        for v in 0..nv {
+            let cur_k = cur_b + v
+            let r_val = ridge[cur_k]
+            let edge_cost = 1.0 - r_val
+            // Prefer the clear edge closest to the user's anchor guide over a louder unrelated seam 25 px away,
+            // while still letting rough off-edge clicks in flat background snap cleanly to the true edge.
+            let v_abs = std.f64.abs(v.to_f64() - half_v.to_f64()) / sc.greater(half_v.to_f64(), 1.0)
+            let center_cost = (0.52 + 0.25 * edge_cost) * v_abs * std.f64.sqrt(v_abs)
+            let align_cost = if r_val > 0.15 { 0.14 * (1.0 - g_align[cur_k]) } else { 0.08 }
+            let node_cost = 0.05 + 0.92 * edge_cost + align_cost + center_cost
+            let cur_pol = gv_signed[cur_k]
+
+            let best = std.f64.INFINITY
+            let best_p = std.u64.MAX
+            let dv_min = if v >= 3 { v - 3 } else { 0 }
+            let dv_max = std.num.min(v + 3, nv - 1)
+            for pv in dv_min..dv_max + 1 {
+                let base_c = dp[prev_b + pv]
+                if !base_c.is_finite() { continue }
+                let dv = (v.to_i64() - pv.to_i64()).to_f64()
+                let step_len = std.f64.hypot(du, dv)
+                // Stepping sharply across the corridor (dv != 0) is penalized, especially off-edge — stops jumps onto interior paint!
+                let jump_pen = if dv == 0.0 { 0.0 } else { (0.24 + 0.72 * edge_cost) * dv * dv }
+                // Second-order smoothness: penalize zigzags (slope reversals) against grandparent!
+                let curv_pen = 0.0f64
+                let gp = parent[prev_b + pv]
+                if gp != std.u64.MAX {
+                    let prev_dv = (pv.to_i64() - gp.to_i64()).to_f64()
+                    let ddv = dv - prev_dv
+                    curv_pen = 0.10 * ddv * ddv
+                }
+                // Polarity consistency: true object silhouettes keep bright/dark on the same side!
+                let prev_pol = gv_signed[prev_b + pv]
+                let pol_pen = if r_val > 0.2 && ridge[prev_b + pv] > 0.2 && (cur_pol * prev_pol < 0.0) { 0.45 } else { 0.0 }
+                let cand = base_c + step_len * node_cost + jump_pen + curv_pen + pol_pen
+                if cand < best { best = cand; best_p = pv }
+            }
+            dp[cur_k] = best
+            parent[cur_k] = best_p
+        }
+    }
+
+    // Choose best endpoint inside `[v_lo ..= v_hi]` at `u = nu - 1`.
+    let last_b = (nu - 1) * nv
+    let best_end = std.f64.INFINITY
+    let best_v = half_v
+    for v in v_lo..v_hi + 1 {
+        let d_end = std.f64.abs(v.to_f64() - half_v.to_f64())
+        let c = dp[last_b + v] + 0.22 * d_end + 1.8 * (1.0 - ridge[last_b + v])
+        if c < best_end { best_end = c; best_v = v }
+    }
+    if !best_end.is_finite() { return TraceStats { curve: anchors.to_vec(), strong: 0, total: 1, gap_px: 0.0, gap_a: (0.0, 0.0), gap_b: (0.0, 0.0), wall_px: 0.0, wall_a: (0.0, 0.0), wall_b: (0.0, 0.0) } }
+
+    // Backtrack `v_path[0..nu]`.
+    let v_path = Vec.filled(nu, half_v)
+    let cur_v = best_v
+    let u = nu
+    while u > 0 {
+        u -= 1
+        v_path[u] = cur_v
+        if u > 0 {
+            let p = parent[u * nv + cur_v]
+            cur_v = if p != std.u64.MAX { p } else { cur_v }
+        }
+    }
+
+    // 6. Sub-pixel parabolic peak refinement in `v` + median spike suppression so single specular glints never create thorns!
+    let v_sub = Vec.filled(nu, 0.0f64)
+    let (strong, total) = (0u64, nu)
+    for u in 0..nu {
+        let vi = v_path[u]
+        let b = u * nv
+        if ridge[b + vi] >= 0.28 { strong += 1 }
+        let vf = vi.to_f64()
+        if vi > 0 && vi + 1 < nv {
+            let gm = gmag[b + vi - 1]
+            let gc = gmag[b + vi]
+            let gp = gmag[b + vi + 1]
+            if gc >= gm && gc >= gp && gc > noise_floor {
+                let denom = gm - 2.0 * gc + gp
+                if denom < -1e-6 { vf += sc.within(0.5 * (gm - gp) / denom, -0.5, 0.5) }
+            }
+        }
+        v_sub[u] = vf - half_v.to_f64()
+    }
+    // 5-tap median filter on `v_sub` kills 1-2 px isolated specular thorns while preserving corners and true curves.
+    let v_clean = v_sub.clone()
+    if nu >= 5 {
+        for u in 2..nu - 2 {
+            let win = [v_sub[u - 2], v_sub[u - 1], v_sub[u], v_sub[u + 1], v_sub[u + 2]]
+            win.sort_by { a, b => a.cmp(b) }
+            // Only replace if `v_sub[u]` deviates sharply (> 1.4 px) from local median (i.e. a true spike/glitch).
+            if std.f64.abs(v_sub[u] - win[2]) > 1.4 { v_clean[u] = win[2] }
+        }
+    }
+    // Gentle Gaussian [0.2, 0.6, 0.2] pass along `u` for sub-pixel smoothness without flattening corners.
+    let v_smooth = v_clean.clone()
+    if nu >= 3 {
+        for u in 1..nu - 1 {
+            let d2 = std.f64.abs(v_clean[u - 1] - 2.0 * v_clean[u] + v_clean[u + 1])
+            if d2 < 2.2 { v_smooth[u] = 0.22 * v_clean[u - 1] + 0.56 * v_clean[u] + 0.22 * v_clean[u + 1] }
+        }
+    }
+
+    let out: Vec<(f64, f64)> = Vec.with_capacity(nu)
+    for u in 0..nu {
+        let (sx, sy, nx, ny) = spine[u]
+        out.push((sc.within(sx + nx * v_smooth[u], 0.0, (photo.width - 1).to_f64()), sc.within(sy + ny * v_smooth[u], 0.0, (photo.height - 1).to_f64())))
+    }
+    if closed && out.len() >= 3 { out[out.len() - 1] = out[0] }
+
+    // Track longest contiguous stretch with no clear edge ridge AND longest stretch pinned against the corridor wall.
+    let (gap_px, gap_a, gap_b) = (0.0f64, (0.0f64, 0.0f64), (0.0f64, 0.0f64))
+    let (cur_gap, gap_u0) = (0.0f64, 0u64)
+    let (wall_px, wall_a, wall_b) = (0.0f64, (0.0f64, 0.0f64), (0.0f64, 0.0f64))
+    let (cur_wall, wall_u0) = (0.0f64, 0u64)
+    for u in 0..nu {
+        let vi = v_path[u]
+        let step = if u > 0 { std.f64.hypot(out[u].0 - out[u - 1].0, out[u].1 - out[u - 1].1) } else { du }
+        if ridge[u * nv + vi] < 0.28 {
+            if cur_gap == 0.0 { gap_u0 = u }
+            cur_gap += step
+            if cur_gap > gap_px { gap_px = cur_gap; gap_a = out[gap_u0]; gap_b = out[u] }
+        } else {
+            cur_gap = 0.0
+        }
+        if vi <= 1 || vi + 2 >= nv {
+            if cur_wall == 0.0 { wall_u0 = u }
+            cur_wall += step
+            if cur_wall > wall_px { wall_px = cur_wall; wall_a = out[wall_u0]; wall_b = out[u] }
+        } else {
+            cur_wall = 0.0
+        }
+    }
+    TraceStats { curve: out, strong, total, gap_px, gap_a, gap_b, wall_px, wall_a, wall_b }
+}
+
+/// Perpendicular distance from point `p` to segment `a -> b`.
+priv fn point_seg_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let l2 = dx * dx + dy * dy
+    if l2 <= 1e-12 { return std.f64.hypot(p.0 - a.0, p.1 - a.1) }
+    let t = sc.within(((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, 0.0, 1.0)
+    std.f64.hypot(p.0 - (a.0 + t * dx), p.1 - (a.1 + t * dy))
+}
+
+/// Douglas-Peucker simplification keeping up to `max_pts` waypoints with tolerance `tol`.
+priv fn simplify_dp(pts: [(f64, f64)], tol: f64, max_pts: u64) -> Vec<(f64, f64)> {
+    let n = pts.len()
+    if n <= 2 { return pts.to_vec() }
+    let keep = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = [(0, n - 1)]
+    while stack.try_pop() is .Some((lo, hi)) {
+        if hi <= lo + 1 { continue }
+        let (best_d, best_i) = (0.0f64, lo)
+        for i in lo + 1..hi {
+            let d = point_seg_dist(pts[i], pts[lo], pts[hi])
+            if d > best_d { best_d = d; best_i = i }
+        }
+        if best_d > tol {
+            keep[best_i] = true
+            stack.push((lo, best_i))
+            stack.push((best_i, hi))
+        }
+    }
+    let out = [pts[i] for i in 0..n if keep[i]]
+    if out.len() <= max_pts { return out }
+    simplify_dp(pts, tol * 1.4, max_pts)
+}
+
+/// Walk the photo's strongest edge along the rough anchor guide (magnetic lasso / Livewire).
+/// Returns the dense sub-pixel edge curve plus compact waypoints ready to paste into `beam()` or `line`.
+pub fn trace_edge(photo: sc.Pixels, anchors: [(f64, f64)], closed: bool, band: f64, name: str) -> sc.render.TracedEdge needs { std.tasks.Tasks } fails { sc.Error } {
+    if anchors.len() < 2 { fail sc.err("trace needs at least 2 anchor pixels [x, y]") }
+    if photo.width < 4 || photo.height < 4 { fail sc.err("photo is too small to trace") }
+    let (pw, ph) = (photo.width.to_f64(), photo.height.to_f64())
+    for i in 0..anchors.len() {
+        let (ax, ay) = anchors[i]
+        if !ax.is_finite() || !ay.is_finite() || ax < -50.0 || ax > pw + 50.0 || ay < -50.0 || ay > ph + 50.0 {
+            fail sc.err("trace anchor #${i + 1} (${sc.num(ax)}, ${sc.num(ay)}) is outside photo bounds (${photo.width}x${photo.height} px; +/-50 px margin allowed)")
+        }
+    }
+    let stats = trace_corridor(photo, anchors, closed, band)
+    let curve = stats.curve
+    let (strong, total) = (stats.strong, stats.total)
+    if curve.len() < 2 { fail sc.err("trace could not follow an edge between the given anchors") }
+
+    let length = 0.0f64
+    for i in 1..curve.len() { length += std.f64.hypot(curve[i].0 - curve[i - 1].0, curve[i].1 - curve[i - 1].1) }
+    let tol = std.f64.clamp(length / 320.0, 0.8, 3.0)
+    let waypoints = simplify_dp(curve, tol, 32)
+    let share = if total > 0 { strong.to_f64() / total.to_f64() } else { 0.0 }
+    let coords = std.text.join(["(${sc.fixed(q.0, 1)},${sc.fixed(q.1, 1)})" for q in waypoints], ",")
+    let lines: Vec<str> = ["$name: traced ${waypoints.len()} points along ${sc.fixed(length, 0)} px (clear edge along ${sc.fixed(100.0 * share, 0)}%): [$coords]"]
+    if stats.gap_px >= 20.0 {
+        lines.push("  WARN: traced path left any clear edge for ${sc.fixed(stats.gap_px, 0)} px between (${sc.fixed(stats.gap_a.0, 0)},${sc.fixed(stats.gap_a.1, 0)}) and (${sc.fixed(stats.gap_b.0, 0)},${sc.fixed(stats.gap_b.1, 0)}); move that anchor closer to the edge or widen --trace-band")
+    } else if stats.wall_px >= 18.0 {
+        lines.push("  WARN: traced path hit the ${sc.fixed(band, 0)} px corridor limit for ${sc.fixed(stats.wall_px, 0)} px between (${sc.fixed(stats.wall_a.0, 0)},${sc.fixed(stats.wall_a.1, 0)}) and (${sc.fixed(stats.wall_b.0, 0)},${sc.fixed(stats.wall_b.1, 0)}); move the nearby anchor closer or widen --trace-band")
+    } else if share < 0.5 {
+        lines.push("  warning: edge is faint along part of this trace; zoom in or add an anchor near the turn")
+    }
+    sc.render.TracedEdge { curve, waypoints, strong_share: share, lines }
+}

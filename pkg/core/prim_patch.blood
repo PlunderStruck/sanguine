@@ -1,0 +1,273 @@
+/// Boundary-curve surfacing: Coons and Gordon transfinite patches skinned from 3 or 4 boundary curves
+/// (plus optional internal guide curves), thickened cleanly into a watertight solid.
+namespace sc.prim
+
+/// Arc-length parameterized evaluation of a polyline/spline at `n` evenly spaced stations `0..n-1`.
+priv fn sample_curve(pts: [sc.V3], n: u64, corner_deg: f64 = 85.0) -> Vec<sc.V3> {
+    if pts.len() == 1 { return Vec.filled(n, pts[0]) }
+    // Smooth first via Catmull-Rom into a dense polyline, then resample uniformly by arc length.
+    let dense = resample_curve(pts, 6, false, corner_deg)
+    let acc: Vec<f64> = [0.0]
+    for i in 1..dense.len() { acc.push(acc[i - 1] + dense[i].sub(dense[i - 1]).len()) }
+    let total = acc[acc.len() - 1]
+    if total <= 1e-12 { return Vec.filled(n, dense[0]) }
+    let out: Vec<sc.V3> = Vec.with_capacity(n)
+    let k = 0u64
+    for i in 0..n {
+        let target = total * i.to_f64() / (n - 1).to_f64()
+        while k + 2 < dense.len() && acc[k + 1] < target { k += 1 }
+        let span = sc.greater(acc[k + 1] - acc[k], 1e-12)
+        let f = sc.within((target - acc[k]) / span, 0.0, 1.0)
+        out.push(dense[k].lerp(dense[k + 1], f))
+    }
+    out
+}
+
+/// Orient `curve` so its start is nearer `start_ref` than its end (or if `end_ref` is given, minimizes combined corner mismatch).
+priv fn orient_curve(c: [sc.V3], start_ref: sc.V3, end_ref: sc.V3) -> Vec<sc.V3> {
+    let fwd = c[0].sub(start_ref).len() + c[c.len() - 1].sub(end_ref).len()
+    let rev = c[c.len() - 1].sub(start_ref).len() + c[0].sub(end_ref).len()
+    let out = c.to_vec()
+    if rev < fwd { out.reverse() }
+    out
+}
+
+/// Continuous arc-length parameter `v in [0, 1]` of the closest point on `curve` to `pt`.
+priv fn closest_curve_param(curve: [sc.V3], pt: sc.V3) -> f64 {
+    let n = curve.len()
+    if n < 2 { return 0.5 }
+    let (best_d2, best_v) = (std.f64.INFINITY, 0.5f64)
+    for i in 0..n - 1 {
+        let ab = curve[i + 1].sub(curve[i])
+        let l2 = ab.len_sq()
+        let t = if l2 > 1e-18 { sc.within(pt.sub(curve[i]).dot(ab) / l2, 0.0, 1.0) } else { 0.0 }
+        let d2 = curve[i].add_scaled(ab, t).sub(pt).len_sq()
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_v = (i.to_f64() + t) / (n - 1).to_f64()
+        }
+    }
+    best_v
+}
+
+/// Evaluate monotone Fritsch-Carlson piecewise cubic Hermite (PCHIP) spline at `v in [0, 1]`
+/// through strictly increasing knots `ts` with values `ys`. Exact at every knot and overshoot-free.
+priv fn eval_pchip(ts: [f64], ys: [f64], v: f64) -> f64 {
+    let m = ts.len()
+    if m == 0 { return 0.0 }
+    if m == 1 { return ys[0] }
+    let h = [sc.greater(ts[i + 1] - ts[i], 1e-9) for i in 0..m - 1]
+    let s = [(ys[i + 1] - ys[i]) / h[i] for i in 0..m - 1]
+    let d = Vec.filled(m, 0.0f64)
+    for k in 1..m - 1 {
+        if s[k - 1] * s[k] > 0.0 {
+            let (w1, w2) = (2.0 * h[k] + h[k - 1], h[k] + 2.0 * h[k - 1])
+            d[k] = (w1 + w2) / (w1 / s[k - 1] + w2 / s[k])
+        }
+    }
+    // Natural-quadratic endpoint slopes clamped to Fritsch-Carlson monotonicity band [0, 2.5*s].
+    let clamp_slope: fn(f64, f64) -> f64 = { raw, sec =>
+        if sec == 0.0 { 0.0 }
+        else if sec > 0.0 { sc.within(raw, 0.0, 2.5 * sec) }
+        else { sc.within(raw, 2.5 * sec, 0.0) }
+    }
+    d[0] = clamp_slope(2.0 * s[0] - d[1], s[0])
+    d[m - 1] = clamp_slope(2.0 * s[m - 2] - d[m - 2], s[m - 2])
+
+    let seg = 0u64
+    while seg + 2 < m && ts[seg + 1] < v { seg += 1 }
+    let hk = h[seg]
+    let t = sc.within((v - ts[seg]) / hk, 0.0, 1.0)
+    let (t2, t3) = (t * t, t * t * t)
+    (2.0 * t3 - 3.0 * t2 + 1.0) * ys[seg]
+        + (t3 - 2.0 * t2 + t) * hk * d[seg]
+        + (-2.0 * t3 + 3.0 * t2) * ys[seg + 1]
+        + (t3 - t2) * hk * d[seg + 1]
+}
+
+/// Build a smooth Coons/Gordon patch from four boundary curves (`north` u=0..1 at v=0, `south` u=0..1 at v=1,
+/// `east` v=0..1 at u=1, `west` v=0..1 at u=0). `south` may be a single apex point for a 3-sided patch.
+/// Optional `inner` guide curves run across `u` inside the patch and pull the surface smoothly through them
+/// while keeping all four boundary curves exact.
+pub fn boundary_patch(
+    north_in: [sc.V3],
+    south_in: [sc.V3],
+    east_in: [sc.V3],
+    west_in: [sc.V3],
+    inner_in: [Vec<sc.V3>],
+    thickness: f64,
+    steps: u64,
+    shift: f64,
+    open: bool,
+    op_id: u32,
+    corner_deg: f64 = 85.0,
+) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if north_in.len() < 2 || east_in.len() < 2 || west_in.len() < 2 {
+        fail sc.err("patch: north, east, and west each need at least 2 points (south may be [] or [apex] for a 3-sided patch)")
+    }
+    if !open && !(thickness > 0.0 && thickness.is_finite()) { fail sc.err("patch: thickness must be above 0 (or pass open=true)") }
+    if !(corner_deg >= 5.0 && corner_deg <= 179.0 && corner_deg.is_finite()) {
+        fail sc.err("patch: corner angle must be between 5 and 179 degrees (got ${sc.num(corner_deg)})")
+    }
+
+    // Auto-orient west, east, and south to match north's start (u=0,v=0) and end (u=1,v=0) corners.
+    let north = north_in.to_vec()
+    let (p00_n, p10_n) = (north[0], north[north.len() - 1])
+    let west = west_in.to_vec()
+    if west[west.len() - 1].sub(p00_n).len() < west[0].sub(p00_n).len() { west.reverse() }
+    let east = east_in.to_vec()
+    if east[east.len() - 1].sub(p10_n).len() < east[0].sub(p10_n).len() { east.reverse() }
+    let (p01_w, p11_e) = (west[west.len() - 1], east[east.len() - 1])
+    let south: Vec<sc.V3> = if south_in.is_empty() { [p01_w.lerp(p11_e, 0.5)] }
+        else if south_in.len() == 1 { south_in.to_vec() }
+        else { orient_curve(south_in, p01_w, p11_e) }
+
+    // Check corner alignment and refuse mismatched boundary curves (> 2% of patch diagonal).
+    let bb = sc.Aabb.of(north)
+    for p in west { bb.include(p) }
+    for p in east { bb.include(p) }
+    for p in south { bb.include(p) }
+    let span = sc.greater(bb.size().len(), 1e-6)
+    let gap_nw = north[0].sub(west[0]).len()
+    let gap_ne = north[north.len() - 1].sub(east[0]).len()
+    let gap_sw = south[0].sub(west[west.len() - 1]).len()
+    let gap_se = south[south.len() - 1].sub(east[east.len() - 1]).len()
+    let max_gap = sc.greater(sc.greater(gap_nw, gap_ne), sc.greater(gap_sw, gap_se))
+    if max_gap > 0.02 * span {
+        fail sc.err("patch: boundary curves do not meet at their corners (largest corner gap is ${sc.fixed(max_gap, 2)}, ${sc.fixed(100.0 * max_gap / span, 1)}% of patch span); check endpoint order and coordinates")
+    }
+
+    // Snap the four corners cleanly to the average of their two meeting curve ends.
+    let p00 = north[0].lerp(west[0], 0.5)
+    let p10 = north[north.len() - 1].lerp(east[0], 0.5)
+    let p01 = south[0].lerp(west[west.len() - 1], 0.5)
+    let p11 = south[south.len() - 1].lerp(east[east.len() - 1], 0.5)
+    north[0] = p00; north[north.len() - 1] = p10
+    west[0] = p00; west[west.len() - 1] = p01
+    east[0] = p10; east[east.len() - 1] = p11
+    if south.len() == 1 {
+        let apex = p01.lerp(p11, 0.5)
+        west[west.len() - 1] = apex
+        east[east.len() - 1] = apex
+        south[0] = apex
+        p01 = apex
+        p11 = apex
+    } else {
+        south[0] = p01; south[south.len() - 1] = p11
+    }
+
+    let n = std.num.clamp(steps, 2, 64) + 1
+    let cn = sample_curve(north, n, corner_deg)
+    let cs = sample_curve(south, n, corner_deg)
+    let cw = sample_curve(west, n, corner_deg)
+    let ce = sample_curve(east, n, corner_deg)
+
+    // Bilinear Coons surface grid[iv][iu].
+    let grid: Vec<Vec<sc.V3>> = Vec.with_capacity(n)
+    for iv in 0..n {
+        let v = iv.to_f64() / (n - 1).to_f64()
+        let row: Vec<sc.V3> = Vec.with_capacity(n)
+        for iu in 0..n {
+            let u = iu.to_f64() / (n - 1).to_f64()
+            let ruled_v = cn[iu].scale(1.0 - v).add_scaled(cs[iu], v)
+            let ruled_u = cw[iv].scale(1.0 - u).add_scaled(ce[iv], u)
+            let bilin = p00.scale((1.0 - u) * (1.0 - v))
+                .add_scaled(p10, u * (1.0 - v))
+                .add_scaled(p01, (1.0 - u) * v)
+                .add_scaled(p11, u * v)
+            row.push(ruled_v.add(ruled_u).sub(bilin))
+        }
+        grid.push(move row)
+    }
+
+    // Optional Gordon transfinite interpolation through internal guide curves running across u.
+    if !inner_in.is_empty() {
+        let raw_guides: Vec<(f64, Vec<sc.V3>)> = []
+        for g in inner_in {
+            if g.len() < 2 { continue }
+            let g_orient = orient_curve(g, p00.lerp(p01, 0.5), p10.lerp(p11, 0.5))
+            let bw_v = closest_curve_param(cw, g_orient[0])
+            let be_v = closest_curve_param(ce, g_orient[g_orient.len() - 1])
+            let vk = 0.5 * (bw_v + be_v)
+            let sampled = sample_curve(g_orient, n, corner_deg)
+            if vk < 0.015 || vk > 0.985 {
+                // Guide sits directly on north or south boundary: reject if it conflicts with that boundary.
+                let diff = 0.0f64
+                for iu in 0..n {
+                    let bpt = if vk < 0.5 { cn[iu] } else { cs[iu] }
+                    diff = sc.greater(diff, sampled[iu].sub(bpt).len())
+                }
+                if diff > 0.015 * span {
+                    fail sc.err("patch: inner guide lies on the ${if vk < 0.5 { "north" } else { "south" }} boundary (v=${sc.fixed(vk, 3)}) but disagrees with it by ${sc.fixed(diff, 2)}")
+                }
+                continue
+            }
+            raw_guides.push((vk, move sampled))
+        }
+        if !raw_guides.is_empty() {
+            raw_guides.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            // Merge equivalent coincident guides; reject conflicting guides at the same cross-section v.
+            let guides: Vec<(f64, Vec<sc.V3>)> = []
+            for g in raw_guides {
+                if !guides.is_empty() && std.f64.abs(g.0 - guides[guides.len() - 1].0) < 0.01 {
+                    let prev_i = guides.len() - 1
+                    let max_d = 0.0f64
+                    for iu in 0..n { max_d = sc.greater(max_d, g.1[iu].sub(guides[prev_i].1[iu]).len()) }
+                    if max_d > 0.015 * span {
+                        fail sc.err("patch: conflicting inner guides sit at nearly the same cross-section (v=${sc.fixed(g.0, 3)}, disagree by ${sc.fixed(max_d, 2)}); space guides apart or merge them")
+                    }
+                    guides[prev_i].0 = 0.5 * (guides[prev_i].0 + g.0)
+                    for iu in 0..n { guides[prev_i].1[iu] = guides[prev_i].1[iu].lerp(g.1[iu], 0.5) }
+                } else {
+                    guides.push(g.clone())
+                }
+            }
+            let k_cnt = guides.len()
+            let deltas: Vec<Vec<sc.V3>> = []
+            for k in 0..k_cnt {
+                let vk = guides[k].0
+                let ivf = vk * (n - 1).to_f64()
+                let iv0 = std.num.min(std.f64.floor(ivf).to_u64(), n - 2)
+                let fv = ivf - iv0.to_f64()
+                let drow: Vec<sc.V3> = Vec.with_capacity(n)
+                for iu in 0..n {
+                    let base_pt = grid[iv0][iu].lerp(grid[iv0 + 1][iu], fv)
+                    let u = iu.to_f64() / (n - 1).to_f64()
+                    let edge_fade = std.f64.sin(std.f64.PI * u)
+                    let raw = guides[k].1[iu].sub(base_pt)
+                    let ends_near = (guides[k].1[0].sub(cw[iv0].lerp(cw[iv0 + 1], fv)).len() + guides[k].1[n - 1].sub(ce[iv0].lerp(ce[iv0 + 1], fv)).len()) < 0.05 * sc.greater(p10.sub(p00).len(), 1e-6)
+                    drow.push(if ends_near { raw } else { raw.scale(edge_fade) })
+                }
+                deltas.push(move drow)
+            }
+            // Monotone piecewise cubic Hermite interpolation in v through (0, 0), (v_k, delta_k), (1, 0):
+            // hits every guide exactly without double-adding close guides or Runge overshoot.
+            let ts: Vec<f64> = [0.0]
+            for k in 0..k_cnt { ts.push(guides[k].0) }
+            ts.push(1.0)
+            let m_knots = ts.len()
+            for iu in 0..n {
+                let dx = Vec.filled(m_knots, 0.0f64)
+                let dy = Vec.filled(m_knots, 0.0f64)
+                let dz = Vec.filled(m_knots, 0.0f64)
+                for k in 0..k_cnt {
+                    dx[k + 1] = deltas[k][iu].x
+                    dy[k + 1] = deltas[k][iu].y
+                    dz[k + 1] = deltas[k][iu].z
+                }
+                for iv in 1..n - 1 {
+                    let v = iv.to_f64() / (n - 1).to_f64()
+                    grid[iv][iu] = grid[iv][iu].add(sc.v3(eval_pchip(ts, dx, v), eval_pchip(ts, dy, v), eval_pchip(ts, dz, v)))
+                }
+            }
+        }
+    }
+
+    if open {
+        let shifted = if shift != 0.0 { shifted_grid(grid, shift, false)? } else { grid }
+        return sheet_open(shifted, false, op_id, .None)?
+    }
+    let m = sheet(grid, thickness, false, op_id, .None, shift)?
+    m.add_intent("sheet")?
+    m
+}

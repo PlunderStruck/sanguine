@@ -7,12 +7,30 @@ namespace sc.bevel
     /// The curve: 0.5 is round, 0.25 a straight line, below that it is hollow, towards 1 it nears a square corner.
     pub shape: f64 = 0.5
     pub op_id: u32 = 0
+    /// Fusion-style smooth bevel solve-over: rolls cleanly over narrow adjacent faces instead of pinching/failing.
+    pub smooth: bool = false
+    /// When false, blocks severely cramped/pinched bevels with an error instead of clamping them down.
+    pub clamp: bool = true
+}
+
+/// Result of a bevel with optional quality feedback when edges were severely cramped or pinched.
+pub struct BevelReport {
+    pub mesh: sc.Mesh
+    pub note: Option<str> = .None
+    pub quality_note: Option<str> = .None
+    pub cramped: bool = false
+    pub cramped_at: Option<sc.V3> = .None
 }
 
 /// Bevel the selected edges, reaching `width` along the faces on both sides of each edge.
 pub fn edges(m: sc.Mesh, sel: sc.sel.Edge, width: f64, o: sc.bevel.Options) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } { sc.bevel.edges_with_warning(m, sel, width, o)?.0 }
 /// The same, with a note when the result differs from what was asked.
 pub fn edges_with_warning(m: sc.Mesh, sel: sc.sel.Edge, width: f64, o: sc.bevel.Options) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    let rep = sc.bevel.edges_report(m, sel, width, o)?
+    (move rep.mesh, move rep.note)
+}
+/// Full bevel report including cramped/pinched diagnostic spot for immediate visual quality feedback.
+pub fn edges_report(m: sc.Mesh, sel: sc.sel.Edge, width: f64, o: sc.bevel.Options) -> sc.bevel.BevelReport needs { std.tasks.Tasks } fails { sc.Error } {
     if !std.f64.is_finite(width) || width <= 0.0 { fail sc.err("bevel: width must be finite and > 0 (got ${sc.num(width)})") }
     if !std.f64.is_finite(o.shape) || o.shape <= 0.0 || o.shape >= 1.0 {
         fail sc.err("bevel: shape must be strictly between 0 and 1 (got ${sc.num(o.shape)}; 0.5 is circular)")
@@ -25,15 +43,15 @@ pub fn edges_with_warning(m: sc.Mesh, sel: sc.sel.Edge, width: f64, o: sc.bevel.
 pub fn fillet(m: sc.Mesh, sel: sc.sel.Edge, radius: f64, segments: u64 = 8, op_id: u32 = 0) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
     if !std.f64.is_finite(radius) || radius <= 0.0 { fail sc.err("bevel: radius must be finite and > 0 (got ${sc.num(radius)})") }
     if segments < 2 { fail sc.err("bevel: a fillet needs at least 2 segments (got $segments); use a chamfer for a flat cut") }
-    by_selector(m, sel, radius, sc.bevel.Options { segments, op_id }, true)?
+    let rep = by_selector(m, sel, radius, sc.bevel.Options { segments, op_id }, true)?
+    (move rep.mesh, move rep.note)
 }
 /// Cut the selected edges off flat, `distance` along the faces on both sides.
 pub fn chamfer(m: sc.Mesh, sel: sc.sel.Edge, distance: f64, op_id: u32 = 0) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
     sc.bevel.edges_with_warning(m, sel, distance, op_id: op_id)?
 }
 
-priv fn by_selector(m: sc.Mesh, sel: sc.sel.Edge, amount: f64, o: sc.bevel.Options, by_radius: bool) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
-    if amount <= 1e-7 { return (m.clone(), .None) }
+priv fn by_selector(m: sc.Mesh, sel: sc.sel.Edge, amount: f64, o: sc.bevel.Options, by_radius: bool) -> sc.bevel.BevelReport needs { std.tasks.Tasks } fails { sc.Error } {
     let notes: Vec<str> = []
     let simple = match sel {
         .Vertical | .TopRim | .BottomRim | .OuterRim => true
@@ -46,6 +64,7 @@ priv fn by_selector(m: sc.Mesh, sel: sc.sel.Edge, amount: f64, o: sc.bevel.Optio
     let tol = 1e-7 * m.aabb().size().len()
     let edges = [e for e in sel.select(m) if is_corner(m, adj, e, tol)]
     if edges.is_empty() { fail sc.err("bevel: edge selector matched 0 edges") }
+    if amount <= 1e-7 { return sc.bevel.BevelReport { mesh: m.clone(), note: if notes.is_empty() { .None } else { .Some(std.text.join(notes, "; ")) } } }
     let skipped: u64 = 0
     match sel {
         .TopRim | .BottomRim | .OuterRim => {
@@ -57,8 +76,14 @@ priv fn by_selector(m: sc.Mesh, sel: sc.sel.Edge, amount: f64, o: sc.bevel.Optio
         }
         _ => {}
     }
-    let done = cut_edges(m, adj, edges, amount, Form { segments, shape: o.shape, by_radius }, o.op_id)?
-    if done.1 is .Some(note) { notes.push(note.clone()) }
+    let form = Form { segments, shape: o.shape, by_radius }
+    let before_inv = sc.check.compute(m)
+    let done = if o.smooth {
+        smooth_cut_report(m, adj, edges, amount, form, o.op_id, o.clamp, before_inv)?
+    } else {
+        cut_edges_report(m, adj, edges, amount, form, o.op_id, o.clamp, false)?
+    }
+    if done.note is .Some(note) { notes.push(note.clone()) }
     if skipped > 0 {
         let (name, hint) = match sel {
             .TopRim => ("top_rim", "between(top, sides)")
@@ -67,29 +92,78 @@ priv fn by_selector(m: sc.Mesh, sel: sc.sel.Edge, amount: f64, o: sc.bevel.Optio
         }
         notes.push("bevel: $name skipped $skipped hole ${if skipped == 1 { "rim" } else { "rims" }}; use $hint to bevel hole rims too")
     }
-    (done.0, if notes.is_empty() { .None } else { .Some(std.text.join(notes, "; ")) })
+    sc.bevel.BevelReport { mesh: move done.mesh, note: if notes.is_empty() { .None } else { .Some(std.text.join(notes, "; ")) }, quality_note: move done.quality_note, cramped: done.cramped, cramped_at: done.cramped_at }
+}
+/// Mesh-native Fusion-style smooth bevel: dissolves non-wall narrow steps, grades variable-radius transitions
+/// gently into full-round bullnoses, fairs interior bevel vertices while keeping original faces/UVs/colors/tags/holes
+/// untouched, backs off progressively on stubborn tight curves, and guards against any topology or volume collapse.
+priv fn smooth_cut_report(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)], asked: f64, form: Form, op_id: u32, allow_clamp: bool, before_inv: sc.check.Invariants) -> sc.bevel.BevelReport needs { std.tasks.Tasks } fails { sc.Error } {
+    let rep_opt: Option<sc.bevel.BevelReport> = .None
+    match try cut_edges_report(m, adj, edges, asked, form, op_id, allow_clamp, true) {
+        .Ok(r) => rep_opt = .Some(move r)
+        .Err(e) => {
+            if !allow_clamp { fail e }
+            // Progressive smooth backoff on stubborn curved geometry where full asked width folds.
+            let scales: [f64; 5] = [0.75, 0.50, 0.30, 0.15, 0.08]
+            for sc_f in scales {
+                let try_w = asked * sc_f
+                if try_w <= 1e-7 { break }
+                if (try cut_edges_report(m, adj, edges, try_w, form, op_id, true, true)) is .Ok(r) {
+                    let word = if form.by_radius { "radius" } else { "width" }
+                    let backed = "bevel: $word=${sc.num(asked)} smoothed to ${sc.num(try_w)} to clear tight geometry cleanly"
+                    r.note = .Some(if r.note is .Some(n) { "$backed; $n" } else { move backed })
+                    rep_opt = .Some(move r)
+                    break
+                }
+            }
+            if rep_opt.is_none() { fail e }
+        }
+    }
+    let .Some(rep) = move rep_opt else { fail sc.err("bevel(smooth=true): failed to solve") }
+    rep.mesh = sc.remesh.fair_bevel_strip(rep.mesh, op_id, before_inv)
+    sc.remesh.verify_bevel_safety(before_inv, rep.mesh, "bevel(smooth=true)")?
+    // User already requested smooth=true; clear redundant "pass smooth=true" cramped nags.
+    rep.cramped = false
+    rep.cramped_at = .None
+    rep.quality_note = .None
+    rep
 }
 /// Bevel a list of edges as far as there is room, with a note when that is less than asked.
 priv fn cut_edges(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)], asked: f64, form: Form, op_id: u32) -> (sc.Mesh, Option<str>) needs { std.tasks.Tasks } fails { sc.Error } {
+    let rep = cut_edges_report(m, adj, edges, asked, form, op_id, true, false)?
+    (move rep.mesh, move rep.note)
+}
+priv fn cut_edges_report(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)], asked: f64, form: Form, op_id: u32, allow_clamp: bool, smooth: bool) -> sc.bevel.BevelReport needs { std.tasks.Tasks } fails { sc.Error } {
     let picked = pick(m, adj, edges, "bevel")?
     // Allowed errors grow with the size asked for, so one far past any room must not count in full. The arc over a
     // nearly flat edge can have a radius far larger than the part.
     let amount = std.f64.min(asked, m.aabb().size().len() * (if form.by_radius { 1e4 } else { 10.0 }))
     let word = if form.by_radius { "radius" } else { "width" }
     let given = "$word=${sc.num(asked)}"
-    let now = attempt(m, adj, picked, amount, form, op_id, Map.new())?
-    if now.used < 1.0 && fitting(m, adj, picked, amount, form, op_id, given)? is .Some(done) { return done }
+    let before_slivers = sc.check.compute(m).degenerate_faces
+    let now = attempt(m, adj, picked, amount, form, op_id, Map.new(), smooth)?
+    if now.used < 1.0 && fitting_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, smooth)? is .Some(done) { return done }
     // If no way of joining the strips works out, the first one tells why.
     let tight = now.used < 1.0
     let first: Option<Flaw> = if now.got is .Err(flaw) { .Some(flaw.clone()) } else { .None }
     for _ in 0..tries(m) {
         let .Err(.Folded { near }) = now.got else { break }
         if !next_way(m, mut now.ways, near) { break }
-        now = attempt(m, adj, picked, amount, form, op_id, now.ways)?
+        now = attempt(m, adj, picked, amount, form, op_id, now.ways, smooth)?
     }
     let Attempt { used, got, .. } = move now
     if move got is .Ok(done) {
-        return (move done, if used < 1.0 { .Some("bevel: $given clamped to ${sc.fixed(amount * used, 4)} to fit edge geometry") } else { .None })
+        let cramped = !smooth && used < 0.35
+        let spot = tightest_edge_spot(m, edges)
+        let clean_w = sc.fixed(amount * used, 4)
+        if !allow_clamp && used < 0.85 {
+            fail sc.err("bevel: $given blocked (clamp=false): only fits ~$clean_w near ${place(spot)}; lower $word, pass smooth=true to solve over narrow faces cleanly, or keep clamp=true")
+        }
+        let note: Option<str> = if used < 1.0 { .Some("bevel: $given clamped to $clean_w to fit edge geometry") } else { .None }
+        let quality_note: Option<str> = if cramped {
+            .Some("cramped/pinched bevel near ${place(spot)} ($given clamped to $clean_w; pass smooth=true to solve over narrow faces cleanly, or clamp=false to block)")
+        } else { .None }
+        return sc.bevel.BevelReport { mesh: move done, note, quality_note, cramped, cramped_at: if cramped { .Some(spot) } else { .None } }
     }
     let .Some(flaw) = first else { fail sc.err("bevel: $given gave no result") }
     let room = if tight { " (there is almost no room between these edges)" } else { "" }
@@ -98,51 +172,109 @@ priv fn cut_edges(m: sc.Mesh, adj: sc.EdgeAdjacency, edges: [(u64, u64)], asked:
         .Open { boundary, non_manifold } => "bevel: $given would leave an open surface ($boundary boundary, $non_manifold non-manifold edges)$room"
         .Folded { near } => "bevel: $given folds faces through each other near ${place(near)}${if tight { room } else { " (another part of the model is in the way)" }}"
     }
-    fail sc.err("$what; use a smaller $word, select fewer edges, or bevel before adding fine detail")
+    fail sc.err("$what; use a smaller $word, pass smooth=true to solve over narrow faces cleanly, select fewer edges, or bevel before adding fine detail")
+}
+/// Midpoint of the shortest selected edge, used as a representative focus spot for uniform-clamp diagnostics.
+priv fn tightest_edge_spot(m: sc.Mesh, edges: [(u64, u64)]) -> sc.V3 {
+    let (best_l, spot) = (std.f64.INFINITY, m.aabb().center())
+    for e in edges {
+        if e.0 < m.verts.len() && e.1 < m.verts.len() {
+            let (a, b) = (m.verts[e.0], m.verts[e.1])
+            let l = b.sub(a).len()
+            if l < best_l { best_l = l; spot = a.lerp(b, 0.5) }
+        }
+    }
+    spot
 }
 /// The bevel in its asked size, only narrower where there is no room for it. When that does not come out, the few edges
 /// with hardly any room stay sharp. None when neither gives a sound part.
-priv fn fitting(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, given: str) -> Option<(sc.Mesh, Option<str>)> needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn fitting_report(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, given: str, before_slivers: u64, allow_clamp: bool, smooth: bool) -> Option<sc.bevel.BevelReport> needs { std.tasks.Tasks } fails { sc.Error } {
     // More than the part is long says nothing more.
     let amount = if form.by_radius { amount } else { std.f64.min(amount, m.aabb().size().len()) }
-    for part in SLIVERS { if without_slivers(m, adj, picked, part * amount) is .Some(clean) {
+    if smooth {
+        // In Fusion-style smooth mode, try larger non-wall step thresholds first so narrow adjacent steps dissolve
+        // cleanly into one continuous fillet instead of choking the bevel, while thin walls are strictly protected.
+        let best_rep: Option<sc.bevel.BevelReport> = .None
+        let best_score = -1.0f64
+        for part in [0.45f64, 0.25, 0.1, 0.02] {
+            if without_slivers(m, adj, picked, part * amount, true) is .Some(clean) {
+                let links = clean.0.build_adjacency()
+                let clean_picked = pick(clean.0, links, clean.1, "bevel")?
+                // Try direct full-width attempt first (e.g. dissolving a 1.2 mm step may unlock full width!).
+                let direct = attempt(clean.0, links, clean_picked, amount, form, op_id, Map.new(), true)?
+                if direct.used >= 0.999 && direct.got is .Ok(dm) {
+                    let whole = dm.clone()
+                    whole.compact_unused_verts()
+                    let said = "points closer than ${sc.num(std.num.parse_f64(sc.sci(part * amount, 2)) ?? 0.0)} on these edges were joined"
+                    return .Some(sc.bevel.BevelReport { mesh: move whole, note: .Some("bevel: $said") })
+                }
+                if fitting_in_report(clean.0, links, clean_picked, amount, form, op_id, given, before_slivers, allow_clamp, true)? is .Some((done, score)) {
+                    if score > best_score {
+                        let whole = done.mesh.clone()
+                        whole.compact_unused_verts()
+                        let said = "points closer than ${sc.num(std.num.parse_f64(sc.sci(part * amount, 2)) ?? 0.0)} on these edges were joined"
+                        best_score = score
+                        best_rep = .Some(sc.bevel.BevelReport { mesh: move whole, note: .Some(if done.note is .Some(note) { "$note; $said" } else { "bevel: $said" }), quality_note: done.quality_note.clone(), cramped: done.cramped, cramped_at: done.cramped_at })
+                        if score >= 0.95 { return best_rep }
+                    }
+                }
+            }
+        }
+        if fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, true)? is .Some((done, score)) {
+            if score >= best_score { return .Some(move done) }
+        }
+        return best_rep
+    }
+    for part in SLIVERS { if without_slivers(m, adj, picked, part * amount, false) is .Some(clean) {
         let links = clean.0.build_adjacency()
-        if fitting_in(clean.0, links, pick(clean.0, links, clean.1, "bevel")?, amount, form, op_id, given)? is .Some(done) {
-            let whole = done.0.clone()
+        if fitting_in_report(clean.0, links, pick(clean.0, links, clean.1, "bevel")?, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) {
+            let whole = done.mesh.clone()
             whole.compact_unused_verts()
             let said = "points closer than ${sc.num(std.num.parse_f64(sc.sci(part * amount, 2)) ?? 0.0)} on these edges were joined"
-            return .Some((move whole, .Some(if done.1 is .Some(note) { "$note; $said" } else { "bevel: $said" })))
+            return .Some(sc.bevel.BevelReport { mesh: move whole, note: .Some(if done.note is .Some(note) { "$note; $said" } else { "bevel: $said" }), quality_note: done.quality_note.clone(), cramped: done.cramped, cramped_at: done.cramped_at })
         }
-    } else if part == SLIVERS[0] && fitting_in(m, adj, picked, amount, form, op_id, given)? is .Some(done) { return .Some((done.0.clone(), done.1.clone())) } }
-    fitting_in(m, adj, picked, amount, form, op_id, given)?
+    } else if part == SLIVERS[0] && fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) { return .Some(move done) } }
+    if fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) { .Some(move done) } else { .None }
 }
-priv fn fitting_in(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, given: str) -> Option<(sc.Mesh, Option<str>)> needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn fitting_in_report(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, given: str, before_slivers: u64, allow_clamp: bool, smooth: bool) -> Option<(sc.bevel.BevelReport, f64)> needs { std.tasks.Tasks } fails { sc.Error } {
     let now = picked.clone()
     let left: Vec<(u64, u64)> = []
+    let fill = if smooth { FILL_SMOOTH } else { FILL }
     loop {
         let whole = plan_for(m, adj, now, amount, form, Map.new())?
         let (limit, snug) = most_of(whole.room)
-        let even = if snug && whole.lone { limit } else { FILL * limit }
+        let even = if snug && whole.lone { limit } else { fill * limit }
         let fit = if limit >= 1.0 { all_of(whole.w, amount) } else {
-            let .Some(f) = fitted(m, adj, whole.w, amount, even, []) else { return .None }
+            let .Some(f) = fitted(m, adj, whole.w, amount, even, [], smooth) else { return .None }
             f
         }
         let (kept, out) = without_narrow(m, now, fit)
         // What does not come out at once gets a little less where it goes wrong, after the hopeless edges are left out.
-        let done = fitted_out(m, adj, now, form, op_id, whole.w, fit, amount, if out.is_empty() || kept.is_empty() { mends_for(m) } else { 0 })?
+        let done = fitted_out(m, adj, now, form, op_id, whole.w, fit, amount, if out.is_empty() || kept.is_empty() { mends_for(m) } else { 0 }, smooth)?
         if done is .Some(d) {
-            let note = told_of(d.1, m, now, picked, left, given, amount)
+            let diag = told_of_diag(d.1, m, now, picked, left, given, amount)
+            let chosen = d.0.clone()
             if short_tapers(m, now, d.1) is .Some(finer) {
                 let links = finer.0.build_adjacency()
                 let again = plan_for(finer.0, links, pick(finer.0, links, finer.1, "bevel")?, amount, form, Map.new())?
-                if fitted(finer.0, links, again.w, amount, even, finer.2) is .Some(f) {
-                    if fitted_out(finer.0, links, again.w.picked, form, op_id, again.w, f, amount, mends_for(m))? is .Some(better) {
+                if fitted(finer.0, links, again.w, amount, even, finer.2, smooth) is .Some(f) {
+                    if fitted_out(finer.0, links, again.w.picked, form, op_id, again.w, f, amount, mends_for(m), smooth)? is .Some(better) {
                         let (was, is_now) = (worth(m, now, d.1), worth(finer.0, again.w.picked, better.1))
-                        if is_now.0 >= was.0 && is_now.1 >= 0.99 * was.1 { return .Some((better.0.clone(), note)) }
+                        if is_now.0 >= was.0 && is_now.1 >= 0.99 * was.1 { chosen = better.0.clone() }
                     }
                 }
             }
-            return .Some((d.0.clone(), note))
+            let cramped = !smooth && diag.cramped
+            let spot = diag.spot ?? tightest_edge_spot(m, picked.keys)
+            if !allow_clamp && (diag.min_share < 0.85 || !left.is_empty()) {
+                let clean_w = sc.num(std.num.parse_f64(sc.sci(amount * diag.min_share, 3)) ?? (amount * diag.min_share))
+                fail sc.err("bevel: $given blocked (clamp=false): would pinch/crumple near ${place(spot)} (max clean width ~$clean_w); lower width, pass smooth=true to solve over narrow faces cleanly, or keep clamp=true")
+            }
+            let quality_note: Option<str> = if cramped {
+                let clean_w = sc.num(std.num.parse_f64(sc.sci(amount * diag.min_share, 3)) ?? (amount * diag.min_share))
+                .Some("cramped/pinched bevel near ${place(spot)} (fits at most $clean_w here; pass smooth=true to solve over narrow faces cleanly, or clamp=false to block)")
+            } else { .None }
+            return .Some((sc.bevel.BevelReport { mesh: move chosen, note: diag.note, quality_note, cramped, cramped_at: if cramped { .Some(spot) } else { .None } }, diag.min_share))
         }
         if out.is_empty() || kept.is_empty() { return .None }
         left.append_copy(out)
@@ -151,7 +283,7 @@ priv fn fitting_in(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f6
 }
 /// How often to try again while places that go wrong get less. Large parts take longer, so they get fewer.
 priv fn mends_for(m: sc.Mesh) -> u64 { std.num.clamp(200000 / m.faces.len(), 12, 240) }
-priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form, op_id: u32, w: Work, start: Fit, amount: f64, mends: u64) -> Option<(sc.Mesh, Fit)> needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form, op_id: u32, w: Work, start: Fit, amount: f64, mends: u64, smooth: bool = false) -> Option<(sc.Mesh, Fit)> needs { std.tasks.Tasks } fails { sc.Error } {
     let fit = start.clone()
     let ways: Map<u64, u64> = Map.new()
     let mended: u64 = 0
@@ -183,22 +315,23 @@ priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form
         mended += 1
         if mended > mends { return .None }
         let less = less_at(m, picked, fit, bad)
-        let .Some(f) = fitted(m, adj, w, amount, fit.even, less) else { return .None }
+        let .Some(f) = fitted(m, adj, w, amount, fit.even, less, smooth) else { return .None }
         fit = f
     }
 }
 /// A bevel at the part `used` of the asked size, how the strips were joined at each vertex, and what came of it.
 priv struct Attempt { used: f64, ways: Map<u64, u64>, got: Result<sc.Mesh, Flaw> }
-priv fn attempt(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, ways: Map<u64, u64>) -> Attempt needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn attempt(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, ways: Map<u64, u64>, smooth: bool = false) -> Attempt needs { std.tasks.Tasks } fails { sc.Error } {
     let p = plan_for(m, adj, picked, amount, form, ways)?
     let (limit, snug) = most_of(p.room)
-    // Edges that share no corner may use up a side completely; elsewhere a tenth of the room is kept.
+    let fill = if smooth { FILL_SMOOTH } else { FILL }
+    // Edges that share no corner may use up a side completely; elsewhere a small margin is kept.
     let full = limit > 1.0 || (snug && limit >= 1.0 - 1e-9)
-    let used = if full { 1.0 } else if snug && p.lone { limit } else { 0.9 * limit }
+    let used = if full { 1.0 } else if snug && p.lone { limit } else { fill * limit }
     let got: Option<Result<sc.Mesh, Flaw>> = .None
     if snug && std.f64.abs(used - limit) <= 1e-9 * limit {
         let whole = finished(p, m, used, op_id)
-        if whole is .Err(_) { used = 0.9 * limit } else { got = .Some(move whole) }
+        if whole is .Err(_) { used = fill * limit } else { got = .Some(move whole) }
     }
     if used < 1.0 && used < limit {
         // Ask again for the size that fits, so that the answer is the one a request for that size gets.

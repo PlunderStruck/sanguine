@@ -1,0 +1,230 @@
+/// Surface-native queries and relative mounting: query exact surface points/normals on any mesh or form
+/// and seat/orient child parts onto a surface frame automatically.
+namespace sc.spatial
+
+/// A local coordinate frame anchored on a surface: hit point, outward unit normal, and tangent basis `(right, forward)`.
+@derive(Copy, Eq, Show) pub struct SurfaceFrame {
+    pub at: sc.V3
+    pub normal: sc.V3
+    pub right: sc.V3
+    pub forward: sc.V3
+}
+
+/// Build an orthonormal tangent frame `(right, forward, normal)` from outward `normal` and a reference `up` direction,
+/// then spin `(right, forward)` around `normal` by `spin_deg` degrees.
+pub fn frame_from_normal(at: sc.V3, normal: sc.V3, up: sc.V3, spin_deg: f64) -> sc.spatial.SurfaceFrame {
+    let n = if normal.len_sq() > 1e-18 { normal.normalized() } else { sc.AXIS_Z }
+    let ref_up = if up.len_sq() > 1e-18 { up.normalized() } else { sc.AXIS_Z }
+    let f = ref_up.sub(n.scale(n.dot(ref_up)))
+    if f.len_sq() <= 1e-12 {
+        let alt = if std.f64.abs(n.z) < 0.9 { sc.AXIS_Z } else { sc.AXIS_Y }
+        f = alt.sub(n.scale(n.dot(alt)))
+    }
+    let fwd = f.normalized()
+    let right = fwd.cross(n).normalized()
+    if std.f64.abs(spin_deg) > 1e-12 {
+        let a = sc.radians(spin_deg)
+        let (c, s) = (std.f64.cos(a), std.f64.sin(a))
+        let r2 = right.scale(c).add_scaled(fwd, s)
+        let f2 = fwd.scale(c).add_scaled(right, -s)
+        return sc.spatial.SurfaceFrame { at, normal: n, right: r2, forward: f2 }
+    }
+    sc.spatial.SurfaceFrame { at, normal: n, right, forward: fwd }
+}
+
+/// Find the hit point and smooth outward normal on `m` either along ray `(at, dir)` or at the closest point to `at`.
+pub fn mesh_surface_hit(m: sc.Mesh, at: sc.V3, dir: Option<sc.V3>) -> (sc.V3, sc.V3) needs { std.tasks.Tasks } fails { sc.Error } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail sc.err("surface query: target mesh is empty") }
+    let normals = m.corner_normals_parallel()
+    let cuts: Vec<[u64; 3]> = []
+    if dir is .Some(raw_dir) {
+        if raw_dir.len_sq() <= 1e-18 || !raw_dir.is_finite() { fail sc.err("surface query: dir must be non-zero") }
+        let d = raw_dir.normalized()
+        let (best_t, best_p, best_n) = (std.f64.INFINITY, sc.ZERO, sc.AXIS_Z)
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            let cn = normals.of(fi)
+            cuts.clear()
+            if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+            for c in cuts {
+                let (a, b, e) = (m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]])
+                if sc.ray_triangle(at, d, a, b, e) is .Some(h) && h.t >= 0.0 && h.t < best_t {
+                    best_t = h.t
+                    best_p = at.add_scaled(d, h.t)
+                    let w0 = 1.0 - h.u - h.v
+                    let n = cn[c[0]].scale(w0).add_scaled(cn[c[1]], h.u).add_scaled(cn[c[2]], h.v)
+                    best_n = if n.len_sq() > 1e-12 { n.normalized() } else { b.sub(a).cross(e.sub(a)).normalized() }
+                }
+            }
+        }
+        if best_t == std.f64.INFINITY { fail sc.err("surface query: ray from (${sc.num(at.x)}, ${sc.num(at.y)}, ${sc.num(at.z)}) misses the surface") }
+        return (best_p, best_n)
+    }
+    // Nearest point on skin.
+    let (best_d2, best_p, best_n) = (std.f64.INFINITY, sc.ZERO, sc.AXIS_Z)
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        let cn = normals.of(fi)
+        cuts.clear()
+        if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+        for c in cuts {
+            let (a, b, e) = (m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]])
+            let q = sc.closest_on_triangle(at, a, b, e)
+            let d2 = q.sub(at).len_sq()
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_p = q
+                let (u, v) = barycentric_on(q, a, b, e)
+                let w0 = 1.0 - u - v
+                let n = cn[c[0]].scale(w0).add_scaled(cn[c[1]], u).add_scaled(cn[c[2]], v)
+                best_n = if n.len_sq() > 1e-12 { n.normalized() } else { b.sub(a).cross(e.sub(a)).normalized() }
+            }
+        }
+    }
+    if best_d2 == std.f64.INFINITY { fail sc.err("surface query: target mesh has no faces") }
+    (best_p, best_n)
+}
+
+/// Barycentric weights `(u, v)` of point `p` projected onto triangle `(a, b, c)` (`w0 = 1 - u - v`).
+priv fn barycentric_on(p: sc.V3, a: sc.V3, b: sc.V3, c: sc.V3) -> (f64, f64) {
+    let (v0, v1, v2) = (b.sub(a), c.sub(a), p.sub(a))
+    let (d00, d01, d11) = (v0.dot(v0), v0.dot(v1), v1.dot(v1))
+    let (d20, d21) = (v2.dot(v0), v2.dot(v1))
+    let denom = d00 * d11 - d01 * d01
+    if std.f64.abs(denom) <= 1e-18 { return (1.0 / 3.0, 1.0 / 3.0) }
+    let u = sc.within((d11 * d20 - d01 * d21) / denom, 0.0, 1.0)
+    let v = sc.within((d00 * d21 - d01 * d20) / denom, 0.0, 1.0)
+    if u + v > 1.0 { let s = u + v; (u / s, v / s) } else { (u, v) }
+}
+
+/// Project candidate `start` onto `s = 0` and slide tangentially to minimize `|p - at|`.
+priv fn refine_closest_on_form(s: sc.solid.Solid, at: sc.V3, start: sc.V3) -> Option<sc.V3> {
+    let p = start
+    // First project onto the zero level set.
+    for _ in 0..16 {
+        let f = s.at(p)
+        let g2 = f.g.len_sq()
+        if std.f64.abs(f.d) < 1e-7 { break }
+        if g2 < 1e-18 { return .None }
+        p = p.sub(f.g.scale(f.d / g2))
+    }
+    if std.f64.abs(s.at(p).d) > 1e-3 { return .None }
+    // Slide along the surface tangent plane toward `at` with adaptive step backtracking (handles sharp CSG creases!).
+    let best = p
+    let best_d2 = p.sub(at).len_sq()
+    for _ in 0..24 {
+        let f = s.at(p)
+        let g2 = f.g.len_sq()
+        if g2 < 1e-18 { break }
+        let n = f.g.scale(1.0 / std.f64.sqrt(g2))
+        let to_at = at.sub(p)
+        let tang = to_at.sub(n.scale(to_at.dot(n)))
+        if tang.len_sq() < 1e-14 { break }
+        let improved = false
+        for alpha in [0.75f64, 0.35, 0.15, 0.05] {
+            let cand = p.add_scaled(tang, alpha)
+            for _ in 0..6 {
+                let cf = s.at(cand)
+                let cg2 = cf.g.len_sq()
+                if std.f64.abs(cf.d) < 1e-7 || cg2 < 1e-18 { break }
+                cand = cand.sub(cf.g.scale(cf.d / cg2))
+            }
+            if std.f64.abs(s.at(cand).d) < 1e-3 {
+                let cd2 = cand.sub(at).len_sq()
+                if cd2 < best_d2 - 1e-12 {
+                    best = cand; best_d2 = cd2; p = cand; improved = true; break
+                }
+            }
+        }
+        if !improved { break }
+    }
+    .Some(best)
+}
+
+/// Find the hit point and outward normal on an exact form either along ray `(at, dir)` or at the true nearest surface point to `at`.
+pub fn form_surface_hit(s: sc.solid.Solid, at: sc.V3, dir: Option<sc.V3>) -> (sc.V3, sc.V3) fails { sc.Error } {
+    if dir is .Some(raw_dir) {
+        if raw_dir.len_sq() <= 1e-18 || !raw_dir.is_finite() { fail sc.err("surface query: dir must be non-zero") }
+        let .Some(hit) = s.touch(at, raw_dir.normalized()) else { fail sc.err("surface query: ray from (${sc.num(at.x)}, ${sc.num(at.y)}, ${sc.num(at.z)}) misses the form") }
+        let g = s.at(hit).g
+        return (hit, if g.len_sq() > 1e-18 { g.normalized() } else { raw_dir.neg().normalized() })
+    }
+    let best_p = at
+    let best_d2 = std.f64.INFINITY
+    let consider: fn(Option<sc.V3>, sc.V3, mut sc.V3, mut f64) = { cand, at, mut bp, mut bd2 =>
+        if cand is .Some(q) {
+            let d2 = q.sub(at).len_sq()
+            if d2 < bd2 { bp = q; bd2 = d2 }
+        }
+    }
+    consider(refine_closest_on_form(s, at, at), at, mut best_p, mut best_d2)
+    let bb = s.bounds()
+    let span = if bb.is_valid() { sc.greater(bb.size().len(), 1.0) } else { 100.0 }
+    let f0 = s.at(at)
+    let probe_step = sc.greater(std.f64.abs(f0.d), 0.05 * span)
+    // Probe 26 directions around `at` so interior points & CSG union saddles never get stuck on a farther lobe.
+    for dx in [-1.0f64, 0.0, 1.0] {
+        for dy in [-1.0f64, 0.0, 1.0] {
+            for dz in [-1.0f64, 0.0, 1.0] {
+                if dx == 0.0 && dy == 0.0 && dz == 0.0 { continue }
+                let u = sc.v3(dx, dy, dz).normalized()
+                if f0.d > 1e-6 {
+                    if s.touch(at, u) is .Some(hit) {
+                        consider(refine_closest_on_form(s, at, hit), at, mut best_p, mut best_d2)
+                    }
+                } else {
+                    // Starting inside or on surface: bracket the first outward sign change along `u` and bisect.
+                    let (t_lo, t_hi, found) = (0.0f64, probe_step, false)
+                    let step = sc.greater(0.25 * probe_step, 1e-3)
+                    let t = step
+                    for _ in 0..40 {
+                        if s.at(at.add_scaled(u, t)).d >= 0.0 { t_hi = t; found = true; break }
+                        t_lo = t
+                        t += step
+                        step *= 1.18
+                    }
+                    if found {
+                        for _ in 0..20 {
+                            let tm = 0.5 * (t_lo + t_hi)
+                            if s.at(at.add_scaled(u, tm)).d >= 0.0 { t_hi = tm } else { t_lo = tm }
+                        }
+                        let hit = at.add_scaled(u, 0.5 * (t_lo + t_hi))
+                        consider(refine_closest_on_form(s, at, hit), at, mut best_p, mut best_d2)
+                    }
+                }
+            }
+        }
+    }
+    if best_d2 == std.f64.INFINITY {
+        // Fallback: shoot ray toward form bounds center.
+        if bb.is_valid() {
+            let to_c = bb.center().sub(at)
+            if to_c.len_sq() > 1e-12 {
+                if s.touch(at, to_c.normalized()) is .Some(hit) {
+                    consider(refine_closest_on_form(s, at, hit), at, mut best_p, mut best_d2)
+                }
+            }
+        }
+    }
+    if best_d2 == std.f64.INFINITY { fail sc.err("surface query: could not project (${sc.num(at.x)}, ${sc.num(at.y)}, ${sc.num(at.z)}) onto form surface") }
+    let g = s.at(best_p).g
+    (best_p, if g.len_sq() > 1e-18 { g.normalized() } else { sc.AXIS_Z })
+}
+
+/// Transform a mesh so its local `+Z` aligns with `frame.normal`, `+Y` with `frame.forward`, `+X` with `frame.right`,
+/// and its `anchor` (`"base"`, `"center"`, or `"top"`) sits at `frame.at + offset * frame.normal`.
+pub fn mount_mesh(mut m: sc.Mesh, frame: sc.spatial.SurfaceFrame, offset: f64, anchor: str) fails { sc.Error } {
+    let bb = m.aabb()
+    if !bb.is_valid() { fail sc.err("mount: mesh is empty") }
+    let z_ref = match anchor {
+        "base" | "bottom" => bb.min.z
+        "center" | "centre" => bb.center().z
+        "top" => bb.max.z
+        _ => fail sc.err("mount: anchor must be 'base', 'center' or 'top' (got '$anchor')")
+    }
+    let dest = frame.at.add_scaled(frame.normal, offset)
+    let rot = sc.M3.from_columns(frame.right, frame.forward, frame.normal)
+    m.translate(sc.v3(0.0, 0.0, -z_ref))
+    m.rotate(rot)
+    m.translate(dest)
+}

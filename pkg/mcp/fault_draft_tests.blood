@@ -1,0 +1,170 @@
+namespace sc.mcp
+
+priv const FOLDED_SHEET: str = """
+    units("mm")
+    _rows = [
+        [(0, 0, 0), (40, 0, 0), (80, 0, 0)],
+        [(0, 40, 0), (40, 40, 0), (80, 40, 0)],
+        [(0, 10, 2), (40, 10, 2), (80, 10, 2)]
+    ]
+    folded = sheet(_rows, thickness=12, smooth=false)
+"""
+
+test "strict eval rollback returns a two-panel magenta fault close-up PNG" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = Engine.new(sc.stdio.Rules {})
+        let args = std.json.Value.parse("{\"code\": ${std.json.encode(FOLDED_SHEET)}, \"inline\": true}") ?? .Null
+        let said = e.call("eval", args)
+        std.test.assert_eq("strict eval fails on folded sheet", said.bad, true)
+        std.test.assert_eq("error mentions magenta highlight (${said.text})", said.text.contains("magenta"), true)
+        std.test.assert_eq("diagnostic picture attached", said.pictures.len(), 1)
+        std.test.assert_eq("two-panel width", said.pictures[0].width, 768)
+        std.test.assert_eq("panel height", said.pictures[0].height, 384)
+        std.test.assert_eq("png bytes non-empty", said.pictures[0].bytes.len() > 2000, true)
+        // Scene rolled back cleanly: no parts remain.
+        let insp = e.call("inspect", std.json.Value.parse("{}") ?? .Null)
+        std.test.assert_eq("scene rolled back", insp.text.contains("folded"), false)
+    }
+}
+
+test "draft mode keeps folded sheet for sculpting with clear draft banner and warnings" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = Engine.new(sc.stdio.Rules {})
+        let args = std.json.Value.parse("{\"code\": ${std.json.encode(FOLDED_SHEET)}, \"draft\": true, \"inline\": false}") ?? .Null
+        let said = e.call("eval", args)
+        std.test.assert_eq("draft eval succeeds (${said.text})", said.bad, false)
+        std.test.assert_eq("reports DRAFT MODE (${said.text})", said.text.contains("DRAFT MODE"), true)
+        std.test.assert_eq("still reports self-intersecting warning (${said.text})", said.text.contains("self-intersecting") || said.text.contains("WARN"), true)
+
+        // Conflicting draft=true and strict=true is rejected cleanly.
+        let clash = e.call("eval", std.json.Value.parse("{\"code\": \"a = box(10, 10, 10)\", \"draft\": true, \"strict\": true}") ?? .Null)
+        std.test.assert_eq("draft+strict rejected", clash.bad, true)
+    }
+}
+
+test "fault_picture highlights offending faces in vivid magenta" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = sc.script.Stage.on(sc.scene.Scene.new())
+        st.scene.strict_manifold = true
+        let _ = try st.eval(sc.lang.TABLE, .Pipe, FOLDED_SHEET)
+        let .Some(f) = st.last_fault else { std.test.assert_eq("last_fault captured", false, true); return }
+        let fv = sc.render.fault_picture(f, 256)?
+        std.test.assert_eq("found offending faces (${fv.bad_faces})", fv.bad_faces > 0, true)
+        let magenta_px = 0u64
+        for i in 0..(fv.picture.w * fv.picture.h) {
+            let (r, g, b) = (fv.picture.rgba[4 * i].to_i64(), fv.picture.rgba[4 * i + 1].to_i64(), fv.picture.rgba[4 * i + 2].to_i64())
+            if r > 150 && b > 100 && g < 100 { magenta_px += 1 }
+        }
+        std.test.assert_eq("magenta pixels rendered ($magenta_px)", magenta_px > 20, true)
+    }
+}
+
+test "cache soundness: tag edits, emissive/pattern edits, rollback non-poisoning, draft export gate, and winding fault PNG" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = Engine.new(sc.stdio.Rules {})
+        // Identical geometry with tag "red" moved from top to bottom must not return a stale cached bevel.
+        let f_base = "facets([(-10,-10,-10),(10,-10,-10),(10,10,-10),(-10,10,-10),(-10,-10,10),(10,-10,10),(10,10,10),(-10,10,10)],[[4,5,6,7],[0,3,2,1],[0,1,5,4],[2,3,7,6],[3,0,4,7],[1,2,6,5]],"
+        let c1 = "units(\"mm\")\np = ${f_base}tags=[\"red\",\"blue\",\"front\",\"back\",\"left\",\"right\"]) | bevel(\"on:red\", 2, segs=2)"
+        let c2 = "units(\"mm\")\np = ${f_base}tags=[\"blue\",\"red\",\"front\",\"back\",\"left\",\"right\"]) | bevel(\"on:red\", 2, segs=2)"
+        let c3 = "units(\"mm\")\np = ${f_base}tags=[\"gold\",\"tin\",\"front\",\"back\",\"left\",\"right\"]) | bevel(\"on:red\", 2, segs=2)"
+        let r1 = e.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(c1)}, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("first tagged bevel ok (${r1.text})", r1.bad, false)
+        // Verify top (z=+10) was beveled in r1 (no vertices at x=10,z=10 corner) and bottom (z=-10) was NOT beveled.
+        let p1 = e.stage.scene.get_part("p")?
+        let top_corners_1 = [v for v in p1.verts if std.f64.abs(v.z - 10.0) < 0.01 && std.f64.abs(v.x) > 9.5].len()
+        std.test.assert_eq("r1 beveled top corners", top_corners_1, 0)
+        // Move tag "red" to bottom -> warm bevel must round bottom (z=-10) and keep top (z=+10) sharp!
+        let r2 = e.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(c2)}, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("moved tag bevel ok (${r2.text})", r2.bad, false)
+        let p2 = e.stage.scene.get_part("p")?
+        let top_corners_2 = [v for v in p2.verts if std.f64.abs(v.z - 10.0) < 0.01 && std.f64.abs(v.x) > 9.5].len()
+        let bot_corners_2 = [v for v in p2.verts if std.f64.abs(v.z + 10.0) < 0.01 && std.f64.abs(v.x) > 9.5].len()
+        std.test.assert_eq("r2 kept top sharp ($top_corners_2)", top_corners_2 >= 4, true)
+        std.test.assert_eq("r2 beveled bottom ($bot_corners_2)", bot_corners_2, 0)
+        // Removing tag "red" must FAIL warm (no stale cache hit bypassing selector error)!
+        let r3 = e.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(c3)}, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("missing tag bevel fails warm (no stale hit)", r3.bad, true)
+
+        // Emissive/pattern edits on a cut mesh update warm, and a failed eval does not poison the cache.
+        let _ = e.call("eval", std.json.Value.parse("{\"code\": \"units(\\\"mm\\\")\\na = box(20,20,10) | mat(\\\"m\\\", (0.1,0.1,0.1)) | cut(cyl(3,20))\\nassert false\", \"inline\": false}") ?? .Null)
+        let r4 = e.call("eval", std.json.Value.parse("{\"code\": \"units(\\\"mm\\\")\\na = box(20,20,10) | mat(\\\"m\\\", (0.1,0.1,0.1), emissive=(0.9,0.2,0.1), pattern=\\\"hex\\\") | cut(cyl(3,20))\", \"inline\": false}") ?? .Null)
+        std.test.assert_eq("post-rollback emissive cut ok (${r4.text})", r4.bad, false)
+        let am = e.stage.scene.get_part("a")?
+        std.test.assert_eq("emissive preserved warm", am.materials[0].emissive[0] > 0.5, true)
+        std.test.assert_eq("pattern preserved warm", am.materials[0].pattern, "hex")
+
+        // Draft folded sheet plus strict unrelated box still flags faulty draft part and strict export refuses.
+        let e2 = Engine.new(sc.stdio.Rules {})
+        let d1 = e2.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(FOLDED_SHEET)}, \"draft\": true, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("draft fold kept", d1.bad, false)
+        let d2 = e2.call("eval", std.json.Value.parse("{\"code\": \"other = box(10,10,10)\", \"strict\": true, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("strict unrelated part ok", d2.bad, false)
+        let insp2 = e2.call("inspect", std.json.Value.parse("{}") ?? .Null)
+        std.test.assert_eq("inspect unfinished names faulty draft part (${insp2.text})", insp2.text.contains("folded"), true)
+        let exp_strict = e2.call("export", std.json.Value.parse("{\"path\": \"out.stl\", \"scene\": true, \"strict\": true}") ?? .Null)
+        std.test.assert_eq("strict export blocks faulty draft scene", exp_strict.bad, true)
+
+        // Undo invalidates cached script so check solve refuses instead of resurrecting an undone part.
+        let _ = e2.call("tx", std.json.Value.parse("{\"action\": \"undo\"}") ?? .Null)
+        let slv = e2.call("check", std.json.Value.parse("{\"kind\": \"solve\", \"with\": {\"vars\": {\"w\": [1, 5]}}}") ?? .Null)
+        std.test.assert_eq("check solve refused after undo", slv.bad, true)
+
+        // Inconsistent-winding mesh renders magenta fault pixels.
+        let bad_w = sc.prim.box(10.0, 10.0, 10.0, 1)
+        bad_w.faces[0].ring.reverse()
+        let fv = sc.render.fault_picture(sc.render.Fault { part: "flip", reason: "inconsistent winding", mesh: bad_w, unit: "mm" }, 256)?
+        std.test.assert_eq("winding fault marks offending faces (${fv.bad_faces})", fv.bad_faces >= 2, true)
+
+        // Updating a named camera's roll (`up=(1,0,0)`) replaces the camera and invalidates carve cache.
+        let e_roll = Engine.new(sc.stdio.Rules {})
+        let roll0 = "units(\"mm\")\ncamera((0,-300,0),(0,0,0),name=\"cf\",size=(320,320),fov=30)\ncamera((300,0,0),(0,0,0),name=\"cs\",size=(320,320),fov=30)\nhull = carve([(\"cf\",[(90,112),(230,112),(230,208),(90,208)]),(\"cs\",[(102,111),(218,111),(218,209),(102,209)])],res=32)"
+        let roll1 = "units(\"mm\")\ncamera((0,-300,0),(0,0,0),name=\"cf\",up=(1,0,0),size=(320,320),fov=30)\ncamera((300,0,0),(0,0,0),name=\"cs\",size=(320,320),fov=30)\nhull = carve([(\"cf\",[(90,112),(230,112),(230,208),(90,208)]),(\"cs\",[(102,111),(218,111),(218,209),(102,209)])],res=32)"
+        let er0 = e_roll.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(roll0)}, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("roll0 ok", er0.bad, false)
+        let w0 = e_roll.stage.scene.get_part("hull")?.aabb().size().x
+        let er1 = e_roll.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(roll1)}, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("roll1 warm ok", er1.bad, false)
+        let w1 = e_roll.stage.scene.get_part("hull")?.aabb().size().x
+        std.test.assert_eq("roll1 warm width changed from ~76 to ~52 (w0=$w0, w1=$w1)", w0 > 68.0 && w1 < 58.0, true)
+
+        // Cramped bevel MCP eval attaches magenta close-up PNG when inline=true, AND replays it on warm cache hit!
+        let e3 = Engine.new(sc.stdio.Rules {})
+        let cramped_code = "units(\"mm\")\np = box(40,20,1) | bevel(all, 4, segs=2)"
+        let normal_code = "units(\"mm\")\np = box(32,20,16) | bevel(all, 1.5, segs=2)"
+        let cb = e3.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(cramped_code)}, \"inline\": true}") ?? .Null)
+        std.test.assert_eq("cramped bevel eval succeeds with warning", cb.bad, false)
+        std.test.assert_eq("cramped bevel warns with smooth=true hint (${cb.text})", cb.text.contains("smooth=true"), true)
+        std.test.assert_eq("cramped bevel attaches quality close-up PNG", cb.pictures.len() >= 2, true)
+        let nb = e3.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(normal_code)}, \"inline\": true}") ?? .Null)
+        std.test.assert_eq("normal bevel quiet", nb.bad, false)
+        let cb2 = e3.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(cramped_code)}, \"inline\": true}") ?? .Null)
+        std.test.assert_eq("warm cached cramped bevel replays quality close-up PNG (${cb2.pictures.len()})", cb2.pictures.len() >= 2, true)
+        // Simple usage errors (negative width / missing tag) must NOT attach empty zero-magenta fault images!
+        let neg_err = e3.call("eval", std.json.Value.parse("{\"code\": \"units(\\\"mm\\\")\\np = box(10,10,10) | bevel(all, -1)\", \"inline\": true}") ?? .Null)
+        std.test.assert_eq("negative bevel rejects without spurious fault PNG", neg_err.bad && neg_err.pictures.is_empty(), true)
+        // Malformed MCP check solve targets object AND explicit null targets/weight must be rejected!
+        let bad_tgt = e3.call("check", std.json.Value.parse("{\"kind\": \"solve\", \"with\": {\"script\": \"units(\\\"mm\\\")\\nw = 10\\np = box(w,10,10)\", \"vars\": {\"w\": [5, 20]}, \"targets\": {\"p\": {\"bogus\": 12}}}}") ?? .Null)
+        std.test.assert_eq("malformed MCP solve targets rejected", bad_tgt.bad, true)
+        let null_tgt = e3.call("check", std.json.Value.parse("{\"kind\": \"solve\", \"with\": {\"script\": \"units(\\\"mm\\\")\\nw = 10\\np = box(w,10,10)\", \"vars\": {\"w\": [5, 20]}, \"targets\": null}}") ?? .Null)
+        std.test.assert_eq("explicit null targets rejected", null_tgt.bad, true)
+        let null_wt = e3.call("check", std.json.Value.parse("{\"kind\": \"solve\", \"with\": {\"script\": \"units(\\\"mm\\\")\\nw = 10\\np = box(w,10,10)\", \"vars\": {\"w\": [5, 20]}, \"targets\": [{\"part\":\"p\",\"metric\":\"size_x\",\"value\":12,\"weight\":null}]}}") ?? .Null)
+        std.test.assert_eq("explicit null target weight rejected", null_wt.bad, true)
+
+        // Undo/rollback plus cached smooth bevel must never collide op_ids and deform cube dimensions.
+        let b2a = "units(\"mm\")\n_l = box(1,2,3)\n_r = box(4,5,6)\na = box(100,100,100) | bevel(top_rim,10,smooth=true)"
+        let b2b = "units(\"mm\")\na = box(100,100,100) | bevel(top_rim,10,smooth=true) | bevel(bottom_rim,40,smooth=true)"
+        let eu = Engine.new(sc.stdio.Rules {})
+        let _ = eu.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(b2a)}, \"inline\": false}") ?? .Null)
+        let _ = eu.call("tx", std.json.Value.parse("{\"action\": \"undo\"}") ?? .Null)
+        let ru = eu.call("eval", std.json.Value.parse("{\"code\": ${std.json.encode(b2b)}, \"inline\": false}") ?? .Null)
+        std.test.assert_eq("post-undo double smooth bevel ok", ru.bad, false)
+        let sz_u = eu.stage.scene.get_part("a")?.aabb().size()
+        std.test.assert_eq("post-undo cube stays exact 100x100x100 (got ${sz_u.x}x${sz_u.y}x${sz_u.z})",
+            std.f64.abs(sz_u.x - 100.0) < 0.01 && std.f64.abs(sz_u.y - 100.0) < 0.01 && std.f64.abs(sz_u.z - 100.0) < 0.01, true)
+
+        // Blocked clamp=false on 40x20x2.5 plate highlights magenta pixels where edge midpoints touch incident faces.
+        let ep = Engine.new(sc.stdio.Rules {})
+        let rp = ep.call("eval", std.json.Value.parse("{\"code\": \"units(\\\"mm\\\")\\na = box(40,20,2.5) | bevel(top_rim,4,smooth=true,clamp=false)\", \"inline\": true}") ?? .Null)
+        std.test.assert_eq("plate clamp=false blocked with fault PNG", rp.bad && rp.pictures.len() == 1, true)
+    }
+}

@@ -5,38 +5,69 @@ fn Stage.op_sheet(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tas
     let op = st.scene.next_op()
     let .Grid(grid) = a.bound("rows")? else { fail sc.lang.bad("internal: sheet() without rows") }
     let wrap = a.flag("wrap_u")?
-    let (given, steps, shift) = (grid.clone(), 1u64, a.num("shift")?)
+    let is_smooth = a.flag("smooth")?
+    let is_open = a.flag("open")?
+    let thickness = a.num("thickness")?
+    let has_within = a.has("within")
+    let within_val = if has_within { a.num("within")? } else { -1.0 }
+    if !is_smooth && has_within { fail sc.lang.bad("${a.ctx}: within= is for a smooth surface; add smooth=true") }
+    let (given, steps, shift) = (grid.clone(), if is_smooth { a.count("steps")? } else { 1u64 }, a.num("shift")?)
+    let cache_key = ""
+    if is_smooth {
+        let h = 0xcbf29ce484222325u64
+        h = hash_u64(h, if wrap { 1 } else { 0 })
+        h = hash_u64(h, if is_open { 2 } else { 0 })
+        h = hash_u64(h, if has_within { 4 } else { 0 })
+        h = hash_u64(h, steps)
+        h = hash_f64(h, thickness)
+        h = hash_f64(h, shift)
+        h = hash_f64(h, within_val)
+        h = hash_u64(h, given.len())
+        for row in given {
+            h = hash_u64(h, row.len())
+            for pt in row { h = hash_v3(h, pt) }
+        }
+        cache_key = "sheet:$h"
+        if st.cache_get(cache_key, op) is .Some((cached, note_opt)) {
+            if note_opt is .Some(note) {
+                if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
+            }
+            return st.placed(a, op, move cached)?
+        }
+    }
     let grid = grid.clone()
     let round: Option<sc.prim.Creases> = .None
-    if a.flag("smooth")? {
-        steps = a.count("steps")?
-        if a.has("within") {
-            let limit = a.num("within")?
-            let fair = said(try sc.prim.fair_grid(given, limit, wrap))?
+    let cached_note: Option<str> = .None
+    if is_smooth {
+        if has_within {
+            let fair = said(try sc.prim.fair_grid(given, within_val, wrap))?
             // Many parts are often cut from one sheet. What is said of it is said once.
-            let note = evened(limit, fair, given)
+            let note = evened(within_val, fair, given)
+            cached_note = .Some(note.clone())
             if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
             grid = fair.grid.clone()
         } else {
             let slid = sc.prim.slid_points(given, wrap)
             if !slid.is_empty() {
                 let note = swinging(slid, given)
+                cached_note = .Some(note.clone())
                 if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
             }
         }
         round = .Some(sc.prim.creases_of(grid, steps, wrap))
         grid = said(try sc.prim.smooth_grid(grid, steps, wrap))?
-    } else if a.has("within") { fail sc.lang.bad("${a.ctx}: within= is for a smooth surface; add smooth=true") }
+    }
     let level = grid.clone()
     if shift != 0.0 { grid = said(try sc.prim.shifted_grid(grid, shift, wrap))? }
-    let m = if a.flag("open")? { said(try sc.prim.sheet_open(grid, wrap, op, round))? } else {
-        said(try sc.prim.sheet(level, a.num("thickness")?, wrap, op, round, shift))?
+    let m = if is_open { said(try sc.prim.sheet_open(grid, wrap, op, round))? } else {
+        said(try sc.prim.sheet(level, thickness, wrap, op, round, shift))?
     }
-    if !a.flag("open")? {
+    if !is_open {
         // Its thickness was given, so a check need not doubt it.
         said(try m.add_intent("sheet"))?
-        st.look_for_folds(a, m, given, grid, Bent { grid: move level, shift, thickness: a.num("thickness")?, wrap })
+        st.look_for_folds(a, m, given, grid, Bent { grid: move level, shift, thickness, wrap })
     }
+    if !cache_key.is_empty() && st.crossings.is_empty() { st.cache_put(cache_key, m, cached_note) }
     st.placed(a, op, move m)?
 }
 /// How far a sheet passes beside its points, and which of them seem wrong.
@@ -263,16 +294,48 @@ fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.task
     if ways != 1 { fail sc.lang.bad("beam: say how it is seen with one of dir=(x,y,z), eye=(x,y,z) and camera=\"name\"") }
     let follow = a.flag("follow")?
     if follow && !a.has("on") { fail sc.lang.bad("beam: follow=true needs on=part, the part whose skin it follows") }
-    let at: Vec<sc.V3> = given.clone()
-    let seen: sc.prim.Seen = if a.has("dir") { .Along(a.point("dir")?) } else if a.has("eye") { .From(a.point("eye")?) } else {
+    if flat && !a.has("camera") { fail sc.lang.bad("beam: the points need three numbers (x, y, z). Two are pixels, which go with camera=") }
+    let width: Option<f64> = if a.has("width") { .Some(a.num("width")?) } else { .None }
+    let reach = sc.prim.Reach { before: if a.has("before") { .Some(a.num("before")?) } else { .None }, behind: if a.has("behind") { .Some(a.num("behind")?) } else { .None } }
+
+    // Pre-hash all beam inputs BEFORE `places_seen` raycasting so unchanged beams on complex skins hit cache immediately.
+    let bmh = hash_u64(hash_u64(hash_u64(0xcbf29ce484222325u64, given.len()), if flat { 1 } else { 0 }), if follow { 1 } else { 0 })
+    for p in given { bmh = hash_v3(bmh, p) }
+    if width is .Some(w) { bmh = hash_f64(hash_u64(bmh, 3), w) }
+    if reach.before is .Some(b) { bmh = hash_f64(hash_u64(bmh, 4), b) }
+    if reach.behind is .Some(b) { bmh = hash_f64(hash_u64(bmh, 5), b) }
+    let cam_opt: Option<sc.export.Camera> = if a.has("camera") {
         let name = a.text("camera")?
         let .Some(i) = st.scene.now.cameras.find_index({ c => c.name == name }) else {
             let known = [c.name.clone() for c in st.scene.now.cameras]
             fail sc.lang.bad("beam: no camera is called '$name' above this line (${if known.is_empty() { "there is none: camera(name=\"$name\", eye=, target=, up=, fov=, size=) adds one" } else { "there are: ${std.text.join(known, ", ")}" }})")
         }
         let c = st.scene.now.cameras[i].clone()
+        bmh = hash_f64(hash_v3(hash_v3(hash_v3(hash_u64(bmh, 10), c.eye), c.target), c.up), c.fov_deg)
+        if c.size is .Some((sw, sh)) { bmh = hash_f64(hash_f64(bmh, sw), sh) }
+        .Some(move c)
+    } else if a.has("dir") {
+        bmh = hash_v3(hash_u64(bmh, 11), a.point("dir")?)
+        .None
+    } else {
+        bmh = hash_v3(hash_u64(bmh, 12), a.point("eye")?)
+        .None
+    }
+    if a.has("on") {
+        for id in a.meshes("on")?.view_of() { bmh = hash_u64(bmh, hash_mesh(st.scene.held(id))) }
+    }
+    let bmkey = "beam:$bmh"
+    if st.cache_get(bmkey, op) is .Some((cached, note)) {
+        if note is .Some(warn_txt) { for wl in warn_txt.lines() { if !wl.is_empty() { st.scene.warnings.push("${line_of(a)}: $wl") } } }
+        return st.give(move cached)
+    }
+
+    let bwarns: Vec<str> = []
+    let at: Vec<sc.V3> = given.clone()
+    let seen: sc.prim.Seen = if a.has("dir") { .Along(a.point("dir")?) } else if a.has("eye") { .From(a.point("eye")?) } else {
+        let c = cam_opt ?? { fail sc.lang.bad("internal: missing camera") }
         if flat {
-            let .Some(picture) = c.size else { fail sc.lang.bad("beam: camera '$name' does not know how large its picture is, so pixels say nothing. Give it size=(width, height)") }
+            let .Some(picture) = c.size else { fail sc.lang.bad("beam: camera '${c.name}' does not know how large its picture is, so pixels say nothing. Give it size=(width, height)") }
             if !a.has("on") { fail sc.lang.bad("beam: pixels need on=part, the part they show, or places (x, y, z) instead") }
             let (wide, high) = picture
             let ahead = c.target.sub(c.eye).normalized()
@@ -304,21 +367,136 @@ fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.task
                 }
                 if shown { next += 1 }
             }
-            if !follow && met.count({ p => p.sine < sc.prim.EDGE_ON }) > met.len() / 2 { st.scene.warnings.push("${line_of(a)}: $EDGE_ON_WHY") }
+            if !follow && met.count({ p => p.sine < sc.prim.EDGE_ON }) > met.len() / 2 {
+                st.scene.warnings.push("${line_of(a)}: $EDGE_ON_WHY")
+                bwarns.push(EDGE_ON_WHY.clone())
+            }
             if !astray.is_empty() {
                 let few = std.text.join(astray[0..std.num.min(astray.len(), 6)].to_vec(), ", ")
-                st.scene.warnings.push("${line_of(a)}: ${astray.len()} of ${given.len()} pixels show a place far away from what the others show: $few${if astray.len() > 6 { " .." } else { "" }}. They are taken to be as deep as the others. Look whether the outline slips past an edge there")
+                let wt = "${astray.len()} of ${given.len()} pixels show a place far away from what the others show: $few${if astray.len() > 6 { " .." } else { "" }}. They are taken to be as deep as the others. Look whether the outline slips past an edge there"
+                st.scene.warnings.push("${line_of(a)}: $wt")
+                bwarns.push(move wt)
             }
         }
         .From(c.eye)
     }
-    if flat && !a.has("camera") { fail sc.lang.bad("beam: the points need three numbers (x, y, z). Two are pixels, which go with camera=") }
-    let width: Option<f64> = if a.has("width") { .Some(a.num("width")?) } else { .None }
-    if flat && width.is_none() && tangled([sc.v2(p.x, p.y) for p in given]) is .Some(why) { st.scene.warnings.push("${line_of(a)}: $why. What lies between two crossings is left out") }
-    let reach = sc.prim.Reach { before: if a.has("before") { .Some(a.num("before")?) } else { .None }, behind: if a.has("behind") { .Some(a.num("behind")?) } else { .None } }
-    if !follow { return st.give(said(try sc.prim.beam(at, seen, width, reach, op))?) }
+    if flat && width.is_none() && tangled([sc.v2(p.x, p.y) for p in given]) is .Some(why) {
+        let wt = "$why. What lies between two crossings is left out"
+        st.scene.warnings.push("${line_of(a)}: $wt")
+        bwarns.push(move wt)
+    }
+    if !follow {
+        let m = said(try sc.prim.beam(at, seen, width, reach, op))?
+        let bnote: Option<str> = if bwarns.is_empty() { .None } else { .Some(std.text.join(bwarns, "\n")) }
+        st.cache_put(bmkey, m, bnote)
+        return st.give(move m)
+    }
     let made = said(try sc.prim.beam_on(at, seen, width, reach, [st.scene.held(id) for id in a.meshes("on")?.view_of()], op))?
-    if made.drop is .Some(d) { st.scene.warnings.push("${line_of(a)}: the skin under it drops by ${sc.render.length_text(d.0, 0.01 * d.0)} ${st.scene.now.unit.symbol()} at ${sc.render.point_text(d.1, 0.01 * d.0)}, more than the beam is deep, so it has a wall there from one side to the other. End it at that edge, or make one for each side") }
-    if made.edge_on > 0.25 { st.scene.warnings.push("${line_of(a)}: $EDGE_ON_WHY") }
+    if made.drop is .Some(d) {
+        let wt = "the skin under it drops by ${sc.render.length_text(d.0, 0.01 * d.0)} ${st.scene.now.unit.symbol()} at ${sc.render.point_text(d.1, 0.01 * d.0)}, more than the beam is deep, so it has a wall there from one side to the other. End it at that edge, or make one for each side"
+        st.scene.warnings.push("${line_of(a)}: $wt")
+        bwarns.push(move wt)
+    }
+    if made.edge_on > 0.25 {
+        st.scene.warnings.push("${line_of(a)}: $EDGE_ON_WHY")
+        bwarns.push(EDGE_ON_WHY.clone())
+    }
+    let bnote: Option<str> = if bwarns.is_empty() { .None } else { .Some(std.text.join(bwarns, "\n")) }
+    st.cache_put(bmkey, made.mesh, bnote)
     st.give(made.mesh.clone())
+}
+
+fn Stage.op_carve(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.sys.Fs, std.tasks.Tasks } fails { sc.lang.Error } {
+    let op = st.scene.next_op()
+    let .Raw(raw_views) = a.bound("views")? else { fail sc.lang.bad("carve: views must be a list of (camera_name, polygon_or_photo) pairs") }
+    let .List(items) = raw_views else { fail sc.lang.bad("carve: views must be a list of (camera_name, polygon_or_photo) pairs") }
+    if items.len() < 2 { fail sc.lang.bad("carve: give at least 2 (camera_name, polygon_or_photo) views") }
+    let views: Vec<sc.prim.CarveView> = []
+    for item in items {
+        let .List(pair) = item else { fail sc.lang.bad("carve: each view must be (camera_name, [(px,py),...] or \"photo.png\")") }
+        if pair.len() != 2 { fail sc.lang.bad("carve: each view must be a 2-tuple (camera_name, silhouette)") }
+        let .Str(cam_name) = pair[0] else { fail sc.lang.bad("carve: first element of each view must be a camera name string") }
+        let .Some(ci) = st.scene.now.cameras.find_index({ c => c.name == cam_name }) else {
+            let known = [c.name.clone() for c in st.scene.now.cameras]
+            fail sc.lang.bad("carve: no camera is called '$cam_name' above this line (${if known.is_empty() { "none defined" } else { std.text.join(known, ", ") }})")
+        }
+        let cam = st.scene.now.cameras[ci].clone()
+        let (poly, pw, ph, from_photo): (Vec<(f64, f64)>, u64, u64, bool) = match pair[1] {
+            .Str(path) => {
+                let bytes = st.asset(path.clone())?
+                let pix = said(try sc.picture_pixels(bytes))?
+                let ring = said(try sc.render.outline_of(pix))?
+                (ring, pix.width, pix.height, true)
+            }
+            .List(pts) => {
+                let .Some(sz) = cam.size else { fail sc.lang.bad("carve: camera '$cam_name' needs size=(width, height) when given pixel points") }
+                let out: Vec<(f64, f64)> = []
+                for pt in pts {
+                    let .List(xy) = pt else { fail sc.lang.bad("carve: silhouette points must be (px, py) pairs") }
+                    if xy.len() != 2 { fail sc.lang.bad("carve: silhouette points must be (px, py) pairs") }
+                    let (.Num(x), .Num(y)) = (xy[0].clone(), xy[1].clone()) else { fail sc.lang.bad("carve: silhouette coordinates must be numbers") }
+                    out.push((x, y))
+                }
+                (out, sz.0.to_u64(), sz.1.to_u64(), false)
+            }
+            _ => fail sc.lang.bad("carve: second element of each view must be a list of (px, py) pixel points or a photo path")
+        }
+        let pose = said(try sc.render.pose_of_camera(sc.render.Camera { eye: cam.eye.to_array(), target: cam.target.to_array(), up: cam.up.to_array(), width: pw, height: ph, fov_y_degrees: .Some(cam.fov_deg) }, pw, ph))?
+        views.push(sc.prim.CarveView { pose, polygon: move poly, width: pw, height: ph, from_photo, target: cam.target })
+    }
+    let hint: Option<sc.Aabb> = if a.has("box") {
+        let pts = a.points("box")?
+        if pts.len() < 2 { fail sc.lang.bad("carve: box= needs at least 2 points [(x0,y0,z0), (x1,y1,z1)]") }
+        .Some(sc.Aabb.of(pts.view_of()))
+    } else { .None }
+    let res = a.count("res")?
+    let do_smooth = a.flag("smooth")?
+    let ch = 0xcbf29ce484222325u64
+    ch = hash_u64(ch, res)
+    ch = hash_u64(ch, if do_smooth { 1 } else { 0 })
+    if hint is .Some(b) { ch = hash_v3(hash_v3(ch, b.min), b.max) }
+    for v in views {
+        ch = hash_f64(hash_f64(hash_f64(hash_f64(hash_f64(ch, v.pose.turn), v.pose.tilt), v.pose.scale), v.pose.roll), v.pose.lens)
+        ch = hash_f64(hash_f64(hash_f64(hash_f64(ch, v.pose.x), v.pose.y), v.pose.mid[0]), v.pose.mid[1])
+        ch = hash_v3(hash_u64(hash_u64(hash_u64(ch, v.width), v.height), if v.from_photo { 1 } else { 0 }), v.target)
+        ch = hash_u64(ch, v.polygon.len())
+        for pt in v.polygon { ch = hash_f64(hash_f64(ch, pt.0), pt.1) }
+    }
+    let key = "carve:$ch"
+    if st.cache_get(key, op) is .Some((cached, _)) { return st.placed(a, op, move cached)? }
+    let m = said(try sc.prim.carve(views, res, hint, do_smooth, op))?
+    st.cache_put(key, m, .None)
+    st.placed(a, op, move m)?
+}
+
+fn Stage.op_rim(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
+    let op = st.scene.next_op()
+    let .Curve { points: given, flat } = a.bound("points")? else { fail sc.lang.bad("internal: rim() without points") }
+    let target = st.scene.held(a.mesh("on")?)
+    let at: Vec<sc.V3> = given.clone()
+    let dir: Option<sc.V3> = if a.has("dir") { .Some(a.point("dir")?) } else { .None }
+    let missed = 0u64
+    if a.has("camera") {
+        let name = a.text("camera")?
+        let .Some(i) = st.scene.now.cameras.find_index({ c => c.name == name }) else { fail sc.lang.bad("rim: no camera is called '$name' above this line") }
+        let c = st.scene.now.cameras[i].clone()
+        let .Some(picture) = c.size else { fail sc.lang.bad("rim: camera '$name' needs size=(width, height)") }
+        let (wide, high) = picture
+        let ahead = c.target.sub(c.eye).normalized()
+        let right = ahead.cross(c.up).normalized()
+        let down = ahead.cross(right)
+        let far = 0.5 * high / std.f64.tan(0.5 * sc.radians(c.fov_deg))
+        let rays = [ahead.scale(far).add_scaled(right, p.x - 0.5 * wide).add_scaled(down, p.y - 0.5 * high).normalized() for p in given]
+        let met = sc.prim.places_seen([target], c.eye, rays)
+        if met.len() < 2 { fail sc.lang.bad("rim: fewer than 2 curve pixels hit on= from camera '$name'") }
+        if met.len() < given.len() { missed = given.len() - met.len() }
+        at = [p.at for p in met]
+        dir = .None
+    } else if flat {
+        fail sc.lang.bad("rim: 2D pixel points require camera=\"name\"; otherwise give 3D (x, y, z) points")
+    }
+    let profile = a.loop("profile")?.view_of()
+    let m = said(try sc.prim.surface_rim(target, at, profile, a.num("t")?, a.flag("closed")?, dir, a.count("steps")?, a.flag("flip")?, op, a.num("corner")?))?
+    if missed > 0 { st.scene.warnings.push("${line_of(a)}: $missed of ${given.len()} camera pixel(s) missed on= and were skipped") }
+    st.placed(a, op, move m)?
 }

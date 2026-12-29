@@ -1,0 +1,170 @@
+namespace sc.render
+
+/// Make a synthetic RGB photo with a dark circle on a bright ground.
+priv fn circle_photo(w: u64, h: u64, cx: f64, cy: f64, r: f64) -> sc.Pixels {
+    let rgb = Vec.filled(w * h * 3, 240u8)
+    for y in 0..h { for x in 0..w {
+        let d = std.f64.hypot(x.to_f64() - cx, y.to_f64() - cy)
+        if d <= r {
+            let i = (y * w + x) * 3
+            rgb[i] = 28; rgb[i + 1] = 45; rgb[i + 2] = 65
+        }
+    } }
+    sc.Pixels { width: w, height: h, rgb }
+}
+
+test "trace_edge follows a curved circle edge between rough anchors" {
+    provide { std.tasks.PoolTasks } {
+        let photo = circle_photo(240, 240, 120.0, 120.0, 60.0)
+        // Three rough anchors along the top arc of the circle (slightly off the true rim by 3 px).
+        let res = trace_edge(photo, [(63.0, 122.0), (120.0, 57.0), (177.0, 121.0)], false, 36.0, "arc")?
+        assert res.waypoints.len() >= 4
+        assert res.strong_share > 0.7
+        let max_err = 0.0f64
+        for (x, y) in res.curve {
+            let err = std.f64.abs(std.f64.hypot(x - 120.0, y - 120.0) - 60.0)
+            if err > max_err { max_err = err }
+        }
+        std.test.assert_eq("traced curve strayed ${max_err} px from true circle edge", max_err < 3.5, true)
+    }
+}
+
+test "trace_edge closes a contour around a rectangle from four rough corners" {
+    provide { std.tasks.PoolTasks } {
+        let (w, h) = (200u64, 200u64)
+        let rgb = Vec.filled(w * h * 3, 235u8)
+        for y in 50..150u64 { for x in 40..160u64 {
+            let i = (y * w + x) * 3
+            rgb[i] = 20; rgb[i + 1] = 90; rgb[i + 2] = 170
+        } }
+        let photo = sc.Pixels { width: w, height: h, rgb }
+        let res = trace_edge(photo, [(44.0, 54.0), (156.0, 47.0), (163.0, 146.0), (37.0, 153.0)], true, 30.0, "rect")?
+        assert res.strong_share > 0.75
+        assert res.waypoints.len() >= 4
+        assert res.lines[0].contains("traced")
+    }
+}
+
+test "epipolar_guide projects a ray onto photo B and finds the matching 3D corner" {
+    provide { std.tasks.PoolTasks } {
+        let box_mesh = cube(40.0, 0.0, 0.0, 0.0)
+        let parts = [sc.render.Shown { name: "cube", mesh: box_mesh.clone() }]
+        let cam_a = sc.render.Camera { eye: [0.0, -200.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let cam_b = sc.render.Camera { eye: [200.0, 0.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let pose_a = pose_of_camera(cam_a, 320, 240)?
+        let pose_b = pose_of_camera(cam_b, 320, 240)?
+        let pic_b = sc.render.camera_picture([box_mesh], cam_b, .{ mode: .Shaded, aa: false })?
+        let rgb_b = Vec.with_capacity(320 * 240 * 3)
+        for i in 0..320 * 240u64 { rgb_b.push(pic_b.rgba[4 * i]); rgb_b.push(pic_b.rgba[4 * i + 1]); rgb_b.push(pic_b.rgba[4 * i + 2]) }
+        let photo_b = sc.Pixels { width: 320, height: 240, rgb: rgb_b }
+        let target = sc.v3(20.0, -20.0, 20.0)
+        let px_a = pose_a.pixel(target)
+        let expected_b = pose_b.pixel(target)
+        let res = epipolar_guide(parts, pose_a, px_a, pose_b, photo_b, "mm", 800)?
+        assert res.line.len() == 2
+        assert res.picture.w > 0 && res.picture.h > 0
+        let d_line = point_seg_dist(expected_b, res.line[0], res.line[1])
+        std.test.assert_eq("true projection was ${d_line} px off epipolar line", d_line < 1.5, true)
+        assert !res.hits.is_empty()
+        let min_3d = std.f64.INFINITY
+        for h in res.hits { min_3d = sc.lesser(min_3d, h.at.sub(target).len()) }
+        std.test.assert_eq("nearest epipolar hit was ${min_3d} mm from true 3D point", min_3d < 3.0, true)
+    }
+}
+
+test "trace_edge hugs low-contrast dark glass on black without jumping to bright paint or rough clicks" {
+    provide { std.tasks.PoolTasks } {
+        let (w, h) = (360u64, 160u64)
+        let rgb = Vec.filled(w * h * 3, 2u8)
+        for x in 0..w {
+            let xf = x.to_f64()
+            // Gentle roof arch: y_top = 48 + 0.0008 * (x - 180)^2
+            let y_top = 48.0 + 0.0008 * (xf - 180.0) * (xf - 180.0)
+            let y_paint = y_top + 24.0
+            for y in 0..h {
+                let yf = y.to_f64()
+                let idx = (y * w + x) * 3
+                if yf >= y_paint {
+                    // Bright cyan paint below the glass (much higher linear RGB jump!)
+                    rgb[idx] = 55; rgb[idx + 1] = 175; rgb[idx + 2] = 230
+                } else if yf >= y_top {
+                    // Dark glass / carbon against black showroom (only ~22 RGB levels above ground)
+                    rgb[idx] = 24; rgb[idx + 1] = 26; rgb[idx + 2] = 30
+                }
+            }
+        }
+        let photo = sc.Pixels { width: w, height: h, rgb }
+        // Middle anchor intentionally sits 10 px ABOVE the dark windshield in black air!
+        let y0: f64 = 48.0 + 0.0008 * (30.0 - 180.0) * (30.0 - 180.0)
+        let y1: f64 = 48.0 + 0.0008 * (180.0 - 180.0) * (180.0 - 180.0) - 10.0
+        let y2: f64 = 48.0 + 0.0008 * (330.0 - 180.0) * (330.0 - 180.0)
+        let res = trace_edge(photo, [(30.0, y0), (180.0, y1), (330.0, y2)], false, 30.0, "roof")?
+        assert res.strong_share > 0.75
+        let max_err = 0.0f64
+        for (px, py) in res.curve {
+            let y_true = 48.0 + 0.0008 * (px - 180.0) * (px - 180.0)
+            let err = std.f64.abs(py - y_true)
+            if err > max_err { max_err = err }
+        }
+        std.test.assert_eq("dark roof trace strayed ${max_err} px from true glass edge", max_err < 2.8, true)
+
+        // Reject wildly out-of-bounds anchors instead of clamping silently.
+        let oob = try trace_edge(photo, [(10.0, 20.0), (5000.0, 20.0)], false, 30.0, "oob")
+        std.test.assert_eq("out-of-bounds anchor rejected", oob is .Err(_), true)
+    }
+}
+
+test "epipolar_guide warns when queried surface point is occluded from camera B" {
+    provide { std.tasks.PoolTasks } {
+        let box_mesh = cube(40.0, 0.0, 0.0, 0.0)
+        let parts = [sc.render.Shown { name: "cube", mesh: box_mesh.clone() }]
+        let cam_front = sc.render.Camera { eye: [0.0, -200.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 240, height: 180, fov_y_degrees: .Some(30.0) }
+        let cam_rear = sc.render.Camera { eye: [110.0, 180.0, 25.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 240, height: 180, fov_y_degrees: .Some(30.0) }
+        let pose_f = pose_of_camera(cam_front, 240, 180)?
+        let pose_r = pose_of_camera(cam_rear, 240, 180)?
+        let pic_r = sc.render.camera_picture([box_mesh], cam_rear, .{ mode: .Shaded, aa: false })?
+        let rgb_r = Vec.with_capacity(240 * 180 * 3)
+        for i in 0..240 * 180u64 { rgb_r.push(pic_r.rgba[4 * i]); rgb_r.push(pic_r.rgba[4 * i + 1]); rgb_r.push(pic_r.rgba[4 * i + 2]) }
+        let photo_r = sc.Pixels { width: 240, height: 180, rgb: rgb_r }
+        // Center of front face (0, -20, 0) is occluded by the cube from rear camera at (0, +200, 0)!
+        let px_f = pose_f.pixel(sc.v3(0.0, -20.0, 0.0))
+        let res = epipolar_guide(parts, pose_f, px_f, pose_r, photo_r, "mm", 600)?
+        let joined = std.text.join(res.lines, "\n")
+        std.test.assert_eq("rear camera flags occlusion ($joined)", joined.contains("occluded"), true)
+    }
+}
+
+test "trace warns when off-edge click forces path through flat air; epipolar rejects degenerate cameras and never OOB-panics" {
+    provide { std.tasks.PoolTasks } {
+        // Clicking 70 px into flat black air with band 30 forces path off the edge and emits an explicit WARN.
+        let (w, h) = (320u64, 220u64)
+        let rgb = Vec.filled(w * h * 3, 4u8)
+        for y in 120..h { for x in 0..w { let i = (y * w + x) * 3; rgb[i] = 60; rgb[i + 1] = 170; rgb[i + 2] = 230 } }
+        let photo = sc.Pixels { width: w, height: h, rgb }
+        let air = trace_edge(photo, [(20.0, 120.0), (160.0, 45.0), (300.0, 120.0)], false, 30.0, "air")?
+        let joined_air = std.text.join(air.lines, "\n")
+        std.test.assert_eq("air-click emits explicit WARN ($joined_air)", joined_air.contains("WARN:"), true)
+
+        // Epipolar rejects same camera, on-axis opposite camera, and OOB source pixel,
+        // and never panics in gridded/shaded across odd panel heights.
+        let box_mesh = cube(40.0, 0.0, 0.0, 0.0)
+        let parts = [sc.render.Shown { name: "cube", mesh: box_mesh.clone() }]
+        let cam_f = sc.render.Camera { eye: [0.0, -200.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let cam_b = sc.render.Camera { eye: [0.0, 200.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let cam_s = sc.render.Camera { eye: [200.0, 0.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let pf = pose_of_camera(cam_f, 320, 240)?
+        let pb = pose_of_camera(cam_b, 320, 240)?
+        let ps = pose_of_camera(cam_s, 320, 240)?
+        let dummy = sc.Pixels { width: 320, height: 240, rgb: Vec.filled(320 * 240 * 3, 128u8) }
+        std.test.assert_eq("same camera rejected", (try epipolar_guide(parts, pf, (220.0, 160.0), pf, dummy, "mm", 600)) is .Err(_), true)
+        let opp = try epipolar_guide(parts, pf, (160.0, 120.0), pb, dummy, "mm", 600)
+        let .Err(eo) = opp else { std.test.assert_eq("on-axis opposite camera rejected", false, true); return }
+        std.test.assert_eq("opposite camera explains degeneracy (${eo.msg})", eo.msg.contains("opposite"), true)
+        std.test.assert_eq("OOB source pixel rejected", (try epipolar_guide(parts, pf, (-500.0, 120.0), ps, dummy, "mm", 600)) is .Err(_), true)
+        // Sweep varied odd zoom boxes to verify shaded() never traps OOB.
+        for dh in [73.0f64, 97.0, 113.0, 137.0] {
+            let r = epipolar_guide(parts, pf, (160.0, 120.0), ps, dummy, "mm", 777, .Some([10.0, 10.0, 290.0, 10.0 + dh]))?
+            assert r.picture.w > 0 && r.picture.h > 0
+        }
+    }
+}

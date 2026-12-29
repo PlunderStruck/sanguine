@@ -22,6 +22,15 @@ photos     All photos at once: every line and place that look held against a pho
            same {"shoulder": [x,y], "crease": [[x,y],..]} marks what another photo shows too, under the same name: the
            answer has its place in space and how far the skin is from it. mirror "x" if that photo shows the other half.
            pose names the pose() that the photo shows the thing in, such as with its door open.
+epipolar   with: from (camera of photo A), at [px, py], to (camera of photo B), photo (file B), zoom [x0,y0,x1,y1].
+           Projects a pixel from photo A as a cyan 1D epipolar guide line onto photo B and lists top edge crossings
+           with their triangulated 3D coordinates.
+solve      with: vars {name: [lo, hi] or {lo, hi, init, step}}, photos (optional, uses kept photos), script or file,
+           targets [{part, metric, value, weight}], iters (default 15), ridge (default 0.001), apply (default true).
+           Automatically optimizes scalar variables or indexed 3D grid entries (e.g. "_rows[2][3].z") against all photos.
+appearance with: photo (optional, uses last photo), from (camera name), light (studio|portrait|overcast|showroom|hall),
+           floor (0..1), soft (1..20), paths (default 16), size (default 512). Compares a path-traced photo render
+           against the reference photo per visible part (brightness, contrast, clipped glare, crushed blacks, RGB tint).
 job        with: id, wait (seconds, up to 50). Photos that are still being drawn; without id all of them.
 print_file with: out (.3mf|.stl|.step), printer, material, orient true. A file ready for the slicer.
 These calculate, or read what `with` names:
@@ -145,6 +154,9 @@ fn Engine.check(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Env, st
             only(w, "photos", ["photos"])?
             e.look_at_all(sc.stdio.value_at(w, "photos"), c.part, mut said)?
         }
+        "epipolar" => e.epipolar(c, mut said)?
+        "solve" => e.solve_photos(c, mut said)?
+        "appearance" => e.check_appearance(c, mut said)?
         "job" => fail sc.err("check job: no photo was asked for since the engine started")
         "fit" => said.text = e.passed_on("cad_iso_fit", w)?
         "step" => said.text = e.passed_on("cad_inspect_step", w)?
@@ -178,7 +190,7 @@ fn Engine.check(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Env, st
             }
             said.text = std.text.join(lines, "\n")
         }
-        k => fail sc.err("unknown check '$k' (print, orient, cnc, stress, probe, bumps, hidden, photos, print_file, fit, print_fit, profiles, materials, step, import, params, sketch, workplane, bend, unfold, fold)")
+        k => fail sc.err("unknown check '$k' (print, orient, cnc, stress, probe, bumps, hidden, photos, solve, appearance, epipolar, print_file, fit, print_fit, profiles, materials, step, import, params, sketch, workplane, bend, unfold, fold)")
     }
 }
 /// Where a skin is not smooth, as a list and with numbers on a picture in stripes.
@@ -209,6 +221,196 @@ priv fn Engine.bumps(mut e: Engine, c: Check, mut said: Said) needs { std.tasks.
     e.sheet = .Some(move sheet)
     e.posed = .None
 }
+/// Automatically optimize script scalar variables or indexed 3D grid entries against calibrated reference photos.
+priv fn Engine.solve_photos(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    only(c.with, "solve", ["vars", "photos", "script", "file", "targets", "iters", "ridge", "apply"])?
+    let solve_dir: Option<str> = .None
+    let script_text = if sc.stdio.word(c.with, "file")? is .Some(path) {
+        sc.roots.check_inside_roots(e.rules.roots, path, "script path")?
+        let bytes = sc.stdio.read_file(path, 4_194_304, sc.err("'$path' is too large"))?
+        solve_dir = if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() { .Some(dir.to_owned()) } else { .None }
+        std.text.from_utf8_slice(bytes) catch { _ => fail sc.err("'$path' is not UTF-8 text") }
+    } else if sc.stdio.text(c.with, "script")? is .Some(code) {
+        solve_dir = e.last_script_dir.clone()
+        code
+    } else if !e.last_script.is_empty() && e.last_script_rev == e.stage.scene.revision() {
+        solve_dir = e.last_script_dir.clone()
+        e.last_script.clone()
+    } else {
+        fail sc.err("check solve: run eval first (or pass 'script' or 'file' in 'with'; undo/rollback invalidates cached script)")
+    }
+
+    let vars_v = sc.stdio.value_at(c.with, "vars")
+    if !vars_v.is_object() { fail sc.err("check solve: 'vars' must be an object, e.g. {\"width\": [15, 25], \"jaw\": [0.8, 1.3]}") }
+    let fit_vars: Vec<sc.render.FitVar> = []
+    for name in keys_of(vars_v) {
+        let entry = sc.stdio.value_at(vars_v, name)
+        let cur_val = sc.script.validate_solve_var(script_text, name)?
+        let (init, lo, hi, step) = if entry.is_array() && entry.len() == 2 {
+            let b = numbers(entry, "vars.$name", 2)?
+            if !(b[1] > b[0]) { fail sc.err("check solve: vars.$name upper bound must exceed lower bound") }
+            if cur_val < b[0] || cur_val > b[1] { fail sc.err("check solve: current value of '$name' (${sc.num(cur_val)}) is outside bounds [${sc.num(b[0])}, ${sc.num(b[1])}]") }
+            let st_v = sc.greater(sc.lesser(sc.greater(0.01 * (b[1] - b[0]), sc.lesser(0.005 * std.f64.abs(cur_val), 0.05 * (b[1] - b[0]))), 0.25 * (b[1] - b[0])), 1e-12)
+            (cur_val, b[0], b[1], st_v)
+        } else if entry.is_object() {
+            let iv = number_in(entry, "init")? ?? cur_val
+            let span = sc.greater(0.5 * std.f64.abs(iv), 5.0)
+            let lo_v = number_in(entry, "lo")? ?? (iv - span)
+            let hi_v = number_in(entry, "hi")? ?? (iv + span)
+            if !(hi_v > lo_v) { fail sc.err("check solve: vars.$name hi must exceed lo") }
+            if iv < lo_v || iv > hi_v { fail sc.err("check solve: starting value of '$name' (${sc.num(iv)}) is outside bounds [${sc.num(lo_v)}, ${sc.num(hi_v)}]") }
+            let st_v = if number_in(entry, "step")? is .Some(s) {
+                if !(s > 0.0 && s.is_finite()) { fail sc.err("check solve: vars.$name step must be > 0") }
+                s
+            } else {
+                sc.greater(sc.lesser(sc.greater(0.01 * (hi_v - lo_v), sc.lesser(0.005 * std.f64.abs(iv), 0.05 * (hi_v - lo_v))), 0.25 * (hi_v - lo_v)), 1e-12)
+            }
+            (iv, lo_v, hi_v, st_v)
+        } else if entry.is_null() {
+            let span = sc.greater(0.5 * std.f64.abs(cur_val), 5.0)
+            (cur_val, cur_val - span, cur_val + span, sc.greater(0.01 * (2.0 * span), 0.001))
+        } else {
+            fail sc.err("check solve: vars.$name must be [lo, hi], {\"lo\", \"hi\", \"init\", \"step\"}, or null")
+        }
+        fit_vars.push(sc.render.FitVar { name: name.clone(), initial: init, lo, hi, step })
+    }
+    if fit_vars.is_empty() { fail sc.err("check solve: 'vars' must name at least one variable") }
+
+    // Evaluate the target script once on a clean Stage with its script_dir so cameras & sibling assets resolve even cold!
+    let solve_rules = e.rules.scene()
+    solve_rules.files.script_dir = solve_dir.clone()
+    let probe_stage = sc.script.Stage.on(solve_rules.clone())
+    let _ = probe_stage.eval(e.table, .Pipe, script_text) catch { x => fail sc.err("check solve: starting script failed: ${x.text()}") }
+    let script_cams = probe_stage.scene.now.cameras.clone()
+
+    // Resolve photos from `with.photos` or from already-kept `e.traced`.
+    let photos_v = sc.stdio.value_at(c.with, "photos")
+    let photos_folder = ""
+    let traced: Vec<sc.render.Traced> = if !photos_v.is_null() {
+        let list = photos_v.clone()
+        if photos_v.as_str() is .Some(raw_path) {
+            let path = if !raw_path.starts_with("/") && !(std.sys.Fs.exists(raw_path) ?? false) && solve_dir is .Some(sdir) && (std.sys.Fs.exists("$sdir/$raw_path") ?? false) {
+                "$sdir/$raw_path"
+            } else {
+                raw_path.clone()
+            }
+            sc.roots.check_inside_roots(e.rules.roots, path, "photos path")?
+            let bytes = sc.stdio.read_file(path, sc.render.MAX_PHOTO, sc.err("'$path' is too large"))?
+            list = std.json.Value.parse(std.text.from_utf8_slice(bytes) catch { _ => fail sc.err("'$path' is not text") }) catch { _ => fail sc.err("'$path' is not JSON") }
+            if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() { photos_folder = "$dir/" }
+        }
+        [t.clone() for t in sc.render.traced_of(list)? if !t.is_empty()]
+    } else {
+        e.traced.clone()
+    }
+    if traced.is_empty() { fail sc.err("check solve: no photos to fit against. Look at photos with line/match first, or pass 'photos' in 'with'") }
+
+    let pixels: Vec<sc.Pixels> = []
+    let poses: Vec<sc.render.Pose> = []
+    for t in traced {
+        let photo_path = if t.photo.starts_with("/") || photos_folder.is_empty() { t.photo.clone() } else { "$photos_folder${t.photo}" }
+        let photo = e.photo_at(photo_path)?
+        let named: Option<sc.render.Pose> = if script_cams.find_index({ q => q.name == t.camera }) is .Some(k) {
+            sc.render.pose_of_named(script_cams[k], photo.width, photo.height)?
+        } else if e.stage.scene.now.cameras.find_index({ q => q.name == t.camera }) is .Some(k) {
+            sc.render.pose_of_named(e.stage.scene.now.cameras[k], photo.width, photo.height)?
+        } else { .None }
+        poses.push(named ?? t.pose ?? { fail sc.err("check solve: camera of '${t.photo}' is not known") })
+        pixels.push(move photo)
+    }
+
+    let dim_targets: Vec<sc.script.DimTarget> = []
+    let has_targets_key = keys_of(c.with).contains("targets")
+    let tv = sc.stdio.value_at(c.with, "targets")
+    if has_targets_key {
+        if !tv.is_array() { fail sc.err("check solve: 'targets' must be an array of {part, metric, value, weight?} objects") }
+        for i in 0..tv.len() {
+            let .Some(one) = tv.at_view(i) else { break }
+            let obj = one.to_owned()
+            if !obj.is_object() { fail sc.err("check solve: targets[$i] must be an object with 'part', 'metric', 'value'") }
+            only(obj, "solve target", ["part", "metric", "value", "weight"])?
+            let part = sc.stdio.word(obj, "part")? ?? { fail sc.err("check solve: targets[$i] needs 'part'") }
+            let metric = sc.stdio.word(obj, "metric")? ?? { fail sc.err("check solve: targets[$i] needs 'metric' (size_x, size_y, size_z, volume)") }
+            if !sc.script.validate_dim_metric(metric) { fail sc.err("check solve: targets[$i] unknown metric '$metric' (valid: size_x, width, size_y, length, depth, size_z, height, volume)") }
+            let val = number_in(obj, "value")? ?? { fail sc.err("check solve: targets[$i] needs numeric 'value'") }
+            let weight = if keys_of(obj).contains("weight") {
+                number_in(obj, "weight")? ?? { fail sc.err("check solve: targets[$i].weight must be a positive number, not null") }
+            } else { 1.0 }
+            dim_targets.push(sc.script.DimTarget { part, metric, value: val, weight })
+        }
+    }
+
+    let max_iters = std.num.clamp((number_in(c.with, "iters")? ?? 15.0).to_u64(), 1, 50)
+    let ridge = sc.greater(number_in(c.with, "ridge")? ?? 0.001, 0.0)
+    let apply = sc.stdio.flag(c.with, "apply", true)?
+    let outcome = sc.script.solve_script(sc.script.SolveRequest {
+        script: script_text, vars: fit_vars, traced: traced.clone(), pixels: pixels.clone(), poses: poses.clone()
+        targets: dim_targets, max_iters, ridge, rules_scene: solve_rules
+    })?
+
+    let out_lines = outcome.lines.clone()
+    if apply {
+        let prev_dir = e.stage.scene.files.script_dir.clone()
+        e.stage.scene.files.script_dir = solve_dir.clone()
+        e.stage.scene.begin_watch()
+        let _ = e.stage.eval(e.table, .Pipe, outcome.script) catch { x => {
+            e.stage.scene.files.script_dir = prev_dir
+            e.stage.scene.end_watch(false)
+            fail sc.err(x.text())
+        } }
+        e.stage.scene.files.script_dir = prev_dir
+        e.stage.scene.end_watch(true)
+        e.last_script = outcome.script.clone()
+        e.last_script_rev = e.stage.scene.revision()
+        e.last_script_dir = solve_dir
+        said.changed = true
+        let parts = e.stage.scene.shown_finished()
+        let models: Vec<Vec<sc.render.Shown>> = []
+        for sname in sc.render.stances_of(traced).0 { models.push(if sname.is_empty() { parts.clone() } else { e.posed_parts(.None, sname)? }) }
+        let seen = sc.render.see_photos(models, mut traced, pixels, poses, e.stage.scene.now.unit.symbol(), WIDEST)?
+        said.pictures.push(Picture { mime: "image/png", bytes: seen.picture.encode(.Png)?, width: seen.picture.w, height: seen.picture.h })
+        out_lines.push("applied solved parameters to the open scene.")
+    }
+    said.text = std.text.join(out_lines, "\n")
+    e.sheet = .None
+    e.posed = .None
+}
+
+/// Project a pixel from one calibrated photo onto another photo as a 1D epipolar guide line with candidate edge hits.
+priv fn Engine.epipolar(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    only(c.with, "epipolar", ["from", "at", "to", "photo", "zoom"])?
+    let from_name = sc.stdio.word(c.with, "from")? ?? { fail sc.err("check epipolar: 'with' needs 'from' (camera name of photo A)") }
+    let to_name = sc.stdio.word(c.with, "to")? ?? { fail sc.err("check epipolar: 'with' needs 'to' (camera name of photo B)") }
+    let photo_path = sc.stdio.word(c.with, "photo")? ?? { fail sc.err("check epipolar: 'with' needs 'photo' (path to photo B)") }
+    let at_v = numbers(sc.stdio.value_at(c.with, "at"), "at", 2)?
+    let zoom: Option<[f64; 4]> = if !sc.stdio.value_at(c.with, "zoom").is_null() {
+        let z = numbers(sc.stdio.value_at(c.with, "zoom"), "zoom", 4)?
+        .Some([z[0], z[1], z[2], z[3]])
+    } else { .None }
+    let photo = e.photo_at(photo_path)?
+    let cams = e.stage.scene.now.cameras.clone()
+    let from_pose: Option<sc.render.Pose> = if cams.find_index({ q => q.name == from_name }) is .Some(i) {
+        let cam = cams[i]
+        let .Some(sz) = cam.size else { fail sc.err("check epipolar: camera '$from_name' needs size=(width, height)") }
+        .Some(sc.render.pose_of_camera(sc.render.Camera { eye: cam.eye.to_array(), target: cam.target.to_array(), up: cam.up.to_array(), width: sz.0.to_u64(), height: sz.1.to_u64(), fov_y_degrees: .Some(cam.fov_deg) }, sz.0.to_u64(), sz.1.to_u64())?)
+    } else if e.traced.find_index({ t => t.photo == from_name || t.camera == from_name }) is .Some(k) {
+        e.traced[k].pose
+    } else { .None }
+    let .Some(fp) = from_pose else { fail sc.err("check epipolar: unknown camera '$from_name'") }
+    let to_pose: Option<sc.render.Pose> = if cams.find_index({ q => q.name == to_name }) is .Some(i) {
+        sc.render.pose_of_named(cams[i], photo.width, photo.height)?
+    } else if e.traced.find_index({ t => t.photo == photo_path || t.camera == to_name }) is .Some(k) {
+        e.traced[k].pose
+    } else { .None }
+    let .Some(tp) = to_pose else { fail sc.err("check epipolar: unknown camera '$to_name' (or its size= does not match '$photo_path' ${photo.width}x${photo.height})") }
+    let parts = if c.part is .Some(name) { e.stage.scene.shown(.One { name: name.clone() }) catch { x => fail sc.err(x.text()) } } else { e.stage.scene.shown_finished() }
+    let res = sc.render.epipolar_guide(parts, fp, (at_v[0], at_v[1]), tp, photo, e.stage.scene.now.unit.symbol(), WIDEST, zoom)?
+    said.pictures.push(Picture { mime: "image/png", bytes: res.picture.encode(.Png)?, width: res.picture.w, height: res.picture.h })
+    said.text = std.text.join(res.lines, "\n")
+    e.sheet = .None
+    e.posed = .None
+}
+
 /// The parts that nobody can see, as a list and by themselves in a picture.
 priv fn Engine.hidden(mut e: Engine, c: Check, mut said: Said) needs { std.tasks.Tasks } fails { sc.Error } {
     only(c.with, "hidden", ["from"])?
@@ -263,4 +465,48 @@ priv fn Engine.import_step(mut e: Engine, path: str, mut said: Said) needs { std
 /// A call that the CAD program answers as it does for its own clients.
 priv fn Engine.passed_on(e: Engine, tool: str, with: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
     sc.cad.cli.use_tool(sc.stdio.Request.of(tool, with.clone()), e.rules.roots)?.text
+}
+
+/// Compare path-traced appearance (brightness, contrast, highlights, crushed blacks, color tint) against a calibrated reference photo.
+priv fn Engine.check_appearance(mut e: Engine, c: Check, mut said: Said) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    only(c.with, "appearance", ["photo", "from", "light", "floor", "soft", "paths", "size"])?
+    let parts = if c.part is .Some(name) { e.stage.scene.shown(.One { name: name.clone() }) catch { x => fail sc.err(x.text()) } } else { e.stage.scene.shown_finished() }
+    if parts.is_empty() { fail sc.err("check appearance: there is nothing to compare yet") }
+    let photo_path = sc.stdio.word(c.with, "photo")? ?? {
+        if e.beside is .Some(b) { b.0.clone() }
+        else if !e.traced.is_empty() { e.traced[0].photo.clone() }
+        else { fail sc.err("check appearance: pass 'photo' in 'with', or call look with a photo first") }
+    }
+    let photo = e.photo_at(photo_path)?
+    let pose: Option<sc.render.Pose> = if sc.stdio.word(c.with, "from")? is .Some(cam_name) {
+        let .Some(k) = e.stage.scene.now.cameras.find_index({ q => q.name == cam_name }) else {
+            fail sc.err("check appearance: no camera is called '$cam_name'")
+        }
+        sc.render.pose_of_named(e.stage.scene.now.cameras[k], photo.width, photo.height)?
+    } else if e.beside is .Some(b) && b.0 == photo_path {
+        .Some(b.1)
+    } else if e.traced.find_index({ t => t.photo == photo_path }) is .Some(ti) {
+        let t = e.traced[ti]
+        if e.stage.scene.now.cameras.find_index({ q => q.name == t.camera }) is .Some(k) {
+            sc.render.pose_of_named(e.stage.scene.now.cameras[k], photo.width, photo.height)?
+        } else { t.pose }
+    } else { .None }
+    let .Some(p) = pose else {
+        fail sc.err("check appearance: camera pose for '$photo_path' is unknown. Pass 'from' naming a camera() matching the photo size, or align with look first")
+    }
+    let light: sc.render.Light = if sc.stdio.word(c.with, "light")? is .Some(l) { sc.render.Light.parse(l)? } else { sc.render.Light.Studio }
+    let floor = number_in(c.with, "floor")?
+    if floor is .Some(f) { if !(f >= 0.0 && f <= 1.0) { fail sc.err("check appearance: 'floor' must be between 0 and 1") } }
+    let soft = number_in(c.with, "soft")? ?? 1.0
+    if !(soft >= 1.0 && soft <= 20.0) { fail sc.err("check appearance: 'soft' must be between 1 and 20") }
+    let paths = if number_in(c.with, "paths")? is .Some(n) {
+        if !(n >= 4.0 && n <= 256.0) { fail sc.err("check appearance: 'paths' must be between 4 and 256") }
+        n.to_u64()
+    } else { 16u64 }
+    let size = if number_in(c.with, "size")? is .Some(n) { std.num.clamp(n.to_u64(), 64, 768) } else { 512u64 }
+    let report = sc.render.compare_appearance(parts, photo, p, light, floor, soft, paths, size)?
+    said.pictures.push(Picture { mime: "image/png", bytes: report.picture.encode(.Png)?, width: report.picture.w, height: report.picture.h })
+    said.text = std.text.join(report.lines, "\n")
+    e.sheet = .None
+    e.posed = .None
 }

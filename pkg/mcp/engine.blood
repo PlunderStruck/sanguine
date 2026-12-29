@@ -38,6 +38,10 @@ pub struct Engine {
     /// So long would it take to build the scene again from what was kept last, and from so much on it is kept.
     unkept_ms: f64 = 0.0
     keep_after_ms: f64 = 2000.0
+    /// Most recently evaluated script source, its scene revision, and its directory, for `check solve`.
+    last_script: str = ""
+    last_script_rev: u64 = 0
+    last_script_dir: Option<str> = .None
 }
 
 pub fn Engine.new(move rules: sc.stdio.Rules) -> Engine { Engine { stage: sc.script.Stage.on(rules.scene()), table: sc.lang.Table.new(), rules, known: known_arguments() } }
@@ -56,7 +60,7 @@ fn Engine.start(mut e: Engine, tool: str, args: std.json.Value, again: bool) -> 
     let done = try e.run(tool, args, again, mut said)
     // It was sent already.
     if again { said.pictures = [] }
-    if done is .Err(x) { said = Said { text: "ERR: ${x.msg}", bad: true, changed: said.changed } }
+    if done is .Err(x) { said = Said { text: "ERR: ${x.msg}", bad: true, pictures: if again { [] } else { move said.pictures }, changed: said.changed } }
     said
 }
 priv fn Engine.run(mut e: Engine, tool: str, args: std.json.Value, again: bool, mut said: Said) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { sc.Error } {
@@ -64,22 +68,69 @@ priv fn Engine.run(mut e: Engine, tool: str, args: std.json.Value, again: bool, 
     check_known(e.known, tool, args)?
     match tool {
         "eval" => {
-            let code = script(args)?
+            let (code_opt, file_opt) = script_source(args)?
             let paths = out_paths(args)?
             e.may_write(paths)?
             let w = wanted(args, paths)?
-            e.stage.scene.strict_manifold = strict(args)?
+            let is_draft = draft(args)?
+            let is_strict = strict(args)?
+            let prev_dir = e.stage.scene.files.script_dir.clone()
+            let file_dir: Option<str> = .None
+            let code = if file_opt is .Some(path) {
+                sc.roots.check_inside_roots(e.rules.roots, path, "script path")?
+                let bytes = sc.stdio.read_file(path, 4_194_304, sc.err("'$path' is too large"))?
+                let text = std.text.from_utf8_slice(bytes) catch { _ => fail sc.err("'$path' is not UTF-8 text") }
+                file_dir = if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() { .Some(dir.to_owned()) } else { .None }
+                move text
+            } else {
+                code_opt ?? ""
+            }
+            e.stage.scene.files.script_dir = file_dir.clone()
+            e.stage.scene.strict_manifold = is_strict
             e.stage.scene.begin_watch()
             let bones = e.stage.scene.now.rig.clone()
             let seen = e.stage.eval(e.table, .Pipe, code) catch { x => {
+                e.stage.scene.files.script_dir = prev_dir
                 e.stage.scene.end_watch(false)
-                fail sc.err(shorter(x.text()))
+                let msg = shorter(x.text())
+                if w.inline && !again && e.stage.last_fault is .Some(f) && !f.mesh.faces.is_empty() {
+                    if (try sc.render.fault_picture(f, 384)) is .Ok(fv) {
+                        if (try fv.picture.encode(.Png)) is .Ok(bytes) {
+                            said.pictures.push(Picture { mime: "image/png", bytes, width: fv.picture.w, height: fv.picture.h })
+                            msg = "$msg\n${fv.note}"
+                        }
+                    }
+                }
+                fail sc.err(msg)
             } }
+            e.stage.scene.files.script_dir = prev_dir
+            e.last_script = code.clone()
+            e.last_script_rev = e.stage.scene.revision()
+            e.last_script_dir = file_dir
             said.changed = true
             let lines: Vec<str> = [if sc.stdio.flag(args, "brief", false)? { seen.brief() } else { seen.text.clone() }]
+            if is_draft {
+                lines.push(if seen.ok { "DRAFT MODE: relaxed checks active; current scene is watertight." } else { "DRAFT MODE: kept part(s) with geometry faults for sculpting; fix warnings or run remesh() before final export." })
+            }
             // Whoever asks for a picture has chosen what to see.
             let picture = w.inline && !paths.any({ p => sc.render.Format.of_path(p).is_some() })
             e.tell_change(picture, mut lines, mut said)?
+            if !again && e.stage.last_bevel_fault is .Some(bf) && !bf.mesh.faces.is_empty() {
+                if picture {
+                    if (try sc.render.fault_picture(bf, 384)) is .Ok(fv) {
+                        if (try fv.picture.encode(.Png)) is .Ok(bytes) {
+                            said.pictures.push(Picture { mime: "image/png", bytes, width: fv.picture.w, height: fv.picture.h })
+                            lines.push("bevel quality: ${bf.reason}\n${fv.note}")
+                        } else {
+                            lines.push("bevel quality: ${bf.reason}")
+                        }
+                    } else {
+                        lines.push("bevel quality: ${bf.reason}")
+                    }
+                } else {
+                    lines.push("bevel quality: ${bf.reason}")
+                }
+            }
             if e.tell_rig(bones, picture, mut lines, mut said)? { lines.retain({ l => l != UNCHANGED }) }
             e.tell_flaws(mut lines)
             if again { e.saw_all(w) }
@@ -99,6 +150,13 @@ priv fn Engine.run(mut e: Engine, tool: str, args: std.json.Value, again: bool, 
             let paths = export_paths(args)?
             e.may_write(paths)?
             let w = wanted(args, paths)?
+            let strict_exp = sc.stdio.flag(args, "strict", false)?
+            if strict_exp && w.paths.any({ p => sc.render.Format.of_path(p).is_none() && sc.export.extension_key(std.path.extension(p) ?? "") != sc.scene.KEPT }) {
+                let bad = e.exported_faulty_parts(w)
+                if !bad.is_empty() {
+                    fail sc.err("export refused (strict=true): scene still contains faulty draft part(s) [${std.text.join(bad, ", ")}]; fix warnings, run remesh(), or re-evaluate strictly before final export")
+                }
+            }
             if again { e.saw_all(w); said.changed = true } else { e.write_all(w, [], mut said) }
         }
         _ => fail sc.err("unknown tool '$tool' (valid: eval, look, inspect, check, tx, export)")
@@ -137,6 +195,8 @@ priv fn Engine.turn(mut e: Engine, s: Step) -> str needs { std.tasks.Tasks } fai
             let bones = e.stage.scene.now.rig.clone()
             e.stage.scene.begin_watch()
             let tag = e.back_to(s.tag) catch { x => { e.stage.scene.end_watch(false); fail sc.err(x.text()) } }
+            e.last_script = ""
+            e.last_script_dir = .None
             "OK rolled back to '$tag'\n${e.taken_back(move before, bones)?}"
         }
         "undo" => {
@@ -144,6 +204,8 @@ priv fn Engine.turn(mut e: Engine, s: Step) -> str needs { std.tasks.Tasks } fai
             let bones = e.stage.scene.now.rig.clone()
             e.stage.scene.begin_watch()
             e.stage.scene.undo() catch { x => { e.stage.scene.end_watch(false); fail sc.err(x.text()) } }
+            e.last_script = ""
+            e.last_script_dir = .None
             "OK undo\n${e.taken_back(move before, bones)?}"
         }
         "reset" => {
@@ -154,6 +216,9 @@ priv fn Engine.turn(mut e: Engine, s: Step) -> str needs { std.tasks.Tasks } fai
             e.posed = .None
             e.stances = []
             e.compared = .None
+            e.last_script = ""
+            e.last_script_rev = 0
+            e.last_script_dir = .None
             "OK scene reset"
         }
         _ => fail sc.err("unknown tx action '${s.action}' (valid: checkpoint, rollback, undo, reset)")
@@ -206,9 +271,24 @@ priv fn Engine.write_all(mut e: Engine, w: Wanted, move lines: Vec<str>, mut sai
     }
     if !said.bad {
         if !w.game { e.stage.scene.left_out(w, mut lines) }
-        if w.paths.any({ p => sc.render.Format.of_path(p).is_none() && sc.export.extension_key(std.path.extension(p) ?? "") != sc.scene.KEPT }) && e.unfinished() is .Some(t) { lines.push(t) }
+        let writes_model = w.paths.any({ p => sc.render.Format.of_path(p).is_none() && sc.export.extension_key(std.path.extension(p) ?? "") != sc.scene.KEPT })
+        if writes_model {
+            let bad = e.exported_faulty_parts(w)
+            if !bad.is_empty() {
+                lines.push("WARN: exported file includes faulty draft part(s) [${std.text.join(bad, ", ")}]; fix warnings or run remesh() before final delivery (pass strict=true to export to block faulty exports)")
+            }
+            if e.unfinished() is .Some(t) { lines.push(t) }
+        }
     }
     said.text = std.text.join(lines, "\n")
+}
+/// Names of faulty draft parts that would be included in export `w`.
+priv fn Engine.exported_faulty_parts(e: Engine, w: Wanted) -> Vec<str> {
+    let all_bad = e.stage.scene.faulty_parts()
+    if all_bad.is_empty() { return [] }
+    if w.scene { return all_bad }
+    let target = w.part ?? (e.stage.scene.last_part_name() ?? "")
+    [n.clone() for n in all_bad if n == target]
 }
 /// Say which parts are missing from the files, or are in them by accident.
 priv fn sc.scene.Scene.left_out(s: sc.scene.Scene, w: Wanted, mut lines: Vec<str>) {

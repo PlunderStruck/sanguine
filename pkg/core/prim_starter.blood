@@ -1,0 +1,410 @@
+/// Built-in parametric starter templates with named semantic sliders: head, body, car, bottle, and ergonomic grip.
+/// Every starter returns a clean, smooth, watertight mesh ready for `nudge`, `mat`, `hair`, `human_bones`, or `solve`.
+namespace sc.prim
+
+/// Validate that every slider name belongs to `allowed`, is unique, and has a finite value.
+priv fn check_sliders(kind: str, sliders: [(str, f64)], allowed: [str]) fails { sc.Error } {
+    for i in 0..sliders.len() {
+        let k = sliders[i].0.clone()
+        let v = sliders[i].1
+        if !allowed.any({ a => a == k }) {
+            fail sc.err("starter(\"$kind\"): unknown slider '$k' (valid for $kind: ${std.text.join(allowed.to_vec(), ", ")})")
+        }
+        if !v.is_finite() { fail sc.err("starter(\"$kind\"): slider '$k' must be finite") }
+        for j in i + 1..sliders.len() {
+            if sliders[j].0 == k {
+                fail sc.err("starter(\"$kind\"): slider '$k' was supplied more than once")
+            }
+        }
+    }
+}
+priv fn slider_val(sliders: [(str, f64)], name: str) -> Option<f64> {
+    for (k, v) in sliders { if k == name { return .Some(v) } }
+    .None
+}
+/// Read a bounded slider and fail with a clear range error instead of silently clamping absurd inputs.
+priv fn bounded_slider(kind: str, sliders: [(str, f64)], name: str, default: f64, lo: f64, hi: f64) -> f64 fails { sc.Error } {
+    for (k, v) in sliders {
+        if k == name {
+            if v < lo || v > hi { fail sc.err("starter(\"$kind\"): slider '$name'=${sc.num(v)} is out of range ${sc.num(lo)}..${sc.num(hi)}") }
+            return v
+        }
+    }
+    default
+}
+
+/// Smooth Gaussian bump helper used to sculpt anatomical features cleanly on parametric surfaces.
+priv fn gauss2(x: f64, y: f64, cx: f64, cy: f64, sx: f64, sy: f64) -> f64 {
+    let dx = (x - cx) / sx
+    let dy = (y - cy) / sy
+    std.f64.exp(-0.5 * (dx * dx + dy * dy))
+}
+
+/// Build a closed watertight mesh from latitude rings `rings[row][col]` plus bottom/top pole caps.
+priv fn closed_rings(rings: [Vec<sc.V3>], bot: sc.V3, top: sc.V3, op_id: u32, tag: str) -> sc.Mesh {
+    let m = sc.Mesh.new()
+    let nr = rings.len()
+    let nc = rings[0].len()
+    let bot_id = m.add_vert(bot)
+    let top_id = m.add_vert(top)
+    for r in 0..nr { for c in 0..nc { let _ = m.add_vert(rings[r][c]) } }
+    let at: fn(u64, u64, u64) -> u64 = { r, c, nc => 2 + r * nc + (c % nc) }
+    for c in 0..nc {
+        let _ = m.add_face([bot_id, at(0, c + 1, nc), at(0, c, nc)], op_id, tag)
+    }
+    for r in 0..nr - 1 { for c in 0..nc {
+        let _ = m.add_face([at(r, c, nc), at(r, c + 1, nc), at(r + 1, c + 1, nc), at(r + 1, c, nc)], op_id, tag)
+    } }
+    for c in 0..nc {
+        let _ = m.add_face([top_id, at(nr - 1, c, nc), at(nr - 1, c + 1, nc)], op_id, tag)
+    }
+    m.ensure_outward_winding()
+    m
+}
+
+/// Parametric anatomical human head + neck facing `-y`, standing on `z = 0`, in the current script unit
+/// (default life-size in cm: width=15.2, depth=19.2, height=26).
+priv fn starter_head(sliders: [(str, f64)], op_id: u32) -> sc.Mesh fails { sc.Error } {
+    check_sliders("head", sliders, ["width", "depth", "height", "jaw", "chin", "cheek", "brow", "nose_len", "nose_w", "lip", "neck", "detail"])?
+    let scale = if slider_val(sliders, "height") is .Some(v) { v / 26.0 }
+        else if slider_val(sliders, "width") is .Some(v) { v / 15.2 }
+        else if slider_val(sliders, "depth") is .Some(v) { v / 19.2 }
+        else { 1.0 }
+    let w = bounded_slider("head", sliders, "width", 15.2 * scale, 1e-3, 1e6)?
+    let d = bounded_slider("head", sliders, "depth", 19.2 * scale, 1e-3, 1e6)?
+    let h = bounded_slider("head", sliders, "height", 26.0 * scale, 1e-3, 1e6)?
+    if w / h < 0.25 || w / h > 2.5 || d / h < 0.25 || d / h > 2.5 {
+        fail sc.err("starter(\"head\"): width=${sc.num(w)}, depth=${sc.num(d)}, height=${sc.num(h)} are wildly out of proportion (pass height= alone to scale proportionally)")
+    }
+    let jaw = bounded_slider("head", sliders, "jaw", 1.0, 0.65, 1.45)?
+    let chin = bounded_slider("head", sliders, "chin", 1.0, 0.6, 1.5)?
+    let cheek = bounded_slider("head", sliders, "cheek", 1.0, 0.6, 1.5)?
+    let brow = bounded_slider("head", sliders, "brow", 1.0, 0.5, 1.6)?
+    let nose_len = bounded_slider("head", sliders, "nose_len", 1.0, 0.5, 1.6)?
+    let nose_w = bounded_slider("head", sliders, "nose_w", 1.0, 0.6, 1.5)?
+    let lip = bounded_slider("head", sliders, "lip", 1.0, 0.5, 1.6)?
+    let neck_s = bounded_slider("head", sliders, "neck", 1.0, 0.65, 1.45)?
+    let det = std.f64.round(bounded_slider("head", sliders, "detail", 48.0, 20.0, 72.0)?).to_u64()
+
+    let nr = det
+    let nc = det * 2
+    // Keep cranium width slightly inset (0.46*w) so the sculpted outer ears sit cleanly at ~0.52*w.
+    let (rx, ry) = (0.46 * w, 0.5 * d)
+    let zc = 0.58 * h
+    let rings: Vec<Vec<sc.V3>> = Vec.with_capacity(nr)
+    for ir in 0..nr {
+        // ir == 0 lies flat on z = 0 so the neck stands level instead of ending in a shallow cone.
+        let t = if ir == 0 { 0.0 } else { (ir.to_f64() + 0.35) / (nr.to_f64() + 0.35) }
+        let phi = (t - 0.5) * std.f64.PI * 0.96
+        let (sp, cp) = (std.f64.sin(phi), std.f64.cos(phi))
+        let row: Vec<sc.V3> = Vec.with_capacity(nc)
+        for ic in 0..nc {
+            let theta = 2.0 * std.f64.PI * ic.to_f64() / nc.to_f64()
+            let (st, ct) = (std.f64.sin(theta), std.f64.cos(theta))
+            let ax = std.f64.abs(theta)
+            let ang = if ax > std.f64.PI { 2.0 * std.f64.PI - ax } else { ax }
+
+            let x_r = rx * cp
+            let y_r = ry * cp
+            let z = zc + 0.42 * h * sp
+
+            let neck_blend = sc.within((0.25 - t) / 0.16, 0.0, 1.0)
+            let nb = neck_blend * neck_blend * (3.0 - 2.0 * neck_blend)
+            let neck_rx = 0.33 * w * neck_s * (if ir == 0 { 0.96 } else { 1.0 })
+            let neck_ry = 0.28 * d * neck_s * (if ir == 0 { 0.96 } else { 1.0 })
+            let neck_y_off = 0.10 * d
+
+            let jaw_band = gauss2(t, 0.0, 0.35, 0.0, 0.14, 1.0)
+            let face_side = gauss2(ang, 0.0, 0.95, 0.0, 0.45, 1.0)
+            let width_mod = 1.0 - 0.19 * jaw_band * (1.2 - 0.4 * jaw) + 0.10 * (jaw - 1.0) * jaw_band * face_side
+            let cranium = 1.0 + 0.07 * gauss2(t, ang, 0.72, 2.3, 0.22, 0.9) - 0.05 * gauss2(t, ang, 0.65, 1.15, 0.15, 0.35)
+
+            let bx = (x_r * width_mod * cranium) * (1.0 - nb) + neck_rx * nb
+            let by = (y_r * cranium) * (1.0 - nb) + neck_ry * nb
+            let x = bx * st
+            let y = -by * ct + neck_y_off * nb
+
+            let push = 0.0f64
+            if ang < 1.5 && t > 0.20 && t < 0.88 {
+                push += 0.044 * d * brow * gauss2(t, ang, 0.65, 0.26, 0.048, 0.32)
+                push -= 0.082 * d * gauss2(t, ang, 0.56, 0.34, 0.050, 0.14)
+                push += 0.024 * d * gauss2(t, ang, 0.56, 0.33, 0.026, 0.075)
+                push += 0.054 * d * cheek * gauss2(t, ang, 0.48, 0.62, 0.075, 0.24)
+                // Smooth anatomical nasal bridge & tip
+                push += 0.064 * d * nose_len * gauss2(t, ang, 0.515, 0.0, 0.076, 0.135 * nose_w)
+                push += 0.056 * d * nose_len * gauss2(t, ang, 0.448, 0.0, 0.042, 0.13 * nose_w)
+                push += 0.026 * d * nose_w * gauss2(t, ang, 0.44, 0.13, 0.028, 0.075 * nose_w)
+                // Smooth lips with wider vertical falloff so rows never step
+                push += 0.046 * d * lip * gauss2(t, ang, 0.368, 0.0, 0.024, 0.19)
+                push -= 0.022 * d * gauss2(t, ang, 0.348, 0.0, 0.015, 0.18)
+                push += 0.042 * d * lip * gauss2(t, ang, 0.328, 0.0, 0.024, 0.17)
+                push -= 0.026 * d * gauss2(t, ang, 0.296, 0.0, 0.026, 0.15)
+                push += 0.062 * d * chin * gauss2(t, ang, 0.252, 0.0, 0.044, 0.20)
+                push -= 0.020 * d * gauss2(t, ang, 0.38, 0.55, 0.065, 0.18)
+            }
+            // Sculpted outer ears: raised helix rim + lower lobe + recessed concha bowl
+            let ear_rim = 0.115 * w * gauss2(t, ang, 0.505, 1.60, 0.080, 0.125)
+                + 0.055 * w * gauss2(t, ang, 0.435, 1.56, 0.036, 0.095)
+                - 0.045 * w * gauss2(t, ang, 0.50, 1.49, 0.046, 0.065)
+            x += (if st >= 0.0 { ear_rim } else { -ear_rim }) * (1.0 - nb)
+            y -= push * (1.0 - nb)
+            let z_final = if ir == 0 { 0.0 } else { z * (1.0 - nb) + (t / 0.25) * 0.25 * h * nb }
+            row.push(sc.v3(x, y, sc.greater(z_final, 0.0)))
+        }
+        rings.push(move row)
+    }
+    closed_rings(rings, sc.v3(0.0, 0.10 * d, 0.0), sc.v3(0.0, 0.02 * d, h), op_id, "head")
+}
+
+/// Parametric humanoid base body standing on `z = 0`, facing `-y`, ready for `human_bones()`.
+priv fn starter_body(sliders: [(str, f64)], op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    check_sliders("body", sliders, ["height", "shoulder", "chest", "waist", "hip", "limb", "head_scale"])?
+    let h = bounded_slider("body", sliders, "height", 175.0, 1e-3, 1e6)?
+    let s = h / 175.0
+    let sh = bounded_slider("body", sliders, "shoulder", 1.0, 0.7, 1.4)?
+    let ch = bounded_slider("body", sliders, "chest", 1.0, 0.7, 1.4)?
+    let wa = bounded_slider("body", sliders, "waist", 1.0, 0.65, 1.45)?
+    let hi = bounded_slider("body", sliders, "hip", 1.0, 0.7, 1.45)?
+    let lb = bounded_slider("body", sliders, "limb", 1.0, 0.65, 1.5)?
+    let hs = bounded_slider("body", sliders, "head_scale", 1.0, 0.75, 1.35)?
+
+    // Compose clean anatomical SDF forms and mesh at balanced resolution.
+    let head = sc.solid.egg(sc.v3(7.6 * s * hs, 9.5 * s * hs, 11.2 * s * hs))?.moved(sc.v3(0.0, -0.5 * s, 163.5 * s))
+    let neck_b = 5.4 * s * (0.5 * lb + 0.5 * hs)
+    let neck_t = 4.6 * s * hs
+    let neck = sc.solid.limb(sc.v3(0.0, 0.5 * s, 145.0 * s), neck_b, sc.v3(0.0, 0.0, 154.0 * s), neck_t)?
+    let chest = sc.solid.egg(sc.v3(18.5 * s * ch, 11.8 * s * ch, 17.5 * s))?.moved(sc.v3(0.0, 0.0, 129.0 * s))
+    let waist = sc.solid.egg(sc.v3(13.2 * s * wa, 9.8 * s * wa, 13.0 * s))?.moved(sc.v3(0.0, 0.4 * s, 108.0 * s))
+    let pelvis = sc.solid.egg(sc.v3(16.2 * s * hi, 11.4 * s * hi, 12.5 * s))?.moved(sc.v3(0.0, 0.5 * s, 93.0 * s))
+    // Clavicle bridge connects torso firmly into both deltoids for all shoulder widths.
+    let sx = 18.0 * s * sh
+    let clav = sc.solid.limb(sc.v3(-sx, 0.5 * s, 140.0 * s), 6.2 * s * lb, sc.v3(sx, 0.5 * s, 140.0 * s), 6.2 * s * lb)?
+    let torso = sc.solid.all([chest, clav, waist, pelvis, neck], .Soft { by: 4.5 * s })?
+    let torso_head = torso.join(head, .Soft { by: 1.8 * s })?
+
+    let arm_r = sc.solid.all([
+        sc.solid.limb(sc.v3(sx, 0.5 * s, 140.0 * s), 5.8 * s * lb, sc.v3(sx + 9.5 * s, 1.5 * s, 115.0 * s), 4.4 * s * lb)?
+        sc.solid.limb(sc.v3(sx + 9.5 * s, 1.5 * s, 115.0 * s), 4.3 * s * lb, sc.v3(sx + 14.5 * s, -2.5 * s, 91.0 * s), 3.2 * s * lb)?
+        sc.solid.egg(sc.v3(2.9 * s * lb, 4.2 * s * lb, 6.2 * s))?.moved(sc.v3(sx + 15.5 * s, -3.5 * s, 84.0 * s))
+    ], .Soft { by: 2.4 * s })?
+    let arm_l = arm_r.clone().mirrored(sc.ZERO, sc.AXIS_X)
+
+    let lx = 9.2 * s * hi
+    let leg_r = sc.solid.all([
+        sc.solid.limb(sc.v3(lx, 0.5 * s, 90.0 * s), 8.4 * s * lb, sc.v3(lx + 1.5 * s, -0.5 * s, 49.0 * s), 5.6 * s * lb)?
+        sc.solid.limb(sc.v3(lx + 1.5 * s, -0.5 * s, 49.0 * s), 5.4 * s * lb, sc.v3(lx + 2.5 * s, 1.0 * s, 8.5 * s), 3.9 * s * lb)?
+        sc.solid.limb(sc.v3(lx + 2.5 * s, 1.0 * s, 4.2 * s), 4.1 * s * lb, sc.v3(lx + 3.0 * s, -12.5 * s, 3.2 * s), 3.1 * s * lb)?
+    ], .Soft { by: 2.8 * s })?
+    let leg_l = leg_r.clone().mirrored(sc.ZERO, sc.AXIS_X)
+
+    let whole = sc.solid.all([torso_head, arm_r, arm_l, leg_r, leg_l], .Soft { by: 4.0 * s })?
+    // Flat sole plane at z = 0 so feet stand cleanly grounded.
+    let grounded = whole.cut(sc.solid.below(sc.ZERO, sc.AXIS_Z)?, .Soft { by: 0.4 * s })?
+    let skin = grounded.mesh(sc.solid.Detail { tol: 0.35 * s, smallest: 1.8 * s, borders: false })?
+    let _ = op_id
+    skin.to_mesh([])
+}
+
+/// Parametric smooth coupe/supercar body shell standing on `z = 0`, facing `-y`, symmetric across `x = 0`.
+priv fn starter_car(sliders: [(str, f64)], op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    check_sliders("car", sliders, ["length", "width", "height", "wheelbase", "hood", "cabin", "roof_w", "rake", "ground", "nose", "tail", "tumblehome", "wheel_r", "steps"])?
+    let scale = if slider_val(sliders, "length") is .Some(v) { v / 4500.0 }
+        else if slider_val(sliders, "width") is .Some(v) { v / 1900.0 }
+        else if slider_val(sliders, "height") is .Some(v) { v / 1220.0 }
+        else { 1.0 }
+    let length = bounded_slider("car", sliders, "length", 4500.0 * scale, 1e-3, 1e6)?
+    let width = bounded_slider("car", sliders, "width", 1900.0 * scale, 1e-3, 1e6)?
+    let height = bounded_slider("car", sliders, "height", 1220.0 * scale, 1e-3, 1e6)?
+    if width / length < 0.15 || width / length > 1.2 || height / length < 0.10 || height / length > 1.2 {
+        fail sc.err("starter(\"car\"): length=${sc.num(length)}, width=${sc.num(width)}, height=${sc.num(height)} are out of proportion (pass length= alone to scale proportionally)")
+    }
+    let wheelbase = bounded_slider("car", sliders, "wheelbase", 0.59 * length, 0.35 * length, 0.78 * length)?
+    let hood_h = bounded_slider("car", sliders, "hood", 1.0, 0.7, 1.35)?
+    let cabin_shift = bounded_slider("car", sliders, "cabin", 0.0, -0.15, 0.15)? * length
+    let roof_w = bounded_slider("car", sliders, "roof_w", 0.58, 0.35, 0.85)?
+    let rake = bounded_slider("car", sliders, "rake", 1.0, 0.65, 1.45)?
+    let ground = bounded_slider("car", sliders, "ground", 0.11 * height, 0.03 * height, 0.30 * height)?
+    let nose_h = bounded_slider("car", sliders, "nose", 1.0, 0.65, 1.4)?
+    let tail_h = bounded_slider("car", sliders, "tail", 1.0, 0.7, 1.4)?
+    let tumble = bounded_slider("car", sliders, "tumblehome", 1.0, 0.6, 1.4)?
+    let wheel_r = bounded_slider("car", sliders, "wheel_r", 0.28 * height, 0.0, 0.36 * height)?
+    let steps = std.f64.round(bounded_slider("car", sliders, "steps", 6.0, 3.0, 14.0)?).to_u64()
+
+    let hw = 0.5 * width
+    let hl = 0.5 * length
+    // Strictly monotonic longitudinal station fractions for ALL (cabin in -0.15..0.15, rake in 0.65..1.45).
+    let cs = sc.within(cabin_shift / hl, -0.30, 0.30)
+    let y4 = -0.14 + 0.70 * cs
+    let y5 = 0.14 + 0.70 * cs
+    let y3 = sc.within(y4 - 0.22 - 0.10 * (rake - 1.0), -0.68, y4 - 0.12)
+    let y2 = 0.5 * (-0.90 + y3)
+    let y6 = sc.within(y5 + 0.28 + 0.05 * (rake - 1.0), y5 + 0.14, 0.68)
+    let y7 = 0.5 * (y6 + 0.94)
+    let g_f = ground / height
+    let stations: [(f64, f64, f64, f64, f64, f64)] = [
+        (-1.00, 0.34 * nose_h, 0.30 * nose_h, g_f, 0.68, 0.45)
+        (-0.90, 0.48 * hood_h, 0.45 * hood_h, g_f, 0.90, 0.65)
+        (y2, 0.60 * hood_h, 0.58 * hood_h, g_f, 0.99, 0.72)
+        (y3, 0.66 * hood_h, 0.61 * hood_h, g_f, 1.00, 0.74)
+        (y4, 0.98, 0.62, g_f, 0.97, roof_w)
+        (y5, 1.00, 0.66, g_f, 0.99, roof_w * 0.94)
+        (y6, 0.86, 0.72, g_f, 1.00, roof_w * 0.76)
+        (y7, 0.68 * tail_h, 0.66 * tail_h, g_f * 1.15, 0.97, 0.68)
+        (0.94, 0.60 * tail_h, 0.58 * tail_h, g_f * 1.35, 0.88, 0.62)
+        (1.00, 0.52 * tail_h, 0.48 * tail_h, g_f * 1.50, 0.78, 0.54)
+    ]
+
+    let rows: Vec<Vec<sc.V3>> = []
+    let (nose_z_mid, tail_z_mid) = (0.24 * height * nose_h, 0.36 * height * tail_h)
+    for si in 0..stations.len() {
+        let (yf, z_top_f, z_sh_f, z_bot_f, wf, rf) = stations[si]
+        let y = yf * hl
+        let zb = sc.lesser(z_bot_f * height, 0.45 * height)
+        let zs = sc.greater(z_sh_f * height, zb + 0.05 * height)
+        let zt = sc.greater(z_top_f * height, zs + 0.05 * height)
+        if si == 0 { nose_z_mid = 0.5 * (zb + zt) }
+        if si + 1 == stations.len() { tail_z_mid = 0.5 * (zb + zt) }
+        let w_max = wf * hw
+        let w_roof = rf * hw
+        let w_mid = w_roof + (w_max - w_roof) * (0.48 + 0.14 * tumble)
+        // Symmetric right-to-left closed cross-section ring (bottom -> sill -> shoulder -> roof -> crown -> mirror).
+        let right_half: Vec<sc.V3> = [
+            sc.v3(0.0, y, zb)
+            sc.v3(0.84 * w_max, y, zb)
+            sc.v3(0.96 * w_max, y, zb + 0.35 * (zs - zb))
+            sc.v3(w_max, y, zs)
+            sc.v3(w_mid, y, zs + 0.48 * (zt - zs))
+            sc.v3(w_roof, y, zt - 0.03 * height)
+            sc.v3(0.0, y, zt)
+        ]
+        let row: Vec<sc.V3> = []
+        for p in right_half { row.push(p) }
+        for k in 1..right_half.len() - 1 {
+            let p = right_half[right_half.len() - 1 - k]
+            row.push(sc.v3(-p.x, p.y, p.z))
+        }
+        rows.push(move row)
+    }
+    let smooth_rows = smooth_grid(rows, steps, true)?
+    let nose_cap = sc.v3(0.0, -hl * 1.01, nose_z_mid)
+    let tail_cap = sc.v3(0.0, hl * 1.01, tail_z_mid)
+    let m = closed_rings(smooth_rows, nose_cap, tail_cap, op_id, "car")
+    if wheel_r > 1e-4 * height {
+        // Cut four individual side wheel-wells (leaving the central monocoque spine intact so aggressive
+        // wheelbase/hood/wheel_r settings can never sever the nose or punch through the center of the bonnet).
+        let half_wb = sc.lesser(0.5 * wheelbase, hl - wheel_r - 0.06 * length)
+        let well_w = 0.42 * hw
+        let well_cx = 0.58 * hw + 0.5 * well_w
+        let max_arch_top = 0.46 * height * hood_h
+        let arch_z = sc.greater(sc.lesser(wheel_r * 0.72, max_arch_top - wheel_r * 0.90), ground)
+        let arch_r = sc.lesser(wheel_r, sc.greater(max_arch_top - arch_z + 0.02 * height, 0.05 * height))
+        let well = cylinder(arch_r, well_w * 1.4, 36, op_id + 1)
+        well.rotate_deg(0.0, 90.0, 0.0)
+        let wells: Vec<sc.Mesh> = []
+        for sy in [-1.0f64, 1.0] {
+            for sx in [-1.0f64, 1.0] {
+                let w_one = well.clone()
+                w_one.translate(sc.v3(sx * well_cx, sy * half_wb, arch_z))
+                wells.push(move w_one)
+            }
+        }
+        let cur = move m
+        for wi in 0..wells.len() { cur = sc.bool.op(cur, wells[wi], .Difference, "wheel_arch", op_id + 2 + wi.to_u32())? }
+        return cur
+    }
+    m
+}
+
+/// Parametric bottle/vessel standing on `z = 0` with smooth curved shoulders.
+priv fn starter_bottle(sliders: [(str, f64)], op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    check_sliders("bottle", sliders, ["height", "radius", "neck_r", "neck_h", "shoulder", "waist", "wall"])?
+    let scale = if slider_val(sliders, "height") is .Some(v) { v / 200.0 }
+        else if slider_val(sliders, "radius") is .Some(v) { v / 38.0 }
+        else { 1.0 }
+    let h = bounded_slider("bottle", sliders, "height", 200.0 * scale, 1e-3, 1e6)?
+    let r = bounded_slider("bottle", sliders, "radius", 38.0 * scale, 1e-3, 1e6)?
+    if r / h < 0.03 || r / h > 2.0 {
+        fail sc.err("starter(\"bottle\"): height=${sc.num(h)}, radius=${sc.num(r)} are out of proportion (pass height= alone to scale proportionally)")
+    }
+    let nr = bounded_slider("bottle", sliders, "neck_r", 0.36 * r, 0.12 * r, 0.92 * r)?
+    let nh = bounded_slider("bottle", sliders, "neck_h", 0.22 * h, 0.05 * h, 0.45 * h)?
+    let sh = bounded_slider("bottle", sliders, "shoulder", 0.68, 0.30, 0.88)?
+    let waist = bounded_slider("bottle", sliders, "waist", 0.94, 0.55, 1.25)?
+    let wall = bounded_slider("bottle", sliders, "wall", 0.0, 0.0, 0.45 * nr)?
+
+    let z_sh = sh * (h - nh)
+    let z_nk = h - nh
+    // Smooth Catmull-Rom body profile from base corner to neck base, then crisp neck & lip.
+    let body_pts: Vec<sc.V3> = [
+        sc.v3(0.86 * r, 0.0, 0.0), sc.v3(r, 0.0, 0.06 * h), sc.v3(r * waist, 0.0, 0.44 * z_sh)
+        sc.v3(r, 0.0, z_sh), sc.v3(0.72 * r + 0.28 * nr, 0.0, z_sh + 0.48 * (z_nk - z_sh)), sc.v3(nr, 0.0, z_nk)
+    ]
+    let smooth_body = resample_curve(body_pts, 5, false, 95.0)
+    let ctrl: Vec<sc.V2> = [sc.v2(0.0, 0.0)]
+    for p in smooth_body { ctrl.push(sc.v2(sc.greater(p.x, 0.02 * r), sc.greater(p.z, 0.0))) }
+    ctrl.push(sc.v2(nr, h - 0.03 * h))
+    ctrl.push(sc.v2(nr * 1.12, h - 0.02 * h))
+    ctrl.push(sc.v2(nr * 1.12, h))
+    ctrl.push(sc.v2(0.0, h))
+    let m = revolve(ctrl, 48, op_id)?
+    if wall > 0.0 { return sc.ops.shell_solid(m, wall, true, op_id + 1)? }
+    m
+}
+
+/// Parametric ergonomic handle/grip standing on `z = 0`, facing `-y`.
+priv fn starter_grip(sliders: [(str, f64)], op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    check_sliders("grip", sliders, ["length", "width", "depth", "curve", "palm", "grooves"])?
+    let scale = if slider_val(sliders, "length") is .Some(v) { v / 115.0 }
+        else if slider_val(sliders, "depth") is .Some(v) { v / 42.0 }
+        else if slider_val(sliders, "width") is .Some(v) { v / 32.0 }
+        else { 1.0 }
+    let h = bounded_slider("grip", sliders, "length", 115.0 * scale, 1e-3, 1e6)?
+    let w = bounded_slider("grip", sliders, "width", 32.0 * scale, 1e-3, 1e6)?
+    let d = bounded_slider("grip", sliders, "depth", 42.0 * scale, 1e-3, 1e6)?
+    if w / h < 0.05 || w / h > 1.5 || d / h < 0.05 || d / h > 1.5 {
+        fail sc.err("starter(\"grip\"): length=${sc.num(h)}, width=${sc.num(w)}, depth=${sc.num(d)} are out of proportion (pass length= alone to scale proportionally)")
+    }
+    let curve = bounded_slider("grip", sliders, "curve", 1.0, 0.0, 2.0)?
+    let palm = bounded_slider("grip", sliders, "palm", 1.0, 0.5, 1.6)?
+    let grooves = bounded_slider("grip", sliders, "grooves", 1.0, 0.0, 2.0)?
+
+    let nr = 32u64
+    let nc = 36u64
+    let rings: Vec<Vec<sc.V3>> = Vec.with_capacity(nr)
+    for ir in 0..nr {
+        // ir == 0 sits cleanly flat on z = 0 and ir == nr - 1 flat on z = h so the grip stands flush.
+        let t = ir.to_f64() / (nr - 1).to_f64()
+        let z = t * h
+        let end_taper = (0.78 + 0.22 * std.f64.sin(std.f64.PI * t)) * (if ir == 0 || ir + 1 == nr { 0.94 } else { 1.0 })
+        let palm_swell = 1.0 + 0.22 * palm * gauss2(t, 0.0, 0.56, 0.0, 0.22, 1.0)
+        let y_curve = 0.14 * d * curve * std.f64.sin(std.f64.PI * (t - 0.5))
+        // Subtle 3-finger ripple along front face (-y).
+        let finger = if t > 0.14 && t < 0.84 { 0.06 * d * grooves * std.f64.sin(6.0 * std.f64.PI * (t - 0.14) / 0.70) } else { 0.0 }
+        let row: Vec<sc.V3> = Vec.with_capacity(nc)
+        for ic in 0..nc {
+            let a = 2.0 * std.f64.PI * ic.to_f64() / nc.to_f64()
+            let (sa, ca) = (std.f64.sin(a), std.f64.cos(a))
+            let rx = 0.5 * w * end_taper * (0.95 + 0.10 * palm_swell)
+            let ry = 0.5 * d * end_taper * (if ca > 0.0 { 0.95 } else { palm_swell })
+            let front_w = sc.greater(ca, 0.0)
+            let x = rx * sa
+            let y = -ry * ca + y_curve + finger * front_w * front_w
+            row.push(sc.v3(x, y, z))
+        }
+        rings.push(move row)
+    }
+    closed_rings(rings, sc.v3(0.0, -0.14 * d * curve, 0.0), sc.v3(0.0, 0.14 * d * curve, h), op_id, "grip")
+}
+
+/// Create a parametric starter base mesh with semantic sliders:
+/// `"head"`, `"body"`, `"car"`, `"bottle"`, or `"grip"`.
+pub fn starter(kind: str, sliders: [(str, f64)], op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    match std.text.ascii_lower_str(kind.trim()) {
+        "head" => starter_head(sliders, op_id)?
+        "body" => starter_body(sliders, op_id)?
+        "car" => starter_car(sliders, op_id)?
+        "bottle" => starter_bottle(sliders, op_id)?
+        "grip" => starter_grip(sliders, op_id)?
+        other => fail sc.err("starter: unknown kind '$other' (valid: head, body, car, bottle, grip)")
+    }
+}

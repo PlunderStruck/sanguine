@@ -1,9 +1,10 @@
 /// The outline of a thing that was photographed before a plain ground.
+/// Adapts background tolerance to the actual border spread and stops at perceptual edges so dark
+/// glass, carbon fiber, and tyres against dark studio backgrounds are not eaten as background.
 namespace sc.render
 
-/// How far a colour may be from that of the ground, and from the pixel beside it, to still be ground.
-priv const GROUND: i64 = 45
-priv const NEXT: i64 = 14
+/// Upper cap for plain-ground variation along the photo border.
+priv const MAX_GROUND: i64 = 45
 
 priv fn color_of(p: sc.Pixels, i: u64) -> [i64; 3] { [p.rgb[3 * i].to_i64(), p.rgb[3 * i + 1].to_i64(), p.rgb[3 * i + 2].to_i64()] }
 priv fn colors_apart(a: [i64; 3], b: [i64; 3]) -> i64 {
@@ -13,8 +14,9 @@ priv fn colors_apart(a: [i64; 3], b: [i64; 3]) -> i64 {
 }
 /// Whether a pixel belongs to thing `k`.
 priv fn is_of(of: [u32], w: u64, k: u32, x: i64, y: i64) -> bool { x >= 0 && y >= 0 && x < w.to_i64() && y.to_u64() < of.len() / w && of[y.to_u64() * w + x.to_u64()] == k }
+
 /// All round the largest thing in the photo, as points close together. Refused when the ground is not plain.
-fn outline_of(photo: sc.Pixels) -> Vec<(f64, f64)> fails { sc.Error } {
+pub fn outline_of(photo: sc.Pixels) -> Vec<(f64, f64)> fails { sc.Error } {
     let (w, h) = (photo.width, photo.height)
     if w < 8 || h < 8 { fail sc.err("the photo is too small to find an outline in") }
     let rim: Vec<u64> = []
@@ -26,9 +28,21 @@ fn outline_of(photo: sc.Pixels) -> Vec<(f64, f64)> fails { sc.Error } {
         all.sort()
         mid[c] = all[all.len() / 2]
     }
-    let plain = [i for i in rim if colors_apart(color_of(photo, i), mid) <= GROUND]
+    let rim_d = [colors_apart(color_of(photo, i), mid) for i in rim]
+    let plain = [rim[k] for k in 0..rim.len() if rim_d[k] <= MAX_GROUND]
     if 100 * plain.len() < 85 * rim.len() { fail sc.err("the ground of the photo is not plain, so its outline cannot be found: draw it with 'line', or take a photo with a plain or cut out ground") }
-    // The ground runs in from the edges of the photo, over soft changes such as a shadow or a vignette.
+
+    // Adapt ground & step tolerance to the actual noise spread of the border (e.g. tight on clean dark halls,
+    // wider on vignetted/gradient white sweeps).
+    let plain_d = [rim_d[k] for k in 0..rim.len() if rim_d[k] <= MAX_GROUND]
+    plain_d.sort()
+    let p90 = plain_d[(plain_d.len() * 90) / 100]
+    let ground_tol = std.num.clamp(std.num.max(12i64, 2 * p90 + 8), 12, MAX_GROUND)
+    let next_tol = std.num.clamp(std.num.max(5i64, p90 + 4), 5, 14)
+    let mid_luma = perceptual_luma(mid[0].to_f64(), mid[1].to_f64(), mid[2].to_f64())
+    let luma_tol = sc.greater(14.0, p90.to_f64() * 1.8 + 10.0)
+
+    // The ground runs in from the edges of the photo, stopping at real colour or shadow-boosted perceptual edges.
     let ground: Vec<bool> = Vec.filled(w * h, false)
     let todo = plain
     for i in todo { ground[i] = true }
@@ -36,9 +50,32 @@ fn outline_of(photo: sc.Pixels) -> Vec<(f64, f64)> fails { sc.Error } {
         let (x, y) = (i % w, i / w)
         let here = color_of(photo, i)
         for (go, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
-            if go && !ground[j] && colors_apart(color_of(photo, j), mid) <= GROUND && colors_apart(color_of(photo, j), here) <= NEXT { ground[j] = true; todo.push(j) }
+            if !go || ground[j] { continue }
+            let col = color_of(photo, j)
+            if colors_apart(col, mid) > ground_tol || colors_apart(col, here) > next_tol { continue }
+            let jl = perceptual_luma(col[0].to_f64(), col[1].to_f64(), col[2].to_f64())
+            if std.f64.abs(jl - mid_luma) > luma_tol { continue }
+            ground[j] = true
+            todo.push(j)
         }
     }
+    // 1-pixel morphological bridge on thin dark gaps so single-pixel cracks do not split or indent the silhouette.
+    let closed_fg: Vec<bool> = Vec.filled(w * h, false)
+    for y in 1..h - 1 {
+        let row = y * w
+        for x in 1..w - 1 {
+            let k = row + x
+            if !ground[k] {
+                closed_fg[k] = true
+            } else {
+                let nb = (if !ground[k - 1] { 1u64 } else { 0 }) + (if !ground[k + 1] { 1 } else { 0 })
+                    + (if !ground[k - w] { 1 } else { 0 }) + (if !ground[k + w] { 1 } else { 0 })
+                if nb >= 3 { closed_fg[k] = true }
+            }
+        }
+    }
+    for i in 0..w * h { if closed_fg[i] { ground[i] = false } }
+
     // The largest thing that is left.
     let of: Vec<u32> = Vec.filled(w * h, 0)
     let (best, most, count) = (0u32, 0u64, 0u32)
@@ -56,6 +93,7 @@ fn outline_of(photo: sc.Pixels) -> Vec<(f64, f64)> fails { sc.Error } {
         if size > most { most = size; best = count }
     }
     if 200 * most < w * h { fail sc.err("nothing stands out from the ground of the photo") }
+
     // Along the edges of the pixels, with the thing on the right hand, from its topmost pixel.
     let start = of.find_index({ k => k == best }) ?? 0
     let (x0, y0) = ((start % w).to_i64(), (start / w).to_i64())
@@ -70,10 +108,10 @@ fn outline_of(photo: sc.Pixels) -> Vec<(f64, f64)> fails { sc.Error } {
         if left { let (a, b) = (dy, -dx); dx = a; dy = b } else if !right { let (a, b) = (-dy, dx); dx = a; dy = b }
         if (x == x0 && y == y0) || ring.len() > 4 * w * h { break }
     }
-    // The steps of the pixels are evened out.
+    // The steps of the pixels are evened out cleanly.
     let n = ring.len()
     let reach = std.num.min(4u64, n / 8)
-    let out: Vec<(f64, f64)> = []
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n + 1)
     for i in 0..n {
         let (sx, sy) = (0.0f64, 0.0f64)
         for j in 0..2 * reach + 1 { let q = ring[(i + n + j - reach) % n]; sx += q.0; sy += q.1 }

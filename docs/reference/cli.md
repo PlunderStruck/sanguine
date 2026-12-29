@@ -10,6 +10,7 @@
 | `lint` | Runs a script and reports weak points and contacts between parts |
 | `render` | Runs a script and writes a picture. Needs `--out` |
 | `look` | Runs a script and draws close-ups to correct it by eye. [More](#look) |
+| `solve` | Automatically optimizes script variables or 3D grid points against calibrated photos (`--photos`, `--var`) |
 | `draw` | Runs a script and writes a drawing with measures as SVG. Needs `--out` |
 | `inspect` | Reports on a mesh file: closed or not, size, planes, bores, walls |
 | `convert` | Changes a file into other formats |
@@ -32,7 +33,8 @@ These work with `eval`, `lint`, `render` and `draw`.
 | `--draw FILE` | no drawing | Also write an SVG drawing |
 | `--scene` | only the part that changed last | Write or draw all named parts together |
 | `--unit`, `-u UNIT` | `m` | `m`, `cm`, `mm`, `um`, `in` or `ft`. `units()` in the script wins |
-| `--strict`, `--no-strict` | strict | Refuse parts that are not closed solids |
+| `--strict`, `--no-strict`, `--draft` | strict | Refuse parts that are not closed solids (`--draft` keeps faults with warnings for sculpting) |
+| `--fault-out FILE` | none | Write a 2-panel magenta overview + close-up PNG if strict rollback occurs |
 | `--dialect`, `-d NAME` | `pipe` | `pipe` or `compact`, see [dialects](language-and-formats.md#dialects) |
 | `--chord-tol LEN` | fixed numbers of corners | Furthest distance between a circle and its corners |
 | `--json` | text | Print the report as JSON |
@@ -121,6 +123,9 @@ Give either `fov_y_degrees` or `ortho_height`, which is the height of the pictur
 | `--line 'PX,PY PX,PY ..'` | A whole curve along an edge in the photo, such as a jaw or a roof: 8 to 20 pixels in order, nearer to each other where it bends. A corner of more than 40 degrees stays sharp. The curve is drawn in green on the photo: look with `--zoom` that it lies on the edge. All of the curve is checked, not only these places. The answer says how far the model's edge is from it, and for each stretch that is off, points along the model's edge there and the `by=` that closes the gap. In the picture these stretches are magenta and have the letters of the answer. Give it once for each curve to check many in one call. An edge of the model is its outline, the border of a part, or a sharp edge of its skin |
 | `--grid` | Thin lines across the photo, with their numbers in the margins, to read places for `--match` and `--line` from. With `--zoom` they are finer, down to single pixels |
 | `--snap PX` | Moves each `--line` onto the edge in the photo, 1 to 60 pixels away at most, and tells the new places. It follows the clearest change of colour that runs evenly beside the line. Small values, such as 5, refine a line that is nearly right. It also names each stretch where the photo has hardly an edge |
+| `--trace 'PX,PY ...'` | Magnetic lasso (Livewire): walks the strongest photo edge between 2+ rough anchors (+/-50 px outside photo bounds allowed) and prints compact waypoints. Optional `--trace-closed` and `--trace-band PX` (8..200, default 40) |
+| `--epipolar CAM:PX,PY` | Projects a pixel from calibrated camera `CAM` as a cyan epipolar guide line onto `--photo` and lists top edge crossings with triangulated 3D coordinates |
+| `--appearance` | Renders a path-traced photo pass and compares brightness, contrast, highlights, crushed blacks, and color tint per visible part against `--photo` (accepts `--light`, `--floor`, `--soft`, `--paths`) |
 | `--line outline` | The same for the whole outline, which is found by itself when the thing stands before a plain ground |
 | `--photos FILE` | Holds the model against all photos at once, from all sides, with a line of numbers for each curve and place and one picture of all. The file is JSON: `[{"photo": "side.jpg", "from": "side", "line": [[[350, 756], [371, 740]]], "match": [[704, 787, 900, -1335, 327]]}, ...]`. `photo` is looked for beside this file, `from` is a `camera()` of the script that has the size of the photo, and `line` may be `"outline"`. Run it after every change: one that helps the side view may spoil the front. A part of a line where the nearest edge of the model is a different one is left out and named, and so is a line that no edge of the model comes near. `"part": "door"` holds the lines beside it against that part alone, for parts that overlap or lie close together. A photo may come several times in the list, with lines for several parts. When another place of the camera takes away most of the misses of a photo, the answer says so and gives the `camera()` for the script.<br>`"same": {"shoulder": [2341, 1072], "crease": [[410, 220], [480, 190]]}` marks places and edges that another photo in the list shows too, under the same names. Begin an edge at the same end in every photo. The answer says where each lies in space, how far the skin of the model is from it, and the `by=` that closes the gap. With `"mirror": "x"` the marks of a photo show the other half of a thing that is the same on both sides of x = 0.<br>`"pose": "door_open"` says in which `pose()` of the script this photo shows the thing, so photos with the door open and with the door shut go into one list |
 | `--lay SCALE,ROLL,X,Y[,LENS]` | Lays the model over the photo as an earlier answer did, without `--match` |

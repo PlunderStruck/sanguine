@@ -1,0 +1,583 @@
+/// Script-level inverse solver: rewrites scalar variables or indexed 3D grid entries in any `.sang` script
+/// using the exact Sanguine-Pipe lexer token stream and fits them automatically against multi-view reference
+/// photos and optional target dimensions.
+namespace sc.script
+
+/// Optional hard/soft dimension target during optimization (e.g. `body:size_x = 1946`).
+pub struct DimTarget {
+    pub part: str
+    /// `size_x`, `size_y`, `size_z`, or `volume`.
+    pub metric: str
+    pub value: f64
+    pub weight: f64 = 1.0
+}
+
+/// Complete specification for fitting a script's parameters to reference photos.
+pub struct SolveRequest {
+    pub script: str
+    pub vars: Vec<sc.render.FitVar>
+    pub traced: Vec<sc.render.Traced>
+    pub pixels: Vec<sc.Pixels>
+    pub poses: Vec<sc.render.Pose>
+    pub targets: Vec<sc.script.DimTarget> = []
+    pub max_iters: u64 = 15
+    pub ridge: f64 = 0.001
+    pub stations_per_line: u64 = 24
+    pub unit: Option<sc.units.Unit> = .None
+    pub rules_scene: sc.scene.Scene
+}
+
+/// Output of `solve_script`: optimized script text, solved values, errors before/after, and summary lines.
+pub struct SolveOutcome {
+    pub script: str
+    pub solved: Vec<(str, f64, f64)>
+    pub initial_rms: f64
+    pub final_rms: f64
+    pub initial_max: f64
+    pub final_max: f64
+    pub iters: u64
+    pub evals: u64
+    pub reason: str
+    pub lines: Vec<str>
+    pub warnings: Vec<str> = []
+}
+
+/// Format a solved number preserving precision for sub-unit values so tiny numbers (e.g. 0.000421) never round to 0.
+priv fn format_solve_num(v: f64, decimals: u64) -> str {
+    let av = std.f64.abs(v)
+    if av > 0.0 && av < 0.05 { return sc.num(v) }
+    sc.fixed(v, decimals)
+}
+
+/// Format a solved number strictly inside `[lo, hi]` and within 5% of the bound span, escalating decimal
+/// precision if rounding would push the written literal outside `[lo, hi]` or erase narrow-bound movement.
+priv fn format_solve_num_bounded(v: f64, lo: f64, hi: f64, default_decimals: u64, force_exact: bool = false) -> (str, f64) {
+    let vc = sc.within(v, lo, hi)
+    if !force_exact {
+        let tol = if hi - lo < 1e9 { sc.greater(0.05 * (hi - lo), 1e-15) } else { std.f64.INFINITY }
+        let tries: [u64; 7] = [default_decimals, 5, 6, 7, 8, 10, 12]
+        for d in tries {
+            if d < default_decimals { continue }
+            let s = format_solve_num(vc, d)
+            if (try std.num.parse_f64(s)) is .Ok(pv) && pv.is_finite() && pv >= lo && pv <= hi && std.f64.abs(pv - vc) <= tol {
+                return (s, pv)
+            }
+        }
+    }
+    let exact = sc.num(vc)
+    if (try std.num.parse_f64(exact)) is .Ok(pv) && pv.is_finite() && pv >= lo && pv <= hi {
+        return (exact, pv)
+    }
+    let edge = if std.f64.abs(vc - lo) <= std.f64.abs(vc - hi) { lo } else { hi }
+    let es = sc.num(edge)
+    let ev = match try std.num.parse_f64(es) { .Ok(pv) => pv, .Err(_) => edge }
+    (es, ev)
+}
+
+/// Find ALL top-level assignment statements `<name> = <rhs>` in the real Sanguine-Pipe token stream.
+/// Because `sc.lang.tokenize` handles raw strings, comments, `;`, `\` line continuations, bare `\r`,
+/// multiline `|`/`+` continuations, and bracket depth identically to execution, scanner/lexer drift is impossible.
+priv fn top_level_assign_toks(toks: [sc.lang.Token], name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = toks.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (toks[i].tok is .Newline) { i += 1 }
+        if i >= n || (toks[i].tok is .End) { break }
+        let stmt_start = i
+        while i < n && !(toks[i].tok is .Newline) && !(toks[i].tok is .End) { i += 1 }
+        let stmt_end = i
+        if stmt_end - stmt_start >= 3 && toks[stmt_start].tok.is_name(name) && (toks[stmt_start + 1].tok is .Assign) {
+            out.push((stmt_start + 2, stmt_end))
+        }
+    }
+    out
+}
+
+/// Parse a single signed numeric literal token sequence (`NUM`, `-NUM`, or `+NUM`) starting at `i0`,
+/// returning `(next_tok_idx, byte_start, byte_end, value)`.
+priv fn parse_signed_num_tok(toks: [sc.lang.Token], i0: u64, end: u64) -> Option<(u64, u64, u64, f64)> {
+    if i0 >= end { return .None }
+    match toks[i0].tok {
+        .Num(v) if v.is_finite() => .Some((i0 + 1, toks[i0].start, toks[i0].end, v))
+        .Minus if i0 + 1 < end => match toks[i0 + 1].tok {
+            .Num(v) if v.is_finite() => .Some((i0 + 2, toks[i0].start, toks[i0 + 1].end, -v))
+            _ => .None
+        }
+        .Plus if i0 + 1 < end => match toks[i0 + 1].tok {
+            .Num(v) if v.is_finite() => .Some((i0 + 2, toks[i0].start, toks[i0 + 1].end, v))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Find the exact byte span `(num_start, num_end, val)` of a unique top-level numeric literal `name = NUMBER`.
+priv fn find_scalar_span_toks(script: str, toks: [sc.lang.Token], name: str) -> Result<(u64, u64, f64), sc.Error> {
+    let assigns = top_level_assign_toks(toks, name)
+    if assigns.is_empty() { return .Err(sc.err("solve: variable '$name' was not found as a top-level assignment in script")) }
+    if assigns.len() > 1 { return .Err(sc.err("solve: variable '$name' is assigned ${assigns.len()} times at top level; keep a single top-level assignment to optimize it")) }
+    let (r0, r1) = assigns[0]
+    if parse_signed_num_tok(toks, r0, r1) is .Some((next_i, bs, be, v)) && next_i == r1 {
+        return .Ok((bs, be, v))
+    }
+    let raw_lo = if r0 < toks.len() { toks[r0].start } else { script.len() }
+    let raw_hi = if r1 > r0 && r1 - 1 < toks.len() { toks[r1 - 1].end } else { raw_lo }
+    let expr = if raw_lo <= raw_hi && raw_hi <= script.len() { script[raw_lo..raw_hi].trim() } else { "" }
+    .Err(sc.err("solve: '$name' is not a plain numeric literal (assigned '$expr'); define a numeric variable at top level (e.g. ${name}_val = ...) to optimize it"))
+}
+
+priv fn find_scalar_span(script: str, name: str) -> Result<(u64, u64, f64), sc.Error> {
+    let toks = sc.lang.tokenize(script) catch { e => return .Err(sc.err("solve: ${e.text()}")) }
+    find_scalar_span_toks(script, toks, name)
+}
+
+/// Find the numeric value of a unique top-level scalar assignment `name = NUMBER` in `script`.
+pub fn read_scalar_default(script: str, name: str) -> Option<f64> {
+    match find_scalar_span(script, name) { .Ok((_, _, v)) => .Some(v), .Err(_) => .None }
+}
+
+/// Validate a target dimension metric name (matches `eval_candidate_code` strictly).
+pub fn validate_dim_metric(metric: str) -> bool {
+    match metric {
+        "size_x" | "width" | "size_y" | "length" | "depth" | "size_z" | "height" | "volume" => true
+        _ => false
+    }
+}
+
+/// Parse an indexed target like `_rows[2][3].z` or `pts[4].x` into `(var_name, indices, axis_0_1_2)`.
+priv fn parse_indexed(spec: str) -> Option<(str, Vec<u64>, u64)> {
+    let dot = spec.find(".") ?? { return .None }
+    let axis = match spec[dot + 1..].trim() { "x" | "0" => 0u64, "y" | "1" => 1, "z" | "2" => 2, _ => return .None }
+    let head = spec[..dot].clone()
+    let b0 = head.find("[") ?? { return .None }
+    let name = head[..b0].trim().clone()
+    let rest = head[b0..].clone()
+    let idxs: Vec<u64> = []
+    while rest.starts_with("[") {
+        let end = rest.find("]") ?? { return .None }
+        let idx_opt: Option<u64> = try std.num.parse_u64(rest[1..end].trim())
+        let .Some(idx) = idx_opt else { return .None }
+        idxs.push(idx)
+        rest = rest[end + 1..].clone()
+    }
+    if idxs.is_empty() || !rest.is_empty() { return .None }
+    .Some((name, idxs, axis))
+}
+
+/// Skip one non-targeted sibling element inside a list literal over tokens up to top-level `,` or `]`.
+/// Rejects unbalanced delimiters and list-comprehension `for` keywords at element depth 0.
+priv fn skip_balanced_tok_elem(toks: [sc.lang.Token], i0: u64, end: u64) -> Option<u64> {
+    let i = i0
+    let (pd, bd) = (0u64, 0u64)
+    let saw_any = false
+    while i < end {
+        let t = toks[i].tok
+        if pd == 0 && bd == 0 {
+            if t is .Comma || t is .RBracket { return if saw_any { .Some(i) } else { .None } }
+            if t.is_name("for") { return .None }
+        }
+        match t {
+            .LParen => { pd += 1; saw_any = true }
+            .RParen => { if pd == 0 { return .None }; pd -= 1; saw_any = true }
+            .LBracket => { bd += 1; saw_any = true }
+            .RBracket => { if bd == 0 { return .None }; bd -= 1; saw_any = true }
+            .Newline | .End => return .None
+            _ => saw_any = true
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse a pure numeric coordinate tuple `(num, num, ...)` from tokens starting at `i0`.
+/// Requires at least one comma (rejects parenthesized scalar `(50)`) and only plain signed numeric literals.
+priv fn parse_tok_tuple_for_axis(toks: [sc.lang.Token], i0: u64, end: u64, axis: u64) -> Option<(u64, (u64, u64))> {
+    if i0 >= end || !(toks[i0].tok is .LParen) { return .None }
+    let i = i0 + 1
+    let field = 0u64
+    let saw_comma = false
+    let found: Option<(u64, u64)> = .None
+    loop {
+        if i >= end { return .None }
+        if toks[i].tok is .RParen { i += 1; break }
+        let (next_i, bs, be, _) = parse_signed_num_tok(toks, i, end)?
+        if field == axis { found = .Some((bs, be)) }
+        i = next_i
+        if i >= end { return .None }
+        if toks[i].tok is .Comma { saw_comma = true; i += 1; field += 1; continue }
+        if toks[i].tok is .RParen { i += 1; break }
+        return .None
+    }
+    if !saw_comma { return .None }
+    let .Some(span) = found else { return .None }
+    .Some((i, span))
+}
+
+/// Recursive-descent parser over real Sanguine-Pipe tokens for a pure nested list literal along `idxs[depth..]`.
+/// Guarantees EVERY enclosing list preserves exact literal element order (rejecting outer/nested slices `[::-1]`,
+/// multiline pipes `| reverse()`, concatenations `+ [...]`, comprehensions `for`, function calls, and grouped scalars).
+priv fn parse_tok_list_for_target(toks: [sc.lang.Token], i0: u64, end: u64, idxs: [u64], depth: u64, axis: u64) -> Option<(u64, (u64, u64))> {
+    if i0 >= end || !(toks[i0].tok is .LBracket) { return .None }
+    let i = i0 + 1
+    let elem = 0u64
+    let found: Option<(u64, u64)> = .None
+    loop {
+        if i >= end { return .None }
+        if toks[i].tok is .RBracket { i += 1; break }
+        if elem == idxs[depth] {
+            if depth + 1 < idxs.len() {
+                let (next_i, sp) = parse_tok_list_for_target(toks, i, end, idxs, depth + 1, axis)?
+                i = next_i
+                found = .Some(sp)
+            } else {
+                let (next_i, sp) = parse_tok_tuple_for_axis(toks, i, end, axis)?
+                i = next_i
+                found = .Some(sp)
+            }
+        } else {
+            i = skip_balanced_tok_elem(toks, i, end)?
+        }
+        if i >= end { return .None }
+        if toks[i].tok is .Comma { i += 1; elem += 1; continue }
+        if toks[i].tok is .RBracket { i += 1; break }
+        // Anything other than `,` or `]` after an element (e.g. `[::-1]`, `+ [...]`, `|`, `*`, `for`) is rejected!
+        return .None
+    }
+    let .Some(span) = found else { return .None }
+    .Some((i, span))
+}
+
+/// Find the exact byte span `(start, end)` of a plain numeric literal at `idxs.axis` within RHS token range `r0..r1`.
+priv fn find_indexed_span_toks(toks: [sc.lang.Token], r0: u64, r1: u64, idxs: [u64], axis: u64) -> Option<(u64, u64)> {
+    if idxs.is_empty() { return .None }
+    let (end_i, span) = parse_tok_list_for_target(toks, r0, r1, idxs, 0, axis)?
+    if end_i != r1 { return .None }
+    .Some(span)
+}
+
+/// Strictly verify that `name` refers to a unique top-level numeric literal or valid indexed 3D grid literal in `script`,
+/// returning its exact byte span `(start, end)` and current numeric value or failing with a clear actionable error.
+pub fn validate_solve_var_span(script: str, name: str) -> (u64, u64, f64) fails { sc.Error } {
+    let toks = sc.lang.tokenize(script) catch { e => fail sc.err("solve: ${e.text()}") }
+    if name.contains("[") {
+        let .Some((base, idxs, axis)) = parse_indexed(name) else {
+            fail sc.err("solve: invalid indexed variable syntax '$name' (expected e.g. _rows[1][2].z)")
+        }
+        let assigns = top_level_assign_toks(toks, base)
+        if assigns.is_empty() { fail sc.err("solve: grid variable '$base' (from '$name') was not found as a top-level assignment in script") }
+        if assigns.len() > 1 { fail sc.err("solve: grid variable '$base' is assigned ${assigns.len()} times at top level; keep a single top-level assignment to optimize '$name'") }
+        let .Some((s, e)) = find_indexed_span_toks(toks, assigns[0].0, assigns[0].1, idxs, axis) else {
+            fail sc.err("solve: cannot locate plain numeric literal at '$name' in script (check array bounds, .x/.y/.z suffix, and that the grid uses plain literal coordinates rather than a slice, pipe, expression, function call, or comprehension)")
+        }
+        let .Ok(v) = (try std.num.parse_f64(script[s..e])) else { fail sc.err("solve: '$name' is not a numeric literal") }
+        if !v.is_finite() { fail sc.err("solve: '$name' is not finite") }
+        return (s, e, v)
+    }
+    match find_scalar_span_toks(script, toks, name) { .Ok(t) => t, .Err(e) => fail e }
+}
+
+/// Strictly verify that `name` refers to a unique top-level numeric literal or valid indexed 3D grid literal in `script`,
+/// returning its current numeric value or failing with a clear actionable error.
+pub fn validate_solve_var(script: str, name: str) -> f64 fails { sc.Error } {
+    validate_solve_var_span(script, name)?.2
+}
+
+/// Read the initial float value of an indexed coordinate like `_rows[2][3].z` from `script`.
+pub fn read_indexed_default(script: str, spec: str) -> Option<f64> {
+    let toks = sc.lang.tokenize(script) catch { _ => return .None }
+    let (name, idxs, axis) = parse_indexed(spec)?
+    let assigns = top_level_assign_toks(toks, name)
+    if assigns.len() != 1 { return .None }
+    let (s, e) = find_indexed_span_toks(toks, assigns[0].0, assigns[0].1, idxs, axis)?
+    if (try std.num.parse_f64(script[s..e])) is .Ok(v) && v.is_finite() { .Some(v) } else { .None }
+}
+
+/// Rewrite validated scalar or indexed coordinate spans in `script` with per-variable `[lo, hi]` bounds checking,
+/// leaving untouched variables, comments, indentation, CRLF/LF endings, and trailing newlines completely intact.
+/// Returns `(updated_script, actual_vals, written_strs, orig_strs)`.
+priv fn rewrite_script_vars_bounded(
+    script: str,
+    values: [(str, f64, f64, f64)],
+    min_decimals: u64 = 0,
+    force_exact: bool = false,
+) -> (str, Vec<f64>, Vec<str>, Vec<str>) {
+    let toks = sc.lang.tokenize(script) catch { _ => {
+        let vals = [v.1 for v in values]
+        let strs = [sc.num(v.1) for v in values]
+        return (script.clone(), vals, strs.clone(), strs)
+    } }
+    let edits: Vec<(u64, u64, str)> = []
+    let actual: Vec<f64> = Vec.with_capacity(values.len())
+    let written_s: Vec<str> = Vec.with_capacity(values.len())
+    let orig_s: Vec<str> = Vec.with_capacity(values.len())
+    for (name, val, lo, hi) in values {
+        let keep_tol = if hi - lo < 1e9 { sc.lesser(1e-12, 1e-9 * sc.greater(hi - lo, 1e-15)) } else { 1e-12 }
+        if name.contains("[") {
+            let .Some((base, idxs, axis)) = parse_indexed(name) else {
+                let fs = format_solve_num(val, std.num.max(3, min_decimals))
+                actual.push(val); written_s.push(fs.clone()); orig_s.push(fs); continue
+            }
+            let assigns = top_level_assign_toks(toks, base)
+            if assigns.len() != 1 {
+                let fs = format_solve_num(val, std.num.max(3, min_decimals))
+                actual.push(val); written_s.push(fs.clone()); orig_s.push(fs); continue
+            }
+            let .Some((s, e)) = find_indexed_span_toks(toks, assigns[0].0, assigns[0].1, idxs, axis) else {
+                let fs = format_solve_num(val, std.num.max(3, min_decimals))
+                actual.push(val); written_s.push(fs.clone()); orig_s.push(fs); continue
+            }
+            let raw = script[s..e].clone()
+            if (try std.num.parse_f64(raw)) is .Ok(old_v) && std.f64.abs(old_v - val) <= keep_tol {
+                actual.push(old_v); written_s.push(raw.clone()); orig_s.push(raw)
+                continue
+            }
+            let (rep, pv) = format_solve_num_bounded(val, lo, hi, std.num.max(3, min_decimals), force_exact)
+            edits.push((s, e, rep.clone()))
+            actual.push(pv); written_s.push(rep); orig_s.push(raw)
+        } else {
+            let .Ok((s, e, old_v)) = find_scalar_span_toks(script, toks, name) else {
+                let fs = format_solve_num(val, std.num.max(4, min_decimals))
+                actual.push(val); written_s.push(fs.clone()); orig_s.push(fs); continue
+            }
+            let raw = script[s..e].clone()
+            if std.f64.abs(old_v - val) <= keep_tol {
+                actual.push(old_v); written_s.push(raw.clone()); orig_s.push(raw)
+                continue
+            }
+            let (rep, pv) = format_solve_num_bounded(val, lo, hi, std.num.max(4, min_decimals), force_exact)
+            edits.push((s, e, rep.clone()))
+            actual.push(pv); written_s.push(rep); orig_s.push(raw)
+        }
+    }
+    if edits.is_empty() { return (script.clone(), actual, written_s, orig_s) }
+    // Apply edits from end to start so byte offsets remain valid without shifting.
+    edits.sort_by { a, b => b.0.cmp(a.0) }
+    let out = script.clone()
+    let prev_start = std.u64.MAX
+    for (s, e, rep) in edits {
+        if e > prev_start { continue }
+        out = "${out[..s]}$rep${out[e..]}"
+        prev_start = s
+    }
+    (out, actual, written_s, orig_s)
+}
+
+/// Full-precision rewrite used exclusively for internal LM finite-difference probes so narrow bounds
+/// (e.g. step=1e-8) are never rounded away during Jacobian evaluation.
+priv fn rewrite_script_vars_exact(script: str, values: [(str, f64)]) -> str {
+    let toks = sc.lang.tokenize(script) catch { _ => return script.clone() }
+    let edits: Vec<(u64, u64, str)> = []
+    for (name, val) in values {
+        if name.contains("[") {
+            let .Some((base, idxs, axis)) = parse_indexed(name) else { continue }
+            let assigns = top_level_assign_toks(toks, base)
+            if assigns.len() != 1 { continue }
+            let .Some((s, e)) = find_indexed_span_toks(toks, assigns[0].0, assigns[0].1, idxs, axis) else { continue }
+            edits.push((s, e, sc.num(val)))
+        } else {
+            let .Ok((s, e, _)) = find_scalar_span_toks(script, toks, name) else { continue }
+            edits.push((s, e, sc.num(val)))
+        }
+    }
+    if edits.is_empty() { return script.clone() }
+    edits.sort_by { a, b => b.0.cmp(a.0) }
+    let out = script.clone()
+    let prev_start = std.u64.MAX
+    for (s, e, rep) in edits {
+        if e > prev_start { continue }
+        out = "${out[..s]}$rep${out[e..]}"
+        prev_start = s
+    }
+    out
+}
+
+/// Rewrite validated scalar or indexed coordinate spans in `script`, leaving untouched variables,
+/// comments, indentation, CRLF/LF endings, and trailing newlines completely intact.
+pub fn rewrite_script_vars(script: str, values: [(str, f64)]) -> str {
+    let bounded = [(v.0.clone(), v.1, -std.f64.INFINITY, std.f64.INFINITY) for v in values]
+    rewrite_script_vars_bounded(script, bounded).0
+}
+
+/// Evaluate an exact script text `code` on a fresh `Stage` and compute pure data residuals
+/// (signed photo edge residuals + 3D `same` residuals + optional dimension targets).
+priv fn eval_script_data_residuals(
+    req: sc.script.SolveRequest,
+    code: str,
+    stance_names: [str],
+    photo_targets: [sc.render.SolveTarget],
+    pts3: [sc.render.SolvePoint3],
+) -> Option<Vec<f64>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let st = Stage.on(req.rules_scene.clone())
+    if (try st.eval(sc.lang.TABLE, .Pipe, code, req.unit)) is .Err(_) { return .None }
+    let models: Vec<Vec<sc.render.Shown>> = []
+    let base_parts = st.scene.shown_finished()
+    for sname in stance_names {
+        if sname.is_empty() {
+            models.push(base_parts.clone())
+        } else {
+            let .Ok(posed) = (try st.scene.shown_posed(.All, sname)) else { return .None }
+            models.push(move posed)
+        }
+    }
+    let res = sc.render.eval_photo_residuals(models, stance_names, photo_targets, pts3)
+    for dt in req.targets {
+        let .Ok(m) = (try st.scene.get_part(dt.part)) else { return .None }
+        let bb = m.aabb()
+        if !bb.is_valid() { return .None }
+        let got = match dt.metric {
+            "size_x" | "width" => bb.size().x
+            "size_y" | "length" | "depth" => bb.size().y
+            "size_z" | "height" => bb.size().z
+            "volume" => sc.check.compute(m).signed_volume
+            _ => 0.0
+        }
+        res.push(dt.weight * (got - dt.value))
+    }
+    .Some(res)
+}
+
+/// Evaluate one candidate parameter vector on a fresh `Stage` with full-precision probe rewriting,
+/// appending optional Tikhonov ridge regularization terms for LM damping.
+priv fn eval_candidate(
+    req: sc.script.SolveRequest,
+    x: [f64],
+    stance_names: [str],
+    photo_targets: [sc.render.SolveTarget],
+    pts3: [sc.render.SolvePoint3],
+) -> Option<Vec<f64>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let pairs = [(req.vars[i].name.clone(), x[i]) for i in 0..x.len()]
+    let code = rewrite_script_vars_exact(req.script, pairs)
+    let .Some(res) = eval_script_data_residuals(req, code, stance_names, photo_targets, pts3) else { return .None }
+    if req.ridge > 0.0 {
+        let rw = std.f64.sqrt(req.ridge)
+        for i in 0..x.len() {
+            let span = sc.greater(req.vars[i].hi - req.vars[i].lo, 1.0)
+            let norm = if span < 1e9 { span } else { sc.greater(std.f64.abs(req.vars[i].initial), 1.0) }
+            res.push(rw * (x[i] - req.vars[i].initial) / norm)
+        }
+    }
+    .Some(res)
+}
+
+priv fn vec_rms_max(r: [f64]) -> (f64, f64) {
+    if r.is_empty() { return (0.0, 0.0) }
+    let (sum2, mx) = (0.0f64, 0.0f64)
+    for v in r {
+        sum2 += v * v
+        let av = std.f64.abs(v)
+        if av > mx { mx = av }
+    }
+    (std.f64.sqrt(sum2 / r.len().to_f64()), mx)
+}
+
+/// Automatically optimize a script's parameters against multi-view calibrated photos and optional dimension targets.
+pub fn solve_script(req: sc.script.SolveRequest) -> sc.script.SolveOutcome needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    if req.vars.is_empty() { fail sc.err("solve: give at least one variable to optimize") }
+    // Validate every variable is unique (including aliased byte spans like `_rows[0].z` vs `_rows[0].2`),
+    // exists as a plain numeric literal, has positive step, and starts inside its bounds.
+    let seen_vars: Vec<str> = []
+    let seen_spans: Vec<(u64, u64, str)> = []
+    let warnings: Vec<str> = []
+    for v in req.vars {
+        if seen_vars.contains(v.name) { fail sc.err("solve: duplicate variable '${v.name}'") }
+        seen_vars.push(v.name.clone())
+        let (sp_s, sp_e, _) = validate_solve_var_span(req.script, v.name)?
+        for prev in seen_spans {
+            if sp_s < prev.1 && prev.0 < sp_e {
+                fail sc.err("solve: variables '${prev.2}' and '${v.name}' refer to the same script literal")
+            }
+        }
+        seen_spans.push((sp_s, sp_e, v.name.clone()))
+        if !(v.step > 0.0 && v.step.is_finite()) { fail sc.err("solve: step for '${v.name}' must be > 0") }
+        if v.initial < v.lo || v.initial > v.hi {
+            fail sc.err("solve: starting value of '${v.name}' (${sc.num(v.initial)}) is outside bounds [${sc.num(v.lo)}, ${sc.num(v.hi)}]; widen the bounds to include it")
+        }
+    }
+    // Validate target metrics and verify target & photo-line parts exist on the initial scene before running LM.
+    for dt in req.targets {
+        if !validate_dim_metric(dt.metric) {
+            fail sc.err("solve: unknown target metric '${dt.metric}' on part '${dt.part}' (valid: size_x, width, size_y, length, depth, size_z, height, volume)")
+        }
+        if !(dt.value.is_finite() && dt.weight > 0.0 && dt.weight.is_finite()) {
+            fail sc.err("solve: target '${dt.part}:${dt.metric}' must have finite value and positive weight")
+        }
+    }
+    let (stance_names, _) = sc.render.stances_of(req.traced)
+    let (photo_targets, pts3) = sc.render.prepare_solve_targets(req.traced, req.pixels, req.poses, req.stations_per_line)?
+    if photo_targets.is_empty() && pts3.is_empty() && req.targets.is_empty() {
+        fail sc.err("solve: no usable photo lines, outlines, 'same' points, or --target constraints to optimize against (note: 'match' calibrates cameras and is not a shape residual)")
+    }
+    let st0 = Stage.on(req.rules_scene.clone())
+    let _ = st0.eval(sc.lang.TABLE, .Pipe, req.script, req.unit) catch { e => fail sc.err("solve: starting script failed: ${e.text()}") }
+    let known_parts = st0.scene.part_names()
+    for dt in req.targets {
+        if !st0.scene.has_part(dt.part) {
+            fail sc.err("solve: target part '${dt.part}' does not exist in script (parts: ${std.text.join(known_parts, ", ")})")
+        }
+    }
+    for pt in photo_targets {
+        if !pt.part.is_empty() && !st0.scene.has_part(pt.part) {
+            fail sc.err("solve: photo line references unknown part '${pt.part}' (parts: ${std.text.join(known_parts, ", ")})")
+        }
+    }
+    let out = sc.render.lm_solve(
+        req.vars,
+        req.max_iters,
+        0.25,
+        { x => eval_candidate(req, x, stance_names, photo_targets, pts3) },
+        { batch => std.tasks.par_map_dynamic(batch, 1) { x => eval_candidate(req, x, stance_names, photo_targets, pts3) } },
+    )?
+    let pairs = [(req.vars[i].name.clone(), out.x[i], req.vars[i].lo, req.vars[i].hi) for i in 0..out.x.len()]
+    // Validate the exact rewritten final script on a clean Stage before returning; if rounding breaks
+    // geometry (e.g. `63.99998` rounding to `64.0000` causing a zero-width box), automatically escalate
+    // decimal precision up to full IEEE precision — never return an un-evaluable script!
+    let final_script = ""
+    let written_vals: Vec<f64> = []
+    let written_strs: Vec<str> = []
+    let orig_strs: Vec<str> = []
+    let final_data: Option<Vec<f64>> = .None
+    let attempts: [(u64, bool); 5] = [(0, false), (6, false), (8, false), (12, false), (0, true)]
+    for (min_d, exact) in attempts {
+        let (cand_s, cand_v, cand_ws, cand_os) = rewrite_script_vars_bounded(req.script, pairs, min_d, exact)
+        if eval_script_data_residuals(req, cand_s, stance_names, photo_targets, pts3) is .Some(dr) {
+            final_script = move cand_s
+            written_vals = move cand_v
+            written_strs = move cand_ws
+            orig_strs = move cand_os
+            final_data = .Some(move dr)
+            break
+        }
+    }
+    let .Some(dr1) = move final_data else {
+        fail sc.err("solve: final rewritten script failed geometry validation even at full precision")
+    }
+    let solved = [(req.vars[i].name.clone(), req.vars[i].initial, written_vals[i]) for i in 0..out.x.len()]
+    let (init_rms, init_max) = if eval_script_data_residuals(req, req.script, stance_names, photo_targets, pts3) is .Some(dr0) {
+        vec_rms_max(dr0)
+    } else { (out.initial_rms, out.initial_max) }
+    let (fin_rms, fin_max) = vec_rms_max(dr1)
+    let unit_label = if req.targets.is_empty() { "px" } else { "residual (px/targets)" }
+    let lines: Vec<str> = [
+        "solve: ${out.iters} iterations (${out.evals} evals, ${out.reason}); residual RMS ${sc.fixed(init_rms, 2)} -> ${sc.fixed(fin_rms, 2)} $unit_label, max ${sc.fixed(init_max, 1)} -> ${sc.fixed(fin_max, 1)} $unit_label"
+    ]
+    for i in 0..solved.len() {
+        let (name, before, after) = solved[i].clone()
+        let d = after - before
+        let sign = if d >= 0.0 { "+" } else { "" }
+        let sens = if i < out.sensitivities.len() { out.sensitivities[i] } else { 1.0 }
+        let span = sc.greater(req.vars[i].hi - req.vars[i].lo, 1e-15)
+        let norm = if span < 1e9 { sc.greater(span, 1.0) } else { sc.greater(std.f64.abs(req.vars[i].initial), 1.0) }
+        let ridge_norm = if req.ridge > 0.0 { std.f64.sqrt(req.ridge) / norm } else { 0.0 }
+        let data_sens = std.f64.sqrt(sc.greater(sens * sens - ridge_norm * ridge_norm, 0.0))
+        let note = if data_sens < 1e-4 || data_sens * span < 0.25 { "  [WARN: unconstrained — zero/weak sensitivity to photo lines/targets]" } else { "" }
+        let after_s = written_strs[i].clone()
+        let before_s = orig_strs[i].clone()
+        lines.push("  $name = $after_s   (was $before_s, $sign${format_solve_num(d, 4)})$note")
+        if data_sens < 1e-4 || data_sens * span < 0.25 { warnings.push("'$name' has ~0 sensitivity to the given photo lines/targets") }
+    }
+    sc.script.SolveOutcome {
+        script: final_script, solved, initial_rms: init_rms, final_rms: fin_rms
+        initial_max: init_max, final_max: fin_max, iters: out.iters, evals: out.evals, reason: out.reason, lines, warnings
+    }
+}

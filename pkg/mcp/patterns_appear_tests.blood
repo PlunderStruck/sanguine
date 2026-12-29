@@ -1,0 +1,149 @@
+namespace sc.mcp
+
+priv fn pattern_luma_std(code: str) -> f64 needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let st = sc.script.Stage.on(sc.scene.Scene.new())
+    let _ = st.eval(sc.lang.TABLE, .Pipe, code) catch { err => fail sc.err(err.text()) }
+    let parts = st.scene.shown_finished()
+    let seen: Vec<view sc.Mesh> = []
+    for i in 0..parts.len() { let v: view sc.Mesh = parts[i].mesh; seen.push(v) }
+    let cam = sc.render.Camera { eye: [0.0, -70.0, 55.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 128, height: 128, fov_y_degrees: .Some(35.0) }
+    let pic = sc.render.camera_picture(seen, cam, .{ mode: .Photo, paths: 8, light: .Studio })?
+    let sum = 0.0f64
+    let sum2 = 0.0f64
+    let n = 0u64
+    for y in 40..88u64 { for x in 40..88u64 {
+        let idx = (y * 128 + x) * 4
+        let l = (0.2126 * pic.rgba[idx].to_f64() + 0.7152 * pic.rgba[idx + 1].to_f64() + 0.0722 * pic.rgba[idx + 2].to_f64()) / 255.0
+        sum += l; sum2 += l * l; n += 1
+    } }
+    let m = sum / n.to_f64()
+    std.f64.sqrt(sc.greater(sum2 / n.to_f64() - m * m, 0.0))
+}
+
+test "all 8 procedural patterns render distinct photo variance and reject unknown pattern names" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let e = Engine.new(sc.stdio.Rules {})
+        // Reject unknown pattern cleanly.
+        let bad = e.call("eval", std.json.Value.parse("{\"code\":\"a = box(20,20,4) | mat('x', color=(0.2,0.2,0.2), pattern='polka')\",\"inline\":false}") ?? .Null)
+        std.test.assert_eq("unknown pattern rejected", bad.bad, true)
+        std.test.assert_eq("error lists valid patterns", bad.text.contains("weave"), true)
+
+        // Compare plain dark carbon vs weave pattern: weave must produce noticeably higher pixel variance!
+        let plain_s = "units(\"mm\")\np = box(40, 40, 6) | mat(\"plain\", color=(0.06, 0.06, 0.06), roughness=0.35)"
+        let weave_s = "units(\"mm\")\np = box(40, 40, 6) | mat(\"cf\", color=(0.06, 0.06, 0.06), roughness=0.35, pattern=\"weave\", pattern_scale=5, pattern_contrast=0.65)"
+        let v_plain = pattern_luma_std(plain_s)?
+        let v_weave = pattern_luma_std(weave_s)?
+        std.test.assert_eq("weave adds visible luminance contrast ($v_weave vs $v_plain)", v_weave > v_plain + 0.015, true)
+
+        // Smoke-check all 8 patterns parse and build cleanly.
+        for pat in sc.trace.PATTERNS {
+            let s = "units(\"mm\")\np = box(20, 20, 4) | mat(\"$pat\", color=(0.4, 0.3, 0.25), pattern=\"$pat\", pattern_scale=3, pattern_contrast=0.5)"
+            let r = e.call("eval", std.json.Value.parse("{\"code\":${std.json.encode(s)},\"inline\":false}") ?? .Null)
+            std.test.assert_eq("pattern $pat accepted (${r.text})", r.bad, false)
+        }
+    }
+}
+
+test "reflection-aware pick and check appearance detect material brightness mismatch" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        // 1. Reflection-aware pick reports what sits behind glass and what shiny surface reflects.
+        let glass_script = """
+            units("mm")
+            backing = box(30, 6, 30, at=(0, 8, 0)) | mat("red", color=(0.8, 0.1, 0.1))
+            lens = box(30, 4, 30, at=(0, -4, 0)) | mat("glass", color=(0.95, 0.98, 1.0), transmission=0.95, ior=1.5, roughness=0.05)
+        """
+        let e = Engine.new(sc.stdio.Rules {})
+        let r0 = e.call("eval", std.json.Value.parse("{\"code\":${std.json.encode(glass_script)},\"inline\":false}") ?? .Null)
+        std.test.assert_eq("glass script built", r0.bad, false)
+        let _ = e.call("look", std.json.Value.parse("{\"from\":[\"front\"],\"size\":128}") ?? .Null)
+        let picked = e.call("look", std.json.Value.parse("{\"pick\":[[64, 64]]}") ?? .Null)
+        std.test.assert_eq("pick reports reflects (${picked.text})", picked.text.contains("reflects:"), true)
+        std.test.assert_eq("pick reports behind glass (${picked.text})", picked.text.contains("behind glass: part 'backing'"), true)
+
+        // 2. check appearance compares bright reference photo vs dark model and flags TOO DARK.
+        let bright_code = """
+            units("mm")
+            camera(name="front", eye=(0, -140, 0), target=(0, 0, 0), up=(0, 0, 1), fov=30, size=(200, 150))
+            panel = box(40, 20, 40) | mat("white", color=(0.92, 0.92, 0.92), roughness=0.4)
+        """
+        let st_ref = sc.script.Stage.on(sc.scene.Scene.new())
+        let _ = st_ref.eval(sc.lang.TABLE, .Pipe, bright_code) catch { err => fail sc.err(err.text()) }
+        let ref_parts = st_ref.scene.shown_finished()
+        let ref_seen: Vec<view sc.Mesh> = []
+        for i in 0..ref_parts.len() { let v: view sc.Mesh = ref_parts[i].mesh; ref_seen.push(v) }
+        let ref_cam = sc.render.Camera { eye: [0.0, -140.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 200, height: 150, fov_y_degrees: .Some(30.0) }
+        let ref_pic = sc.render.camera_picture(ref_seen, ref_cam, .{ mode: .Photo, paths: 8, light: .Studio })?
+        std.sys.Fs.write("/ref_bright.png", ref_pic.encode(.Png)?)?
+
+        let dark_code = """
+            units("mm")
+            camera(name="front", eye=(0, -140, 0), target=(0, 0, 0), up=(0, 0, 1), fov=30, size=(200, 150))
+            panel = box(40, 20, 40) | mat("dark", color=(0.05, 0.05, 0.05), roughness=0.5)
+        """
+        let e2 = Engine.new(sc.stdio.Rules {})
+        let _ = e2.call("eval", std.json.Value.parse("{\"code\":${std.json.encode(dark_code)},\"inline\":false}") ?? .Null)
+        let app = e2.call("check", std.json.Value.parse("{\"kind\":\"appearance\",\"with\":{\"photo\":\"/ref_bright.png\",\"from\":\"front\",\"light\":\"studio\",\"paths\":8,\"size\":160}}") ?? .Null)
+        std.test.assert_eq("appearance check succeeded (${app.text})", app.bad, false)
+        std.test.assert_eq("flagged TOO DARK (${app.text})", app.text.contains("TOO DARK"), true)
+        std.test.assert_eq("attached 3-panel diff PNG", app.pictures.len(), 1)
+    }
+}
+
+test "file-backed MCP eval reads script from disk and resolves relative include()" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.Fs.write("/proj/sub/dims.sang", std.bytes.of_str("W = 32.0\nH = 18.0\n"))?
+        std.sys.Fs.write("/proj/sub/main.sang", std.bytes.of_str("units(\"mm\")\ninclude(\"dims.sang\")\nblock = box(W, 20, H)\n"))?
+        let e = Engine.new(sc.stdio.Rules {})
+        let res = e.call("eval", std.json.Value.parse("{\"file\":\"/proj/sub/main.sang\",\"inline\":false}") ?? .Null)
+        std.test.assert_eq("file eval succeeded (${res.text})", res.bad, false)
+        std.test.assert_eq("built block from included dims (${res.text})", res.text.contains("block") && res.text.contains("WT=ok"), true)
+
+        // Passing both code and file is rejected cleanly.
+        let both = e.call("eval", std.json.Value.parse("{\"code\":\"a=box(1,1,1)\",\"file\":\"/proj/sub/main.sang\"}") ?? .Null)
+        std.test.assert_eq("both code and file rejected", both.bad, true)
+    }
+}
+
+test "hex pattern renders away from origin, solid glass pick sees through, and file eval resolves relative textures" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        // 1. C2 regression: pattern="hex" at z=100 must show crisp honeycomb just like at z=0!
+        let hex_z = """
+            units("mm")
+            p = box(40, 40, 6, at=(0, 0, 100)) | mat("h", color=(0.55, 0.55, 0.55), roughness=0.35, pattern="hex", pattern_scale=6, pattern_contrast=0.8)
+        """
+        let st = sc.script.Stage.on(sc.scene.Scene.new())
+        let _ = st.eval(sc.lang.TABLE, .Pipe, hex_z) catch { err => fail sc.err(err.text()) }
+        let parts = st.scene.shown_finished()
+        let seen: Vec<view sc.Mesh> = []
+        for i in 0..parts.len() { let v: view sc.Mesh = parts[i].mesh; seen.push(v) }
+        let cam = sc.render.Camera { eye: [0.0, -70.0, 155.0], target: [0.0, 0.0, 100.0], up: [0.0, 0.0, 1.0], width: 128, height: 128, fov_y_degrees: .Some(35.0) }
+        let pic = sc.render.camera_picture(seen, cam, .{ mode: .Photo, paths: 8, light: .Studio })?
+        let (sum, sum2, n) = (0.0f64, 0.0f64, 0u64)
+        for y in 40..88u64 { for x in 40..88u64 {
+            let idx = (y * 128 + x) * 4
+            let l = (0.2126 * pic.rgba[idx].to_f64() + 0.7152 * pic.rgba[idx + 1].to_f64() + 0.0722 * pic.rgba[idx + 2].to_f64()) / 255.0
+            sum += l; sum2 += l * l; n += 1
+        } }
+        let m = sum / n.to_f64()
+        let hex_std = std.f64.sqrt(sc.greater(sum2 / n.to_f64() - m * m, 0.0))
+        std.test.assert_eq("hex visible at z=100 (std=$hex_std)", hex_std > 0.05, true)
+
+        // 2. M6 regression: solid thin glass pane with nothing behind reports backdrop, never "back of 'pane'".
+        let e = Engine.new(sc.stdio.Rules {})
+        let pane_s = "units(\"mm\")\npane = box(30, 3, 30) | mat(\"g\", color=(0.95, 0.98, 1.0), transmission=0.95, ior=1.5, roughness=0.05)"
+        let _ = e.call("eval", std.json.Value.parse("{\"code\":${std.json.encode(pane_s)},\"inline\":false}") ?? .Null)
+        let _ = e.call("look", std.json.Value.parse("{\"from\":[\"front\"],\"size\":128}") ?? .Null)
+        let picked = e.call("look", std.json.Value.parse("{\"pick\":[[64, 64]]}") ?? .Null)
+        std.test.assert_eq("never reports back of pane (${picked.text})", picked.text.contains("back of 'pane'"), false)
+        std.test.assert_eq("reports behind glass (${picked.text})", picked.text.contains("behind glass:"), true)
+
+        // 3. M7 regression: MCP eval file= resolves relative texture= next to the script file.
+        std.sys.Fs.make_dir_all("/texproj/sub")?
+        std.sys.Fs.write("/texproj/sub/swatch.png", pic.encode(.Png)?)?
+        std.sys.Fs.write("/texproj/sub/car.sang", std.bytes.of_str("units(\"mm\")\npanel = box(20, 20, 4) | mat(\"cf\", texture=\"swatch.png\")\n"))?
+        let e2 = Engine.new(sc.stdio.Rules {})
+        let r2 = e2.call("eval", std.json.Value.parse("{\"file\":\"/texproj/sub/car.sang\",\"inline\":false}") ?? .Null)
+        std.test.assert_eq("relative texture resolved (${r2.text})", r2.bad, false)
+    }
+}

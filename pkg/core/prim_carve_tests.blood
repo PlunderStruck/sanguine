@@ -1,0 +1,101 @@
+namespace sc.prim
+
+/// Project a box's 8 corners into a camera and return its 2D bounding polygon in pixels.
+priv fn projected_rect(pose: sc.render.Pose, half: sc.V3) -> Vec<(f64, f64)> {
+    let (lo_x, lo_y, hi_x, hi_y) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for sx in [-1.0f64, 1.0] { for sy in [-1.0f64, 1.0] { for sz in [-1.0f64, 1.0] {
+        let (u, v) = pose.pixel(sc.v3(sx * half.x, sy * half.y, sz * half.z))
+        lo_x = sc.lesser(lo_x, u); lo_y = sc.lesser(lo_y, v)
+        hi_x = sc.greater(hi_x, u); hi_y = sc.greater(hi_y, v)
+    } } }
+    [(lo_x, lo_y), (hi_x, lo_y), (hi_x, hi_y), (lo_x, hi_y)]
+}
+
+test "carve visual hull from three perspective views is watertight and matches true hull bounds" {
+    provide { std.tasks.PoolTasks } {
+        let half = sc.v3(30.0, 50.0, 20.0)
+        // Perspective cameras at d=400; theoretical visual hull widens to 60 * 420 / 380 = 66.3 mm along x.
+        let c_front = sc.render.Camera { eye: [0.0, -400.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 640, height: 480, fov_y_degrees: .Some(25.0) }
+        let c_side = sc.render.Camera { eye: [400.0, 0.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 640, height: 480, fov_y_degrees: .Some(25.0) }
+        let c_top = sc.render.Camera { eye: [0.0, 0.0, 400.0], target: [0.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], width: 640, height: 480, fov_y_degrees: .Some(25.0) }
+        let p_front = sc.render.pose_of_camera(c_front, 640, 480)?
+        let p_side = sc.render.pose_of_camera(c_side, 640, 480)?
+        let p_top = sc.render.pose_of_camera(c_top, 640, 480)?
+        let views = [
+            sc.prim.CarveView { pose: p_front, polygon: projected_rect(p_front, half), width: 640, height: 480 }
+            sc.prim.CarveView { pose: p_side, polygon: projected_rect(p_side, half), width: 640, height: 480 }
+            sc.prim.CarveView { pose: p_top, polygon: projected_rect(p_top, half), width: 640, height: 480 }
+        ]
+        let m = carve(views, 36, .None, false, 1)?
+        let inv = sc.check.compute(m)
+        std.test.assert_eq("carved visual hull must be watertight", inv.watertight, true)
+        assert inv.non_manifold_edges == 0
+        assert inv.boundary_edges == 0
+        assert !sc.check.has_self_intersections(m)
+        let sz = m.aabb().size()
+        let exp_x: f64 = 60.0 * 420.0 / 380.0
+        let exp_y: f64 = 100.0 * 420.0 / 380.0
+        let exp_z: f64 = 40.0 * 430.0 / 370.0
+        std.test.assert_eq("got size_x=${sz.x} expected ~${exp_x}", std.f64.abs(sz.x - exp_x) < 3.0, true)
+        std.test.assert_eq("got size_y=${sz.y} expected ~${exp_y}", std.f64.abs(sz.y - exp_y) < 4.0, true)
+        std.test.assert_eq("got size_z=${sz.z} expected ~${exp_z}", std.f64.abs(sz.z - exp_z) < 4.0, true)
+        // With smooth=true the result stays watertight and self-intersection free.
+        let ms = carve(views, 32, .None, true, 2)?
+        let invs = sc.check.compute(ms)
+        std.test.assert_eq("smoothed carved hull must be watertight", invs.watertight, true)
+        assert !sc.check.has_self_intersections(ms)
+
+        // M2 regression: background-leak silhouette covering 95% of frame is rejected cleanly.
+        let full_frame: Vec<(f64, f64)> = [(8.0, 8.0), (632.0, 8.0), (632.0, 472.0), (8.0, 472.0)]
+        let leaky = [
+            sc.prim.CarveView { pose: p_front, polygon: full_frame.clone(), width: 640, height: 480 }
+            sc.prim.CarveView { pose: p_side, polygon: full_frame, width: 640, height: 480 }
+        ]
+        let rejected = try carve(leaky, 24, .None, false, 3)
+        std.test.assert_eq("background-leak silhouette rejected", rejected is .Err(_), true)
+
+        // Carve camera and silhouette validation:
+        // 1. Duplicate cameras rejected cleanly.
+        let dup = [
+            sc.prim.CarveView { pose: p_front, polygon: projected_rect(p_front, half), width: 640, height: 480 }
+            sc.prim.CarveView { pose: p_front, polygon: projected_rect(p_front, half), width: 640, height: 480 }
+        ]
+        std.test.assert_eq("duplicate camera carve rejected", (try carve(dup, 24, .None, false, 4)) is .Err(_), true)
+
+        // 2. Clean 72% cut-out photo (from_photo=true, 0% border contact) is ACCEPTED, while border-leaking photo is REJECTED!
+        let clean72: Vec<(f64, f64)> = [(48.0, 36.0), (592.0, 36.0), (592.0, 444.0), (48.0, 444.0)]
+        let ok72 = try carve([
+            sc.prim.CarveView { pose: p_front, polygon: clean72.clone(), width: 640, height: 480, from_photo: true }
+            sc.prim.CarveView { pose: p_side, polygon: clean72, width: 640, height: 480, from_photo: true }
+        ], 20, .None, false, 5)
+        std.test.assert_eq("clean 72% cut-out photo accepted", ok72 is .Ok(_), true)
+
+        let leak_border: Vec<(f64, f64)> = [(1.0, 120.0), (638.0, 120.0), (638.0, 478.0), (1.0, 478.0)]
+        let bad_border = try carve([
+            sc.prim.CarveView { pose: p_front, polygon: leak_border.clone(), width: 640, height: 480, from_photo: true }
+            sc.prim.CarveView { pose: p_side, polygon: leak_border, width: 640, height: 480, from_photo: true }
+        ], 20, .None, false, 6)
+        std.test.assert_eq("border-leaking raw photo rejected", bad_border is .Err(_), true)
+
+        // 3. Explicit 77% hand polygon (from_photo=false) accepted cleanly!
+        let poly77: Vec<(f64, f64)> = [(38.0, 29.0), (602.0, 29.0), (602.0, 451.0), (38.0, 451.0)]
+        let ok77 = try carve([
+            sc.prim.CarveView { pose: p_front, polygon: poly77.clone(), width: 640, height: 480, from_photo: false }
+            sc.prim.CarveView { pose: p_side, polygon: poly77, width: 640, height: 480, from_photo: false }
+        ], 20, .None, false, 7)
+        std.test.assert_eq("explicit 77% polygon accepted", ok77 is .Ok(_), true)
+
+        // 4. Cameras & target translated far off origin (1000, 0, 100) carve cleanly without explicit box=.
+        let tgt = sc.v3(1000.0, 0.0, 100.0)
+        let cf_off = sc.render.Camera { eye: [1000.0, -300.0, 100.0], target: [1000.0, 0.0, 100.0], up: [0.0, 0.0, 1.0], width: 320, height: 320, fov_y_degrees: .Some(30.0) }
+        let cs_off = sc.render.Camera { eye: [1300.0, 0.0, 100.0], target: [1000.0, 0.0, 100.0], up: [0.0, 0.0, 1.0], width: 320, height: 320, fov_y_degrees: .Some(30.0) }
+        let pf_off = sc.render.pose_of_camera(cf_off, 320, 320)?
+        let ps_off = sc.render.pose_of_camera(cs_off, 320, 320)?
+        let off_mesh = carve([
+            sc.prim.CarveView { pose: pf_off, polygon: [(90.0, 112.0), (230.0, 112.0), (230.0, 208.0), (90.0, 208.0)], width: 320, height: 320, target: tgt }
+            sc.prim.CarveView { pose: ps_off, polygon: [(102.0, 111.0), (218.0, 111.0), (218.0, 209.0), (102.0, 209.0)], width: 320, height: 320, target: tgt }
+        ], 28, .None, false, 8)?
+        let off_c = off_mesh.aabb().center()
+        std.test.assert_eq("off-origin carve centered near (1000,0,100) (got ${off_c.x},${off_c.z})", std.f64.abs(off_c.x - 1000.0) < 10.0 && std.f64.abs(off_c.z - 100.0) < 10.0, true)
+    }
+}

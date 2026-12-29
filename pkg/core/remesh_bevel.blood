@@ -1,0 +1,105 @@
+/// Mesh-native localized fairing and topology/volume safety guards for Fusion-style smooth bevels.
+/// Strictly preserves original faces, seams, UVs, vertex colors, textures, tags, distant bores, and thin walls.
+namespace sc.remesh
+
+/// Curvature-preserving Taubin smoothing applied EXCLUSIVELY to vertices strictly interior to newly created
+/// bevel strip faces (`f.op_id == op_id`, not shared with any original face `f.op_id != op_id`).
+/// Boundary vertices, flat faces, tags, UVs, vertex colors, and distant features stay bit-exact untouched.
+/// Rolls back to the input B-rep bevel if fairing would introduce any fold, self-intersection, or topology change.
+pub fn fair_bevel_strip(m: sc.Mesh, op_id: u32, before_inv: sc.check.Invariants) -> sc.Mesh needs { std.tasks.Tasks } {
+    if op_id == 0 || m.verts.is_empty() || m.faces.is_empty() { return m.clone() }
+    let nv = m.verts.len()
+    let in_bevel = Vec.filled(nv, false)
+    let in_orig = Vec.filled(nv, false)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let is_b = f.op_id == op_id && (f.tags.has("bevel") || f.tags.has("bevel_corner"))
+        for vi in f.ring.view() {
+            if vi < nv {
+                if is_b { in_bevel[vi] = true } else { in_orig[vi] = true }
+            }
+        }
+    }
+    let interior: Vec<u64> = []
+    let is_interior = Vec.filled(nv, false)
+    for v in 0..nv {
+        if in_bevel[v] && !in_orig[v] {
+            is_interior[v] = true
+            interior.push(v)
+        }
+    }
+    if interior.is_empty() { return m.clone() }
+
+    // Build undirected neighbor lists from bevel-strip edges only.
+    let nbrs: Vec<Vec<u64>> = [[] for _ in 0..nv]
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if !(f.op_id == op_id && (f.tags.has("bevel") || f.tags.has("bevel_corner"))) { continue }
+        let ring = m.faces[fi].ring.view()
+        let k = ring.len()
+        if k < 3 { continue }
+        for j in 0..k {
+            let (u, v) = (ring[j], ring[(j + 1) % k])
+            if u < nv && v < nv && u != v {
+                if is_interior[u] && !nbrs[u].contains(v) { nbrs[u].push(v) }
+                if is_interior[v] && !nbrs[v].contains(u) { nbrs[v].push(u) }
+            }
+        }
+    }
+
+    let cand = m.clone()
+    let next_pts = cand.verts.clone()
+    let lambdas: [f64; 6] = [0.28, -0.29, 0.24, -0.25, 0.18, -0.19]
+    for step in lambdas {
+        for v in interior {
+            let ns = nbrs[v].view_of()
+            if ns.is_empty() { continue }
+            let p = cand.verts[v]
+            let avg = sc.ZERO
+            let min_l = std.f64.INFINITY
+            for nb in ns {
+                let q = cand.verts[nb]
+                avg = avg.add(q)
+                let l = q.sub(p).len()
+                if l < min_l { min_l = l }
+            }
+            avg = avg.scale(1.0 / ns.len().to_f64())
+            let disp = avg.sub(p).scale(step)
+            let dl = disp.len()
+            let cap = 0.14 * min_l
+            if dl > cap && dl > 1e-12 { disp = disp.scale(cap / dl) }
+            next_pts[v] = p.add(disp)
+        }
+        for v in interior { cand.verts[v] = next_pts[v] }
+    }
+    cand.clear_certs()
+    if before_inv.watertight {
+        let after = sc.check.compute(cand)
+        if !after.watertight || !after.consistent_winding || after.non_manifold_edges != 0 || after.boundary_edges != 0
+            || after.components != before_inv.components || after.genus != before_inv.genus
+        {
+            return m.clone()
+        }
+        if sc.check.has_self_intersections(cand) { return m.clone() }
+    }
+    cand
+}
+
+/// Verify a bevel result preserves source topology (watertightness, winding, component count, genus, and non-collapse volume)
+/// so an oversized smooth bevel can never punch holes, fragment thin walls, or swallow distant bores.
+pub fn verify_bevel_safety(before_inv: sc.check.Invariants, after: sc.Mesh, label: str) fails { sc.Error } {
+    if !before_inv.watertight { return }
+    let after_inv = sc.check.compute(after)
+    if !after_inv.watertight || !after_inv.consistent_winding || after_inv.non_manifold_edges != 0 || after_inv.boundary_edges != 0 {
+        fail sc.err("$label: rejected unsafe result that broke watertightness (WT=${after_inv.watertight}, NM=${after_inv.non_manifold_edges}, B=${after_inv.boundary_edges}, CW=${after_inv.consistent_winding})")
+    }
+    if after_inv.components != before_inv.components {
+        fail sc.err("$label: rejected unsafe result that changed connected components (${before_inv.components} -> ${after_inv.components})")
+    }
+    if after_inv.genus != before_inv.genus {
+        fail sc.err("$label: rejected unsafe result that changed topology genus (${before_inv.genus} -> ${after_inv.genus}; would punch holes or erase bores)")
+    }
+    if before_inv.signed_volume > 1e-12 && after_inv.signed_volume < 0.30 * before_inv.signed_volume {
+        fail sc.err("$label: rejected unsafe result that collapsed solid volume (${sc.num(before_inv.signed_volume)} -> ${sc.num(after_inv.signed_volume)})")
+    }
+}

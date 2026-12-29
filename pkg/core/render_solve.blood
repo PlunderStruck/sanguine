@@ -1,0 +1,329 @@
+/// Damped Levenberg-Marquardt nonlinear least-squares solver and signed multi-view photo residual evaluator
+/// for automatic inverse fitting of 3D model parameters to reference photos.
+namespace sc.render
+
+/// One parameter being fitted by the solver: its name, starting value, `[lo, hi]` bounds, and finite-difference step.
+pub struct FitVar {
+    pub name: str
+    pub initial: f64
+    pub lo: f64
+    pub hi: f64
+    pub step: f64
+}
+
+/// Summary of an optimization run: final values, before/after RMS and max residuals, iterations, and evaluations.
+pub struct LmOut {
+    pub x: Vec<f64>
+    pub initial_rms: f64
+    pub final_rms: f64
+    pub initial_max: f64
+    pub final_max: f64
+    pub iters: u64
+    pub evals: u64
+    pub reason: str
+    /// Maximum Jacobian column L2 norm observed for each variable (detects unconstrained variables).
+    pub sensitivities: Vec<f64> = []
+}
+
+/// Solve `A * delta = b` for an `n x n` matrix `A` (row-major) via Gaussian elimination with partial pivoting.
+priv fn solve_linear(a_in: [f64], b_in: [f64], n: u64) -> Option<Vec<f64>> {
+    if n == 0 { return .Some([]) }
+    let a = a_in.to_vec()
+    let b = b_in.to_vec()
+    for col in 0..n {
+        let (piv, best) = (col, std.f64.abs(a[col * n + col]))
+        for r in col + 1..n {
+            let v = std.f64.abs(a[r * n + col])
+            if v > best { best = v; piv = r }
+        }
+        if !(best > 1e-15 && best.is_finite()) { return .None }
+        if piv != col {
+            for k in col..n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[piv * n + k]
+                a[piv * n + k] = tmp
+            }
+            let tb = b[col]
+            b[col] = b[piv]
+            b[piv] = tb
+        }
+        let diag = a[col * n + col]
+        for r in col + 1..n {
+            let f = a[r * n + col] / diag
+            if f == 0.0 { continue }
+            for k in col + 1..n { a[r * n + k] -= f * a[col * n + k] }
+            b[r] -= f * b[col]
+        }
+    }
+    let x = Vec.filled(n, 0.0f64)
+    for i in 0..n {
+        let r = n - 1 - i
+        let s = b[r]
+        for k in r + 1..n { s -= a[r * n + k] * x[k] }
+        let v = s / a[r * n + r]
+        if !v.is_finite() { return .None }
+        x[r] = v
+    }
+    .Some(x)
+}
+
+priv fn residual_stats(r: [f64]) -> (f64, f64, f64) {
+    if r.is_empty() { return (0.0, 0.0, 0.0) }
+    let (sum2, mx) = (0.0f64, 0.0f64)
+    for v in r {
+        sum2 += v * v
+        let av = std.f64.abs(v)
+        if av > mx { mx = av }
+    }
+    (0.5 * sum2, std.f64.sqrt(sum2 / r.len().to_f64()), mx)
+}
+
+/// Run damped Levenberg-Marquardt optimization on parameter vector `vars` using residual evaluator `eval_fn`.
+/// `eval_fn` returns `.None` if a candidate parameter vector fails to build valid geometry; those steps are rejected cleanly.
+/// Finite-difference Jacobian evaluations run in parallel when `eval_batch` evaluates multiple candidates at once.
+pub fn lm_solve(
+    vars: [sc.render.FitVar],
+    max_iters: u64,
+    tol_rms: f64,
+    eval_one: ([f64]) -> Option<Vec<f64>>,
+    eval_batch: ([Vec<f64>]) -> Vec<Option<Vec<f64>>>,
+) -> sc.render.LmOut fails { sc.Error } {
+    let p = vars.len()
+    if p == 0 { fail sc.err("solve: need at least one variable to optimize") }
+    let x = [sc.within(v.initial, v.lo, v.hi) for v in vars]
+    let r = eval_one(x) ?? { fail sc.err("solve: the starting parameters failed to build a valid model") }
+    let m = r.len()
+    if m == 0 { fail sc.err("solve: no photo lines, matches, same points, or dimension targets to fit against") }
+    let (cost, rms, mx) = residual_stats(r)
+    let (init_rms, init_max) = (rms, mx)
+    let (evals, iters) = (1u64, 0u64)
+    let lambda = 1e-2f64
+    let reason = "reached iteration limit"
+    let max_sens = Vec.filled(p, 0.0f64)
+
+    for iter in 0..max_iters {
+        if rms <= tol_rms { reason = "converged below ${sc.fixed(tol_rms, 2)} RMS"; break }
+        iters = iter + 1
+        // Build perturbed parameter vectors for forward/backward finite-difference Jacobian.
+        let probes: Vec<Vec<f64>> = Vec.with_capacity(p)
+        let steps: Vec<f64> = Vec.with_capacity(p)
+        for j in 0..p {
+            let h = vars[j].step
+            let room_hi = vars[j].hi - x[j]
+            let room_lo = x[j] - vars[j].lo
+            let actual = if room_hi >= h { h }
+                else if room_lo >= h { -h }
+                else if room_hi >= room_lo && room_hi > 1e-15 { 0.5 * room_hi }
+                else if room_lo > 1e-15 { -0.5 * room_lo }
+                else { 0.0 }
+            let cand = x.clone()
+            cand[j] = sc.within(x[j] + actual, vars[j].lo, vars[j].hi)
+            steps.push(cand[j] - x[j])
+            probes.push(move cand)
+        }
+        let res_batch = eval_batch(probes)
+        evals += p
+        // Assemble Jacobian J (m x p, column-major cols[j][i]).
+        let cols: Vec<Vec<f64>> = []
+        for j in 0..p {
+            let col = Vec.filled(m, 0.0f64)
+            let h = steps[j]
+            if std.f64.abs(h) > 1e-18 {
+                let rp = res_batch[j].clone()
+                if rp is .None {
+                    // Fallback to opposite-direction step if forward step hit invalid geometry.
+                    let alt = x.clone()
+                    alt[j] = sc.within(x[j] - h, vars[j].lo, vars[j].hi)
+                    let h2 = alt[j] - x[j]
+                    if std.f64.abs(h2) > 1e-18 {
+                        evals += 1
+                        if eval_one(alt) is .Some(ra) && ra.len() == m {
+                            for i in 0..m { col[i] = (ra[i] - r[i]) / h2 }
+                        }
+                    }
+                } else if rp is .Some(rv) && rv.len() == m {
+                    for i in 0..m { col[i] = (rv[i] - r[i]) / h }
+                }
+            }
+            cols.push(move col)
+        }
+
+        // Form normal equations: JtJ = J^T J, g = -J^T r.
+        let jtj = Vec.filled(p * p, 0.0f64)
+        let g = Vec.filled(p, 0.0f64)
+        for j in 0..p {
+            let gj = 0.0f64
+            for i in 0..m { gj -= cols[j][i] * r[i] }
+            g[j] = gj
+            for k in j..p {
+                let s = 0.0f64
+                for i in 0..m { s += cols[j][i] * cols[k][i] }
+                jtj[j * p + k] = s
+                jtj[k * p + j] = s
+            }
+            max_sens[j] = sc.greater(max_sens[j], std.f64.sqrt(sc.greater(jtj[j * p + j], 0.0)))
+        }
+
+        let accepted = false
+        for _ in 0..8 {
+            let a = jtj.clone()
+            for j in 0..p {
+                let d = sc.greater(a[j * p + j], 1e-4)
+                a[j * p + j] += lambda * d
+            }
+            let .Some(delta) = solve_linear(a, g, p) else { lambda = sc.lesser(lambda * 5.0, 1e8); continue }
+            let x_next = [sc.within(x[j] + delta[j], vars[j].lo, vars[j].hi) for j in 0..p]
+            let rel_moved = 0.0f64
+            let abs_moved = 0.0f64
+            for j in 0..p {
+                let dx = std.f64.abs(x_next[j] - x[j])
+                abs_moved = sc.greater(abs_moved, dx)
+                let span = vars[j].hi - vars[j].lo
+                let ref_scale = if span < 1e9 && span > 1e-15 {
+                    sc.lesser(span, sc.greater(std.f64.abs(x[j]), 1e-15))
+                } else {
+                    sc.greater(std.f64.abs(x[j]), 1.0)
+                }
+                rel_moved = sc.greater(rel_moved, dx / sc.greater(ref_scale, 1e-15))
+            }
+            if abs_moved < 1e-15 || rel_moved < 1e-8 { reason = "step size converged"; accepted = false; break }
+            evals += 1
+            if eval_one(x_next) is .Some(r_next) && r_next.len() == m {
+                let (c_next, rms_next, mx_next) = residual_stats(r_next)
+                if c_next < cost {
+                    let rel = (cost - c_next) / sc.greater(cost, 1e-12)
+                    x = move x_next
+                    r = move r_next
+                    cost = c_next
+                    rms = rms_next
+                    mx = mx_next
+                    lambda = sc.greater(lambda * 0.3, 1e-7)
+                    accepted = true
+                    if rel < 1e-4 { reason = "converged"; break }
+                    break
+                }
+            }
+            lambda = sc.lesser(lambda * 4.0, 1e8)
+        }
+        if !accepted {
+            if reason == "reached iteration limit" { reason = "no further improvement" }
+            break
+        }
+        if reason == "converged" { break }
+    }
+    sc.render.LmOut { x, initial_rms: init_rms, final_rms: rms, initial_max: init_max, final_max: mx, iters, evals, reason, sensitivities: max_sens }
+}
+
+/// Precomputed photo curves and triangulated 3D `same` targets for fast repeated residual evaluations during `solve`.
+pub struct SolveTarget {
+    pub photo_idx: u64
+    pub stance: str
+    pub part: str
+    pub pose: sc.render.Pose
+    pub stations: Vec<Station>
+    pub reach: f64
+    pub is_rim: bool
+}
+
+/// A pre-triangulated 3D target point derived from `"same"` marks across 2+ photos.
+@derive(Copy) pub struct SolvePoint3 {
+    pub at: sc.V3
+    pub px_scale: f64
+}
+
+/// Precompute evenly sampled curve stations and 3D `same` targets once before iterating Levenberg-Marquardt.
+pub fn prepare_solve_targets(all: [sc.render.Traced], pixels: [sc.Pixels], poses: [sc.render.Pose], stations_per_line: u64) -> (Vec<sc.render.SolveTarget>, Vec<sc.render.SolvePoint3>) fails { sc.Error } {
+    let targets: Vec<sc.render.SolveTarget> = []
+    let stands = poses.to_vec()
+    for k in 0..stands.len() {
+        if stands[k].lens > 0.0 { stands[k].mid = [0.5 * pixels[k].width.to_f64(), 0.5 * pixels[k].height.to_f64()] }
+    }
+    for k in 0..all.len() {
+        let curves = [drawn_curve(l) for l in all[k].lines]
+        let has_outline = all[k].outline
+        if has_outline { curves.push(outline_of(pixels[k])?) }
+        for i in 0..curves.len() {
+            let is_rim = has_outline && i == all[k].lines.len()
+            let c = curves[i]
+            if c.len() < 2 { continue }
+            let (lo, hi) = ((std.f64.INFINITY, std.f64.INFINITY), (-std.f64.INFINITY, -std.f64.INFINITY))
+            for (x, y) in c { lo = (std.f64.min(lo.0, x), std.f64.min(lo.1, y)); hi = (std.f64.max(hi.0, x), std.f64.max(hi.1, y)) }
+            let reach = std.f64.max(20.0, 0.22 * std.f64.max(hi.0 - lo.0, hi.1 - lo.1))
+            let total_len = 0.0f64
+            for j in 1..c.len() { total_len += std.f64.hypot(c[j].0 - c[j - 1].0, c[j].1 - c[j - 1].1) }
+            let n_st = std.num.clamp(stations_per_line, 6, 80)
+            let every = sc.greater(total_len / n_st.to_f64(), 1.0)
+            let raw_st = stations_of(c, every, n_st)
+            let (pw, ph) = (pixels[k].width.to_f64(), pixels[k].height.to_f64())
+            let kept = [q for q in raw_st if !is_rim || (q.x > 6.0 && q.y > 6.0 && q.x < pw - 6.0 && q.y < ph - 6.0)]
+            if kept.is_empty() { continue }
+            let part = if i < all[k].of.len() { all[k].of[i].clone() } else { "" }
+            targets.push(sc.render.SolveTarget { photo_idx: k, stance: all[k].stance.clone(), part, pose: stands[k], stations: kept, reach, is_rim })
+        }
+    }
+    // Pre-triangulate single-point `"same"` targets appearing in >= 2 photos.
+    let pts3: Vec<sc.render.SolvePoint3> = []
+    let names: Vec<str> = []
+    for t in all { for s in t.same { if s.at.len() == 1 && !names.contains(s.name) { names.push(s.name.clone()) } } }
+    let cam_stands = [Stand { pose: stands[k], sides: stands[k].sides(), flip: match all[k].mirror { "x" => 0, "y" => 1, "z" => 2, _ => 3 } } for k in 0..stands.len()]
+    for name in names {
+        let sights: Vec<Sight> = []
+        for k in 0..all.len() {
+            if all[k].same.find_index({ s => s.name == name && s.at.len() == 1 }) is .Some(idx) {
+                let px = all[k].same[idx].at[0]
+                sights.push(cam_stands[k].sight(k, px.0, px.1))
+            }
+        }
+        if sights.len() < 2 { continue }
+        if meeting(sights) is .Some(p3) {
+            let scale = 0.0f64
+            let valid = true
+            for s in sights {
+                let l = cam_stands[s.photo].length(p3)
+                if !l.is_finite() { valid = false; break }
+                scale = sc.greater(scale, 1.0 / sc.greater(l, 1e-9))
+            }
+            if valid && scale > 0.0 { pts3.push(sc.render.SolvePoint3 { at: p3, px_scale: scale }) }
+        }
+    }
+    (targets, pts3)
+}
+
+/// Evaluate signed pixel residuals for one candidate model across all precomputed photo targets and 3D `same` points.
+pub fn eval_photo_residuals(
+    models: [Vec<sc.render.Shown>],
+    stance_names: [str],
+    targets: [sc.render.SolveTarget],
+    pts3: [sc.render.SolvePoint3],
+) -> Vec<f64> needs { std.tasks.Tasks } {
+    let out: Vec<f64> = []
+    // Cache depth BVHs per (stance, part, photo_idx) so multiple lines on one photo share one depth structure.
+    let depth_keys: Vec<(u64, str, u64)> = []
+    let depths: Vec<Depth> = []
+    for t in targets {
+        let si = stance_names.find_index({ s => s == t.stance }) ?? 0
+        let dk = (si, t.part.clone(), t.photo_idx)
+        let di = depth_keys.find_index({ k => k.0 == dk.0 && k.1 == dk.1 && k.2 == dk.2 }) ?? {
+            let full = models[si]
+            let sub: Vec<sc.render.Shown> = if t.part.is_empty() { full.clone() } else { [p.clone() for p in full if p.name == t.part] }
+            depths.push(depth_of(sub, t.pose))
+            depth_keys.push(dk)
+            depths.len() - 1
+        }
+        let d = depths[di]
+        for q in t.stations {
+            if nearest(d, q, t.reach, t.is_rim) is .Some(e) {
+                out.push(e.0)
+            } else {
+                out.push(t.reach)
+            }
+        }
+    }
+    if !pts3.is_empty() && !models.is_empty() {
+        for p3 in pts3 {
+            let dist = if nearest_skin_dist(models[0], p3.at) is .Some((d, _)) { d } else { 100.0 }
+            out.push(dist * p3.px_scale)
+        }
+    }
+    out
+}

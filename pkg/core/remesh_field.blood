@@ -1,0 +1,104 @@
+/// Extract a guaranteed-watertight, self-intersection-free mesh from any scalar signed-distance grid
+/// using the dual-contouring weave kernel in `sc.remesh`.
+namespace sc.remesh
+
+/// A scalar distance field on a grid (`< 0` inside, `> 0` outside), used to settle surface vertices onto the zero level-set.
+pub struct ScalarField {
+    pub grid: Place
+    pub vals: Vec<f64>
+}
+
+priv fn ScalarField.at_grid(f: ScalarField, ix: u64, iy: u64, iz: u64) -> f64 {
+    let s = f.grid.size
+    let x = std.num.min(ix, s[0] - 1)
+    let y = std.num.min(iy, s[1] - 1)
+    let z = std.num.min(iz, s[2] - 1)
+    f.vals[x + s[0] * (y + s[1] * z)]
+}
+
+/// Trilinearly interpolated signed distance at grid coordinates `p`.
+pub fn ScalarField.sample(f: ScalarField, p: sc.V3) -> f64 {
+    let s = f.grid.size
+    let x = sc.within(p.x, 0.0, (s[0] - 1).to_f64() - 1e-9)
+    let y = sc.within(p.y, 0.0, (s[1] - 1).to_f64() - 1e-9)
+    let z = sc.within(p.z, 0.0, (s[2] - 1).to_f64() - 1e-9)
+    let (ix, iy, iz) = (std.f64.floor(x).to_u64(), std.f64.floor(y).to_u64(), std.f64.floor(z).to_u64())
+    let (fx, fy, fz) = (x - ix.to_f64(), y - iy.to_f64(), z - iz.to_f64())
+    let c00 = f.at_grid(ix, iy, iz) * (1.0 - fx) + f.at_grid(ix + 1, iy, iz) * fx
+    let c10 = f.at_grid(ix, iy + 1, iz) * (1.0 - fx) + f.at_grid(ix + 1, iy + 1, iz) * fx
+    let c01 = f.at_grid(ix, iy, iz + 1) * (1.0 - fx) + f.at_grid(ix + 1, iy, iz + 1) * fx
+    let c11 = f.at_grid(ix, iy + 1, iz + 1) * (1.0 - fx) + f.at_grid(ix + 1, iy + 1, iz + 1) * fx
+    let c0 = c00 * (1.0 - fy) + c10 * fy
+    let c1 = c01 * (1.0 - fy) + c11 * fy
+    c0 * (1.0 - fz) + c1 * fz
+}
+
+/// Unit outward normal of the scalar field at grid coordinates `p` via central differences.
+pub fn ScalarField.normal(f: ScalarField, p: sc.V3) -> sc.V3 {
+    let e = 0.25
+    let g = sc.v3(
+        f.sample(p.add(sc.v3(e, 0.0, 0.0))) - f.sample(p.sub(sc.v3(e, 0.0, 0.0)))
+        f.sample(p.add(sc.v3(0.0, e, 0.0))) - f.sample(p.sub(sc.v3(0.0, e, 0.0)))
+        f.sample(p.add(sc.v3(0.0, 0.0, e))) - f.sample(p.sub(sc.v3(0.0, 0.0, e)))
+    )
+    let l = g.len()
+    if l > 1e-12 { g.div(l) } else { sc.AXIS_Z }
+}
+
+impl Surface for ScalarField {
+    fn settle(s: Self, p: sc.V3, room: sc.Aabb) -> (sc.V3, bool) {
+        let q = p
+        for _ in 0..4 {
+            let v = s.sample(q)
+            if std.f64.abs(v) < 1e-7 { break }
+            let n = s.normal(q)
+            // Field values are in world units; convert step to grid units via 1 / grid.h.
+            let step = std.f64.clamp(v / sc.greater(s.grid.h, 1e-12), -0.45, 0.45)
+            q = q.sub(n.scale(step)).max(room.min).min(room.max)
+        }
+        (q, false)
+    }
+    fn missed(_s: Self, _low: sc.V3, _seen: [Facet]) -> Vec<Facet> { [] }
+}
+
+/// Build `Hits` along all grid edges where `f.vals` crosses zero (`< 0` inside, `>= 0` outside),
+/// then weave a closed, watertight, self-intersection-free mesh in world space.
+pub fn weave_field(f: ScalarField, op_id: u32, tag: str) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let size = f.grid.size
+    let parts = std.tasks.par_map_dynamic([0u64, 1, 2], 1) { axis =>
+        let hits: Vec<Hit> = []
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        let starts: Vec<u32> = Vec.with_capacity((size[axis] - 1) * size[u] * size[v] + 1)
+        starts.push(0)
+        for iv in 0..size[v] { for iu in 0..size[u] {
+            for k in 0..size[axis] - 1 {
+                let c0: [u64; 3] = [0; 3]
+                c0[axis] = k
+                c0[u] = iu
+                c0[v] = iv
+                let c1 = c0
+                c1[axis] = k + 1
+                let a = f.at_grid(c0[0], c0[1], c0[2])
+                let b = f.at_grid(c1[0], c1[1], c1[2])
+                if (a < 0.0) != (b < 0.0) {
+                    let frac = sc.within(a / (a - b), 1e-4, 1.0 - 1e-4)
+                    let at = from_axis(axis, iu.to_f64(), iv.to_f64(), k.to_f64() + frac)
+                    let n = f.normal(at)
+                    let enters = b < 0.0
+                    let low: [u16; 3] = [c0[0].to_u16(), c0[1].to_u16(), c0[2].to_u16()]
+                    hits.push(Hit { at, n, face: 0, enters, axis: axis.to_u8(), low })
+                }
+                starts.push(hits.len().to_u32())
+            }
+        } }
+        (hits, starts)
+    }
+    let hits = joined(move parts, size)
+    if hits.hits.is_empty() { fail sc.err("$tag produced an empty solid") }
+    let woven = weave(hits, op_id, tag, .None, f)
+    let out = woven.mesh
+    out.verts = [f.grid.back(p) for p in out.verts]
+    out.compact_unused_verts()
+    out.ensure_outward_winding()
+    out
+}

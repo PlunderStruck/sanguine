@@ -1,0 +1,309 @@
+namespace sc.script
+
+/// Render a photo of `code` from `cam` and extract its automatic outline curve.
+priv fn ref_photo(code: str, cam: sc.render.Camera) -> (sc.Pixels, sc.render.Pose) needs { std.sys.Fs, std.tasks.Tasks } fails { sc.Error } {
+    let st = Stage.on(sc.scene.Scene.new())
+    let _ = st.eval(sc.lang.TABLE, .Pipe, code) catch { e => fail sc.err(e.text()) }
+    let parts = st.scene.shown_finished()
+    let seen: Vec<view sc.Mesh> = []
+    for i in 0..parts.len() { let v: view sc.Mesh = parts[i].mesh; seen.push(v) }
+    let pic = sc.render.camera_picture(seen, cam, .{ mode: .Shaded, aa: false })?
+    let rgb = Vec.with_capacity(cam.width * cam.height * 3)
+    for i in 0..cam.width * cam.height {
+        rgb.push(pic.rgba[4 * i]); rgb.push(pic.rgba[4 * i + 1]); rgb.push(pic.rgba[4 * i + 2])
+    }
+    let pix = sc.Pixels { width: cam.width, height: cam.height, rgb }
+    let pose = sc.render.pose_of_camera(cam, cam.width, cam.height)?
+    (pix, pose)
+}
+
+test "solve_script automatically recovers perturbed 3D box dimensions from two calibrated photos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cam_front = sc.render.Camera { eye: [0.0, -300.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let cam_side = sc.render.Camera { eye: [300.0, 0.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let true_script = """
+            units("mm")
+            w = 60.0
+            d = 90.0
+            h = 44.0
+            part = box(w, d, h)
+        """
+        let (pix_f, pose_f) = ref_photo(true_script, cam_front)?
+        let (pix_s, pose_s) = ref_photo(true_script, cam_side)?
+        // Start with all three dimensions wrong by 14..18 mm!
+        let bad_script = """
+            units("mm")
+            w = 46.0
+            d = 72.0
+            h = 58.0
+            part = box(w, d, h)
+        """
+        let traced: Vec<sc.render.Traced> = [
+            sc.render.Traced { photo: "front.png", outline: true }
+            sc.render.Traced { photo: "side.png", outline: true }
+        ]
+        let vars: Vec<sc.render.FitVar> = [
+            sc.render.FitVar { name: "w", initial: 46.0, lo: 20.0, hi: 120.0, step: 1.5 }
+            sc.render.FitVar { name: "d", initial: 72.0, lo: 20.0, hi: 140.0, step: 1.5 }
+            sc.render.FitVar { name: "h", initial: 58.0, lo: 20.0, hi: 100.0, step: 1.5 }
+        ]
+        let res = solve_script(SolveRequest {
+            script: bad_script, vars, traced, pixels: [pix_f, pix_s].to_vec(), poses: [pose_f, pose_s].to_vec()
+            max_iters: 12, ridge: 0.0, stations_per_line: 24, rules_scene: sc.scene.Scene.new()
+        })?
+        std.test.assert_eq("initial RMS was large (${res.initial_rms})", res.initial_rms > 10.0, true)
+        std.test.assert_eq("final RMS converged (${res.final_rms})", res.final_rms < 1.5, true)
+        std.test.assert_eq("w recovered (${res.solved[0].2})", std.f64.abs(res.solved[0].2 - 60.0) < 1.5, true)
+        std.test.assert_eq("d recovered (${res.solved[1].2})", std.f64.abs(res.solved[1].2 - 90.0) < 1.5, true)
+        std.test.assert_eq("h recovered (${res.solved[2].2})", std.f64.abs(res.solved[2].2 - 44.0) < 1.5, true)
+    }
+}
+
+test "rewrite_script_vars rewrites both scalar assignments and indexed 3D grid entries" {
+    let s = """
+        units("mm")
+        w = 40.0 # width
+        _rows = [
+            [(0, -100, 10), (50, -100, 12)],
+            [(0, 100, 20), (50, 100, 25)]
+        ]
+    """
+    std.test.assert_eq("reads scalar", read_scalar_default(s, "w"), .Some(40.0))
+    std.test.assert_eq("reads grid entry", read_indexed_default(s, "_rows[1][1].z"), .Some(25.0))
+    let updated = rewrite_script_vars(s, [("w", 55.5), ("_rows[1][1].z", 33.25)])
+    std.test.assert_eq("scalar rewritten", read_scalar_default(updated, "w"), .Some(55.5))
+    std.test.assert_eq("grid entry rewritten", read_indexed_default(updated, "_rows[1][1].z"), .Some(33.25))
+    std.test.assert_eq("other grid entry preserved", read_indexed_default(updated, "_rows[0][1].z"), .Some(12.0))
+}
+
+test "solve_script optimizes indexed 3D grid entries on a curved sheet from side photo" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cam_side = sc.render.Camera { eye: [320.0, 0.0, 15.0], target: [0.0, 0.0, 15.0], up: [0.0, 0.0, 1.0], width: 320, height: 240, fov_y_degrees: .Some(30.0) }
+        let true_script = """
+            units("mm")
+            _rows = [
+                [(-40, -60, 0), (0, -60, 0), (40, -60, 0)],
+                [(-40, 0, 32), (0, 0, 32), (40, 0, 32)],
+                [(-40, 60, 0), (0, 60, 0), (40, 60, 0)]
+            ]
+            hood = sheet(_rows, thickness=6, smooth=false)
+        """
+        let (pix_s, pose_s) = ref_photo(true_script, cam_side)?
+        let bad_script = """
+            units("mm")
+            _rows = [
+                [(-40, -60, 0), (0, -60, 0), (40, -60, 0)],
+                [(-40, 0, 16), (0, 0, 16), (40, 0, 16)],
+                [(-40, 60, 0), (0, 60, 0), (40, 60, 0)]
+            ]
+            hood = sheet(_rows, thickness=6, smooth=false)
+        """
+        let traced: Vec<sc.render.Traced> = [sc.render.Traced { photo: "side.png", outline: true }]
+        let vars: Vec<sc.render.FitVar> = [
+            sc.render.FitVar { name: "_rows[1][0].z", initial: 16.0, lo: 4.0, hi: 50.0, step: 1.5 }
+            sc.render.FitVar { name: "_rows[1][1].z", initial: 16.0, lo: 4.0, hi: 50.0, step: 1.5 }
+            sc.render.FitVar { name: "_rows[1][2].z", initial: 16.0, lo: 4.0, hi: 50.0, step: 1.5 }
+        ]
+        let res = solve_script(SolveRequest {
+            script: bad_script, vars, traced, pixels: [pix_s].to_vec(), poses: [pose_s].to_vec()
+            max_iters: 10, ridge: 0.05, stations_per_line: 24, rules_scene: sc.scene.Scene.new()
+        })?
+        std.test.assert_eq("sheet initial RMS large (${res.initial_rms})", res.initial_rms > 6.0, true)
+        std.test.assert_eq("sheet final RMS dropped (${res.final_rms} vs ${res.initial_rms})", res.final_rms < res.initial_rms * 0.35, true)
+    }
+}
+
+test "validate_solve_var rejects non-literal, missing, out-of-range, and expression variables" {
+    let s = "units(\"mm\")\nw = 40.0\nexpr = 2*48\nbase = box(w, 20, 10)\n_rows = [[(0, 0, 10), (10, 0, 2*5)]]\n_comp = [[(x, 0, 0) for x in range(2)]]\n"
+    std.test.assert_eq("valid scalar accepted", validate_solve_var(s, "w")?, 40.0)
+    std.test.assert_eq("valid grid entry accepted", validate_solve_var(s, "_rows[0][0].z")?, 10.0)
+    std.test.assert_eq("geometry part rejected", (try validate_solve_var(s, "base")) is .Err(_), true)
+    std.test.assert_eq("misspelled var rejected", (try validate_solve_var(s, "nope")) is .Err(_), true)
+    std.test.assert_eq("scalar expression rejected", (try validate_solve_var(s, "expr")) is .Err(_), true)
+    std.test.assert_eq("grid expression rejected", (try validate_solve_var(s, "_rows[0][1].z")) is .Err(_), true)
+    std.test.assert_eq("out-of-range grid index rejected", (try validate_solve_var(s, "_rows[9][0].z")) is .Err(_), true)
+    std.test.assert_eq("invalid axis field rejected", (try validate_solve_var(s, "_rows[0][0].q")) is .Err(_), true)
+    std.test.assert_eq("comprehension grid rejected", (try validate_solve_var(s, "_comp[0][0].x")) is .Err(_), true)
+    // Trailing newline preserved and geometry definition untouched.
+    let updated = rewrite_script_vars(s, [("w", 52.0), ("base", 3.0)])
+    std.test.assert_eq("trailing newline preserved", updated.ends_with("\n"), true)
+    std.test.assert_eq("base geometry untouched", updated.contains("base = box(w, 20, 10)"), true)
+}
+
+test "solve_script warns on unconstrained variable and rejects out-of-bounds initial value" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cam_front = sc.render.Camera { eye: [0.0, -300.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 240, height: 180, fov_y_degrees: .Some(30.0) }
+        let code = "units(\"mm\")\nw = 50.0\nunused = 10.0\npart = box(w, 40, 40)\n"
+        let (pix_f, pose_f) = ref_photo("units(\"mm\")\npart = box(60, 40, 40)\n", cam_front)?
+        let traced: Vec<sc.render.Traced> = [sc.render.Traced { photo: "f.png", outline: true }]
+        // Starting value 50 outside bounds [60, 80] must fail cleanly.
+        let oob = try solve_script(SolveRequest {
+            script: code.clone(), vars: [sc.render.FitVar { name: "w", initial: 50.0, lo: 60.0, hi: 80.0, step: 1.0 }]
+            traced: traced.clone(), pixels: [pix_f.clone()].to_vec(), poses: [pose_f].to_vec()
+            max_iters: 4, ridge: 0.001, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })
+        std.test.assert_eq("out-of-bounds start rejected", oob is .Err(_), true)
+
+        // Unused variable gets flagged as unconstrained.
+        let res = solve_script(SolveRequest {
+            script: code
+            vars: [
+                sc.render.FitVar { name: "w", initial: 50.0, lo: 30.0, hi: 90.0, step: 1.5 }
+                sc.render.FitVar { name: "unused", initial: 10.0, lo: 0.0, hi: 20.0, step: 1.0 }
+            ]
+            traced, pixels: [pix_f].to_vec(), poses: [pose_f].to_vec()
+            max_iters: 6, ridge: 0.001, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        let text = std.text.join(res.lines, "\n")
+        std.test.assert_eq("unconstrained warning emitted ($text)", text.contains("WARN: unconstrained"), true)
+    }
+}
+
+test "solve rejects cross-assignment, shadowing, multiline named args, tail exprs, bogus targets, and keeps precision" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // C1 regressions:
+        let s_cross = "units(\"mm\")\njunk = 39\n_rows = [[(0, 0, 10), (10, 0, 20)], [(0, 10, 30), (10, 10, 39)]]\n"
+        std.test.assert_eq("cross-assignment junk[1][1].z rejected", (try validate_solve_var(s_cross, "junk[1][1].z")) is .Err(_), true)
+        let s_shadow = "units(\"mm\")\nw = 50\na = box(w, 10, 10)\nw = 8\nb = box(w, 10, 10)\n"
+        std.test.assert_eq("shadowed w rejected", (try validate_solve_var(s_shadow, "w")) is .Err(_), true)
+        let s_named = "units(\"mm\")\na = box(\n  w = 50,\n  d = 20,\n  h = 10\n)\n"
+        std.test.assert_eq("multiline named arg rejected", (try validate_solve_var(s_named, "w")) is .Err(_), true)
+        let s_tail = "units(\"mm\")\n_f = 3\n_rows = [[(0, 0, _f*13)]]\n"
+        std.test.assert_eq("tail expression _f*13 rejected", (try validate_solve_var(s_tail, "_rows[0][0].z")) is .Err(_), true)
+        let s_comp = "units(\"mm\")\n_rows = [[(x, 0, 12) for x in range(3)]]\n"
+        std.test.assert_eq("comprehension element rejected", (try validate_solve_var(s_comp, "_rows[0][0].z")) is .Err(_), true)
+
+        // M5 precision & formatting preservation:
+        let s_prec = "units(\"mm\")\r\ntiny = 0.000421\r\nkeep = 4.123456789\r\npart = box(10, 10, 10)\r\n\r\n\r\n"
+        let rewritten = rewrite_script_vars(s_prec, [("tiny", 0.000435), ("keep", 4.123456789)])
+        std.test.assert_eq("tiny number keeps full precision ($rewritten)", rewritten.contains("0.000435"), true)
+        std.test.assert_eq("untouched var keeps exact literal ($rewritten)", rewritten.contains("4.123456789"), true)
+        std.test.assert_eq("CRLF preserved", rewritten.contains("\r\n"), true)
+        std.test.assert_eq("multiple trailing newlines preserved", rewritten.ends_with("\r\n\r\n\r\n"), true)
+
+        // M6 bogus target metric, duplicate vars, zero real constraints, and tight bounds:
+        std.test.assert_eq("bogus metric rejected", validate_dim_metric("widht"), false)
+        std.test.assert_eq("valid metric accepted", validate_dim_metric("size_x"), true)
+        let cam_front = sc.render.Camera { eye: [0.0, -300.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 240, height: 180, fov_y_degrees: .Some(30.0) }
+        let (pix_f, pose_f) = ref_photo("units(\"mm\")\npart = box(50, 40, 40)\n", cam_front)?
+        // Zero real data constraints (empty lines, outline=false, no targets) must fail instead of faking convergence!
+        let empty_run = try solve_script(SolveRequest {
+            script: "units(\"mm\")\nw = 50\npart = box(w, 40, 40)\n"
+            vars: [sc.render.FitVar { name: "w", initial: 50.0, lo: 30.0, hi: 80.0, step: 1.0 }]
+            traced: [sc.render.Traced { photo: "f.png", outline: false }]
+            pixels: [pix_f.clone()].to_vec(), poses: [pose_f].to_vec()
+            max_iters: 5, ridge: 0.001, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })
+        std.test.assert_eq("zero-data solve refused", empty_run is .Err(_), true)
+        // Tight bounds [49.999, 50.001] with a real target must shorten finite-diff step and NOT warn unconstrained!
+        let tight = solve_script(SolveRequest {
+            script: "units(\"mm\")\nw = 50.0\npart = box(w, 40, 40)\n"
+            vars: [sc.render.FitVar { name: "w", initial: 50.0, lo: 49.999, hi: 50.001, step: 0.5 }]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "part", metric: "size_x", value: 50.0008, weight: 10000.0 }]
+            max_iters: 6, ridge: 0.0001, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        std.test.assert_eq("tight-bound var converged (${tight.solved[0].2})", std.f64.abs(tight.solved[0].2 - 50.0008) < 0.0003, true)
+        std.test.assert_eq("tight-bound var not falsely flagged unconstrained", tight.warnings.is_empty(), true)
+
+        // Guard non-literal container expressions: reversed slice, trailing concat, function call inside list, semicolon shadowing,
+        // aliased spans (`.z` vs `.2`), rounding strictly inside bounds, and unknown photo-line part rejection!
+        let s_slice = "units(\"mm\")\n_rows = [(0,0,50),(0,0,9)][::-1]\n"
+        std.test.assert_eq("reversed slice rejected", (try validate_solve_var(s_slice, "_rows[0].z")) is .Err(_), true)
+        let s_concat = "units(\"mm\")\n_rows = [(0,0,50),(0,0,9)] + [(0,0,80)]\n"
+        std.test.assert_eq("list concat rejected", (try validate_solve_var(s_concat, "_rows[0].z")) is .Err(_), true)
+        let s_call = "units(\"mm\")\n_rows = [vmul((0,0,25),2)]\n"
+        std.test.assert_eq("function call in list rejected", (try validate_solve_var(s_call, "_rows[0].z")) is .Err(_), true)
+        let s_semi = "units(\"mm\")\nw = 50\n_x = 1; w = 7\n"
+        std.test.assert_eq("semicolon duplicate assignment rejected", (try validate_solve_var(s_semi, "w")) is .Err(_), true)
+
+        // Aliased span (`_rows[0].z` and `_rows[0].2`) must be rejected as duplicate!
+        let alias_err = try solve_script(SolveRequest {
+            script: "units(\"mm\")\n_rows = [(0,0,50),(0,0,9)]\npart = box(_rows[0][2], 40, 40)\n"
+            vars: [
+                sc.render.FitVar { name: "_rows[0].z", initial: 50.0, lo: 30.0, hi: 90.0, step: 1.0 }
+                sc.render.FitVar { name: "_rows[0].2", initial: 50.0, lo: 0.0, hi: 54.0, step: 1.0 }
+            ]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "part", metric: "size_x", value: 64.0, weight: 10.0 }]
+            max_iters: 4, ridge: 0.0, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })
+        std.test.assert_eq("aliased span rejected", alias_err is .Err(_), true)
+
+        // Rounding near tight upper bound 64.0007 must NEVER write 64.001 (> 64.0007)!
+        let bnd = solve_script(SolveRequest {
+            script: "units(\"mm\")\n_rows = [(0,0,50),(0,0,9)]\npart = box(_rows[0][2], 40, 40)\n"
+            vars: [sc.render.FitVar { name: "_rows[0].z", initial: 50.0, lo: 40.0, hi: 64.0007, step: 1.0 }]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "part", metric: "size_x", value: 68.0, weight: 100.0 }]
+            max_iters: 8, ridge: 0.0, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        let wrote_z = read_indexed_default(bnd.script, "_rows[0].z") ?? 999.0
+        std.test.assert_eq("written grid value stays <= 64.0007 ($wrote_z)", wrote_z <= 64.0007 && wrote_z >= 40.0, true)
+
+        // Unknown part name inside photo line must fail instead of returning a constant penalty!
+        let bad_part_line = try solve_script(SolveRequest {
+            script: "units(\"mm\")\nw = 50\npart = box(w, 40, 40)\n"
+            vars: [sc.render.FitVar { name: "w", initial: 50.0, lo: 30.0, hi: 80.0, step: 1.0 }]
+            traced: [sc.render.Traced { photo: "f.png", lines: [[(90.0, 60.0), (90.0, 120.0)]], of: ["missing"] }]
+            pixels: [pix_f].to_vec(), poses: [pose_f].to_vec()
+            max_iters: 4, ridge: 0.001, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })
+        std.test.assert_eq("unknown photo-line part rejected", bad_part_line is .Err(_), true)
+
+        // Guard nested slices, inner concat, list commas inside tuples, comments/newlines in valid grids,
+        // narrow-bound probe precision (no false zero sensitivity), and verbatim unchanged literal text output!
+        std.test.assert_eq("nested slice rejected", (try validate_solve_var("units(\"mm\")\n_rows=[[(0,0,50),(0,0,9)][::-1]]\n", "_rows[0][0].z")) is .Err(_), true)
+        std.test.assert_eq("inner concat rejected", (try validate_solve_var("units(\"mm\")\n_rows=[[(0,0,9)]+[(0,0,7),(0,0,50)]]\n", "_rows[0][1].z")) is .Err(_), true)
+        std.test.assert_eq("list comma inside tuple rejected", (try validate_solve_var("units(\"mm\")\n_rows=[([1,2][0],50,9)]\n", "_rows[0].z")) is .Err(_), true)
+        std.test.assert_eq("comment before tuple accepted", validate_solve_var("units(\"mm\")\n_rows=[\n  # marker\n  (0,0,50),(0,0,9)\n]\n", "_rows[0].z")?, 50.0)
+        std.test.assert_eq("newline before coordinate accepted", validate_solve_var("units(\"mm\")\n_rows=[\n  (0,0,\n50),(0,0,9)\n]\n", "_rows[0].z")?, 50.0)
+        let narrow_grid = solve_script(SolveRequest {
+            script: "units(\"mm\")\n_rows = [(0,0,50),(0,0,9)]\npart = box(_rows[0][2], 40, 40)\n"
+            vars: [sc.render.FitVar { name: "_rows[0].z", initial: 50.0, lo: 49.9999, hi: 50.0007, step: 0.0002 }]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "part", metric: "size_x", value: 50.0007, weight: 1000000.0 }]
+            max_iters: 8, ridge: 0.0, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        std.test.assert_eq("narrow grid reaches 50.0007 (${narrow_grid.solved[0].2})", std.f64.abs(narrow_grid.solved[0].2 - 50.0007) < 0.00005, true)
+        std.test.assert_eq("narrow grid not falsely unconstrained", narrow_grid.warnings.is_empty(), true)
+        let unused_res = solve_script(SolveRequest {
+            script: "units(\"mm\")\nunused = 4.123456789\npart = box(50, 40, 40)\n"
+            vars: [sc.render.FitVar { name: "unused", initial: 4.123456789, lo: 0.0, hi: 10.0, step: 0.5 }]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "part", metric: "size_x", value: 50.0, weight: 1.0 }]
+            max_iters: 4, ridge: 0.0, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        let utext = std.text.join(unused_res.lines, "\n")
+        std.test.assert_eq("text keeps unchanged 4.123456789 verbatim ($utext)", utext.contains("4.123456789"), true)
+
+        // Guard multiline pipes, bare CR slices, raw-string siblings, parenthesized scalars,
+        // rounding invalidation fallback (`box(64-w)`), and tiny 1e-6 scale sensitivity!
+        std.test.assert_eq("multiline pipe rejected", (try validate_solve_var("units(\"mm\")\ndef rev(x) = x[::-1]\n_rows=[(0,0,50),(0,0,9)]\n  | rev()\n", "_rows[0].z")) is .Err(_), true)
+        std.test.assert_eq("bare CR slice rejected", (try validate_solve_var("units(\"mm\")\n_rows=[(0,0,50),(0,0,9)]\r[::-1]\n", "_rows[0].z")) is .Err(_), true)
+        std.test.assert_eq("raw-string sibling finds true index 1", validate_solve_var("units(\"mm\")\n_rows=[\"C:\\\", (0,0,9), \"a#b\"\n, (0,0,50)]\n", "_rows[1].z")?, 9.0)
+        std.test.assert_eq("grouped scalar (50) rejected as tuple", (try validate_solve_var("units(\"mm\")\n_rows=[(50)]\n", "_rows[0].x")) is .Err(_), true)
+
+        // Rounding `63.99998` to `64.0000` would break `box(64 - w, 1, 1)` — solver must escalate precision so output stays valid!
+        let safe_round = solve_script(SolveRequest {
+            script: "units(\"mm\")\nw = 50\nsolid = box(w, 52, 44)\nother = box(64 - w, 1, 1, at=(0,0,50))\n"
+            vars: [sc.render.FitVar { name: "w", initial: 50.0, lo: 30.0, hi: 90.0, step: 1.0 }]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "solid", metric: "size_x", value: 63.99998, weight: 100000.0 }]
+            max_iters: 12, ridge: 0.0, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        let st_v = Stage.on(sc.scene.Scene.new())
+        let _ = st_v.eval(sc.lang.TABLE, .Pipe, safe_round.script) catch { e => { std.test.assert_eq("written script must evaluate cleanly: ${e.text()}", false, true); return } }
+        std.test.assert_eq("safe rounded width < 64 (${safe_round.solved[0].2})", safe_round.solved[0].2 < 64.0 && safe_round.solved[0].2 > 63.99, true)
+
+        // Tiny 5e-6 parameter scale must converge instead of stopping on absolute 1e-7 step threshold!
+        let tiny_scale = solve_script(SolveRequest {
+            script: "units(\"mm\")\n_rows = [(0,0,5e-06)]\nsolid = box(_rows[0][2]*10000000, 52, 44)\n"
+            vars: [sc.render.FitVar { name: "_rows[0].z", initial: 5e-6, lo: 4.99e-6, hi: 5.07e-6, step: 1e-8 }]
+            traced: [], pixels: [], poses: []
+            targets: [DimTarget { part: "solid", metric: "size_x", value: 50.7, weight: 1000.0 }]
+            max_iters: 10, ridge: 0.0, stations_per_line: 16, rules_scene: sc.scene.Scene.new()
+        })?
+        std.test.assert_eq("tiny 5e-6 scale converges to 5.07e-6 (${tiny_scale.solved[0].2})", std.f64.abs(tiny_scale.solved[0].2 - 5.07e-6) < 1e-8, true)
+    }
+}

@@ -1,0 +1,179 @@
+/// Surface-offset rims, rolled lips, bezels, seals, and recessed troughs swept along any curve lying on a skin.
+namespace sc.prim
+
+/// Smoothly resample a 3D polyline with `steps` sub-segments per span, keeping sharp corners (> `corner_deg`) crisp.
+priv fn resample_curve(pts: [sc.V3], steps: u64, closed: bool, corner_deg: f64 = 85.0) -> Vec<sc.V3> {
+    let clean: Vec<sc.V3> = []
+    for p in pts {
+        if clean.is_empty() || p.sub(clean[clean.len() - 1]).len() > 1e-9 { clean.push(p) }
+    }
+    if closed && clean.len() > 2 && clean[0].sub(clean[clean.len() - 1]).len() <= 1e-9 { let _ = clean.try_pop() }
+    let n = clean.len()
+    if n < 2 || steps <= 1 { return clean }
+    let segs = if closed { n } else { n - 1 }
+    let sharp_cos = std.f64.cos(sc.radians(sc.within(corner_deg, 5.0, 179.0)))
+    let out: Vec<sc.V3> = []
+    for i in 0..segs {
+        let p1 = clean[i]
+        let p2 = clean[(i + 1) % n]
+        let p0 = if i > 0 { clean[i - 1] } else if closed { clean[n - 1] } else { p1.add(p1.sub(p2)) }
+        let p3 = if i + 2 < n { clean[i + 2] } else if closed { clean[(i + 2) % n] } else { p2.add(p2.sub(p1)) }
+        // Keep sharp corners straight instead of overshooting.
+        let d01 = p1.sub(p0).normalized()
+        let d12 = p2.sub(p1).normalized()
+        let d23 = p3.sub(p2).normalized()
+        let sharp_start = d01.dot(d12) < sharp_cos
+        let sharp_end = d12.dot(d23) < sharp_cos
+        let m1 = if sharp_start { p2.sub(p1) } else { p2.sub(p0).scale(0.5) }
+        let m2 = if sharp_end { p2.sub(p1) } else { p3.sub(p1).scale(0.5) }
+        for s in 0..steps {
+            let t = s.to_f64() / steps.to_f64()
+            let (t2, t3) = (t * t, t * t * t)
+            let q = p1.scale(2.0 * t3 - 3.0 * t2 + 1.0)
+                .add_scaled(m1, t3 - 2.0 * t2 + t)
+                .add_scaled(p2, -2.0 * t3 + 3.0 * t2)
+                .add_scaled(m2, t3 - t2)
+            out.push(q)
+        }
+    }
+    if !closed { out.push(clean[n - 1]) }
+    out
+}
+
+/// Build a surface-relative rolled lip, flange, seal, bezel, or trough along `points` projected onto `target`.
+/// `profile` is a 2D list of `(across_skin, along_normal)` coordinates in the local frame at each station:
+/// - When `thickness > 0`, `profile` is an open cross-section thickened symmetrically into a watertight sheet.
+/// - When `thickness == 0`, `profile` is treated as a closed cross-section loop swept into a watertight solid bar/ring.
+pub fn surface_rim(
+    target: sc.Mesh,
+    points: [sc.V3],
+    profile: [sc.V2],
+    thickness: f64,
+    closed: bool,
+    dir: Option<sc.V3>,
+    steps: u64,
+    flip: bool,
+    op_id: u32,
+    corner_deg: f64 = 85.0,
+) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    let min_pts: u64 = if closed { 3 } else { 2 }
+    if points.len() < min_pts { fail sc.err("rim: need at least $min_pts points along the curve") }
+    let min_prof: u64 = if thickness > 0.0 { 2 } else { 3 }
+    if profile.len() < min_prof { fail sc.err("rim: profile needs at least $min_prof (across, out) points") }
+    if !(thickness >= 0.0 && thickness.is_finite()) { fail sc.err("rim: thickness must be >= 0") }
+    if !(corner_deg >= 5.0 && corner_deg <= 179.0 && corner_deg.is_finite()) {
+        fail sc.err("rim: corner angle must be between 5 and 179 degrees (got ${sc.num(corner_deg)})")
+    }
+
+    // Project initial points, smoothly subdivide along the curve, and re-project every station onto the skin.
+    let base_pts: Vec<sc.V3> = []
+    for p in points {
+        let (hit, _) = sc.spatial.mesh_surface_hit(target, p, dir)?
+        base_pts.push(hit)
+    }
+    let dense = resample_curve(base_pts, std.num.clamp(steps, 1, 24), closed, corner_deg)
+    let n = dense.len()
+    if n < min_pts {
+        fail sc.err("rim: after projecting onto on=, fewer than $min_pts distinct points remain (got $n); spread the curve points further apart")
+    }
+    let on_pts: Vec<sc.V3> = Vec.with_capacity(n)
+    let on_nrm: Vec<sc.V3> = Vec.with_capacity(n)
+    for p in dense {
+        let (hit, norm) = sc.spatial.mesh_surface_hit(target, p, .None)?
+        on_pts.push(hit)
+        on_nrm.push(norm)
+    }
+    let total_len = 0.0f64
+    for i in 1..n { total_len += on_pts[i].sub(on_pts[i - 1]).len() }
+    if closed && n >= 2 { total_len += on_pts[0].sub(on_pts[n - 1]).len() }
+    if !(total_len > 1e-6) {
+        fail sc.err("rim: projected curve collapses to zero length; spread the curve points apart on the surface")
+    }
+    // Smooth normals along the curve slightly so sharp triangle boundaries don't wobble the rim.
+    let smooth_n = on_nrm.clone()
+    for _ in 0..2 {
+        let next = smooth_n.clone()
+        for i in 0..n {
+            let acc = smooth_n[i].scale(2.0)
+            if i > 0 { acc = acc.add(smooth_n[i - 1]) } else if closed { acc = acc.add(smooth_n[n - 1]) }
+            if i + 1 < n { acc = acc.add(smooth_n[i + 1]) } else if closed { acc = acc.add(smooth_n[0]) }
+            if acc.len_sq() > 1e-12 { next[i] = acc.normalized() }
+        }
+        smooth_n = move next
+    }
+
+    // Build station rows Q(station_i, profile_j).
+    let rows: Vec<Vec<sc.V3>> = Vec.with_capacity(n)
+    let sign = if flip { -1.0 } else { 1.0 }
+    for i in 0..n {
+        let tang = if closed {
+            on_pts[(i + 1) % n].sub(on_pts[(i + n - 1) % n])
+        } else if i == 0 {
+            on_pts[1].sub(on_pts[0])
+        } else if i + 1 == n {
+            on_pts[n - 1].sub(on_pts[n - 2])
+        } else {
+            on_pts[i + 1].sub(on_pts[i - 1])
+        }
+        let nrm = smooth_n[i]
+        // Project tangent into the local tangent plane of the skin.
+        let t_flat = tang.sub(nrm.scale(tang.dot(nrm)))
+        let t_unit = if t_flat.len_sq() > 1e-18 { t_flat.normalized() } else if tang.len_sq() > 1e-18 { tang.normalized() } else { sc.AXIS_X }
+        let across = nrm.cross(t_unit)
+        let b_unit = (if across.len_sq() > 1e-18 { across.normalized() } else { sc.AXIS_Y }).scale(sign)
+        let row: Vec<sc.V3> = Vec.with_capacity(profile.len())
+        for q in profile {
+            row.push(on_pts[i].add_scaled(b_unit, q.x).add_scaled(nrm, q.y))
+        }
+        rows.push(move row)
+    }
+
+    if thickness > 0.0 {
+        // Open profile thickened as a watertight sheet. `sheet()` wraps columns (`wrap_u`), so transpose when closed along stations.
+        if closed {
+            let cols = profile.len()
+            let tgrid: Vec<Vec<sc.V3>> = [[rows[i][j] for i in 0..n] for j in 0..cols]
+            return sheet(tgrid, thickness, true, op_id, .None, 0.0)?
+        }
+        return sheet(rows, thickness, false, op_id, .None, 0.0)?
+    }
+
+    // Closed profile loop -> watertight tube/ring solid.
+    let m = sc.Mesh.new()
+    let prof_n = profile.len()
+    // Ensure consistent CCW profile winding in (across, out) so normals point outward.
+    let area2 = 0.0f64
+    for j in 0..prof_n {
+        let (a, b) = (profile[j], profile[(j + 1) % prof_n])
+        area2 += a.x * b.y - b.x * a.y
+    }
+    let rev = area2 < 0.0
+    for i in 0..n {
+        for j in 0..prof_n {
+            let pj = if rev { prof_n - 1 - j } else { j }
+            m.verts.push(rows[i][pj])
+        }
+    }
+    let segs = if closed { n } else { n - 1 }
+    for i in 0..segs {
+        let i_next = (i + 1) % n
+        for j in 0..prof_n {
+            let j_next = (j + 1) % prof_n
+            let a = i * prof_n + j
+            let b = i_next * prof_n + j
+            let c = i_next * prof_n + j_next
+            let d = i * prof_n + j_next
+            let _ = m.add_face([a, b, c, d], op_id, "rim")
+        }
+    }
+    if !closed {
+        // Side quads traverse station 0 along j_next -> j and station n-1 along j -> j_next;
+        // orient caps strictly opposite to side quads so every shared edge has consistent manifold winding.
+        let start_cap = [j for j in 0..prof_n]
+        let end_cap = [(n - 1) * prof_n + (prof_n - 1 - j) for j in 0..prof_n]
+        let _ = m.add_face(start_cap, op_id, "cap")
+        let _ = m.add_face(end_cap, op_id, "cap")
+    }
+    m.ensure_outward_winding()
+    m
+}

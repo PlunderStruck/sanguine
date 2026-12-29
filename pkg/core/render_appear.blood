@@ -1,0 +1,311 @@
+/// Material & lighting appearance comparison against a reference photo, plus reflection-aware surface picking.
+namespace sc.render
+
+/// Result of comparing a path-traced model render against a calibrated reference photo, per visible part.
+pub struct AppearanceReport {
+    pub picture: sc.render.Picture
+    pub lines: Vec<str>
+    pub overall_luma_diff: f64
+    pub part_count: u64
+}
+
+/// Find the material of the triangle on `parts[part_idx]` closest to `hit`.
+priv fn hit_material(parts: [sc.render.Shown], hit_part: str, hit: sc.V3) -> sc.Material {
+    let .Some(pi) = parts.find_index({ p => p.name == hit_part }) else { return sc.Material.standard() }
+    let m: view sc.Mesh = parts[pi].mesh
+    if m.materials.is_empty() || m.faces.is_empty() { return sc.Material.standard() }
+    let best_d2 = std.f64.INFINITY
+    let best_mat = 0u64
+    for fi in 0..m.faces.len() {
+        let ring = m.faces[fi].ring.view()
+        if ring.len() < 3 { continue }
+        let c = m.verts[ring[0]].add(m.verts[ring[1]]).add(m.verts[ring[2]]).scale(1.0 / 3.0)
+        let d2 = c.sub(hit).len_sq()
+        if d2 < best_d2 { best_d2 = d2; best_mat = m.faces[fi].mat_id.to_u64() }
+    }
+    if best_mat < m.materials.len() { m.materials[best_mat].clone() } else { sc.Material.standard() }
+}
+
+/// Trace a single ray against `parts`, returning `(t, part_name, hit_point)` of the closest hit after `min_t`.
+priv fn trace_parts(parts: [sc.render.Shown], o: sc.V3, dir: sc.V3, min_t: f64) -> Option<(f64, str, sc.V3)> {
+    let best_t = std.f64.INFINITY
+    let best_idx = 0u64
+    let cuts: Vec<[u64; 3]> = []
+    for i in 0..parts.len() {
+        let m: view sc.Mesh = parts[i].mesh
+        let bb = m.aabb()
+        if !bb.is_valid() { continue }
+        // Quick ray-AABB rejection.
+        let tmin = min_t
+        let tmax = best_t
+        let skip = false
+        for (ro, rd, lo, hi) in [(o.x, dir.x, bb.min.x, bb.max.x), (o.y, dir.y, bb.min.y, bb.max.y), (o.z, dir.z, bb.min.z, bb.max.z)] {
+            if std.f64.abs(rd) < 1e-12 {
+                if ro < lo || ro > hi { skip = true; break }
+            } else {
+                let t1 = (lo - ro) / rd
+                let t2 = (hi - ro) / rd
+                let (a, b) = if t1 < t2 { (t1, t2) } else { (t2, t1) }
+                tmin = sc.greater(tmin, a)
+                tmax = sc.lesser(tmax, b)
+                if tmax < tmin { skip = true; break }
+            }
+        }
+        if skip { continue }
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            cuts.clear()
+            if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+            for c in cuts {
+                let (a, b, d) = (m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]])
+                if sc.ray_triangle(o, dir, a, b, d) is .Some(h) && h.t > min_t && h.t < best_t {
+                    best_t = h.t
+                    best_idx = i
+                }
+            }
+        }
+    }
+    if std.f64.is_finite(best_t) { .Some((best_t, parts[best_idx].name.clone(), o.add_scaled(dir, best_t))) } else { .None }
+}
+
+priv fn light_label(l: sc.render.Light) -> str {
+    match l { .Studio => "studio", .Portrait => "portrait", .Overcast => "overcast", .Showroom => "showroom", .Hall => "hall" }
+}
+
+/// Explain what a surface reflects (and, for glass, what sits behind it) from camera `eye` at surface point `(hit, normal)`.
+pub fn pick_reflection(
+    parts: [sc.render.Shown],
+    light: sc.render.Light,
+    floor: Option<f64>,
+    soft: f64,
+    eye: sc.V3,
+    hit: sc.V3,
+    normal: sc.V3,
+    hit_part: str,
+) -> str {
+    let bb = sc.render.bounds(parts)
+    if !bb.is_valid() { return "" }
+    let diag = sc.greater(bb.size().len(), 1e-6)
+    let eps = 1e-4 * diag
+    let inc = hit.sub(eye)
+    if inc.len() < 1e-9 { return "" }
+    let inc = inc.normalized()
+    let n = if normal.dot(inc) > 0.0 { normal.neg() } else { normal }.normalized()
+    let refl = inc.sub(n.scale(2.0 * inc.dot(n))).normalized()
+    let o_ref = hit.add_scaled(n, eps)
+    let view = sc.trace.View { eye, at: bb.center(), up: sc.AXIS_Z, angle_deg: 28.0, width: 128, height: 128 }
+    let room = (sc.render.Options { light, floor, soft }).room(view, bb)
+    let mesh_hit = trace_parts(parts, o_ref, refl, eps)
+    let max_t = if mesh_hit is .Some(h) { h.0 } else { std.f64.INFINITY }
+    let reflects = if sc.trace.probe_room(room, o_ref, refl, max_t) is .Some(desc) {
+        "${light_label(light)} $desc"
+    } else if mesh_hit is .Some(h) {
+        "part '${h.1}' at ${sc.render.point_text(h.2, 1e-3 * diag)}"
+    } else {
+        "backdrop"
+    }
+    let mat = hit_material(parts, hit_part, hit)
+    let text = "reflects: $reflects"
+    if mat.transmission > 0.05 {
+        // Step cleanly through thin solid panes (entry + exit walls of the same glass part) to see what lies behind.
+        let ior = sc.greater(mat.ior.to_f64(), 1.0)
+        let eta = 1.0 / ior
+        let cosi = sc.within(-inc.dot(n), 0.0, 1.0)
+        let k = 1.0 - eta * eta * (1.0 - cosi * cosi)
+        let refr = if k > 0.0 { inc.scale(eta).add_scaled(n, eta * cosi - std.f64.sqrt(k)).normalized() } else { inc }
+        let cur_o = hit.add_scaled(n, -eps)
+        let cur_dir = refr
+        let behind = ""
+        for hop in 0..4u64 {
+            if trace_parts(parts, cur_o, cur_dir, eps) is .Some(h) {
+                if h.1 == hit_part {
+                    // Exited the back wall of this thin glass pane: restore air direction for parallel-sided panes and keep marching.
+                    cur_o = h.2.add_scaled(inc, eps)
+                    cur_dir = if hop == 0 { inc } else { cur_dir }
+                    continue
+                }
+                behind = "part '${h.1}'"
+                break
+            } else {
+                behind = sc.trace.probe_room(room, cur_o, cur_dir, std.f64.INFINITY) ?? "backdrop"
+                break
+            }
+        }
+        if behind.is_empty() { behind = sc.trace.probe_room(room, cur_o, cur_dir, std.f64.INFINITY) ?? "backdrop" }
+        text.push("; behind glass: $behind")
+    }
+    if !mat.pattern.is_empty() { text.push("; pattern=${mat.pattern}") }
+    text
+}
+
+/// Build a perspective `Camera` at `(w, h)` matching `pose` so path-tracing works for both perspective and orthographic poses.
+priv fn photo_camera_for(pose: sc.render.Pose, photo_w: u64, photo_h: u64, w: u64, h: u64, parts: [sc.render.Shown]) -> sc.render.Camera {
+    if pose.lens > 0.0 {
+        let base = pose.camera(photo_w, photo_h)
+        return sc.render.Camera { width: w, height: h, ..base }
+    }
+    let s = pose.sides()
+    let bb = sc.render.bounds(parts)
+    let mid_at = s.right.scale((0.5 * photo_w.to_f64() - pose.x) / pose.scale).add_scaled(s.down, (0.5 * photo_h.to_f64() - pose.y) / pose.scale)
+    let center = if bb.is_valid() { mid_at.add_scaled(s.out, bb.center().sub(mid_at).dot(s.out)) } else { mid_at }
+    let half_h = 0.5 * photo_h.to_f64() / sc.greater(pose.scale, 1e-9)
+    let fov = 10.0f64
+    let dist = half_h / std.f64.tan(0.5 * sc.radians(fov))
+    let eye = center.add_scaled(s.out, dist)
+    sc.render.Camera { eye: eye.to_array(), target: center.to_array(), up: s.down.neg().to_array(), width: w, height: h, fov_y_degrees: .Some(fov) }
+}
+
+/// Per-part luminance, contrast, color tint, highlight clipping, and shadow crush accumulators.
+priv struct PartStats {
+    count: u64 = 0
+    m_l: f64 = 0.0
+    m_l2: f64 = 0.0
+    p_l: f64 = 0.0
+    p_l2: f64 = 0.0
+    m_r: f64 = 0.0
+    m_g: f64 = 0.0
+    m_b: f64 = 0.0
+    p_r: f64 = 0.0
+    p_g: f64 = 0.0
+    p_b: f64 = 0.0
+    m_clip: u64 = 0
+    p_clip: u64 = 0
+    m_crush: u64 = 0
+    p_crush: u64 = 0
+}
+
+@inline priv fn luma_rgb(r: f64, g: f64, b: f64) -> f64 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+/// Compare a path-traced photo render of `parts` against reference `photo` at calibrated `pose`,
+/// returning per-part lighting/material diagnostics and a 3-panel visual diff (`PHOTO | MODEL | LUMA DIFF`).
+pub fn compare_appearance(
+    parts: [sc.render.Shown],
+    photo: sc.Pixels,
+    pose: sc.render.Pose,
+    light: sc.render.Light = .Studio,
+    floor: Option<f64> = .None,
+    soft: f64 = 1.0,
+    paths: u64 = 16,
+    max_width: u64 = 512,
+) -> sc.render.AppearanceReport needs { std.tasks.Tasks } fails { sc.Error } {
+    if parts.is_empty() { fail sc.err("appearance: no parts to compare") }
+    if photo.width == 0 || photo.height == 0 { fail sc.err("appearance: empty reference photo") }
+    let cap = std.num.clamp(max_width, 64, 768)
+    let scale = std.f64.min(1.0, cap.to_f64() / std.num.max(photo.width, photo.height).to_f64())
+    let w = std.num.max(64u64, std.f64.round(photo.width.to_f64() * scale).to_u64())
+    let h = std.num.max(64u64, std.f64.round(photo.height.to_f64() * scale).to_u64())
+
+    let cam = photo_camera_for(pose, photo.width, photo.height, w, h, parts)
+    let seen: Vec<view sc.Mesh> = []
+    for i in 0..parts.len() { let v: view sc.Mesh = parts[i].mesh; seen.push(v) }
+    let p_count = std.num.clamp(paths, 4, 256)
+    let model_pic = sc.render.camera_picture(seen, cam, .{ mode: .Photo, paths: p_count, light, floor, soft })?
+    let ref_pic = cropped(photo, [0.0, 0.0, photo.width.to_f64(), photo.height.to_f64()], w, h)
+    let depth = depth_of(parts, pose)
+
+    // Parallel pixel-to-part lookup using `depth`.
+    let sx = photo.width.to_f64() / w.to_f64()
+    let sy = photo.height.to_f64() / h.to_f64()
+    let row_hits = std.tasks.par_map_dynamic([y for y in 0..h], 8) { y =>
+        let row: Vec<u64> = Vec.with_capacity(w)
+        let py = (y.to_f64() + 0.5) * sy
+        for x in 0..w {
+            let px = (x.to_f64() + 0.5) * sx
+            row.push(met_at(depth, px, py).1)
+        }
+        row
+    }
+
+    let stats: Vec<PartStats> = [PartStats {} for _ in 0..parts.len()]
+    let diff_pic = sc.render.Picture { w, h, rgba: Vec.filled(w * h * 4, 255), transparent: false }
+    let fg_count = 0u64
+    let fg_abs_diff = 0.0f64
+    let fg_signed_diff = 0.0f64
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4
+            let pid = row_hits[y][x]
+            if pid >= parts.len() {
+                diff_pic.rgba[idx] = 232; diff_pic.rgba[idx + 1] = 234; diff_pic.rgba[idx + 2] = 238
+                continue
+            }
+            let (mr, mg, mb) = (model_pic.rgba[idx].to_f64() / 255.0, model_pic.rgba[idx + 1].to_f64() / 255.0, model_pic.rgba[idx + 2].to_f64() / 255.0)
+            let (pr, pg, pb) = (ref_pic.rgba[idx].to_f64() / 255.0, ref_pic.rgba[idx + 1].to_f64() / 255.0, ref_pic.rgba[idx + 2].to_f64() / 255.0)
+            let ml = luma_rgb(mr, mg, mb)
+            let pl = luma_rgb(pr, pg, pb)
+            let dl = ml - pl
+            fg_count += 1
+            fg_abs_diff += std.f64.abs(dl)
+            fg_signed_diff += dl
+            stats[pid].count += 1
+            stats[pid].m_l += ml; stats[pid].m_l2 += ml * ml
+            stats[pid].p_l += pl; stats[pid].p_l2 += pl * pl
+            stats[pid].m_r += mr; stats[pid].m_g += mg; stats[pid].m_b += mb
+            stats[pid].p_r += pr; stats[pid].p_g += pg; stats[pid].p_b += pb
+            if ml > 0.96 { stats[pid].m_clip += 1 }
+            if pl > 0.96 { stats[pid].p_clip += 1 }
+            if ml < 0.04 { stats[pid].m_crush += 1 }
+            if pl < 0.04 { stats[pid].p_crush += 1 }
+            // Color-coded luminance diff: red = model too bright, blue = model too dark, grey = matched.
+            let mag = sc.within(std.f64.abs(dl) * 2.2, 0.0, 1.0)
+            let base = 180.0f64
+            let (dr, dg, db): (f64, f64, f64) = if dl > 0.04 {
+                (base + (235.0 - base) * mag, base * (1.0 - 0.78 * mag), base * (1.0 - 0.82 * mag))
+            } else if dl < -0.04 {
+                (base * (1.0 - 0.82 * mag), base * (1.0 - 0.55 * mag), base + (235.0 - base) * mag)
+            } else {
+                (176.0, 180.0, 176.0)
+            }
+            diff_pic.rgba[idx] = sc.within(dr, 0.0, 255.0).to_u8()
+            diff_pic.rgba[idx + 1] = sc.within(dg, 0.0, 255.0).to_u8()
+            diff_pic.rgba[idx + 2] = sc.within(db, 0.0, 255.0).to_u8()
+        }
+    }
+
+    let overall_abs = if fg_count > 0 { fg_abs_diff / fg_count.to_f64() } else { 0.0 }
+    let overall_signed = if fg_count > 0 { fg_signed_diff / fg_count.to_f64() } else { 0.0 }
+    let bias_text = if overall_signed > 0.03 { "model brighter by ${sc.fixed(overall_signed, 2)}" }
+        else if overall_signed < -0.03 { "model darker by ${sc.fixed(-overall_signed, 2)}" }
+        else { "overall brightness balanced" }
+
+    // Rank visible parts by discrepancy score.
+    let ranked: Vec<(f64, u64, str)> = []
+    for i in 0..parts.len() {
+        let s = stats[i]
+        if s.count < 16 { continue }
+        let n = s.count.to_f64()
+        let ml = s.m_l / n
+        let pl = s.p_l / n
+        let dl = ml - pl
+        let m_std = std.f64.sqrt(sc.greater(s.m_l2 / n - ml * ml, 0.0))
+        let p_std = std.f64.sqrt(sc.greater(s.p_l2 / n - pl * pl, 0.0))
+        let m_clip_pct = 100.0 * s.m_clip.to_f64() / n
+        let p_clip_pct = 100.0 * s.p_clip.to_f64() / n
+        let m_crush_pct = 100.0 * s.m_crush.to_f64() / n
+        let p_crush_pct = 100.0 * s.p_crush.to_f64() / n
+        let (dr, dg, db) = (s.m_r / n - s.p_r / n - dl, s.m_g / n - s.p_g / n - dl, s.m_b / n - s.p_b / n - dl)
+        let tint_err = sc.greater(std.f64.abs(dr), sc.greater(std.f64.abs(dg), std.f64.abs(db)))
+        let score = std.f64.abs(dl) + 0.5 * std.f64.abs(m_std - p_std) + 0.4 * tint_err + 0.002 * std.f64.abs(m_clip_pct - p_clip_pct)
+        let is_glass = parts[i].mesh.materials.any({ m => m.transmission > 0.05 })
+        let flags: Vec<str> = []
+        let advice: Vec<str> = []
+        if dl < -0.10 { flags.push("TOO DARK"); advice.push(if is_glass { "brighten interior behind glass or increase transmission/color" } else { "raise color/emissive or lower roughness" }) }
+        else if dl > 0.10 { flags.push("TOO BRIGHT"); advice.push(if is_glass { "mirrored lamp/glare on glass: increase soft=, use --light overcast/showroom, or reduce specular" } else { "darken base color or reduce specular" }) }
+        if m_clip_pct - p_clip_pct > 8.0 { flags.push("BLOWN HIGHLIGHTS (${sc.fixed(m_clip_pct, 0)}% vs ${sc.fixed(p_clip_pct, 0)}%)"); advice.push("increase soft= or switch to overcast/showroom light") }
+        if m_crush_pct - p_crush_pct > 15.0 { flags.push("CRUSHED BLACKS (${sc.fixed(m_crush_pct, 0)}% vs ${sc.fixed(p_crush_pct, 0)}%)"); advice.push("lift dark base color or add pattern=\"weave\"/\"noise\"") }
+        if p_std > 0.07 && m_std < 0.55 * p_std { flags.push("LOW CONTRAST (std ${sc.fixed(m_std, 2)} vs ${sc.fixed(p_std, 2)})"); advice.push("add procedural pattern= or raise specular/lower roughness") }
+        if tint_err > 0.08 { flags.push("TINT SHIFT (dRGB=${sc.fixed(dr, 2)},${sc.fixed(dg, 2)},${sc.fixed(db, 2)})"); advice.push("rebalance mat() color RGB") }
+        let tag = if flags.is_empty() { "MATCHED" } else { std.text.join(flags, ", ") }
+        let hint = if advice.is_empty() { "" } else { " — ${std.text.join(advice, "; ")}" }
+        let line = "  ${parts[i].name} (${s.count} px): $tag (model L=${sc.fixed(ml, 2)} vs photo L=${sc.fixed(pl, 2)}, dL=${if dl >= 0.0 { "+" } else { "" }}${sc.fixed(dl, 2)})$hint"
+        ranked.push((score, i, line))
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    let lines: Vec<str> = ["appearance (${w}x${h}, light=${light_label(light)}, $p_count paths): mean |dL|=${sc.fixed(overall_abs, 3)} ($bias_text), ${ranked.len()} visible part(s)"]
+    for k in 0..std.num.min(ranked.len(), 12) { lines.push(ranked[k].2.clone()) }
+    if ranked.is_empty() { lines.push("  no parts overlapped the calibrated photo viewport; check camera/pose alignment first") }
+
+    let pic = framed([ref_pic, model_pic, diff_pic], ["PHOTO", "MODEL", "DIFF"], [0.0, 0.0, photo.width.to_f64(), photo.height.to_f64()], w.to_f64() / photo.width.to_f64())
+    sc.render.AppearanceReport { picture: move pic, lines, overall_luma_diff: overall_abs, part_count: ranked.len() }
+}

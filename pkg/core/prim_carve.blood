@@ -1,0 +1,268 @@
+/// Visual-hull silhouette carving: intersect 2D silhouettes from 2+ calibrated cameras into a watertight 3D starting mesh.
+namespace sc.prim
+
+/// One calibrated silhouette view: its camera pose and closed 2D pixel contour.
+pub struct CarveView {
+    pub pose: sc.render.Pose
+    pub polygon: Vec<(f64, f64)>
+    pub width: u64
+    pub height: u64
+    pub from_photo: bool = false
+    pub target: sc.V3 = sc.ZERO
+}
+
+/// Precomputed 2D signed distance field of a silhouette polygon (`< 0` inside, `> 0` outside, in photo pixels).
+priv struct MaskSdf {
+    x0: f64
+    y0: f64
+    step: f64
+    nx: u64
+    ny: u64
+    vals: Vec<f64>
+    pose: sc.render.Pose
+    sides_right: sc.V3
+    sides_down: sc.V3
+    sides_out: sc.V3
+}
+
+/// Ray-casting point-in-polygon test.
+priv fn in_poly(poly: [(f64, f64)], x: f64, y: f64) -> bool {
+    let inside = false
+    let n = poly.len()
+    let j = n - 1
+    for i in 0..n {
+        let (xi, yi) = poly[i]
+        let (xj, yj) = poly[j]
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+/// Minimum Euclidean distance from `(x, y)` to the boundary edges of `poly`.
+priv fn dist_to_poly(poly: [(f64, f64)], x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    let n = poly.len()
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n])
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 1e-12 { sc.within(((x - a.0) * dx + (y - a.1) * dy) / l2, 0.0, 1.0) } else { 0.0 }
+        let d2 = (x - (a.0 + t * dx)) * (x - (a.0 + t * dx)) + (y - (a.1 + t * dy)) * (y - (a.1 + t * dy))
+        if d2 < best { best = d2 }
+    }
+    std.f64.sqrt(best)
+}
+
+priv fn build_mask_sdf(v: sc.prim.CarveView) -> MaskSdf fails { sc.Error } {
+    if v.polygon.len() < 3 { fail sc.err("carve: each silhouette needs at least 3 pixel points") }
+    let (lo_x, lo_y, hi_x, hi_y) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for (x, y) in v.polygon {
+        lo_x = sc.lesser(lo_x, x); lo_y = sc.lesser(lo_y, y)
+        hi_x = sc.greater(hi_x, x); hi_y = sc.greater(hi_y, y)
+    }
+    let span = sc.greater(hi_x - lo_x, hi_y - lo_y)
+    if !(span > 2.0) { fail sc.err("carve: silhouette polygon has no size") }
+    let pad = 0.25 * span
+    let (x0, y0) = (lo_x - pad, lo_y - pad)
+    let (bw, bh) = ((hi_x - lo_x) + 2.0 * pad, (hi_y - lo_y) + 2.0 * pad)
+    let res = 128u64
+    let step = sc.greater(bw, bh) / (res - 1).to_f64()
+    let nx = std.num.clamp(std.f64.ceil(bw / step).to_u64() + 1, 8, res + 2)
+    let ny = std.num.clamp(std.f64.ceil(bh / step).to_u64() + 1, 8, res + 2)
+    let vals = Vec.filled(nx * ny, 0.0f64)
+    for j in 0..ny { for i in 0..nx {
+        let (px, py) = (x0 + i.to_f64() * step, y0 + j.to_f64() * step)
+        let d = dist_to_poly(v.polygon, px, py)
+        vals[j * nx + i] = if in_poly(v.polygon, px, py) { -d } else { d }
+    } }
+    let l = sc.render.Look3 { turn: v.pose.turn, tilt: v.pose.tilt, at: sc.ZERO, span: 1.0 }
+    let (c, s) = (std.f64.cos(sc.radians(v.pose.roll)), std.f64.sin(sc.radians(v.pose.roll)))
+    let up = sc.v3(-std.f64.sin(sc.radians(v.pose.turn)) * std.f64.sin(sc.radians(v.pose.tilt)), std.f64.cos(sc.radians(v.pose.turn)) * std.f64.sin(sc.radians(v.pose.tilt)), std.f64.cos(sc.radians(v.pose.tilt)))
+    let right0 = up.cross(l.out())
+    let right = right0.scale(c).add_scaled(up, s)
+    let down = right0.scale(s).add_scaled(up, -c)
+    MaskSdf { x0, y0, step, nx, ny, vals, pose: v.pose, sides_right: right, sides_down: down, sides_out: l.out() }
+}
+
+/// Bilinearly evaluate signed distance (in world units) of 3D point `p` against one camera silhouette.
+priv fn MaskSdf.world_sdf(m: MaskSdf, p: sc.V3) -> f64 {
+    let deep = p.dot(m.sides_out)
+    let k = if m.pose.lens <= 0.0 { m.pose.scale } else {
+        let away = m.pose.lens / m.pose.scale - deep
+        if away > 1e-5 * m.pose.lens / m.pose.scale { m.pose.lens / away } else { 0.0 }
+    }
+    if k <= 0.0 { return 1e6 }
+    let (u, v) = if m.pose.lens <= 0.0 {
+        (m.pose.x + k * p.dot(m.sides_right), m.pose.y + k * p.dot(m.sides_down))
+    } else {
+        (m.pose.mid[0] + k * ((m.pose.x - m.pose.mid[0]) / m.pose.scale + p.dot(m.sides_right)), m.pose.mid[1] + k * ((m.pose.y - m.pose.mid[1]) / m.pose.scale + p.dot(m.sides_down)))
+    }
+    let gx = (u - m.x0) / m.step
+    let gy = (v - m.y0) / m.step
+    let max_x = (m.nx - 1).to_f64()
+    let max_y = (m.ny - 1).to_f64()
+    let cx = sc.within(gx, 0.0, max_x - 1e-6)
+    let cy = sc.within(gy, 0.0, max_y - 1e-6)
+    let extra = std.f64.hypot(gx - cx, gy - cy) * m.step
+    let (ix, iy) = (std.f64.floor(cx).to_u64(), std.f64.floor(cy).to_u64())
+    let (fx, fy) = (cx - ix.to_f64(), cy - iy.to_f64())
+    let v00 = m.vals[iy * m.nx + ix]
+    let v10 = m.vals[iy * m.nx + ix + 1]
+    let v01 = m.vals[(iy + 1) * m.nx + ix]
+    let v11 = m.vals[(iy + 1) * m.nx + ix + 1]
+    let sd_px = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10) + fy * ((1.0 - fx) * v01 + fx * v11) + extra
+    sd_px / k
+}
+
+/// Evaluate exact visual-hull SDF (`max` across all camera silhouettes) at 3D point `p`.
+priv fn hull_sdf(masks: [MaskSdf], p: sc.V3) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    for m in masks { best = sc.greater(best, m.world_sdf(p)) }
+    best
+}
+
+/// Estimate a tight 3D bounding box around the visual hull by probing around the camera targets/origin.
+priv fn find_hull_bounds(views: [sc.prim.CarveView], masks: [MaskSdf], hint: Option<sc.Aabb>) -> sc.Aabb fails { sc.Error } {
+    if hint is .Some(b) { if b.is_valid() { return b } }
+    // Center the initial search at the mean camera target (defaults to origin when cameras look at origin).
+    let sum_t = sc.ZERO
+    let n_t = 0u64
+    for v in views {
+        if v.target.x.is_finite() && v.target.y.is_finite() && v.target.z.is_finite() {
+            sum_t = sum_t.add(v.target)
+            n_t += 1
+        }
+    }
+    let center = if n_t > 0 { sum_t.scale(1.0 / n_t.to_f64()) } else { sc.ZERO }
+    let radius = 0.0f64
+    for m in masks {
+        let k_c = if m.pose.lens <= 0.0 {
+            m.pose.scale
+        } else {
+            let away = m.pose.lens / sc.greater(m.pose.scale, 1e-9) - center.dot(m.sides_out)
+            if away > 1e-5 { m.pose.lens / away } else { m.pose.scale }
+        }
+        let extent = sc.greater(m.nx.to_f64(), m.ny.to_f64()) * m.step / sc.greater(k_c, 1e-9)
+        radius = sc.greater(radius, extent)
+    }
+    if !(radius > 1e-6 && radius.is_finite()) { fail sc.err("carve: could not estimate 3D bounds; pass box=[(x0,y0,z0),(x1,y1,z1)]") }
+    let r = 1.2 * radius
+    let coarse = sc.Aabb { min: center.sub(sc.V3.splat(r)), max: center.add(sc.V3.splat(r)) }
+    let n = 28u64
+    let step = (2.0 * r) / (n - 1).to_f64()
+    let found = sc.Aabb.empty()
+    for iz in 0..n { for iy in 0..n { for ix in 0..n {
+        let p = sc.v3(coarse.min.x + ix.to_f64() * step, coarse.min.y + iy.to_f64() * step, coarse.min.z + iz.to_f64() * step)
+        if hull_sdf(masks, p) < step * 0.75 { found = sc.Aabb { min: found.min.min(p), max: found.max.max(p) } }
+    } } }
+    if !found.is_valid() { fail sc.err("carve: the camera silhouettes do not overlap in 3D; check camera calibration or pass box=") }
+    let pad = sc.V3.splat(step * 1.5)
+    sc.Aabb { min: found.min.sub(pad), max: found.max.add(pad) }
+}
+
+/// Carve a watertight 3D visual-hull solid from 2+ calibrated camera silhouettes.
+/// `res` is the voxel resolution along the longest axis (12..96). When `smooth` is true, one pass of
+/// field smoothing softens sharp frustum ridges while staying close to every silhouette.
+pub fn carve(views: [sc.prim.CarveView], res: u64, bounds_hint: Option<sc.Aabb>, smooth: bool, op_id: u32) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if views.len() < 2 { fail sc.err("carve needs at least 2 camera silhouettes from different sides") }
+    let masks: Vec<MaskSdf> = []
+    for v in views { masks.push(build_mask_sdf(v)?) }
+    // Reject duplicate cameras or all-parallel camera sets (visual hull requires crossing viewpoints).
+    let max_sep = 0.0f64
+    for i in 0..masks.len() {
+        for j in i + 1..masks.len() {
+            let dot = masks[i].sides_out.dot(masks[j].sides_out)
+            let sep = 180.0 / std.f64.PI * std.f64.atan2(masks[i].sides_out.cross(masks[j].sides_out).len(), std.f64.abs(dot))
+            if sep > max_sep { max_sep = sep }
+            let same_dir = dot > 0.999
+            let same_eye = if views[i].pose.lens > 0.0 && views[j].pose.lens > 0.0 {
+                let ref_d = sc.greater(views[i].pose.lens / sc.greater(views[i].pose.scale, 1e-9), 1.0)
+                views[i].pose.eye().sub(views[j].pose.eye()).len() < 1e-3 * ref_d
+            } else {
+                views[i].pose.lens <= 0.0 && views[j].pose.lens <= 0.0
+            }
+            if same_dir && same_eye {
+                fail sc.err("carve: views #${i + 1} and #${j + 1} use the same camera; supply silhouettes from distinct viewpoints")
+            }
+        }
+    }
+    if max_sep < 8.0 {
+        fail sc.err("carve: camera views are nearly parallel (max ${sc.fixed(max_sep, 1)} deg apart); supply silhouettes from distinct angles (e.g. front + side)")
+    }
+    // Sanity-check silhouettes before voxelizing:
+    // - Photo-extracted silhouettes (`from_photo=true`) must not leak into the frame border or span > 92% of the photo,
+    //   while still allowing clean cut-outs that cover up to 85% of the frame with 0% border contact!
+    // - Explicit hand-entered / traced polygons allow large foreground shapes (up to 90% of frame area).
+    for vi in 0..views.len() {
+        let v = views[vi]
+        if v.width > 0 && v.height > 0 {
+            let area2 = 0.0f64
+            let border_hits = 0u64
+            let (hit_l, hit_r, hit_t, hit_b) = (false, false, false, false)
+            let (lo_x, lo_y, hi_x, hi_y) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+            let (wf, hf) = (v.width.to_f64(), v.height.to_f64())
+            let n = v.polygon.len()
+            for k in 0..n {
+                let a = v.polygon[k]
+                let b = v.polygon[(k + 1) % n]
+                area2 += a.0 * b.1 - b.0 * a.1
+                lo_x = sc.lesser(lo_x, a.0); hi_x = sc.greater(hi_x, a.0)
+                lo_y = sc.lesser(lo_y, a.1); hi_y = sc.greater(hi_y, a.1)
+                let on_l = a.0 <= 5.0
+                let on_r = a.0 >= wf - 6.0
+                let on_t = a.1 <= 5.0
+                let on_b = a.1 >= hf - 6.0
+                if on_l { hit_l = true }
+                if on_r { hit_r = true }
+                if on_t { hit_t = true }
+                if on_b { hit_b = true }
+                if on_l || on_r || on_t || on_b { border_hits += 1 }
+            }
+            let share = (0.5 * std.f64.abs(area2)) / (wf * hf)
+            let border_share = border_hits.to_f64() / sc.greater(n.to_f64(), 1.0)
+            let sides_touched = (if hit_l { 1u64 } else { 0 }) + (if hit_r { 1 } else { 0 }) + (if hit_t { 1 } else { 0 }) + (if hit_b { 1 } else { 0 })
+            let span_x = (hi_x - lo_x) / wf
+            let span_y = (hi_y - lo_y) / hf
+            if v.from_photo {
+                if border_share > 0.02 || sides_touched >= 2 || share > 0.85 || (border_hits > 0 && (span_x > 0.92 || span_y > 0.92)) {
+                    fail sc.err("carve: photo silhouette #${vi + 1} leaked into the background (covers ${sc.fixed(100.0 * share, 0)}% of the photo, ${sc.fixed(100.0 * border_share, 0)}% on frame border across $sides_touched edge(s)). Pass traced polygon points from --trace or use a clean cut-out photo")
+                }
+            } else if share > 0.90 || border_share > 0.20 {
+                fail sc.err("carve: silhouette #${vi + 1} covers ${sc.fixed(100.0 * share, 0)}% of the frame (${sc.fixed(100.0 * border_share, 0)}% on the border); supply a tighter closed silhouette polygon")
+            }
+        }
+    }
+    let bb = find_hull_bounds(views, masks, bounds_hint)?
+    let size_v = bb.size()
+    let longest = sc.greater(size_v.largest(), 1e-9)
+    let clamped_res = std.num.clamp(res, 12, 96)
+    let h = longest / clamped_res.to_f64()
+    let grid = sc.remesh.grid_over(bb, h, 1)
+    let sz = grid.size
+    let vals = Vec.filled(sz[0] * sz[1] * sz[2], 0.0f64)
+    let slices = std.tasks.par_map_dynamic([iz for iz in 0..sz[2]], 1) { iz =>
+        let row: Vec<f64> = Vec.with_capacity(sz[0] * sz[1])
+        for iy in 0..sz[1] { for ix in 0..sz[0] {
+            let p = grid.back(sc.v3(ix.to_f64(), iy.to_f64(), iz.to_f64()))
+            // Force boundary shell strictly positive so the extracted mesh is guaranteed closed.
+            let border = ix == 0 || iy == 0 || iz == 0 || ix + 1 == sz[0] || iy + 1 == sz[1] || iz + 1 == sz[2]
+            row.push(if border { h } else { hull_sdf(masks, p) })
+        } }
+        row
+    }
+    for iz in 0..sz[2] {
+        let base = iz * sz[0] * sz[1]
+        for k in 0..slices[iz].len() { vals[base + k] = slices[iz][k] }
+    }
+    if smooth {
+        let next = vals.clone()
+        for iz in 1..sz[2] - 1 { for iy in 1..sz[1] - 1 { for ix in 1..sz[0] - 1 {
+            let at = ix + sz[0] * (iy + sz[1] * iz)
+            let mean = (vals[at - 1] + vals[at + 1] + vals[at - sz[0]] + vals[at + sz[0]] + vals[at - sz[0] * sz[1]] + vals[at + sz[0] * sz[1]]) / 6.0
+            next[at] = 0.65 * vals[at] + 0.35 * mean
+        } } }
+        vals = move next
+    }
+    sc.remesh.weave_field(sc.remesh.ScalarField { grid, vals }, op_id, "carve")?
+}

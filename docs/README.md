@@ -75,7 +75,7 @@ echo 'p = box(4, 2, 1) | bevel(top_rim, 0.1)' | sanguine eval -
 ```
 
 ```text output
-sanguine 0.7.3
+sanguine 0.8.0
 OK [0.29ms] parts=1
 - p: V=12 F=10 WT=ok NM=0 B=0 g=0 vol=7.941 bbox=[-2.00,-1.00,-0.50]..[2.00,1.00,0.50] size=[4.00,2.00,1.00]
   tags: back(1) bevel(4) bottom(1) front(1) left(1) right(1) top(1)

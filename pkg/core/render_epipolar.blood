@@ -1,0 +1,295 @@
+/// Epipolar guide lines between two calibrated photos: project a pixel from photo A as a 1D line onto photo B
+/// and find the strongest edge crossings along it, with their triangulated 3D coordinates.
+namespace sc.render
+
+/// One candidate edge crossing along the epipolar line in photo B.
+@derive(Copy) pub struct EpipolarHit {
+    pub pixel: (f64, f64)
+    pub at: sc.V3
+    pub strength: f64
+    pub model_dist: Option<f64> = .None
+}
+
+/// Epipolar projection result: the labeled picture, text report, projected line endpoints, and top edge hits.
+pub struct EpipolarResult {
+    pub picture: sc.render.Picture
+    pub lines: Vec<str>
+    pub line: Vec<(f64, f64)>
+    pub hits: Vec<sc.render.EpipolarHit>
+    pub model_pixel: Option<(f64, f64)> = .None
+}
+
+/// Ray from camera `pose` through pixel `(px, py)` (works for both perspective and orthographic poses).
+priv fn ray_of_pose(p: sc.render.Pose, px: f64, py: f64) -> (sc.V3, sc.V3) {
+    let s = p.sides()
+    if p.lens > 0.0 {
+        return (p.eye(), way_of(p, s, px, py).normalized())
+    }
+    (s.right.scale((px - p.x) / p.scale).add_scaled(s.down, (py - p.y) / p.scale), s.out.neg())
+}
+
+/// Intersect ray `origin + t * dir` with an axis-aligned box. Returns `(t_min, t_max)`.
+priv fn ray_box(origin: sc.V3, dir: sc.V3, bb: sc.Aabb) -> Option<(f64, f64)> {
+    let (tmin, tmax) = (0.0f64, std.f64.INFINITY)
+    for (o, d, lo, hi) in [(origin.x, dir.x, bb.min.x, bb.max.x), (origin.y, dir.y, bb.min.y, bb.max.y), (origin.z, dir.z, bb.min.z, bb.max.z)] {
+        if std.f64.abs(d) < 1e-12 {
+            if o < lo || o > hi { return .None }
+        } else {
+            let (a, b) = ((lo - o) / d, (hi - o) / d)
+            let (t0, t1) = if a < b { (a, b) } else { (b, a) }
+            tmin = std.f64.max(tmin, t0)
+            tmax = std.f64.min(tmax, t1)
+        }
+    }
+    if tmax > tmin { .Some((tmin, tmax)) } else { .None }
+}
+
+/// Nearest point on the model skin to `p`, or `.None` if `parts` is empty.
+priv fn nearest_skin_dist(parts: [sc.render.Shown], p: sc.V3) -> Option<(f64, str)> {
+    let (best, who) = (std.f64.INFINITY, "")
+    let cuts: Vec<[u64; 3]> = []
+    for part in parts {
+        let m = part.mesh
+        if !m.aabb().is_valid() { continue }
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            cuts.clear()
+            if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+            for c in cuts {
+                let d2 = sc.closest_on_triangle(p, m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]).sub(p).len_sq()
+                if d2 < best { best = d2; who = part.name.clone() }
+            }
+        }
+    }
+    if best < std.f64.INFINITY { .Some((std.f64.sqrt(best), who)) } else { .None }
+}
+
+/// First intersection of ray `origin + t * dir` with `parts`.
+priv fn ray_skin(parts: [sc.render.Shown], origin: sc.V3, dir: sc.V3) -> Option<(sc.V3, str)> {
+    let (best, who) = (std.f64.INFINITY, "")
+    let cuts: Vec<[u64; 3]> = []
+    for part in parts {
+        let m = part.mesh
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            cuts.clear()
+            if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+            for c in cuts {
+                if sc.ray_triangle(origin, dir, m.verts[ring[c[0]]], m.verts[ring[c[1]]], m.verts[ring[c[2]]]) is .Some(h) && h.t >= 0.0 && h.t < best {
+                    best = h.t
+                    who = part.name.clone()
+                }
+            }
+        }
+    }
+    if best < std.f64.INFINITY { .Some((origin.add_scaled(dir, best), who)) } else { .None }
+}
+
+/// Compute the epipolar line in `to_photo` corresponding to pixel `from_px` in `from_pose`,
+/// detect strong photo edges crossing along that line, triangulate each candidate into 3D,
+/// and return an annotated picture of `to_photo` with the cyan epipolar line and numbered hits.
+pub fn epipolar_guide(
+    parts: [sc.render.Shown],
+    from_pose: sc.render.Pose,
+    from_px: (f64, f64),
+    to_pose: sc.render.Pose,
+    to_photo: sc.Pixels,
+    unit: str,
+    widest: u64,
+    zoom: Option<[f64; 4]> = .None,
+) -> sc.render.EpipolarResult needs { std.tasks.Tasks } fails { sc.Error } {
+    let to_p = to_pose
+    if to_p.lens > 0.0 { to_p.mid = [0.5 * to_photo.width.to_f64(), 0.5 * to_photo.height.to_f64()] }
+    if !from_px.0.is_finite() || !from_px.1.is_finite() {
+        fail sc.err("epipolar: source pixel must be finite numbers")
+    }
+    if from_pose.lens > 0.0 && from_pose.mid[0] > 1.0 && from_pose.mid[1] > 1.0 {
+        let (fw, fh) = (2.0 * from_pose.mid[0], 2.0 * from_pose.mid[1])
+        if from_px.0 < -50.0 || from_px.0 > fw + 50.0 || from_px.1 < -50.0 || from_px.1 > fh + 50.0 {
+            fail sc.err("epipolar: source pixel (${sc.num(from_px.0)}, ${sc.num(from_px.1)}) is outside source photo bounds (${sc.num(fw)}x${sc.num(fh)} px)")
+        }
+    }
+    let (origin, dir) = ray_of_pose(from_pose, from_px.0, from_px.1)
+    let from_sides = from_pose.sides()
+    let to_sides = to_p.sides()
+    let from_view = from_sides.out.neg()
+    let to_view = to_sides.out.neg()
+    let cam_dot = from_view.dot(to_view)
+    let cam_angle = 180.0 / std.f64.PI * std.f64.atan2(from_view.cross(to_view).len(), cam_dot)
+    // Explicitly reject identical camera viewpoints before ray/angle checks.
+    if from_pose.lens > 0.0 && to_p.lens > 0.0 {
+        let ref_d = sc.greater(from_pose.lens / sc.greater(from_pose.scale, 1e-9), 1.0)
+        if from_pose.eye().sub(to_p.eye()).len() < 1e-3 * ref_d && cam_dot > 0.9995 {
+            fail sc.err("epipolar: source and target use the same camera viewpoint; choose a photo from another side")
+        }
+    } else if from_pose.lens <= 0.0 && to_p.lens <= 0.0 && cam_dot > 0.9995 {
+        fail sc.err("epipolar: both cameras look from the same direction; choose a photo from another side")
+    }
+    let ray_angle = 180.0 / std.f64.PI * std.f64.atan2(dir.cross(to_view).len(), dir.dot(to_view))
+    if ray_angle < 3.0 {
+        fail sc.err("epipolar: both cameras look from almost the same angle (${sc.fixed(ray_angle, 1)} deg apart); choose a photo from another side")
+    }
+    if ray_angle > 177.0 {
+        fail sc.err("epipolar: source ray points straight along the opposite camera's optical axis (${sc.fixed(ray_angle, 1)} deg apart; degenerate epipole). Choose a side or quarter view instead")
+    }
+
+    let bb = sc.render.bounds(parts)
+    let (t_lo, t_hi) = if bb.is_valid() {
+        let pad = sc.V3.splat(std.f64.max(0.5 * bb.size().len(), 1e-3))
+        let grown = sc.Aabb { min: bb.min.sub(pad), max: bb.max.add(pad) }
+        ray_box(origin, dir, grown) ?? {
+            let dist = bb.center().sub(origin).dot(dir)
+            let span = std.f64.max(bb.size().len() * 1.5, 1.0)
+            (sc.greater(dist - span, 1e-3), sc.greater(dist + span, 2.0))
+        }
+    } else if from_pose.lens > 0.0 {
+        let d = from_pose.lens / from_pose.scale
+        (0.2 * d, 2.5 * d)
+    } else {
+        (-1000.0f64, 1000.0f64)
+    }
+
+    let (w, h) = (to_photo.width.to_f64(), to_photo.height.to_f64())
+    let samples: Vec<(f64, f64, sc.V3)> = []
+    let steps = 400u64
+    for i in 0..steps + 1 {
+        let t = t_lo + (t_hi - t_lo) * i.to_f64() / steps.to_f64()
+        let p3 = origin.add_scaled(dir, t)
+        if to_p.size_at(p3.dot(to_sides.out)) <= 0.0 { continue }
+        let (u, v) = to_p.pixel(p3)
+        if u >= 0.0 && v >= 0.0 && u < w && v < h { samples.push((u, v, p3)) }
+    }
+    if samples.len() < 2 { fail sc.err("epipolar: the sight line from (${sc.fixed(from_px.0, 1)}, ${sc.fixed(from_px.1, 1)}) does not cross the second photo inside the model region") }
+
+    // Resample uniformly every 1 pixel along the visible epipolar line to find edge crossings cleanly.
+    let total_px = 0.0f64
+    for i in 1..samples.len() { total_px += std.f64.hypot(samples[i].0 - samples[i - 1].0, samples[i].1 - samples[i - 1].1) }
+    if total_px < 2.0 {
+        fail sc.err("epipolar: the sight line collapses to a single point in the second photo (degenerate baseline along this ray); choose a photo from another side")
+    }
+    let line: Vec<(f64, f64)> = [(samples[0].0, samples[0].1), (samples[samples.len() - 1].0, samples[samples.len() - 1].1)]
+
+    let model_hit = ray_skin(parts, origin, dir)
+    let model_pixel: Option<(f64, f64)> = if model_hit is .Some((mp, _)) && to_p.size_at(mp.dot(to_sides.out)) > 0.0 {
+        let q = to_p.pixel(mp)
+        if q.0 >= 0.0 && q.1 >= 0.0 && q.0 < w && q.1 < h { .Some(q) } else { .None }
+    } else { .None }
+    // Check whether the 3D model surface hit from photo A is actually visible (unoccluded) in photo B!
+    let occluded_by: Option<str> = if model_hit is .Some((mp, _)) && model_pixel is .Some(q) {
+        let (to_o, to_d) = ray_of_pose(to_p, q.0, q.1)
+        let target_t = mp.sub(to_o).dot(to_d)
+        let tol_occ = if bb.is_valid() { sc.greater(0.005 * bb.size().len(), 1e-3) } else { 1.0 }
+        if ray_skin(parts, to_o, to_d) is .Some((hit2, blocker)) {
+            let hit_t = hit2.sub(to_o).dot(to_d)
+            if hit_t + tol_occ < target_t { .Some(blocker) } else { .None }
+        } else { .None }
+    } else { .None }
+
+    let raw_hits: Vec<sc.render.EpipolarHit> = []
+    if total_px >= 4.0 {
+        let n_px = std.num.clamp(std.f64.ceil(total_px).to_u64(), 4, 2400)
+        let along_u: Vec<f64> = Vec.with_capacity(n_px)
+        let along_v: Vec<f64> = Vec.with_capacity(n_px)
+        let along_p: Vec<sc.V3> = Vec.with_capacity(n_px)
+        let score: Vec<f64> = Vec.with_capacity(n_px)
+        let (dx_l, dy_l) = ((line[1].0 - line[0].0) / total_px, (line[1].1 - line[0].1) / total_px)
+        let acc: Vec<f64> = [0.0]
+        for i in 1..samples.len() { acc.push(acc[i - 1] + std.f64.hypot(samples[i].0 - samples[i - 1].0, samples[i].1 - samples[i - 1].1)) }
+        let idx = 0u64
+        for i in 0..n_px {
+            let target = total_px * i.to_f64() / (n_px - 1).to_f64()
+            while idx + 2 < samples.len() && acc[idx + 1] < target { idx += 1 }
+            let seg = sc.greater(acc[idx + 1] - acc[idx], 1e-12)
+            let f = sc.within((target - acc[idx]) / seg, 0.0, 1.0)
+            let u = samples[idx].0 + (samples[idx + 1].0 - samples[idx].0) * f
+            let v = samples[idx].1 + (samples[idx + 1].1 - samples[idx].1) * f
+            let p3 = samples[idx].2.lerp(samples[idx + 1].2, f)
+            along_u.push(u)
+            along_v.push(v)
+            along_p.push(p3)
+            // Directional color + perceptual shadow-boosted difference along the epipolar line catches both bright & dark edges.
+            let c_a = color_at(to_photo, u + 1.5 * dx_l, v + 1.5 * dy_l)
+            let c_b = color_at(to_photo, u - 1.5 * dx_l, v - 1.5 * dy_l)
+            let raw_d = std.f64.sqrt((c_a[0] - c_b[0]) * (c_a[0] - c_b[0]) + (c_a[1] - c_b[1]) * (c_a[1] - c_b[1]) + (c_a[2] - c_b[2]) * (c_a[2] - c_b[2]))
+            let log_d = std.f64.abs(perceptual_luma(c_a[0], c_a[1], c_a[2]) - perceptual_luma(c_b[0], c_b[1], c_b[2]))
+            score.push(sc.greater(raw_d, log_d))
+        }
+        // Non-maximum suppression with 8-pixel radius for crisp distinct edge candidates.
+        let r_nms = 8u64
+        let diag = if bb.is_valid() { sc.greater(bb.size().len(), 1e-3) } else { 100.0 }
+        let scored: Vec<(f64, sc.render.EpipolarHit)> = []
+        for i in 2..n_px - 2 {
+            if score[i] < 16.0 { continue }
+            let is_peak = true
+            let lo = if i > r_nms { i - r_nms } else { 0 }
+            let hi = std.num.min(i + r_nms + 1, n_px)
+            for j in lo..hi { if j != i && score[j] > score[i] { is_peak = false; break } }
+            if !is_peak { continue }
+            let mdist: Option<f64> = if nearest_skin_dist(parts, along_p[i]) is .Some((d, _)) { .Some(d) } else { .None }
+            let hit = sc.render.EpipolarHit { pixel: (along_u[i], along_v[i]), at: along_p[i], strength: score[i], model_dist: mdist }
+            // Rank candidates by combined perceptual edge strength, proximity to model skin, and proximity to the projected model hit.
+            let prox = if mdist is .Some(d) { 1.0 / (1.0 + d / (0.03 * diag)) } else { 1.0 }
+            let px_prox = if model_pixel is .Some(mp) {
+                let dp = std.f64.hypot(along_u[i] - mp.0, along_v[i] - mp.1)
+                0.35 + 0.65 / (1.0 + dp / sc.greater(0.08 * w, 40.0))
+            } else { 1.0 }
+            let rank = std.f64.ln(1.0 + score[i] / 8.0) * (0.18 + 0.82 * prox) * px_prox
+            scored.push((rank, hit))
+        }
+        scored.sort_by { a, b => b.0.cmp(a.0) }
+        for k in 0..std.num.min(scored.len(), 6) { raw_hits.push(scored[k].1) }
+    }
+
+    // Frame the output image around the zoom box, or tightly around the epipolar segment with margin.
+    let box = zoom ?? {
+        let (x0, y0, x1, y1) = (std.f64.min(line[0].0, line[1].0), std.f64.min(line[0].1, line[1].1), std.f64.max(line[0].0, line[1].0), std.f64.max(line[0].1, line[1].1))
+        let pad = std.f64.max(0.25 * std.f64.max(x1 - x0, y1 - y0), 120.0)
+        let bx0 = sc.greater(x0 - pad, 0.0)
+        let by0 = sc.greater(y0 - pad, 0.0)
+        let bx1 = sc.lesser(x1 + pad, w)
+        let by1 = sc.lesser(y1 + pad, h)
+        if bx1 - bx0 < 40.0 || by1 - by0 < 40.0 { [0.0, 0.0, w, h] } else { [bx0, by0, bx1, by1] }
+    }
+    let (pw, ph) = panel_for(box, std.num.max(widest * 2 / 3, 4 * SIDE) - 2 * SIDE)?
+    let out = cropped(to_photo, box, pw, ph)
+    let all = Rect { x0: 0, y0: 0, x1: pw.to_i64(), y1: ph.to_i64() }
+    let k = pw.to_f64() / (box[2] - box[0])
+    gridded(mut out, box, k)
+    let cyan: [u8; 3] = [0, 210, 235]
+    for i in 1..samples.len() {
+        stroke(mut out, all, box, k, (samples[i - 1].0, samples[i - 1].1), (samples[i].0, samples[i].1), 2.0, cyan)
+    }
+    for i in 0..raw_hits.len() {
+        let h_px = raw_hits[i].pixel
+        if h_px.0 > box[0] && h_px.1 > box[1] && h_px.0 < box[2] && h_px.1 < box[3] {
+            out.mark((h_px.0 - box[0]) * k, (h_px.1 - box[1]) * k, "${i + 1}")
+        }
+    }
+    if model_pixel is .Some(mp) {
+        if mp.0 > box[0] && mp.1 > box[1] && mp.0 < box[2] && mp.1 < box[3] {
+            // Offset label cleanly away from the dot so it never obscures the marked edge.
+            let lbl = (mp.0 + 14.0 / sc.greater(k, 0.1), sc.greater(mp.1 - 14.0 / sc.greater(k, 0.1), box[1] + 8.0 / sc.greater(k, 0.1)))
+            flagged(mut out, all, box, k, lbl, "MODEL", [235, 30, 30])
+            out.mark((mp.0 - box[0]) * k, (mp.1 - box[1]) * k, "M")
+        }
+    }
+
+    let px_step = if to_p.scale > 0.0 { 1.0 / to_p.scale } else { 0.1 }
+    let lines: Vec<str> = ["epipolar line across photo: (${sc.fixed(line[0].0, 1)},${sc.fixed(line[0].1, 1)}) to (${sc.fixed(line[1].0, 1)},${sc.fixed(line[1].1, 1)}) (cameras ${sc.fixed(cam_angle, 1)} deg apart)"]
+    if model_hit is .Some((mp, who)) && model_pixel is .Some(q) {
+        lines.push("  model ('$who') lies at pixel (${sc.fixed(q.0, 1)},${sc.fixed(q.1, 1)}), at=${sc.render.point_text(mp, px_step)} $unit")
+        if occluded_by is .Some(blocker) {
+            lines.push("  WARN: this point on '$who' is occluded in the second photo by '$blocker'; any crossings below may lie on the far side")
+        }
+    }
+    if raw_hits.is_empty() {
+        lines.push("  no strong edge crossings found along this line; read the matching pixel directly off the cyan line")
+    } else {
+        for i in 0..raw_hits.len() {
+            let hit = raw_hits[i]
+            let near = if hit.model_dist is .Some(d) { ", ${sc.render.length_text(d, 0.1 * px_step)} $unit from skin" } else { "" }
+            lines.push("  ${i + 1}: pixel (${sc.fixed(hit.pixel.0, 1)},${sc.fixed(hit.pixel.1, 1)}) -> at=${sc.render.point_text(hit.at, px_step)} (edge ${sc.fixed(hit.strength, 0)}$near)")
+        }
+    }
+    sc.render.EpipolarResult { picture: framed([out], ["EPIPOLAR"], box, k), lines, line, hits: move raw_hits, model_pixel }
+}

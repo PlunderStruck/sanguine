@@ -1,0 +1,259 @@
+/// Visual diagnostic close-ups for geometry faults (self-intersections, folds, non-manifold edges).
+/// Renders a two-panel overview + zoomed close-up with offending faces painted bright magenta so AI agents
+/// can immediately see *where* and *why* a strict rollback occurred without guessing from coordinates.
+namespace sc.render
+
+/// A geometry fault captured right before strict rollback.
+pub struct Fault {
+    pub part: str
+    pub reason: str
+    pub mesh: sc.Mesh
+    pub spots: Vec<sc.V3> = []
+    pub unit: str = "m"
+}
+
+/// Summary and rendered diagnostic picture for a geometry fault.
+pub struct FaultView {
+    pub picture: sc.render.Picture
+    pub bad_faces: u64
+    pub focus: sc.V3
+    pub note: str
+}
+
+/// Calm neutral clay and unmissable hot magenta for offending faces.
+priv const CALM_CLAY: [f32; 4] = [0.76, 0.75, 0.72, 1.0]
+priv const HOT_MAGENTA: [f32; 4] = [0.96, 0.08, 0.72, 1.0]
+/// Upper cap on triangles passed to full self-intersection pair enumeration for interactive close-ups.
+priv const MAX_FAULT_TRIS: u64 = 60_000
+
+/// Exact squared distance from point `p` to 3D triangle `(a, b, c)` (Ericson, Real-Time Collision Detection).
+priv fn point_tri_dist_sq(p: sc.V3, a: sc.V3, b: sc.V3, c: sc.V3) -> f64 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return p.sub(a).len_sq() }
+    let bp = p.sub(b)
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp))
+    if d3 >= 0.0 && d4 <= d3 { return p.sub(b).len_sq() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / sc.greater(d1 - d3, 1e-18)
+        return p.sub(a.add_scaled(ab, v)).len_sq()
+    }
+    let cp = p.sub(c)
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp))
+    if d6 >= 0.0 && d5 <= d6 { return p.sub(c).len_sq() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / sc.greater(d2 - d6, 1e-18)
+        return p.sub(a.add_scaled(ac, w)).len_sq()
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / sc.greater((d4 - d3) + (d5 - d6), 1e-18)
+        return p.sub(b.add_scaled(c.sub(b), w)).len_sq()
+    }
+    let denom = 1.0 / sc.greater(va + vb + vc, 1e-18)
+    let v = vb * denom
+    let w = vc * denom
+    p.sub(a.add_scaled(ab, v).add_scaled(ac, w)).len_sq()
+}
+
+/// Minimum squared distance from point `p` to face `fi` (exact across its triangulated surface).
+priv fn face_dist_sq(m: sc.Mesh, fi: u64, p: sc.V3, mut cuts: Vec<[u64; 3]>) -> f64 {
+    let ring = m.faces[fi].ring.view()
+    if ring.len() < 3 { return std.f64.INFINITY }
+    cuts.clear()
+    if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+    let best = std.f64.INFINITY
+    for c in cuts {
+        let (a, b, d) = (ring[c[0]], ring[c[1]], ring[c[2]])
+        if a < m.verts.len() && b < m.verts.len() && d < m.verts.len()
+            && m.verts[a].is_finite() && m.verts[b].is_finite() && m.verts[d].is_finite()
+        {
+            let ds = point_tri_dist_sq(p, m.verts[a], m.verts[b], m.verts[d])
+            if ds < best { best = ds }
+        }
+    }
+    best
+}
+
+/// Find offending face indices and representative 3D points for a failing mesh.
+priv fn locate_bad_faces(m: sc.Mesh, reason: str, spots: [sc.V3]) -> (Vec<bool>, Vec<sc.V3>) needs { std.tasks.Tasks } {
+    let bad: Vec<bool> = Vec.filled(m.faces.len(), false)
+    let pts: Vec<sc.V3> = []
+    let cuts: Vec<[u64; 3]> = []
+    // 1. Self-intersections or overlapping shells: enumerate crossing triangles via `sc.check.weave`.
+    if reason.contains("self-intersecting") || reason.contains("overlap") {
+        let corners: Vec<[u32; 3]> = []
+        let tri_face: Vec<u64> = []
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            if ring.len() < 3 { continue }
+            cuts.clear()
+            if ring.len() == 3 { cuts.push([0, 1, 2]) } else { m.triangulate_face_into(fi, mut cuts) }
+            for c in cuts {
+                let (a, b, d) = (ring[c[0]], ring[c[1]], ring[c[2]])
+                if a < m.verts.len() && b < m.verts.len() && d < m.verts.len()
+                    && m.verts[a].is_finite() && m.verts[b].is_finite() && m.verts[d].is_finite()
+                {
+                    corners.push([a.to_u32(), b.to_u32(), d.to_u32()])
+                    tri_face.push(fi)
+                }
+            }
+        }
+        if !corners.is_empty() && corners.len() <= MAX_FAULT_TRIS {
+            let w = sc.check.weave(m.verts, corners)
+            let pairs = w.crossings()
+            for pair in pairs {
+                let (t0, t1) = (pair.0.to_u64(), pair.1.to_u64())
+                if t0 < tri_face.len() { bad[tri_face[t0]] = true }
+                if t1 < tri_face.len() { bad[tri_face[t1]] = true }
+                if pts.len() < 256 && t0 < corners.len() {
+                    let c = corners[t0]
+                    pts.push(m.verts[c[0].to_u64()].add(m.verts[c[1].to_u64()]).add(m.verts[c[2].to_u64()]).scale(1.0 / 3.0))
+                }
+            }
+        }
+    }
+    // 2. Non-manifold, open boundary, or inconsistent-winding edges: highlight every incident face.
+    if pts.is_empty() && (reason.contains("non-manifold") || reason.contains("boundary") || reason.contains("winding") || reason.contains("WT=false") || reason.contains("CW=false") || reason.contains("inconsistent") || !bad.any({ b => b })) {
+        let counts: Map<(u64, u64), u64> = Map.new()
+        let dir_counts: Map<(u64, u64), u64> = Map.new()
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            let k = ring.len()
+            if k < 3 { continue }
+            for j in 0..k {
+                let (u, v) = (ring[j], ring[(j + 1) % k])
+                let key = if u < v { (u, v) } else { (v, u) }
+                counts.insert(key, (counts.lookup(key) ?? 0) + 1)
+                dir_counts.insert((u, v), (dir_counts.lookup((u, v)) ?? 0) + 1)
+            }
+        }
+        for fi in 0..m.faces.len() {
+            let ring = m.faces[fi].ring.view()
+            let k = ring.len()
+            if k < 3 { continue }
+            for j in 0..k {
+                let (u, v) = (ring[j], ring[(j + 1) % k])
+                let key = if u < v { (u, v) } else { (v, u) }
+                let n = counts.lookup(key) ?? 0
+                let dn = dir_counts.lookup((u, v)) ?? 0
+                if n != 2 || dn > 1 {
+                    bad[fi] = true
+                    if pts.len() < 256 && u < m.verts.len() && v < m.verts.len() && m.verts[u].is_finite() && m.verts[v].is_finite() {
+                        pts.push(m.verts[u].add(m.verts[v]).scale(0.5))
+                    }
+                    break
+                }
+            }
+        }
+    }
+    // 3. Fallback: mark faces touching or near explicit witness spots (exact point-to-face distance, so edge midpoints highlight incident faces).
+    if !bad.any({ b => b }) && !spots.is_empty() {
+        let bb = m.aabb()
+        let rad = sc.greater(0.06 * bb.size().len(), 1e-6)
+        let rad_sq = rad * rad
+        let best_d2 = std.f64.INFINITY
+        let dists = Vec.filled(m.faces.len(), std.f64.INFINITY)
+        for fi in 0..m.faces.len() {
+            let fbest = std.f64.INFINITY
+            for s in spots {
+                let d2 = face_dist_sq(m, fi, s, mut cuts)
+                if d2 < fbest { fbest = d2 }
+            }
+            dists[fi] = fbest
+            if fbest < best_d2 { best_d2 = fbest }
+            if fbest <= rad_sq {
+                bad[fi] = true
+            }
+        }
+        // If no face lay within `rad`, still highlight the closest incident face(s) to the witness spot.
+        if !bad.any({ b => b }) && best_d2.is_finite() {
+            let near_lim = best_d2 * 1.05 + 1e-8
+            for fi in 0..m.faces.len() {
+                if dists[fi] <= near_lim { bad[fi] = true }
+            }
+        }
+        for s in spots { if pts.len() < 256 && s.is_finite() { pts.push(s) } }
+    }
+    (bad, pts)
+}
+
+/// Choose a viewing angle `(turn, tilt)` looking squarely at the offending faces.
+priv fn fault_view_angle(m: sc.Mesh, bad: [bool], focus: sc.V3, bb: sc.Aabb) -> (f64, f64) {
+    let n_sum = sc.ZERO
+    for fi in 0..m.faces.len() {
+        if !bad[fi] { continue }
+        let ring = m.faces[fi].ring.view()
+        if ring.len() >= 3 { n_sum = n_sum.add(sc.loop_normal(m.verts, ring)) }
+    }
+    let dir = if n_sum.len() > 1e-9 {
+        n_sum.normalized()
+    } else {
+        let out = focus.sub(bb.center())
+        if out.len() > 1e-9 { out.normalized() } else { sc.v3(0.55, -0.75, 0.36).normalized() }
+    }
+    // Slight tilt bias so flat horizontal or vertical folds show 3D depth clearly.
+    let biased = dir.add(sc.v3(0.18, -0.22, 0.25)).normalized()
+    let turn = std.f64.atan2(biased.x, -biased.y) * 180.0 / std.f64.PI
+    let tilt = std.f64.asin(std.f64.clamp(biased.z, -0.98, 0.98)) * 180.0 / std.f64.PI
+    (turn, std.f64.clamp(tilt, -75.0, 75.0))
+}
+
+/// Render a two-panel diagnostic image (left: whole part with magenta fault faces; right: zoomed close-up
+/// centered on the fault with red marker ring and coordinate ruler).
+pub fn fault_picture(f: sc.render.Fault, size: u64 = 384) -> sc.render.FaultView needs { std.tasks.Tasks } fails { sc.Error } {
+    if f.mesh.faces.is_empty() { fail sc.err("cannot render fault preview of empty mesh") }
+    let bb = f.mesh.aabb()
+    if !bb.is_valid() { fail sc.err("cannot render fault preview of degenerate mesh") }
+    let (bad, bad_pts) = locate_bad_faces(f.mesh, f.reason, f.spots)
+    let bad_count = 0u64
+    for b in bad { if b { bad_count += 1 } }
+    if bad_count == 0 { fail sc.err("cannot render fault preview: no localized fault faces to highlight") }
+    let painted = clay_of(f.mesh)
+    painted.materials[0].color = [1.0, 1.0, 1.0, 1.0]
+    for fi in 0..painted.faces.len() {
+        let col = if bad[fi] { HOT_MAGENTA } else { CALM_CLAY }
+        let n = painted.faces[fi].ring.len()
+        painted.faces[fi].colors = Vec.filled(n, col)
+    }
+    // Pick focus point and close-up bounding radius.
+    let focus = if !f.spots.is_empty() && f.spots[0].is_finite() {
+        f.spots[0]
+    } else if !bad_pts.is_empty() {
+        let sum = sc.ZERO
+        for p in bad_pts { sum = sum.add(p) }
+        sum.scale(1.0 / bad_pts.len().to_f64())
+    } else {
+        bb.center()
+    }
+    let diag = sc.greater(bb.size().len(), 1e-6)
+    let bad_rad = 0.0f64
+    for p in bad_pts { bad_rad = std.f64.max(bad_rad, p.sub(focus).len()) }
+    let close_span = std.f64.clamp(3.2 * bad_rad, 0.12 * diag, 0.45 * diag)
+    let (turn, tilt) = fault_view_angle(f.mesh, bad, focus, bb)
+    let overview_look = sc.render.Look3 { turn, tilt, at: bb.center(), span: 1.0 }
+    overview_look.span = overview_look.fitting(bb)
+    let closeup_look = sc.render.Look3 { turn, tilt, at: focus, span: close_span }
+    let shown: Vec<sc.render.Shown> = [sc.render.Shown { name: f.part.clone(), mesh: move painted }]
+    let side = std.num.clamp(size, 256, 768)
+    let p_over = sc.render.look_picture(shown, overview_look, side, .Own)?
+    let p_close = sc.render.look_picture(shown, closeup_look, side, .Own)?
+    let pic = sc.render.side_by_side([[move p_over, move p_close]])
+    pic.numbered()
+    let (ox, oy) = overview_look.pixel(focus, side)
+    if ox >= 4.0 && ox < (side - 4).to_f64() && oy >= 4.0 && oy < (side - 4).to_f64() {
+        pic.mark(ox, oy, "!")
+    }
+    let (cx, cy) = closeup_look.pixel(focus, side)
+    if cx >= 4.0 && cx < (side - 4).to_f64() && cy >= 4.0 && cy < (side - 4).to_f64() {
+        pic.mark(side.to_f64() + cx, cy, "!")
+    }
+    pic.label(20, 22, "FAULT: ${f.part}")
+    pic.label(side + 20, 22, "CLOSE-UP (MAGENTA)")
+    let note = "visual: $bad_count offending face(s) highlighted in magenta on '${f.part}' near (${sc.fixed(focus.x, 2)}, ${sc.fixed(focus.y, 2)}, ${sc.fixed(focus.z, 2)}) ${f.unit} from=(${sc.fixed(turn, 0)},${sc.fixed(tilt, 0)}) (overview left, close-up right)"
+    sc.render.FaultView { picture: move pic, bad_faces: bad_count, focus, note }
+}
