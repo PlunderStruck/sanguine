@@ -27,6 +27,8 @@ pub struct Stage {
     priv evened: Map<str, bool>
     /// Where shapes of this run pass through themselves, for the error when one becomes a part.
     priv crossings: Vec<Cause> = []
+    /// Closed sheets created during this run, inspected lazily only if a part fails strict self-intersection validation.
+    priv sheet_traces: Vec<SheetTrace> = []
     /// Forms that a script holds, by number, and the materials they are made of. Number 0 is the plain one.
     priv drafts: Map<u64, sc.solid.Solid>
     priv next_draft: u64 = 0
@@ -39,20 +41,46 @@ pub struct Stage {
     priv mesh_cache: Map<str, (sc.Mesh, Option<str>)>
     /// Staged cache entries written during an in-flight eval; merged only if the eval succeeds (prevents rollback poisoning).
     priv pending_cache: Map<str, (sc.Mesh, Option<str>)>
+    /// Pure functional cache of faired + smoothed sheet base grids (reused across shift/thickness variants on the same grid).
+    priv grid_cache: Map<str, SmoothedGrid>
     /// Cached cramped-bevel quality diagnostics `(reason, spot)` keyed by bevel cache key so warm hits replay close-ups.
     priv bevel_fault_cache: Map<str, (str, sc.V3)>
     priv pending_bevel_faults: Map<str, (str, sc.V3)>
+    /// Per-eval memoization of `hash_mesh` by immutable `Scene.held_gen(id)`, texture files, and font files by path.
+    priv hash_cache: Map<u64, u64>
+    priv tex_cache: Map<str, sc.Texture>
+    priv font_cache: Map<str, (Vec<u8>, u64)>
     priv cache_bytes: u64 = 0
 }
 /// Why a shape passes through itself. It was seen at `places`, or it is not known where, and a fault within `reach` of one of
 /// them comes from there. `line` is where the script makes the shape.
 struct Cause { line: str, text: str, places: Vec<sc.V3> = [], reach: f64 = 0.0 }
+/// Lightweight record of a closed sheet so fold-cause localization runs only on strict self-intersection failure.
+struct SheetTrace {
+    line: str
+    stays: bool
+    cache_key: str
+    given: Vec<Vec<sc.V3>>
+    is_smooth: bool
+    has_within: bool
+    within_val: f64
+    steps: u64
+    shift: f64
+    thickness: f64
+    wrap: bool
+}
+/// Cached smoothed sheet control mesh + crease masks + fairing/kink note for a given control grid.
+struct SmoothedGrid {
+    grid: Vec<Vec<sc.V3>>
+    round: sc.prim.Creases
+    note: Option<str>
+}
 /// So many of them are kept, since most shapes with such a fault are cut or thrown away later.
 const CAUSES: u64 = 12
 /// The first `mat("steel")` of a name, and where it stands.
 priv struct Named { line: u64, material: sc.Material }
 
-pub fn Stage.on(move scene: sc.scene.Scene) -> Stage { Stage { scene: move scene, drafts: Map.new(), unread: Map.new(), evened: Map.new(), mesh_cache: Map.new(), pending_cache: Map.new(), bevel_fault_cache: Map.new(), pending_bevel_faults: Map.new() } }
+pub fn Stage.on(move scene: sc.scene.Scene) -> Stage { Stage { scene: move scene, drafts: Map.new(), unread: Map.new(), evened: Map.new(), mesh_cache: Map.new(), pending_cache: Map.new(), grid_cache: Map.new(), bevel_fault_cache: Map.new(), pending_bevel_faults: Map.new(), hash_cache: Map.new(), tex_cache: Map.new(), font_cache: Map.new() } }
 
 /// FNV-1a 64-bit hash step for deterministic geometry cache keys.
 @overflow(wrap) fn hash_u64(h: u64, x: u64) -> u64 { (h ^ x) * 0x100000001b3 }
@@ -63,13 +91,33 @@ pub fn Stage.on(move scene: sc.scene.Scene) -> Stage { Stage { scene: move scene
     for i in 0..s.len() { cur = hash_u64(cur, s.byte(i).to_u64()) }
     cur
 }
+@overflow(wrap) fn hash_bytes(h: u64, data: [u8]) -> u64 {
+    let n = data.len()
+    let cur = hash_u64(h, n)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = data[i].to_u64()
+            | (data[i + 1].to_u64() << 8)
+            | (data[i + 2].to_u64() << 16)
+            | (data[i + 3].to_u64() << 24)
+            | (data[i + 4].to_u64() << 32)
+            | (data[i + 5].to_u64() << 40)
+            | (data[i + 6].to_u64() << 48)
+            | (data[i + 7].to_u64() << 56)
+        cur = hash_u64(cur, w)
+        i += 8
+    }
+    while i < n {
+        cur = hash_u64(cur, data[i].to_u64())
+        i += 1
+    }
+    cur
+}
 @overflow(wrap) priv fn hash_tex(h: u64, tex: Option<sc.Texture>) -> u64 {
     let .Some(t) = tex else { return hash_u64(h, 0) }
     let cur = hash_str(hash_str(hash_u64(h, 1), t.name), t.mime)
     for s in t.sampler { cur = hash_u64(cur, s.to_u64()) }
-    cur = hash_u64(cur, t.data.len())
-    for b in t.data { cur = hash_u64(cur, b.to_u64()) }
-    cur
+    hash_bytes(cur, t.data.view_of())
 }
 @overflow(wrap) priv fn hash_smooth(h: u64, s: sc.Smooth) -> u64 {
     let cur = hash_u64(h, if s.weighted { 1 } else { 0 })
@@ -109,12 +157,37 @@ fn hash_mesh(m: sc.Mesh) -> u64 {
         h = hash_u64(h, ex.normals.len())
     } else { h = hash_u64(h, 0) }
     // Hash relative `op_id` equivalence classes so seam boundaries are exact while remaining invariant across eval runs.
+    // Fast small-vec path avoids heap Map allocation for typical meshes with <= 16 distinct op_ids.
+    let small_ops: Vec<u32> = []
     let op_map: Map<u32, u64> = Map.new()
+    let use_map = false
     let next_op_class = 1u64
     let (prev_op, prev_oc) = (0u32, 0u64)
     let has_prev = false
     for f in m.faces {
-        let oc = if has_prev && f.op_id == prev_op { prev_oc } else if op_map.lookup(f.op_id) is .Some(k) {
+        let oc = if has_prev && f.op_id == prev_op {
+            prev_oc
+        } else if !use_map {
+            let found = 0u64
+            for si in 0..small_ops.len() {
+                if small_ops[si] == f.op_id { found = si + 1; break }
+            }
+            if found > 0 {
+                prev_op = f.op_id; prev_oc = found; has_prev = true; found
+            } else if small_ops.len() < 16 {
+                small_ops.push(f.op_id)
+                let k = small_ops.len()
+                next_op_class = k + 1
+                prev_op = f.op_id; prev_oc = k; has_prev = true; k
+            } else {
+                use_map = true
+                for si in 0..small_ops.len() { op_map.insert(small_ops[si], si + 1) }
+                let k = next_op_class
+                next_op_class += 1
+                op_map.insert(f.op_id, k)
+                prev_op = f.op_id; prev_oc = k; has_prev = true; k
+            }
+        } else if op_map.lookup(f.op_id) is .Some(k) {
             prev_op = f.op_id; prev_oc = k; has_prev = true; k
         } else {
             let k = next_op_class
@@ -148,6 +221,17 @@ fn hash_mesh(m: sc.Mesh) -> u64 {
     h
 }
 
+/// Memoized content hash of a mesh held in the scene store, keyed by its unique immutable generation ID.
+fn Stage.hash_held(mut st: Stage, id: u64) -> u64 {
+    let gen = st.scene.held_gen(id)
+    if gen > 0 {
+        if st.hash_cache.lookup(gen) is .Some(h) { return h }
+    }
+    let h = hash_mesh(st.scene.held(id))
+    if gen > 0 { st.hash_cache.insert(gen, h) }
+    h
+}
+
 /// Approximate resident byte cost of caching `m` (verts, faces, UVs, vertex colors, textures).
 priv fn mesh_cache_bytes(m: sc.Mesh) -> u64 {
     let bytes = 256 + m.verts.len() * 24 + m.faces.len() * 80 + m.surfaces.len() * 64
@@ -176,20 +260,30 @@ fn Stage.cache_put(mut st: Stage, key: str, m: sc.Mesh, note: Option<str> = .Non
     if bytes > 33_554_432 || st.pending_cache.len() >= 4096 { return }
     st.pending_cache.insert(key.clone(), (m.clone(), note.clone()))
 }
-/// Commit staged cache entries after a successful eval, enforcing aggregate entry (4096) and byte (256 MiB) budgets.
+/// Commit staged cache entries after a successful eval, enforcing aggregate entry (4096) and byte (512 MiB) budgets.
 priv fn Stage.commit_cache(mut st: Stage) {
     if !st.pending_cache.is_empty() {
         let keys = st.pending_cache.keys()
         for k in keys {
             let .Some(val) = st.pending_cache.remove(k) else { continue }
+            if st.mesh_cache.contains(k) { continue }
             let b = mesh_cache_bytes(val.0)
-            if st.mesh_cache.len() >= 4096 || st.cache_bytes + b > 268_435_456 {
-                st.mesh_cache = Map.new()
-                st.bevel_fault_cache = Map.new()
-                st.cache_bytes = 0
+            // Evict oldest entries incrementally instead of wiping the whole cache at the budget edge.
+            if st.mesh_cache.len() >= 4096 || st.cache_bytes + b > 536_870_912 {
+                let existing = st.mesh_cache.keys()
+                let drop_n = std.num.max(existing.len() / 4, 1)
+                for di in 0..std.num.min(drop_n, existing.len()) {
+                    if st.mesh_cache.remove(existing[di]) is .Some(old) {
+                        let ob = mesh_cache_bytes(old.0)
+                        st.cache_bytes = if st.cache_bytes > ob { st.cache_bytes - ob } else { 0 }
+                    }
+                    let _ = st.bevel_fault_cache.remove(existing[di])
+                }
             }
-            st.mesh_cache.insert(k.clone(), move val)
-            st.cache_bytes += b
+            if st.cache_bytes + b <= 536_870_912 {
+                st.mesh_cache.insert(k.clone(), move val)
+                st.cache_bytes += b
+            }
         }
     }
     if !st.pending_bevel_faults.is_empty() {
@@ -213,10 +307,17 @@ pub fn Stage.eval(
     st.last_bevel_fault = .None
     st.pending_cache = Map.new()
     st.pending_bevel_faults = Map.new()
+    st.hash_cache = Map.new()
+    st.tex_cache = Map.new()
+    st.font_cache = Map.new()
     let cell = std.sync.Shared.new_mutex(std.mem.replace(mut st, Stage.on(sc.scene.Scene.new())))
     let done = try { provide { OnStage(cell.share()) } { sc.lang.run_script(table, dialect, text)? } }
     std.sync.Shared.with_mutex(cell) { mut held => std.mem.swap(mut held, mut st) }
     std.sync.Shared.release_mutex(move cell)
+    st.hash_cache = Map.new()
+    st.tex_cache = Map.new()
+    st.font_cache = Map.new()
+    st.sheet_traces.clear()
     if done is .Err(e) {
         st.pending_cache = Map.new()
         st.pending_bevel_faults = Map.new()
@@ -275,6 +376,7 @@ fn Stage.begin(mut st: Stage) fails { sc.lang.Error } {
     st.unread = Map.new()
     st.evened = Map.new()
     st.crossings.clear()
+    st.sheet_traces.clear()
 }
 fn Stage.commit(mut st: Stage) {
     if st.open.try_pop() is .Some(edit) { st.scene.commit_transaction(sc.scene.Transaction.numbered(edit)) }
@@ -308,14 +410,17 @@ fn Stage.part(mut st: Stage, name: str) -> u64 fails { sc.lang.Error } {
 }
 fn Stage.store(mut st: Stage, name: str, mesh: u64, origin: sc.lang.Origin) needs { std.tasks.Tasks } fails { sc.lang.Error } {
     st.scene.set_part_held(name, mesh) catch { e => {
-        if st.trying.is_none() && e is .InvariantViolation { part, reason } {
-            let spots: Vec<sc.V3> = []
-            if near_in(reason) is .Some(p) { spots.push(p) }
-            for c in st.crossings { for p in c.places { if spots.len() < 16 { spots.push(p) } } }
-            st.last_fault = .Some(sc.render.Fault {
-                part: part.clone(), reason: reason.clone(), mesh: st.scene.held(mesh).to_owned()
-                spots, unit: st.scene.now.unit.symbol()
-            })
+        if e is .InvariantViolation { part, reason } {
+            if reason.contains("self-intersecting") { st.resolve_sheet_crossings() }
+            if st.trying.is_none() {
+                let spots: Vec<sc.V3> = []
+                if near_in(reason) is .Some(p) { spots.push(p) }
+                for c in st.crossings { for p in c.places { if spots.len() < 16 { spots.push(p) } } }
+                st.last_fault = .Some(sc.render.Fault {
+                    part: part.clone(), reason: reason.clone(), mesh: st.scene.held(mesh).to_owned()
+                    spots, unit: st.scene.now.unit.symbol()
+                })
+            }
         }
         fail st.with_crossings(refused(origin.ctx, e))
     } }

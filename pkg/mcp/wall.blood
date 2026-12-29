@@ -27,25 +27,42 @@ struct Neighbour { photo: sc.Pixels, camera: Option<sc.render.Camera>, name: str
 /// What became of it: a line for the answer, and the picture if it is wanted.
 struct Painted { line: str, bad: bool = false, picture: Option<Picture> = .None }
 
-fn Sitting.drawn(s: Sitting) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
-    if s.beside is .Some(b) { return s.scene.beside_photo(s.what, b.photo, b.camera, b.name, b.crops, s.look) catch { x => fail sc.err(x.text()) } }
-    s.scene.picture(s.what, s.view, s.look) catch { x => fail sc.err(x.text()) }
+priv struct PhotoCache { key: u64, prep: sc.trace.Prepared, around: sc.Aabb }
+
+fn Sitting.drawn_cached(s: Sitting, mut cache: Option<PhotoCache>) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { sc.Error } {
+    if s.beside is .Some(b) { return s.scene.beside_photo_accel(s.what, b.photo, b.camera, b.name, b.crops, s.look) catch { x => fail sc.err(x.text()) } }
+    if s.look.mode == .Photo {
+        let key = s.scene.photo_key(s.what, s.look.pose) catch { x => fail sc.err(x.text()) }
+        let hit = if cache is .Some(c) { c.key == key } else { false }
+        if !hit {
+            let (prep, around) = s.scene.prepare_photo(s.what, s.look.pose) catch { x => fail sc.err(x.text()) }
+            cache = .Some(PhotoCache { key, prep: move prep, around })
+        }
+        if cache is .Some(c) {
+            return s.scene.picture_photo_prepared_accel(c.prep, c.around, s.view, s.look) catch { x => fail sc.err(x.text()) }
+        }
+    }
+    s.scene.picture_accel(s.what, s.view, s.look) catch { x => fail sc.err(x.text()) }
 }
-fn Sitting.painted(s: Sitting) -> Painted needs { std.sys.Fs, std.tasks.Tasks } {
+fn Sitting.painted_cached(s: Sitting, mut cache: Option<PhotoCache>) -> Painted needs { std.sys.Fs, std.tasks.Tasks, sc.trace.PhotoAccel } {
     let started = std.perf.now_ns()
     let done = try {
-        let p = s.drawn()?
+        let p = s.drawn_cached(mut cache)?
         let bytes = p.encode(s.format)?
         save(s.path, bytes)?
         Painted { line: "OK rendered ${p.w}x${p.h} ${s.title} preview '${s.path}'${if s.parts is .Some(n) { " (parts=$n)" } else { "" }} [${ms_since(started)}ms]", picture: if s.inline { .Some(Picture { mime: s.format.mime(), bytes, width: p.w, height: p.h }) } else { .None } }
     }
     match move done { .Ok(p) => move p, .Err(e) => Painted { line: "ERR: export '${s.path}' failed${s.after}: ${e.msg}", bad: true } }
 }
+fn Sitting.painted(s: Sitting) -> Painted needs { std.sys.Fs, std.tasks.Tasks, sc.trace.PhotoAccel } {
+    let none: Option<PhotoCache> = .None
+    s.painted_cached(mut none)
+}
 
 /// Stands in a text for the line of a photo that is not drawn yet.
 fn blank(i: u64) -> str { "\u{1}photo $i\u{1}" }
 /// Draw everything that is still to be drawn, one after the other, and put it into the answer.
-fn Said.finish(mut s: Said) needs { std.sys.Fs, std.tasks.Tasks } {
+fn Said.finish(mut s: Said) needs { std.sys.Fs, std.tasks.Tasks, sc.trace.PhotoAccel } {
     let all = std.mem.replace(mut s.later, [])
     for i in 0..all.len() { s.put(i, all[i].painted()) }
 }
@@ -74,11 +91,12 @@ fn Wall.take_down(move w: Wall) {
     let _ = std.sync.Mutex.into_inner(move board)
 }
 
-/// Draw what is on the wall until it closes.
-fn paint_all(w: Wall) needs { std.sys.Fs, std.tasks.Tasks } {
+/// Draw what is on the wall until it closes, reusing the prepared BVH across unchanged views.
+fn paint_all(w: Wall) needs { std.sys.Fs, std.tasks.Tasks, sc.trace.PhotoAccel } {
+    let cache: Option<PhotoCache> = .None
     while (try w.jobs.recv()) is .Ok(j) {
         w.board.with { mut b => b.set(j.id, .Drawn { since: std.perf.now_ns() }) }
-        let painted = j.sitting.painted()
+        let painted = j.sitting.painted_cached(mut cache)
         w.board.with { mut b => b.set(j.id, .Done { painted }) }
     }
 }
@@ -112,7 +130,7 @@ priv fn Wall.wait(w: Wall, id: u64, ms: f64) -> bool needs { std.tasks.Tasks } {
 }
 
 /// Do what a message asks, as [`Engine.reply`] does, but with the photos on the wall.
-fn Wall.reply(w: Wall, mut e: Engine, parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+fn Wall.reply(w: Wall, mut e: Engine, parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, sc.trace.PhotoAccel } {
     if text_of(parts, 0) == "back" { return e.come_back(parts) }
     let args = std.json.Value.parse(text_of(parts, 2)) ?? .Null
     let said = if text_of(parts, 1) == "check" && sc.stdio.value_at(args, "kind").as_str() is .Some(k) && k == "job" { w.told(args) } else { e.start(text_of(parts, 1), args, text_of(parts, 0) == "again") }

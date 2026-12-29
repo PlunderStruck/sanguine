@@ -1,37 +1,127 @@
 namespace sc.bvh
 
-/// Boxes of any things arranged for very many rays. The caller knows what is in them.
-pub struct Forest { priv nodes: Vec<Pair>, priv items: Vec<u32> }
+/// Boxes of any things arranged for very many rays, using an 8-wide SIMD BVH. The caller knows what is in them.
+pub struct Forest {
+    priv nodes: Vec<OctNode>
+    priv items: Vec<u32>
+    priv origin: sc.V3
+}
 
 pub fn forest(move boxes: Vec<sc.Aabb>) -> sc.bvh.Forest needs { std.tasks.Tasks } {
+    if boxes.is_empty() { return sc.bvh.Forest { nodes: [], items: [], origin: sc.ZERO } }
     let t = sc.bvh.build_wide(move boxes)
-    sc.bvh.Forest { nodes: pairs_of(t), items: t.items.clone() }
+    let root_box = t.nodes[0].bounds
+    let origin = if root_box.center().is_finite() { root_box.center() } else { sc.ZERO }
+    let eps = std.f64.max(root_box.size().len(), 1e-6) * 5e-7
+    let counts = subtree_counts(t)
+    let octs: Vec<OctNode> = [empty_oct()]
+    let items: Vec<u32> = Vec.with_capacity(t.items.len())
+    let todo: Vec<(u32, u32)> = [(0, 0)]
+    let kids: Vec<u32> = Vec.with_capacity(8)
+    let leaf_ids: Vec<u32> = Vec.with_capacity(8)
+    while todo.try_pop() is .Some(job) {
+        expand_oct(t, counts, job.0, 4, mut kids)
+        let node = empty_oct()
+        for s in 0..kids.len() {
+            let k = kids[s]
+            let bb = t.nodes[k.to_u64()].bounds
+            node.lo_x[s] = down_rel(bb.min.x - origin.x, eps)
+            node.lo_y[s] = down_rel(bb.min.y - origin.y, eps)
+            node.lo_z[s] = down_rel(bb.min.z - origin.z, eps)
+            node.hi_x[s] = up_rel(bb.max.x - origin.x, eps)
+            node.hi_y[s] = up_rel(bb.max.y - origin.y, eps)
+            node.hi_z[s] = up_rel(bb.max.z - origin.z, eps)
+            node.valid = node.valid | (1u8 << s.to_u8())
+            if counts[k.to_u64()] <= 4 {
+                collect_items(t, k, mut leaf_ids)
+                node.first[s] = items.len().to_u32()
+                node.count[s] = leaf_ids.len().to_u32()
+                items.append_copy(leaf_ids)
+            } else {
+                let child_idx = octs.len().to_u32()
+                octs.push(empty_oct())
+                node.first[s] = child_idx
+                node.count[s] = 0
+                todo.push((k, child_idx))
+            }
+        }
+        octs[job.1.to_u64()] = node
+    }
+    sc.bvh.Forest { nodes: move octs, items: move items, origin }
 }
+
 /// Call `ask` with each thing whose box the ray enters before the limit. It answers with the new limit; below 0 ends the walk.
 pub fn Forest.walk(f: sc.bvh.Forest, o: sc.V3, dir: sc.V3, limit: f64, ask: (u32) -> f64) {
     if f.nodes.is_empty() { return }
-    let b = beam(o, dir)
+    let o_rel = o.sub(f.origin)
+    let ox = std.simd.f32x8.splat(o_rel.x.to_f32())
+    let oy = std.simd.f32x8.splat(o_rel.y.to_f32())
+    let oz = std.simd.f32x8.splat(o_rel.z.to_f32())
+    let ix = std.simd.f32x8.splat(inv_dir(dir.x))
+    let iy = std.simd.f32x8.splat(inv_dir(dir.y))
+    let iz = std.simd.f32x8.splat(inv_dir(dir.z))
+    let from_v = std.simd.f32x8.splat(0.0f32)
     let left = limit
-    let stack: [u32; 96] = [0; 96]
-    let entry: [f32; 96] = [0.0; 96]
+    let stack: [u32; 256] = [0; 256]
+    let entry: [f32; 256] = [0.0; 256]
     let n: u64 = 1
+    let hit_id: [u32; 8] = [0; 8]
+    let hit_d: [f32; 8] = [0.0; 8]
     while n > 0 {
         n -= 1
-        if entry[n].to_f64() > left { continue }
-        let p = f.nodes[stack[n].to_u64()]
-        let far = (left * 1.0000002).to_f32()
-        let d0 = gate(b, p.lo[0], p.hi[0], far)
-        let d1 = gate(b, p.lo[1], p.hi[1], far)
-        // The nearer box is looked at first, so it goes onto the stack last.
-        for k in 0..2u64 {
-            let side = if d0 <= d1 { 1 - k } else { k }
-            let d = if side == 0 { d0 } else { d1 }
-            if d == std.f32.INFINITY || d.to_f64() > left { continue }
-            if p.count[side] == 0 { stack[n] = p.first[side]; entry[n] = d; n += 1; continue }
-            for i in p.first[side].to_u64()..(p.first[side] + p.count[side]).to_u64() {
-                left = ask(f.items[i])
-                if left < 0.0 { return }
+        if entry[n].to_f64() > left * 1.000002 { continue }
+        let at = stack[n]
+        while true {
+            let node = f.nodes[at.to_u64()]
+            let far_f = (left * 1.000002).to_f32()
+            let (mask, tmins) = gate8(node, ox, oy, oz, ix, iy, iz, from_v, std.simd.f32x8.splat(far_f))
+            if mask == 0 { break }
+            let n_int: u64 = 0
+            let m = mask
+            while m != 0 {
+                let s = std.u32.trailing_zeros(m).to_u64()
+                m = m & (m - 1)
+                if node.count[s] > 0 {
+                    if tmins[s].to_f64() <= left * 1.000002 {
+                        for i in node.first[s].to_u64()..(node.first[s] + node.count[s]).to_u64() {
+                            left = ask(f.items[i])
+                            if left < 0.0 { return }
+                        }
+                    }
+                } else {
+                    hit_id[n_int] = node.first[s]
+                    hit_d[n_int] = tmins[s]
+                    n_int += 1
+                }
             }
+            if n_int == 0 { break }
+            let cur_pad = left * 1.000002
+            if n_int == 1 {
+                if hit_d[0].to_f64() > cur_pad { break }
+                at = hit_id[0]
+                continue
+            }
+            for i in 1..n_int {
+                let ki = hit_id[i]
+                let kd = hit_d[i]
+                let j = i
+                while j > 0 && hit_d[j - 1] < kd {
+                    hit_id[j] = hit_id[j - 1]
+                    hit_d[j] = hit_d[j - 1]
+                    j -= 1
+                }
+                hit_id[j] = ki
+                hit_d[j] = kd
+            }
+            for i in 0..n_int - 1 {
+                if hit_d[i].to_f64() <= cur_pad && n < 256 {
+                    stack[n] = hit_id[i]
+                    entry[n] = hit_d[i]
+                    n += 1
+                }
+            }
+            if hit_d[n_int - 1].to_f64() > cur_pad { break }
+            at = hit_id[n_int - 1]
         }
     }
 }

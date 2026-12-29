@@ -1,0 +1,91 @@
+namespace sc.gpu
+
+priv fn make_test_scene() -> sc.trace.Scene needs { std.tasks.Tasks } fails { sc.Error } {
+    let a = sc.prim.sphere(10.0, 16, 12, 1)
+    a.materials = [sc.Material { color: [0.8, 0.25, 0.15, 1.0], roughness: 0.3, metallic: 0.2, pattern: "weave", pattern_scale: 4.0, pattern_contrast: 0.5 }]
+    let b = sc.prim.sphere(8.0, 16, 12, 2)
+    b.translate(sc.v3(22.0, 0.0, 0.0))
+    b.materials = [sc.Material { color: [0.95, 0.98, 1.0, 1.0], roughness: 0.04, transmission: 1.0, ior: 1.5, film: 420.0, film_strength: 0.8 }]
+    let c = sc.prim.box(12.0, 12.0, 12.0, 3)
+    c.translate(sc.v3(-20.0, 0.0, 0.0))
+    c.materials = [sc.Material { color: [0.9, 0.5, 0.3, 1.0], roughness: 0.7, soak: 4.0 }]
+    sc.trace.Scene.of([a, b, c])?
+}
+
+test "gpu scene packing, key stability, and feature gating" {
+    provide { std.tasks.PoolTasks } {
+        let scene = make_test_scene()?
+        let prep = sc.trace.prepare(scene)?
+        assert prep.gpu_supported()
+
+        let k1 = prep.gpu_key()
+        let k2 = prep.gpu_key()
+        assert k1 == k2
+
+        let packed = prep.pack_gpu_scene()
+        assert packed.key_lo == k1.0 && packed.key_hi == k1.1
+        assert !packed.nodes.is_empty()
+        assert !packed.tris.is_empty()
+        assert packed.norms.len() == packed.tris.len()
+        assert packed.chalk_idx.to_u64() < packed.looks.len()
+
+        // Mutating a material color must change the 128-bit GPU cache key.
+        let s2 = make_test_scene()?
+        s2.materials[0].color[0] = 0.2
+        let p2 = sc.trace.prepare(s2)?
+        assert p2.gpu_key() != k1
+
+        // Packing camera & room call parameters succeeds and carries exact dimensions.
+        let bb = sc.Aabb { min: sc.v3(-30.0, -12.0, -12.0), max: sc.v3(32.0, 12.0, 12.0) }
+        let room = sc.trace.hall(bb)
+        let view = sc.trace.View { eye: sc.v3(0.0, -90.0, 20.0), at: sc.ZERO, width: 64, height: 48 }
+        let (gp, _ground, lamps, glows) = sc.trace.pack_gpu_call(prep, room, view, .{ paths: 16, bounces: 6 })?
+        assert gp.width == 64 && gp.height == 48 && gp.paths == 16 && gp.bounces == 6
+        assert lamps.len() == room.lamps.len()
+        assert glows.len() == room.glows.len()
+
+        // Scenes with SDF `paints` fall back to CPU (`gpu_supported == false`).
+        let painted = make_test_scene()?
+        painted.paints.push(sc.trace.Paint { mat: 0, shape: sc.solid.ball(5.0)?, soft: 0.5, color: [1.0, 0.0, 0.0] })
+        let prep_painted = sc.trace.prepare(painted)?
+        assert !prep_painted.gpu_supported()
+    }
+}
+
+test "metal shader compiles cleanly when GPU is present and renders matching CPU" {
+    provide { std.tasks.PoolTasks, sc.gpu.Metal, sc.gpu.MetalAccel } {
+        // 1 = Metal shader compiled cleanly, 2 = no Metal GPU on this host (Linux/headless VM), 0 = shader compile error.
+        let status = sc.gpu.validate_shader()
+        assert status != 0
+
+        let scene = make_test_scene()?
+        let prep = sc.trace.prepare(scene)?
+        let bb = sc.Aabb { min: sc.v3(-30.0, -12.0, -12.0), max: sc.v3(32.0, 12.0, 12.0) }
+        let room = sc.trace.studio(bb)
+        let view = sc.trace.View { eye: sc.v3(0.0, -95.0, 25.0), at: sc.ZERO, width: 64, height: 48 }
+        let how = sc.trace.Effort { paths: 24, bounces: 6, seed: 7, clean: true }
+
+        let accel_shot = sc.trace.picture_prepared_accel(prep, room, view, how)?
+        let cpu_shot = sc.trace.picture_prepared(prep, room, view, how)?
+        assert accel_shot.width == 64 && accel_shot.height == 48
+        assert accel_shot.rgb.len() == cpu_shot.rgb.len()
+
+        if sc.gpu.available() {
+            // Verify scene was cached on GPU after first render.
+            let (klo, khi) = prep.gpu_key()
+            assert sc.gpu.Metal.has_scene(klo, khi) == 1
+            // Verify pixel parity between Metal GPU and CPU path tracer.
+            let sum_abs: u64 = 0
+            for i in 0..cpu_shot.rgb.len() {
+                let a = accel_shot.rgb[i].to_i64()
+                let b = cpu_shot.rgb[i].to_i64()
+                sum_abs += (if a > b { a - b } else { b - a }).to_u64()
+            }
+            let mae = sum_abs.to_f64() / cpu_shot.rgb.len().to_f64()
+            assert mae < 4.0
+        } else {
+            // Without GPU, fallback must match CPU byte-for-byte.
+            assert accel_shot.rgb == cpu_shot.rgb
+        }
+    }
+}

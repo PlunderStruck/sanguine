@@ -128,7 +128,7 @@ priv fn panels_of(parts: [sc.render.Shown], photo: sc.Pixels, box: [f64; 4], pin
     let seen: Vec<view sc.Mesh> = []
     for i in 0..dressed.len() { let v: view sc.Mesh = dressed[i]; seen.push(v) }
     let how = sc.render.Options { mode: coat.mode(), aa: true }
-    let model = if p.lens > 0.0 { through_lens(seen, p, box, w, h, how)? } else {
+    let model = if p.lens > 0.0 { provide { sc.trace.PhotoAccel.Cpu } { through_lens(seen, .None, sc.Aabb.empty(), p, box, w, h, how)? } } else {
         let l = sc.render.Look3 { turn: p.turn, tilt: p.tilt, at: sc.render.bounds(parts).center(), span: bh / p.scale }
         let out = depth.sides.out
         let flat = point_at(depth, 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]), depth.far)
@@ -207,7 +207,7 @@ priv fn stroke(mut out: sc.render.Picture, all: Rect, box: [f64; 4], k: f64, a: 
 priv fn way_of(p: sc.render.Pose, s: Sides, x: f64, y: f64) -> sc.V3 { s.right.scale(x - p.mid[0]).add_scaled(s.down, y - p.mid[1]).add_scaled(s.out, -p.lens) }
 /// The model as the camera of the photo sees a part of the picture. That part lies beside the middle of the lens, so a
 /// camera that looks straight at it draws it, and every pixel is fetched from there.
-priv fn through_lens(seen: [view sc.Mesh], p: sc.render.Pose, box: [f64; 4], w: u64, h: u64, how: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn through_lens(seen: [view sc.Mesh], prep: Option<view sc.trace.Prepared>, around: sc.Aabb, p: sc.render.Pose, box: [f64; 4], w: u64, h: u64, how: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { sc.Error } {
     let (sides, eye) = (p.sides(), p.eye())
     let k = w.to_f64() / (box[2] - box[0])
     let ahead = way_of(p, sides, 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])).normalized()
@@ -224,7 +224,12 @@ priv fn through_lens(seen: [view sc.Mesh], p: sc.render.Pose, box: [f64; 4], w: 
     let f = std.f64.min(k * p.lens, 1023.0 / std.f64.max(wide, high))
     let (cw, ch) = (2 * std.f64.ceil(f * wide).to_u64(), 2 * std.f64.ceil(f * high).to_u64())
     let near = eye.add_scaled(ahead, p.lens / p.scale)
-    let drawn = sc.render.camera_picture(seen, sc.render.Camera { eye: eye.to_array(), target: near.to_array(), up: up.to_array(), width: cw, height: ch, fov_y_degrees: .Some(360.0 / std.f64.PI * std.f64.atan(0.5 * ch.to_f64() / f)) }, how)?
+    let cam = sc.render.Camera { eye: eye.to_array(), target: near.to_array(), up: up.to_array(), width: cw, height: ch, fov_y_degrees: .Some(360.0 / std.f64.PI * std.f64.atan(0.5 * ch.to_f64() / f)) }
+    let drawn = if how.mode == .Photo && prep is .Some(pr) {
+        sc.render.camera_photo_prepared_accel(pr, around, cam, how)?
+    } else {
+        sc.render.camera_picture_accel(seen, cam, how)?
+    }
     let out = sc.render.Picture { w, h, rgba: Vec.with_capacity(w * h * 4), transparent: false }
     for y in 0..h { for x in 0..w {
         let q = way_of(p, sides, box[0] + (x.to_f64() + 0.5) / k, box[1] + (y.to_f64() + 0.5) / k)
@@ -245,11 +250,18 @@ priv fn through_lens(seen: [view sc.Mesh], p: sc.render.Pose, box: [f64; 4], w: 
 /// Parts of a photo, each with the finished model beside it as the same camera sees it: one row for each of `boxes`, in
 /// pixels of the photo, or the whole photo. `how.size` is the width of one panel.
 pub fn beside_photo(seen: [view sc.Mesh], photo: sc.Pixels, camera: sc.render.Camera, boxes: [[f64; 4]], how: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks } fails { sc.Error } {
+    provide { sc.trace.PhotoAccel.Cpu } { beside_photo_accel(seen, photo, camera, boxes, how)? }
+}
+/// Same as [`beside_photo`], preparing the trace BVH once across crops and accelerating through [`sc.trace.PhotoAccel`].
+pub fn beside_photo_accel(seen: [view sc.Mesh], photo: sc.Pixels, camera: sc.render.Camera, boxes: [[f64; 4]], how: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { sc.Error } {
     let pose = sc.render.pose_of_camera(camera, photo.width, photo.height)?
     let all: Vec<[f64; 4]> = if boxes.is_empty() { [[0.0, 0.0, photo.width.to_f64(), photo.height.to_f64()]] } else { boxes.to_vec() }
     let w = std.num.clamp(how.size, 128, 2048)
     // Every crop has the light of the whole picture.
     let how = sc.render.Options { lit_with: .Some(pose.camera(photo.width, photo.height)), ..how.clone() }
+    let around = bounds_of(seen)
+    let prep_owned: Option<sc.trace.Prepared> = if how.mode == .Photo { .Some(sc.trace.prepare(sc.trace.Scene.of(seen)?)?) } else { .None }
+    let prep_view: Option<view sc.trace.Prepared> = if prep_owned is .Some(pr) { .Some(pr) } else { .None }
     let rows: Vec<(sc.render.Picture, sc.render.Picture)> = []
     let high: u64 = 0
     for b in all {
@@ -259,7 +271,7 @@ pub fn beside_photo(seen: [view sc.Mesh], photo: sc.Pixels, camera: sc.render.Ca
         let h = std.num.max((w.to_f64() * bh / bw).to_u64(), 1)
         high += h
         if high > 8192 { fail sc.err("the crops make a picture more than 8192 pixels high. Give fewer of them or a smaller size") }
-        rows.push((cropped(photo, box, w, h), through_lens(seen, pose, box, w, h, how)?))
+        rows.push((cropped(photo, box, w, h), through_lens(seen, prep_view, around, pose, box, w, h, how)?))
     }
     let out = sc.render.Picture { w: 2 * w, h: high, rgba: Vec.with_capacity(8 * w * high), transparent: false }
     for (left, right) in rows { for y in 0..left.h { for i in y * w * 4..(y + 1) * w * 4 { out.rgba.push(left.rgba[i]) }; for i in y * w * 4..(y + 1) * w * 4 { out.rgba.push(right.rgba[i]) } } }

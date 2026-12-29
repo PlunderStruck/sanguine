@@ -80,6 +80,10 @@ pub fn Scene.measured(s: Scene, what: Pick) -> sc.check.Invariants fails { Error
 /// Draw one view, or the four of `quad`. Sizes are labelled in the scene's unit unless the options name one. `Section` cuts
 /// everything picked through the middle first. `camera:NAME` shows what a camera of the scene sees, `camera` the newest one.
 pub fn Scene.picture(s: Scene, what: Pick, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
+    provide { sc.trace.PhotoAccel.Cpu } { s.picture_accel(what, view, options)? }
+}
+/// Same as [`Scene.picture`], accelerating `.Photo` renders through [`sc.trace.PhotoAccel`].
+pub fn Scene.picture_accel(s: Scene, what: Pick, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { Error } {
     let o = options.clone()
     if o.unit.is_empty() { o.unit = s.now.unit.symbol() }
     if !o.pose.is_empty() {
@@ -89,19 +93,83 @@ pub fn Scene.picture(s: Scene, what: Pick, view: str = "quad", options: sc.rende
     let x = s.pick(what)?
     s.drawn(x.meshes(s), view, o)?
 }
+@overflow(wrap) priv fn mix64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9E3779B97F4A7C15
+    x ^ (x >> 31)
+}
+/// Content hash of the picked meshes, materials, and pose so repeated photo renders can reuse the prepared BVH.
+pub fn Scene.photo_key(s: Scene, what: Pick, pose: str = "") -> u64 fails { Error } {
+    let h: u64 = 0x517CC1B727220A95
+    for i in 0..pose.len() { h = mix64(h, pose.byte(i).to_u64()) }
+    h = mix64(h, 0xFF)
+    let x = s.pick(what)?
+    for i in 0..x.nodes.len() {
+        let m: view sc.Mesh = x.mesh(s, i)
+        let fp = m.fingerprint()
+        h = mix64(h, m.verts.len())
+        h = mix64(h, m.faces.len())
+        h = mix64(h, fp.hi)
+        h = mix64(h, fp.lo)
+        h = mix64(h, m.materials.len())
+        for mat in m.materials {
+            for c in mat.color { h = mix64(h, c.to_f64().to_bits()) }
+            for c in mat.emissive { h = mix64(h, c.to_f64().to_bits()) }
+            for v in [mat.metallic, mat.roughness, mat.emissive_strength, mat.transmission, mat.ior, mat.soak, mat.film, mat.film_strength, mat.specular, mat.pattern_scale, mat.pattern_contrast] {
+                h = mix64(h, v.to_f64().to_bits())
+            }
+            for i in 0..mat.pattern.len() { h = mix64(h, mat.pattern.byte(i).to_u64()) }
+            if mat.base_color_tex is .Some(t) { h = mix64(h, t.data.len() ^ 0xA1B2C3) }
+            if mat.normal_tex is .Some(t) { h = mix64(h, t.data.len() ^ 0xD4E5F6) }
+            if mat.surface_tex is .Some(t) { h = mix64(h, t.data.len() ^ 0x778899) }
+        }
+    }
+    h
+}
+/// Build a prepared path-tracing BVH and scene bounds for `what` (and optional `pose`).
+pub fn Scene.prepare_photo(s: Scene, what: Pick, pose: str = "") -> (sc.trace.Prepared, sc.Aabb) needs { std.tasks.Tasks } fails { Error } {
+    if !pose.is_empty() {
+        let bent = done(try s.shown_posed(what, pose))?
+        let meshes = meshes_of(bent)
+        if !meshes.any({ p => p.verts.len() > 0 }) || !meshes.any({ p => p.faces.len() > 0 }) { fail .OpFailed("cannot render empty mesh") }
+        let around = sc.Aabb.empty()
+        for m in meshes { around = around.join(m.aabb()) }
+        let prep = done(try sc.trace.prepare(done(try sc.trace.Scene.of(meshes))?))?
+        return (move prep, around)
+    }
+    let x = s.pick(what)?
+    let meshes = x.meshes(s)
+    if !meshes.any({ p => p.verts.len() > 0 }) || !meshes.any({ p => p.faces.len() > 0 }) { fail .OpFailed("cannot render empty mesh") }
+    let around = sc.Aabb.empty()
+    for m in meshes { around = around.join(m.aabb()) }
+    let prep = done(try sc.trace.prepare(done(try sc.trace.Scene.of(meshes))?))?
+    (move prep, around)
+}
+/// Render a photo view or named camera using an already-prepared trace scene, with [`sc.trace.PhotoAccel`].
+pub fn Scene.picture_photo_prepared_accel(s: Scene, prep: sc.trace.Prepared, around: sc.Aabb, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { Error } {
+    let o = options.clone()
+    if o.unit.is_empty() { o.unit = s.now.unit.symbol() }
+    if sc.render.camera_name(view) is .Some(name) {
+        return done(try sc.render.camera_photo_prepared_accel(prep, around, s.camera_for(name, o)?, o))?
+    }
+    done(try sc.render.picture_photo_prepared_accel(prep, around, view, o))?
+}
+/// Render a photo view or named camera using an already-prepared trace scene.
+pub fn Scene.picture_photo_prepared(s: Scene, prep: sc.trace.Prepared, around: sc.Aabb, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
+    provide { sc.trace.PhotoAccel.Cpu } { s.picture_photo_prepared_accel(prep, around, view, options)? }
+}
 priv fn meshes_of(parts: [sc.render.Shown]) -> Vec<view sc.Mesh> {
     let out: Vec<view sc.Mesh> = []
     for i in 0..parts.len() { let m: view sc.Mesh = parts[i].mesh; out.push(m) }
     out
 }
-priv fn Scene.drawn(s: Scene, meshes: Vec<view sc.Mesh>, view: str, o: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
-    if sc.render.camera_name(view) is .Some(name) { return done(try sc.render.camera_picture(meshes, s.camera_for(name, o)?, o))? }
+priv fn Scene.drawn(s: Scene, meshes: Vec<view sc.Mesh>, view: str, o: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { Error } {
+    if sc.render.camera_name(view) is .Some(name) { return done(try sc.render.camera_picture_accel(meshes, s.camera_for(name, o)?, o))? }
     if o.mode == .Section && sc.render.section_plane(meshes, view) is .Some((dir, offset)) {
         let half = done(try sc.remesh.bisect(done(try sc.io.merged(meshes))?, dir, offset, 0, sc.remesh.Bisect {}))?
         // Something flat that lies in the plane leaves no half. It is drawn whole.
-        if !half.faces.is_empty() { return done(try sc.render.picture([half], view, o))? }
+        if !half.faces.is_empty() { return done(try sc.render.picture_accel([half], view, o))? }
     }
-    done(try sc.render.picture(meshes, view, o))?
+    done(try sc.render.picture_accel(meshes, view, o))?
 }
 /// The scene's camera of this name, or its newest one for no name, taking pictures as wide as `o` says.
 priv fn Scene.camera_for(s: Scene, name: str, o: sc.render.Options) -> sc.render.Camera fails { Error } {
@@ -124,24 +192,32 @@ priv fn Scene.camera_for(s: Scene, name: str, o: sc.render.Options) -> sc.render
 pub fn Scene.preview(s: Scene, what: Pick, view: str = "quad", options: sc.render.Options = sc.render.Options {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } { s.picture(what, view, options)?.png() }
 /// Draw what a camera sees.
 pub fn Scene.camera_picture(s: Scene, what: Pick, camera: sc.render.Camera, options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
+    provide { sc.trace.PhotoAccel.Cpu } { s.camera_picture_accel(what, camera, options)? }
+}
+/// Same as [`Scene.camera_picture`], accelerating `.Photo` renders through [`sc.trace.PhotoAccel`].
+pub fn Scene.camera_picture_accel(s: Scene, what: Pick, camera: sc.render.Camera, options: sc.render.Options = sc.render.Options {}) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { Error } {
     if !options.pose.is_empty() {
         let bent = done(try s.shown_posed(what, options.pose))?
-        return done(try sc.render.camera_picture(meshes_of(bent), camera, options))?
+        return done(try sc.render.camera_picture_accel(meshes_of(bent), camera, options))?
     }
     let x = s.pick(what)?
-    done(try sc.render.camera_picture(x.meshes(s), camera, options))?
+    done(try sc.render.camera_picture_accel(x.meshes(s), camera, options))?
 }
 
 /// A photo and the finished model seen by the camera that took it. See [`sc.render.beside_photo`]. The camera is given or
 /// `name` is one of the scene.
 pub fn Scene.beside_photo(s: Scene, what: Pick, photo: sc.Pixels, camera: Option<sc.render.Camera>, name: str, boxes: [[f64; 4]], options: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks } fails { Error } {
+    provide { sc.trace.PhotoAccel.Cpu } { s.beside_photo_accel(what, photo, camera, name, boxes, options)? }
+}
+/// Same as [`Scene.beside_photo`], accelerating `.Photo` renders through [`sc.trace.PhotoAccel`].
+pub fn Scene.beside_photo_accel(s: Scene, what: Pick, photo: sc.Pixels, camera: Option<sc.render.Camera>, name: str, boxes: [[f64; 4]], options: sc.render.Options) -> sc.render.Picture needs { std.tasks.Tasks, sc.trace.PhotoAccel } fails { Error } {
     let c = if camera is .Some(c) { c } else { s.camera_for(name, options)? }
     if !options.pose.is_empty() {
         let bent = done(try s.shown_posed(what, options.pose))?
-        return done(try sc.render.beside_photo(meshes_of(bent), photo, c, boxes, options))?
+        return done(try sc.render.beside_photo_accel(meshes_of(bent), photo, c, boxes, options))?
     }
     let x = s.pick(what)?
-    done(try sc.render.beside_photo(x.meshes(s), photo, c, boxes, options))?
+    done(try sc.render.beside_photo_accel(x.meshes(s), photo, c, boxes, options))?
 }
 
 /// The heading of a drawing: the part it shows, or that it shows the scene.

@@ -12,7 +12,29 @@ fn Stage.op_smooth_intersect(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val need
 priv fn Stage.join(mut st: Stage, a: sc.lang.Args, kind: sc.bool.Op) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op = st.scene.next_op()
     let nudges: Vec<sc.bool.ToolNudge> = []
+    let base_id = a.mesh("mesh")?
     let ids = a.meshes("other")?.view_of()
+    let kind_k: u64 = match kind { .Union => 1, .Difference => 2, .Intersect => 3 }
+    let nudge_k: u64 = match st.nudging { .Never => 0, .IfNeeded => 1, .Always => 2 }
+    // Fast zero-clone cache check when tools need no rot/at/pre-union transform.
+    if !a.has("rot") && !a.has("at") && !(kind is .Intersect && ids.len() > 1) {
+        let bh = hash_u64(hash_u64(st.hash_held(base_id), kind_k), nudge_k)
+        for id in ids { bh = hash_u64(bh, st.hash_held(id)) }
+        let bkey = "bool:$bh"
+        if st.cache_get(bkey, 0) is .Some((cached, _)) {
+            let views: Vec<view sc.Mesh> = []
+            for id in ids { let v: view sc.Mesh = st.scene.held(id); views.push(v) }
+            if idle_views(st.scene.held(base_id), views, cached, kind) is .Some(text) { st.scene.warnings.push("${line_of(a)}: $text") }
+            return st.give(move cached)
+        }
+        let tools: Vec<sc.Mesh> = [st.scene.held(id).to_owned() for id in ids]
+        let r = said(try sc.bool.batch_report(st.scene.held(base_id), tools, kind, "", op, st.nudging))?
+        nudges.append_copy(r.nudges)
+        st.tell_of_nudges(a, nudges)?
+        if nudges.is_empty() { st.cache_put(bkey, r.mesh, .None) }
+        if idle(st.scene.held(base_id), tools, r.mesh, kind) is .Some(text) { st.scene.warnings.push("${line_of(a)}: $text") }
+        return st.give(move r.mesh)
+    }
     let tools: Vec<sc.Mesh> = [st.scene.held(id).to_owned() for id in ids]
     if a.has("rot") {
         let r = a.point("rot")?
@@ -30,10 +52,7 @@ priv fn Stage.join(mut st: Stage, a: sc.lang.Args, kind: sc.bool.Op) -> sc.lang.
     }
     // Intersecting keeps what lies inside any of the tools at any of the places, so they are joined first.
     if kind is .Intersect && tools.len() > 1 { tools = [st.whole(tools, op, mut nudges)?] }
-    let base_id = a.mesh("mesh")?
-    let kind_k: u64 = match kind { .Union => 1, .Difference => 2, .Intersect => 3 }
-    let nudge_k: u64 = match st.nudging { .Never => 0, .IfNeeded => 1, .Always => 2 }
-    let bh = hash_u64(hash_u64(hash_mesh(st.scene.held(base_id)), kind_k), nudge_k)
+    let bh = hash_u64(hash_u64(st.hash_held(base_id), kind_k), nudge_k)
     for t in tools { bh = hash_u64(bh, hash_mesh(t)) }
     let bkey = "bool:$bh"
     if nudges.is_empty() && st.cache_get(bkey, 0) is .Some((cached, _)) {
@@ -51,6 +70,11 @@ priv fn Stage.join(mut st: Stage, a: sc.lang.Args, kind: sc.bool.Op) -> sc.lang.
 fn line_of(a: sc.lang.Args) -> str { if a.target is .Some(part) { "line ${a.line} ('$part'): ${a.called}()" } else { "line ${a.line}: ${a.called}()" } }
 /// What to say when tools did nothing, or only what nobody can see.
 priv fn idle(was: sc.Mesh, tools: [sc.Mesh], now: sc.Mesh, kind: sc.bool.Op) -> Option<str> {
+    let views: Vec<view sc.Mesh> = []
+    for i in 0..tools.len() { let v: view sc.Mesh = tools[i]; views.push(v) }
+    idle_views(was, views, now, kind)
+}
+priv fn idle_views(was: sc.Mesh, tools: [view sc.Mesh], now: sc.Mesh, kind: sc.bool.Op) -> Option<str> {
     if kind is .Intersect || tools.is_empty() { return .None }
     let size = was.aabb()
     if now.faces.len() == was.faces.len() && now.verts.len() == was.verts.len() && std.f64.abs(now.signed_volume() - was.signed_volume()) <= 1e-9 * std.f64.abs(was.signed_volume()) {
@@ -96,17 +120,35 @@ fn hollows(m: sc.Mesh) -> Vec<sc.V3> {
 priv fn Stage.melt(mut st: Stage, a: sc.lang.Args, kind: sc.bool.Op) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op = st.scene.next_op()
     let nudges: Vec<sc.bool.ToolNudge> = []
+    let base_id = a.mesh("mesh")?
     let ids = a.meshes("other")?.view_of()
+    let r_val = a.num("r")?
+    let vox = a.num("voxel_size")?
     let own = if ids.len() > 1 { st.scene.next_op() } else { op }
     let other = st.joined(ids, own, mut nudges)?
     if a.has("at") { other.translate(a.point("at")?) }
-    let out = said(try sc.sdf.smooth_boolean(st.scene.held(a.mesh("mesh")?), other, kind, a.num("r")?, a.num("voxel_size")?, op))?
+    let kind_k: u64 = match kind { .Union => 1, .Difference => 2, .Intersect => 3 }
+    let mh = hash_f64(hash_f64(hash_u64(hash_u64(st.hash_held(base_id), hash_mesh(other)), kind_k), r_val), vox)
+    let mkey = "melt:$mh"
+    if nudges.is_empty() && st.cache_get(mkey, 0) is .Some((cached, _)) { return st.give(move cached) }
+    let out = said(try sc.sdf.smooth_boolean(st.scene.held(base_id), other, kind, r_val, vox, op))?
     st.tell_of_nudges(a, nudges)?
+    if nudges.is_empty() { st.cache_put(mkey, out, .None) }
     st.give(move out)
 }
 /// The union of one mesh or more.
 priv fn Stage.joined(mut st: Stage, ids: [u64], op: u32, mut nudges: Vec<sc.bool.ToolNudge>) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.lang.Error } {
-    st.whole([st.scene.held(id).to_owned() for id in ids], op, mut nudges)?
+    if ids.len() == 1 { return st.scene.held(ids[0]).to_owned() }
+    let nudge_k: u64 = match st.nudging { .Never => 0, .IfNeeded => 1, .Always => 2 }
+    let wh = hash_u64(0xcbf29ce484222325u64, nudge_k)
+    for id in ids { wh = hash_u64(wh, st.hash_held(id)) }
+    let wkey = "whole:$wh"
+    if st.cache_get(wkey, 0) is .Some((cached, _)) { return move cached }
+    let meshes = [st.scene.held(id).to_owned() for id in ids]
+    let r = said(try sc.bool.batch_report(meshes[0], meshes[1..], .Union, "", op, st.nudging))?
+    nudges.append_copy(r.nudges)
+    if r.nudges.is_empty() { st.cache_put(wkey, r.mesh, .None) }
+    move r.mesh
 }
 priv fn Stage.whole(mut st: Stage, meshes: [sc.Mesh], op: u32, mut nudges: Vec<sc.bool.ToolNudge>) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.lang.Error } {
     if meshes.len() == 1 { return meshes[0].clone() }

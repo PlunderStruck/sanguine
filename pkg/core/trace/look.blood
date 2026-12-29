@@ -9,7 +9,16 @@ namespace sc.trace
 /// length, and `sheen` how much of its colours shows. `gloss` is the share of its shine that a thing that is no metal has.
 /// Light that soaks in meets something every `1 / dense` on average, and `bright` of it goes on from there.
 /// `frosted` asks for what the rough front of a clear thing throws back, and for nothing else.
-@derive(Copy) struct Look { color: sc.V3, metal: f64, alpha: f64, glow: sc.V3, clear: f64, fade: f64 = 0.0, ior: f64, slide: u32, kept: f64 = 0.0, whole: f64 = 1.0, mirror: [f64; 16] = [0.0; 16], edge: [f64; 16] = [0.0; 16], soaks: bool = false, far: f64 = 0.0, dense: sc.V3 = sc.ZERO, bright: sc.V3 = sc.ZERO, film: f64 = 0.0, bands: f64 = 0.0, sheen: f64 = 1.0, gloss: f64 = 1.0, frosted: bool = false, pat_kind: u8 = 0, pat_scale: f64 = 1.0, pat_contrast: f64 = 0.35 }
+@derive(Copy) struct Look {
+    color: sc.V3, metal: f64, alpha: f64, glow: sc.V3, clear: f64, fade: f64 = 0.0, ior: f64, slide: u32
+    kept: f64 = 0.0, whole: f64 = 1.0, mirror: [f64; 16] = [0.0; 16], edge: [f64; 16] = [0.0; 16]
+    soaks: bool = false, far: f64 = 0.0, dense: sc.V3 = sc.ZERO, bright: sc.V3 = sc.ZERO
+    film: f64 = 0.0, bands: f64 = 0.0, sheen: f64 = 1.0, gloss: f64 = 1.0, frosted: bool = false
+    pat_kind: u8 = 0, pat_scale: f64 = 1.0, pat_contrast: f64 = 0.35
+    // Precomputed constants derived in `ready()` / `refresh()`.
+    coat_v: f64 = 0.04, rim_v: f64 = 1.0, base_v: sc.V3 = sc.V3.splat(0.04)
+    many_mix: sc.V3 = sc.ZERO, inv_kept: f64 = 1.0, inv_caught: f64 = 1.0
+}
 
 fn look_of(m: sc.Material) -> Look {
     let rough = sc.within(m.roughness.to_f64(), 0.03, 1.0)
@@ -48,6 +57,14 @@ fn Look.recolored(l: Look) -> Look {
     let (r, g, b) = (one(l.color.x, top, l.far), one(l.color.y, top, l.far), one(l.color.z, top, l.far))
     Look { dense: sc.v3(r.0, g.0, b.0), bright: sc.v3(r.1, g.1, b.1), ..l }
 }
+/// Recompute cached color/metal derived fields after `color` or `metal` changes.
+@inline fn Look.refresh(l: Look) -> Look {
+    let coat_v = l.coat()
+    let rim_v = l.rim()
+    let base_v = sc.V3.splat(coat_v).lerp(l.color, l.metal)
+    let many_mix = l.many(sc.V3.splat(coat_v), l.gloss).lerp(l.many(l.color, 1.0), l.metal)
+    Look { coat_v, rim_v, base_v, many_mix, ..l }
+}
 fn ready(from: Look) -> Look {
     let l = from
     let n: u64 = 16
@@ -69,15 +86,26 @@ fn ready(from: Look) -> Look {
         l.mirror[i] = own
         l.edge[i] = white
     }
-    let coat = sc.V3.splat(l.coat())
+    let coat = l.coat()
     let (sum, whole) = (0.0f64, 0.0f64)
     for i in 0..16u64 {
         let c = (i.to_f64() + 0.5) / 16.0
-        sum += 2.0 * c / 16.0 * (1.0 - l.thrown(coat, l.gloss, c).x)
-        whole += 2.0 * c / 16.0 * l.thrown(sc.V3.splat(1.0), 1.0, c).x
+        sum += 2.0 * c / 16.0 * (1.0 - l.thrown_scalar(coat, l.gloss, c))
+        whole += 2.0 * c / 16.0 * l.thrown_scalar(1.0, 1.0, c)
     }
-    Look { kept: sum, whole, ..l }
+    let out = Look { kept: sum, whole, inv_kept: 1.0 / sc.greater(sum, 1e-9), inv_caught: 1.0 / (PI * sc.greater(1.0 - whole, 1e-6)), ..l }
+    out.refresh()
 }
+
+priv fn make_linear_u8() -> [f64; 256] {
+    let t: [f64; 256] = [0.0; 256]
+    for i in 0..256u64 { t[i] = to_linear(i.to_f64() / 255.0) }
+    t
+}
+/// Exact sRGB byte (0..255) to linear light LUT, avoiding `pow` inside texture sampling.
+const LINEAR_U8: [f64; 256] = make_linear_u8()
+@inline(always) fn linear_byte(b: u8) -> f64 { LINEAR_U8[b.to_u64()] }
+
 /// From a display colour value to an amount of light.
 pub fn to_linear(c: f64) -> f64 { if c <= 0.04045 { sc.greater(c, 0.0) / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
 /// And back.
@@ -87,14 +115,14 @@ pub fn to_display(c: f64) -> f64 { if c <= 0.0031308 { sc.greater(c, 0.0) * 12.9
 /// Pairs are not left to chance: over the paths of a pixel they are spread evenly, which leaves much less grain. `pixel` names the
 /// pattern, `path` the place in it, and `pairs` counts the pairs of this path.
 struct Dice { priv s: u64, priv pixel: u64 = 0, priv path: u64 = 0, priv pairs: u64 = 0 }
-@overflow(wrap) fn dice(a: u64, b: u64) -> Dice {
+@inline(always) @overflow(wrap) fn dice(a: u64, b: u64) -> Dice {
     let h = (a * 0x9E3779B97F4A7C15) ^ (b * 0xD6E8FEB86659FD93 + 0x632BE59BD9B4E019)
     h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
     h = (h ^ (h >> 27)) * 0x94D049BB133111EB
     Dice { s: h ^ (h >> 31) }
 }
-fn Dice.roll(mut d: Dice) -> f64 { (d.whole() >> 11).to_f64() / 9007199254740992.0 }
-@overflow(wrap) fn Dice.whole(mut d: Dice) -> u64 {
+@inline(always) fn Dice.roll(mut d: Dice) -> f64 { (d.whole() >> 11).to_f64() * (1.0 / 9007199254740992.0) }
+@inline(always) @overflow(wrap) fn Dice.whole(mut d: Dice) -> u64 {
     d.s = d.s + 0x9E3779B97F4A7C15
     let z = d.s
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
@@ -103,23 +131,27 @@ fn Dice.roll(mut d: Dice) -> f64 { (d.whole() >> 11).to_f64() / 9007199254740992
 }
 
 /// Begin the next path of a pixel.
-fn Dice.start(mut d: Dice, pixel: u64, path: u64) { d.pixel = pixel; d.path = path; d.pairs = 0 }
+@inline(always) fn Dice.start(mut d: Dice, pixel: u64, path: u64) { d.pixel = pixel; d.path = path; d.pairs = 0 }
 /// Two numbers that belong together, such as a place on a lamp.
 /// These are Sobol points, shuffled after Burley (2020): 16 paths in a row reach each cell of a 4 by 4 grid once, and every pair of
 /// a path has its own order, so that all places in the pixel meet all places on the lamp.
-fn Dice.pair(mut d: Dice) -> (f64, f64) {
+@inline fn Dice.pair(mut d: Dice) -> (f64, f64) {
     // The two halves of the paths know nothing of each other, so that one can still judge the grain of the other.
     let own = dice(d.pixel, 2 * d.pairs + (d.path & 1) + 1)
     d.pairs += 1
     let (order, sides) = (own.whole(), own.whole())
-    let n = turned(shuffled(turned(d.path / 2), order & 0xFFFFFFFF))
+    let n = turned(shuffled(turned(d.path >> 1), order & 0xFFFFFFFF))
     let across = n
-    for (step, low) in [(16u64, 0x0000FFFFu64), (8, 0x00FF00FF), (4, 0x0F0F0F0F), (2, 0x33333333), (1, 0x55555555)] { across ^= (across >> step) & low }
-    let part: fn(u64) -> f64 = { x => turned(x).to_f64() / 4294967296.0 }
-    (part(shuffled(n, sides & 0xFFFFFFFF)), part(shuffled(across, sides >> 32)))
+    across = across ^ ((across >> 16) & 0x0000FFFF)
+    across = across ^ ((across >> 8) & 0x00FF00FF)
+    across = across ^ ((across >> 4) & 0x0F0F0F0F)
+    across = across ^ ((across >> 2) & 0x33333333)
+    across = across ^ ((across >> 1) & 0x55555555)
+    let inv32 = 1.0 / 4294967296.0
+    (turned(shuffled(n, sides & 0xFFFFFFFF)).to_f64() * inv32, turned(shuffled(across, sides >> 32)).to_f64() * inv32)
 }
 /// The last 32 bits of `x` in the opposite order.
-priv fn turned(x: u64) -> u64 {
+@inline(always) priv fn turned(x: u64) -> u64 {
     let x = ((x & 0x55555555) << 1) | ((x >> 1) & 0x55555555)
     x = ((x & 0x33333333) << 2) | ((x >> 2) & 0x33333333)
     x = ((x & 0x0F0F0F0F) << 4) | ((x >> 4) & 0x0F0F0F0F)
@@ -127,7 +159,7 @@ priv fn turned(x: u64) -> u64 {
     ((x & 0xFFFF) << 16) | (x >> 16)
 }
 /// Flip each of 32 bits by chance, in a way that hangs only on the bits below it.
-@overflow(wrap) priv fn shuffled(x: u64, by: u64) -> u64 {
+@inline(always) @overflow(wrap) priv fn shuffled(x: u64, by: u64) -> u64 {
     let x = x ^ (x * 0x3D20ADEA)
     x = (x + by) * ((by >> 16) | 1)
     x = x ^ (x * 0x05526C56)
@@ -136,7 +168,7 @@ priv fn turned(x: u64) -> u64 {
 }
 
 /// Two directions square to `n` and to each other.
-fn frame_of(n: sc.V3) -> (sc.V3, sc.V3) {
+@inline fn frame_of(n: sc.V3) -> (sc.V3, sc.V3) {
     let s = if n.z >= 0.0 { 1.0 } else { -1.0 }
     let a = -1.0 / (s + n.z)
     let b = n.x * n.y * a
@@ -146,33 +178,48 @@ fn frame_of(n: sc.V3) -> (sc.V3, sc.V3) {
 // Everything below works in the surface's own frame, where the surface faces +z.
 
 priv const PI: f64 = 3.141592653589793
-priv fn spread_of(h: sc.V3, a: f64) -> f64 {
-    let k = h.z * h.z * (a * a - 1.0) + 1.0
-    a * a / (PI * k * k)
+priv const INV_PI: f64 = 1.0 / 3.141592653589793
+@inline(always) priv fn spread_of(h: sc.V3, a2: f64) -> f64 {
+    let k = h.z * h.z * (a2 - 1.0) + 1.0
+    a2 / (PI * k * k)
 }
-priv fn shade_one(v: sc.V3, a: f64) -> f64 { 2.0 * v.z / (v.z + std.f64.sqrt(a * a + (1.0 - a * a) * v.z * v.z)) }
+@inline(always) priv fn shade_one(v: sc.V3, a: f64) -> f64 {
+    let a2 = a * a
+    2.0 * v.z / (v.z + std.f64.sqrt(a2 + (1.0 - a2) * v.z * v.z))
+}
 /// How much light a polished surface throws back, by angle: `f0` straight on and `rim` of white edge on.
-fn mirror_part(f0: sc.V3, rim: f64, c: f64) -> sc.V3 {
+@inline(always) fn mirror_part(f0: sc.V3, rim: f64, c: f64) -> sc.V3 {
     let m = 1.0 - sc.within(c, 0.0, 1.0)
-    let k = m * m * m * m * m
+    let m2 = m * m
+    let k = m2 * m2 * m
     f0.add(sc.V3.splat(rim).sub(f0).scale(k))
 }
-fn bright(c: sc.V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+@inline(always) fn bright(c: sc.V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
 
-fn Look.coat(l: Look) -> f64 {
+@inline(always) fn Look.coat(l: Look) -> f64 {
     let r = (l.ior - 1.0) / (l.ior + 1.0)
     r * r * l.gloss
 }
 /// How much it throws back edge on.
-fn Look.rim(l: Look) -> f64 { l.gloss + (1.0 - l.gloss) * l.metal }
-fn Look.base(l: Look) -> sc.V3 { sc.V3.splat(l.coat()).lerp(l.color, l.metal) }
-/// How much of the light the shiny part throws back in all, seen from an angle with cosine `c`.
-priv fn Look.thrown(l: Look, f0: sc.V3, rim: f64, c: f64) -> sc.V3 {
+@inline(always) fn Look.rim(l: Look) -> f64 { l.gloss + (1.0 - l.gloss) * l.metal }
+@inline(always) fn Look.base(l: Look) -> sc.V3 { l.base_v }
+/// Scalar version of `thrown` when `f0` is uniform across channels (avoids 3-channel V3 math).
+@inline(always) priv fn Look.thrown_scalar(l: Look, f0: f64, rim: f64, c: f64) -> f64 {
     let at = std.f64.sqrt(sc.within(c, 0.0, 1.0)) * 15.0
     let i = std.num.min(at.to_u64(), 14)
     let f = at - i.to_f64()
-    let own = l.mirror[i] * (1.0 - f) + l.mirror[i + 1] * f
-    f0.scale(own).add(sc.V3.splat(rim * (l.edge[i] * (1.0 - f) + l.edge[i + 1] * f)))
+    let own = l.mirror[i] + (l.mirror[i + 1] - l.mirror[i]) * f
+    let ed = l.edge[i] + (l.edge[i + 1] - l.edge[i]) * f
+    f0 * own + rim * ed
+}
+/// How much of the light the shiny part throws back in all, seen from an angle with cosine `c`.
+@inline(always) priv fn Look.thrown(l: Look, f0: sc.V3, rim: f64, c: f64) -> sc.V3 {
+    let at = std.f64.sqrt(sc.within(c, 0.0, 1.0)) * 15.0
+    let i = std.num.min(at.to_u64(), 14)
+    let f = at - i.to_f64()
+    let own = l.mirror[i] + (l.mirror[i + 1] - l.mirror[i]) * f
+    let ed = rim * (l.edge[i] + (l.edge[i + 1] - l.edge[i]) * f)
+    sc.v3(f0.x * own + ed, f0.y * own + ed, f0.z * own + ed)
 }
 /// What is left of light that bounced about between facets of this colour.
 priv fn Look.many(l: Look, f0: sc.V3, rim: f64) -> sc.V3 {
@@ -183,40 +230,38 @@ priv fn Look.many(l: Look, f0: sc.V3, rim: f64) -> sc.V3 {
     sc.v3(one(f0.x, rim, l.whole), one(f0.y, rim, l.whole), one(f0.z, rim, l.whole))
 }
 /// Share of random bounces that try the shiny part.
-fn Look.shiny_share(l: Look, v: sc.V3) -> f64 {
-    let s = bright(l.thrown(l.base(), l.rim(), v.z))
+@inline fn Look.shiny_share(l: Look, v: sc.V3) -> f64 {
+    let s = bright(l.thrown(l.base_v, l.rim_v, v.z))
     let d = bright(l.color) * (1.0 - l.metal) * (1.0 - s)
     if s + d <= 0.0 { 1.0 } else { sc.within(s / (s + d), if l.metal >= 1.0 { 1.0 } else { 0.1 }, if d <= 0.0 { 1.0 } else { 0.95 }) }
 }
 /// Light sent from `i` towards `v`, times the cosine at `i`; and how likely `Look.bounce` is to pick `i`.
-fn Look.sends(l: Look, v: sc.V3, i: sc.V3) -> (sc.V3, f64) {
+@inline fn Look.sends(l: Look, v: sc.V3, i: sc.V3) -> (sc.V3, f64) {
     if i.z <= 0.0 || v.z <= 0.0 { return (sc.ZERO, 0.0) }
     let h = v.add(i).normalized()
-    let d = spread_of(h, l.alpha)
+    let a2 = l.alpha * l.alpha
+    let d = spread_of(h, a2)
     let (gv, gi) = (shade_one(v, l.alpha), shade_one(i, l.alpha))
     if l.frosted {
         let odds = d * gv / (4.0 * v.z)
         return (l.glint(v.dot(h), 1.0 / l.ior).scale(odds), odds)
     }
-    let f = mirror_part(l.base(), l.rim(), v.dot(h))
+    let f = mirror_part(l.base_v, l.rim_v, v.dot(h))
     let one = d * gv * gi / (4.0 * v.z)
     // Light that gets caught between rough facets comes out evenly after a few more bounces, tinted each time
     // (Kulla and Conty 2017).
-    let coat = sc.V3.splat(l.coat())
-    let white = sc.V3.splat(1.0)
-    let caught = (1.0 - l.thrown(white, 1.0, v.z).x) * (1.0 - l.thrown(white, 1.0, i.z).x) / (PI * sc.greater(1.0 - l.whole, 1e-6))
-    let again = l.many(coat, l.gloss).lerp(l.many(l.color, 1.0), l.metal).scale(caught * i.z)
-    let shiny = f.scale(one).add(again)
+    let caught = (1.0 - l.thrown_scalar(1.0, 1.0, v.z)) * (1.0 - l.thrown_scalar(1.0, 1.0, i.z)) * l.inv_caught
+    let shiny = f.scale(one).add_scaled(l.many_mix, caught * i.z)
     // What the coat throws back never reaches the colour below. Written the same for both directions.
-    let through = (1.0 - l.thrown(coat, l.gloss, v.z).x) * (1.0 - l.thrown(coat, l.gloss, i.z).x) / l.kept
-    let flat = l.color.scale((1.0 - l.metal) * through * i.z / PI)
+    let through = (1.0 - l.thrown_scalar(l.coat_v, l.gloss, v.z)) * (1.0 - l.thrown_scalar(l.coat_v, l.gloss, i.z)) * l.inv_kept
     let share = l.shiny_share(v)
     // What soaks in comes out somewhere else.
     if l.soaks { return (shiny, share * d * gv / (4.0 * v.z)) }
-    (shiny.add(flat), share * d * gv / (4.0 * v.z) + (1.0 - share) * i.z / PI)
+    let flat_k = (1.0 - l.metal) * through * i.z * INV_PI
+    (shiny.add_scaled(l.color, flat_k), share * d * gv / (4.0 * v.z) + (1.0 - share) * i.z * INV_PI)
 }
 /// The direction of a tiny facet among those that can be seen from `v`, chosen by two numbers from 0 to 1.
-fn Look.facet(l: Look, v: sc.V3, a: f64, b: f64) -> sc.V3 {
+@inline fn Look.facet(l: Look, v: sc.V3, a: f64, b: f64) -> sc.V3 {
     let w = sc.v3(l.alpha * v.x, l.alpha * v.y, v.z).normalized()
     let len = w.x * w.x + w.y * w.y
     let t1 = if len > 0.0 { sc.v3(-w.y, w.x, 0.0).scale(1.0 / std.f64.sqrt(len)) } else { sc.AXIS_X }
@@ -230,7 +275,7 @@ fn Look.facet(l: Look, v: sc.V3, a: f64, b: f64) -> sc.V3 {
     sc.v3(l.alpha * n.x, l.alpha * n.y, sc.greater(n.z, 1e-9)).normalized()
 }
 /// Pick a direction, mostly where much light comes from. `None` means the light soaked in.
-fn Look.bounce(l: Look, v: sc.V3, mut dice: Dice) -> Option<sc.V3> {
+@inline fn Look.bounce(l: Look, v: sc.V3, mut dice: Dice) -> Option<sc.V3> {
     let (a, b) = dice.pair()
     if dice.roll() < l.shiny_share(v) {
         let h = l.facet(v, a, b)
@@ -240,16 +285,16 @@ fn Look.bounce(l: Look, v: sc.V3, mut dice: Dice) -> Option<sc.V3> {
     .Some(spray(a, b))
 }
 /// A direction around +z as a matt surface spreads light, chosen by two numbers from 0 to 1.
-fn spray(a: f64, b: f64) -> sc.V3 {
+@inline fn spray(a: f64, b: f64) -> sc.V3 {
     let r = std.f64.sqrt(a)
     let phi = 2.0 * PI * b
     sc.v3(r * std.f64.cos(phi), r * std.f64.sin(phi), std.f64.sqrt(sc.greater(1.0 - a, 0.0)))
 }
 /// Any direction, all equally likely.
-fn any_way(a: f64, b: f64) -> sc.V3 {
+@inline fn any_way(a: f64, b: f64) -> sc.V3 {
     let z = 1.0 - 2.0 * a
     let r = std.f64.sqrt(sc.greater(1.0 - z * z, 0.0))
     sc.v3(r * std.f64.cos(2.0 * PI * b), r * std.f64.sin(2.0 * PI * b), z)
 }
 /// The share of light that gets through the coat, seen from an angle with cosine `c`.
-fn Look.let_in(l: Look, c: f64) -> f64 { (1.0 - l.thrown(sc.V3.splat(l.coat()), l.gloss, c).x) * (1.0 - l.metal) }
+@inline fn Look.let_in(l: Look, c: f64) -> f64 { (1.0 - l.thrown_scalar(l.coat_v, l.gloss, c)) * (1.0 - l.metal) }

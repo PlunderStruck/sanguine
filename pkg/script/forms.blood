@@ -12,63 +12,80 @@ fn Stage.op_sheet(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tas
     let within_val = if has_within { a.num("within")? } else { -1.0 }
     if !is_smooth && has_within { fail sc.lang.bad("${a.ctx}: within= is for a smooth surface; add smooth=true") }
     let (given, steps, shift) = (grid.clone(), if is_smooth { a.count("steps")? } else { 1u64 }, a.num("shift")?)
-    let cache_key = ""
-    if is_smooth {
-        let h = 0xcbf29ce484222325u64
-        h = hash_u64(h, if wrap { 1 } else { 0 })
-        h = hash_u64(h, if is_open { 2 } else { 0 })
-        h = hash_u64(h, if has_within { 4 } else { 0 })
-        h = hash_u64(h, steps)
-        h = hash_f64(h, thickness)
-        h = hash_f64(h, shift)
-        h = hash_f64(h, within_val)
-        h = hash_u64(h, given.len())
-        for row in given {
-            h = hash_u64(h, row.len())
-            for pt in row { h = hash_v3(h, pt) }
-        }
-        cache_key = "sheet:$h"
-        if st.cache_get(cache_key, op) is .Some((cached, note_opt)) {
-            if note_opt is .Some(note) {
-                if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
-            }
-            return st.placed(a, op, move cached)?
-        }
+    let stays = !a.has("at") && !a.has("rot") && !a.has("z0")
+
+    // Hash the base control grid + smoothing settings (shared across shift/thickness variants on the same grid).
+    let gh = 0xcbf29ce484222325u64
+    gh = hash_u64(gh, if wrap { 1 } else { 0 })
+    gh = hash_u64(gh, if is_smooth { 2 } else { 0 })
+    gh = hash_u64(gh, if has_within { 4 } else { 0 })
+    gh = hash_u64(gh, steps)
+    gh = hash_f64(gh, within_val)
+    gh = hash_u64(gh, given.len())
+    for row in given {
+        gh = hash_u64(gh, row.len())
+        for pt in row { gh = hash_v3(gh, pt) }
     }
-    let grid = grid.clone()
-    let round: Option<sc.prim.Creases> = .None
-    let cached_note: Option<str> = .None
-    if is_smooth {
-        if has_within {
-            let fair = said(try sc.prim.fair_grid(given, within_val, wrap))?
-            // Many parts are often cut from one sheet. What is said of it is said once.
-            let note = evened(within_val, fair, given)
-            cached_note = .Some(note.clone())
+    let grid_key = "grid:$gh"
+    let sh = hash_f64(hash_f64(hash_u64(gh, if is_open { 8 } else { 0 }), thickness), shift)
+    let cache_key = "sheet:$sh"
+
+    if st.cache_get(cache_key, op) is .Some((cached, note_opt)) {
+        if note_opt is .Some(note) {
             if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
-            grid = fair.grid.clone()
-        } else {
-            let slid = sc.prim.slid_points(given, wrap)
-            if !slid.is_empty() {
-                let note = swinging(slid, given)
-                cached_note = .Some(note.clone())
-                if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
-            }
         }
-        round = .Some(sc.prim.creases_of(grid, steps, wrap))
-        grid = said(try sc.prim.smooth_grid(grid, steps, wrap))?
+        if !is_open && st.sheet_traces.len() < 256 {
+            st.sheet_traces.push(SheetTrace { line: line_of(a), stays, cache_key, given: move given, is_smooth, has_within, within_val, steps, shift, thickness, wrap })
+        }
+        return st.placed(a, op, move cached)?
     }
-    let level = grid.clone()
-    if shift != 0.0 { grid = said(try sc.prim.shifted_grid(grid, shift, wrap))? }
-    let m = if is_open { said(try sc.prim.sheet_open(grid, wrap, op, round))? } else {
-        said(try sc.prim.sheet(level, thickness, wrap, op, round, shift))?
+
+    let (level, round, cached_note) = st.smoothed_grid_for(grid_key, given, is_smooth, has_within, within_val, steps, wrap)?
+    if cached_note is .Some(note) {
+        if !st.evened.contains(note) { st.evened.insert(note.clone(), true); st.scene.notes.push("${line_of(a)}: $note") }
     }
-    if !is_open {
+    let m = if is_open {
+        let open_grid = if shift != 0.0 { said(try sc.prim.shifted_grid(level, shift, wrap))? } else { move level }
+        said(try sc.prim.sheet_open(open_grid, wrap, op, round))?
+    } else {
+        let out = said(try sc.prim.sheet(level, thickness, wrap, op, round, shift))?
         // Its thickness was given, so a check need not doubt it.
-        said(try m.add_intent("sheet"))?
-        st.look_for_folds(a, m, given, grid, Bent { grid: move level, shift, thickness, wrap })
+        said(try out.add_intent("sheet"))?
+        move out
     }
-    if !cache_key.is_empty() && st.crossings.is_empty() { st.cache_put(cache_key, m, cached_note) }
+    if is_smooth || m.faces.len() >= 64 { st.cache_put(cache_key, m, cached_note) }
+    if !is_open && st.sheet_traces.len() < 256 {
+        st.sheet_traces.push(SheetTrace { line: line_of(a), stays, cache_key, given: move given, is_smooth, has_within, within_val, steps, shift, thickness, wrap })
+    }
     st.placed(a, op, move m)?
+}
+/// Compute (or retrieve from pure `grid_cache`) the faired/smoothed base grid, crease masks, and note.
+priv fn Stage.smoothed_grid_for(
+    mut st: Stage, grid_key: str, given: [Vec<sc.V3>], is_smooth: bool, has_within: bool, within_val: f64, steps: u64, wrap: bool,
+) -> (Vec<Vec<sc.V3>>, Option<sc.prim.Creases>, Option<str>) fails { sc.lang.Error } {
+    if !is_smooth { return ([row.clone() for row in given], .None, .None) }
+    if st.grid_cache.lookup(grid_key) is .Some(sg) {
+        return (sg.grid.clone(), .Some(sg.round.clone()), sg.note.clone())
+    }
+    let grid = [row.clone() for row in given]
+    let cached_note: Option<str> = .None
+    if has_within {
+        let fair = said(try sc.prim.fair_grid(given, within_val, wrap))?
+        // Many parts are often cut from one sheet. What is said of it is said once.
+        cached_note = .Some(evened(within_val, fair, given))
+        grid = fair.grid.clone()
+    } else {
+        let slid = sc.prim.slid_points(given, wrap)
+        if !slid.is_empty() { cached_note = .Some(swinging(slid, given)) }
+    }
+    let round = sc.prim.creases_of(grid, steps, wrap)
+    grid = said(try sc.prim.smooth_grid(grid, steps, wrap))?
+    if st.grid_cache.len() >= 128 {
+        let existing = st.grid_cache.keys()
+        for di in 0..std.num.min(32u64, existing.len()) { let _ = st.grid_cache.remove(existing[di]) }
+    }
+    st.grid_cache.insert(grid_key.clone(), SmoothedGrid { grid: grid.clone(), round: round.clone(), note: cached_note.clone() })
+    (move grid, .Some(move round), move cached_note)
 }
 /// How far a sheet passes beside its points, and which of them seem wrong.
 priv fn evened(limit: f64, fair: sc.prim.Fair, given: [Vec<sc.V3>]) -> str {
@@ -115,12 +132,44 @@ priv fn Bent.advice(b: Bent) -> str needs { std.tasks.Tasks } {
     }
     "Rows or points there are out of order, since even a very thin sheet runs through itself"
 }
+/// Lazily inspect sheets built during this run for self-intersection causes (invoked only on strict failure).
+fn Stage.resolve_sheet_crossings(mut st: Stage) needs { std.tasks.Tasks } {
+    if st.sheet_traces.is_empty() || st.crossings.len() >= CAUSES { return }
+    let traces = std.mem.take(mut st.sheet_traces)
+    for tr in traces {
+        if st.crossings.len() >= CAUSES { break }
+        let gh = 0xcbf29ce484222325u64
+        gh = hash_u64(gh, if tr.wrap { 1 } else { 0 })
+        gh = hash_u64(gh, if tr.is_smooth { 2 } else { 0 })
+        gh = hash_u64(gh, if tr.has_within { 4 } else { 0 })
+        gh = hash_u64(gh, tr.steps)
+        gh = hash_f64(gh, tr.within_val)
+        gh = hash_u64(gh, tr.given.len())
+        for row in tr.given {
+            gh = hash_u64(gh, row.len())
+            for pt in row { gh = hash_v3(gh, pt) }
+        }
+        let grid_key = "grid:$gh"
+        let built_mesh: Option<sc.Mesh> = if st.cache_get(tr.cache_key, 0) is .Some((cm, _)) {
+            .Some(move cm)
+        } else {
+            let .Ok((lvl, rnd, _)) = (try st.smoothed_grid_for(grid_key, tr.given, tr.is_smooth, tr.has_within, tr.within_val, tr.steps, tr.wrap)) else { continue }
+            match try sc.prim.sheet(lvl, tr.thickness, tr.wrap, 0, rnd, tr.shift) { .Ok(ms) => .Some(move ms), .Err(_) => .None }
+        }
+        let .Some(m) = built_mesh else { continue }
+        let (.Overlap, .Some(first)) = sc.check.check_self_intersections_with_witness(m, sc.check.SELF_INTERSECTION_BUDGET) else { continue }
+        if !first.is_finite() { continue }
+        let .Ok((level, _, _)) = (try st.smoothed_grid_for(grid_key, tr.given, tr.is_smooth, tr.has_within, tr.within_val, tr.steps, tr.wrap)) else { continue }
+        let moved = if tr.shift != 0.0 {
+            match try sc.prim.shifted_grid(level, tr.shift, tr.wrap) { .Ok(g) => move g, .Err(_) => level.clone() }
+        } else { level.clone() }
+        st.record_fold_cause(tr.line, tr.stays, m, tr.given, moved, Bent { grid: move level, shift: tr.shift, thickness: tr.thickness, wrap: tr.wrap }, first)
+    }
+}
 /// Say where in the grid of the script a sheet passes through itself, and what would mend it. `moved` is the surface in the
 /// middle of the sheet, which may have more points between those of `grid`.
-priv fn Stage.look_for_folds(mut st: Stage, a: sc.lang.Args, m: sc.Mesh, grid: [Vec<sc.V3>], moved: [Vec<sc.V3>], bent: Bent) needs { std.tasks.Tasks } {
+priv fn Stage.record_fold_cause(mut st: Stage, line: str, stays: bool, m: sc.Mesh, grid: [Vec<sc.V3>], moved: [Vec<sc.V3>], bent: Bent, first: sc.V3) needs { std.tasks.Tasks } {
     if st.crossings.len() >= CAUSES { return }
-    let (.Overlap, .Some(first)) = sc.check.check_self_intersections_with_witness(m, sc.check.SELF_INTERSECTION_BUDGET) else { return }
-    if !first.is_finite() { return }
     let found: Vec<sc.V3> = [first]
     if m.faces.len() <= 20_000 {
         let corners: Vec<[u32; 3]> = []
@@ -151,10 +200,8 @@ priv fn Stage.look_for_folds(mut st: Stage, a: sc.lang.Args, m: sc.Mesh, grid: [
     let more = std.text.join(["point ${h.2} of row ${h.1}, ${spot(grid[h.1][h.2])}" for h in hits[1..std.num.min(hits.len(), 8)]], "; ")
     let rest = if hits.len() > 8 { "; and ${hits.len() - 8} more" } else { "" }
     let others = if hits.len() > 1 { ". Also near $more$rest" } else { "" }
-    // A sheet that is turned or put elsewhere right away does not keep its places.
-    let stays = !a.has("at") && !a.has("rot") && !a.has("z0")
-    let text = "${line_of(a)}: the sheet passes through itself at ${spot(p)}, nearest to point $c of row $r, ${spot(grid[r][c])}$others; all counted from 0. ${bent.advice()}"
-    st.crossings.push(Cause { line: line_of(a), text, places: if stays { found } else { [] }, reach: std.f64.max(4.0 * bent.thickness, 0.05 * m.aabb().size().len()) })
+    let text = "$line: the sheet passes through itself at ${spot(p)}, nearest to point $c of row $r, ${spot(grid[r][c])}$others; all counted from 0. ${bent.advice()}"
+    st.crossings.push(Cause { line: line.clone(), text, places: if stays { found } else { [] }, reach: std.f64.max(4.0 * bent.thickness, 0.05 * m.aabb().size().len()) })
 }
 fn Stage.op_nurbs_surface(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
     let op = st.scene.next_op()
@@ -196,11 +243,27 @@ fn Stage.op_text3d(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.sy
     let text = a.text("text")?
     let size = a.num("size")?
     let depth = a.num("depth")?
-    let m = if a.has("font") {
+    let th = hash_f64(hash_f64(hash_str(0xcbf29ce484222325u64, text), size), depth)
+    if a.has("font") {
         let path = a.text("font")?.to_owned()
-        let font = said(try st.scene.read_sandboxed_asset_bytes(path))?
-        said(try sc.prim.text_3d_ttf(text, font.view_of(), size, depth, op))?
-    } else { said(try sc.prim.text_3d(text, size, depth, op))? }
+        let (font_bytes, fh) = if st.font_cache.lookup(path) is .Some(pair) {
+            pair
+        } else {
+            let bytes = said(try st.scene.read_sandboxed_asset_bytes(path))?.into_vec()
+            let h = hash_bytes(0xcbf29ce484222325u64, bytes.view_of())
+            st.font_cache.insert(path.clone(), (bytes.clone(), h))
+            (move bytes, h)
+        }
+        let tkey = "text3d:${hash_u64(hash_u64(th, 1), fh)}"
+        if st.cache_get(tkey, op) is .Some((cached, _)) { return st.placed(a, op, move cached)? }
+        let m = said(try sc.prim.text_3d_ttf(text, font_bytes.view_of(), size, depth, op))?
+        st.cache_put(tkey, m, .None)
+        return st.placed(a, op, move m)?
+    }
+    let tkey = "text3d:${hash_u64(th, 0)}"
+    if st.cache_get(tkey, op) is .Some((cached, _)) { return st.placed(a, op, move cached)? }
+    let m = said(try sc.prim.text_3d(text, size, depth, op))?
+    st.cache_put(tkey, m, .None)
     st.placed(a, op, move m)?
 }
 fn Stage.op_gear(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.tasks.Tasks } fails { sc.lang.Error } {
@@ -322,7 +385,7 @@ fn Stage.op_beam(mut st: Stage, a: sc.lang.Args) -> sc.lang.Val needs { std.task
         .None
     }
     if a.has("on") {
-        for id in a.meshes("on")?.view_of() { bmh = hash_u64(bmh, hash_mesh(st.scene.held(id))) }
+        for id in a.meshes("on")?.view_of() { bmh = hash_u64(bmh, st.hash_held(id)) }
     }
     let bmkey = "beam:$bmh"
     if st.cache_get(bmkey, op) is .Some((cached, note)) {

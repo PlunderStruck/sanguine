@@ -1,156 +1,730 @@
 namespace sc.bvh
 
 /// Triangles arranged for asking about very many rays, as a picture needs. Asking allocates nothing.
-pub struct Rays { priv nodes: Vec<Pair>, priv tris: Vec<Wedge> }
+/// Uses an 8-wide SIMD BVH (`OctNode`) over exact 4-wide `f64` leaf triangles (`Wedge4`).
+pub struct Rays {
+    priv nodes: Vec<OctNode>
+    priv wedges: Vec<Wedge4>
+    priv origin: sc.V3
+    priv root_box: sc.Aabb
+}
 
-/// Two boxes side by side, so that one memory read decides about both. A positive `count` means the box holds
-/// triangles from `first`; 0 means `first` is another pair.
-@derive(Copy) struct Pair { lo: [[f32; 3]; 2], hi: [[f32; 3]; 2], first: [u32; 2], count: [u32; 2] }
-/// A corner, the two sides from it, and the triangle's number in the list it came from.
-@derive(Copy) priv struct Wedge { a: sc.V3, e1: sc.V3, e2: sc.V3, id: u32 }
+/// High-throughput ray BVH for path tracing: 8-wide SIMD `OctNode`s over origin-shifted 8-wide SIMD
+/// `f32` leaf triangles (`Wedge8`) with opaque/glass bitmasks and `skip_tri` self-hit suppression.
+pub struct FastRays {
+    priv nodes: Vec<OctNode>
+    priv wedges: Vec<Wedge8>
+    priv origin: sc.V3
+    priv root_box: sc.Aabb
+}
+
+/// Eight child AABBs stored SoA relative to `origin` so one `f32x8` pass tests all 8 children.
+/// A non-zero `count[k]` means slot `k` is a leaf pointing to `wedges[first[k]]`; 0 means child node `first[k]`.
+@derive(Copy) struct OctNode {
+    lo_x: [f32; 8], lo_y: [f32; 8], lo_z: [f32; 8]
+    hi_x: [f32; 8], hi_y: [f32; 8], hi_z: [f32; 8]
+    first: [u32; 8], count: [u32; 8]
+    valid: u8
+}
+
+/// Four exact `f64` triangles packed SoA for 4-wide SIMD Möller–Trumbore intersection.
+@derive(Copy) priv struct Wedge4 {
+    ax: [f64; 4], ay: [f64; 4], az: [f64; 4]
+    e1x: [f64; 4], e1y: [f64; 4], e1z: [f64; 4]
+    e2x: [f64; 4], e2y: [f64; 4], e2z: [f64; 4]
+    id: [u32; 4]
+    valid: u8
+}
+
+/// Eight origin-shifted `f32` triangles packed SoA for 8-wide SIMD Möller–Trumbore intersection.
+/// `opaque` has bit `k` set when lane `k` is valid and opaque (not clear/transmissive/faded).
+@derive(Copy) priv struct Wedge8 {
+    ax: [f32; 8], ay: [f32; 8], az: [f32; 8]
+    e1x: [f32; 8], e1y: [f32; 8], e1z: [f32; 8]
+    e2x: [f32; 8], e2y: [f32; 8], e2z: [f32; 8]
+    id: [u32; 8]
+    valid: u8
+    opaque: u8
+}
 
 /// Where a ray lands: distance in units of its direction, triangle number, and the weights of the 2nd and 3rd corner.
 @derive(Copy, Show) pub struct Land { pub t: f64, pub tri: u32, pub u: f64, pub v: f64 }
 
+priv fn empty_oct() -> OctNode {
+    OctNode {
+        lo_x: [0.0; 8], lo_y: [0.0; 8], lo_z: [0.0; 8]
+        hi_x: [0.0; 8], hi_y: [0.0; 8], hi_z: [0.0; 8]
+        first: [0; 8], count: [0; 8], valid: 0
+    }
+}
+
+priv fn down_rel(v: f64, eps: f64) -> f32 { (v - std.f64.max(std.f64.abs(v) * 5e-7, eps)).to_f32() }
+priv fn up_rel(v: f64, eps: f64) -> f32 { (v + std.f64.max(std.f64.abs(v) * 5e-7, eps)).to_f32() }
+
+/// Count total triangles in the subtree rooted at every node of `t`.
+priv fn subtree_counts(t: Tree) -> Vec<u32> {
+    let n = t.nodes.len()
+    let counts: Vec<u32> = Vec.filled(n, 0)
+    if n == 0 { return counts }
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let stack: Vec<u32> = [0]
+    while stack.try_pop() is .Some(u) {
+        order.push(u)
+        let node = t.nodes[u.to_u64()]
+        if node.count == 0 {
+            stack.push(node.first)
+            stack.push(node.first + 1)
+        }
+    }
+    let idx = order.len()
+    while idx > 0 {
+        idx -= 1
+        let u = order[idx].to_u64()
+        let node = t.nodes[u]
+        counts[u] = if node.count > 0 { node.count } else { counts[node.first.to_u64()] + counts[node.first.to_u64() + 1] }
+    }
+    counts
+}
+
+/// Collect all triangle item indices in the subtree rooted at `root`.
+priv fn collect_items(t: Tree, root: u32, mut out: Vec<u32>) {
+    out.clear()
+    let stack: Vec<u32> = [root]
+    while stack.try_pop() is .Some(u) {
+        let node = t.nodes[u.to_u64()]
+        if node.count > 0 {
+            for i in node.first.to_u64()..(node.first + node.count).to_u64() { out.push(t.items[i]) }
+        } else {
+            stack.push(node.first + 1)
+            stack.push(node.first)
+        }
+    }
+}
+
+/// Expand a binary tree node into up to 8 children by greedily splitting the largest-area internal child.
+priv fn expand_oct(t: Tree, counts: [u32], root: u32, max_leaf: u32, mut kids: Vec<u32>) {
+    kids.clear()
+    if counts[root.to_u64()] <= max_leaf {
+        kids.push(root)
+        return
+    }
+    let rn = t.nodes[root.to_u64()]
+    kids.push(rn.first)
+    kids.push(rn.first + 1)
+    while kids.len() < 8 {
+        let best_i = 8u64
+        let best_area = -1.0f64
+        for i in 0..kids.len() {
+            let k = kids[i].to_u64()
+            if counts[k] <= max_leaf { continue }
+            let a = half_area(t.nodes[k].bounds)
+            if a > best_area { best_area = a; best_i = i }
+        }
+        if best_i >= kids.len() { break }
+        let cn = t.nodes[kids[best_i].to_u64()]
+        kids[best_i] = cn.first
+        kids.push(cn.first + 1)
+    }
+}
+
+priv fn pack_wedge4(tris: [[sc.V3; 3]], ids: [u32]) -> Wedge4 {
+    let w = Wedge4 {
+        ax: [0.0; 4], ay: [0.0; 4], az: [0.0; 4]
+        e1x: [0.0; 4], e1y: [0.0; 4], e1z: [0.0; 4]
+        e2x: [0.0; 4], e2y: [0.0; 4], e2z: [0.0; 4]
+        id: [0xFFFFFFFF; 4], valid: 0
+    }
+    for k in 0..ids.len() {
+        let tid = ids[k]
+        let c = tris[tid.to_u64()]
+        let (e1, e2) = (c[1].sub(c[0]), c[2].sub(c[0]))
+        w.ax[k] = c[0].x; w.ay[k] = c[0].y; w.az[k] = c[0].z
+        w.e1x[k] = e1.x; w.e1y[k] = e1.y; w.e1z[k] = e1.z
+        w.e2x[k] = e2.x; w.e2y[k] = e2.y; w.e2z[k] = e2.z
+        w.id[k] = tid
+        w.valid = w.valid | (1u8 << k.to_u8())
+    }
+    w
+}
+
+priv fn pack_wedge8(tris: [[sc.V3; 3]], origin: sc.V3, opaque: [bool], ids: [u32]) -> Wedge8 {
+    let w = Wedge8 {
+        ax: [0.0; 8], ay: [0.0; 8], az: [0.0; 8]
+        e1x: [0.0; 8], e1y: [0.0; 8], e1z: [0.0; 8]
+        e2x: [0.0; 8], e2y: [0.0; 8], e2z: [0.0; 8]
+        id: [0xFFFFFFFF; 8], valid: 0, opaque: 0
+    }
+    for k in 0..ids.len() {
+        let tid = ids[k]
+        let c = tris[tid.to_u64()]
+        let a = c[0].sub(origin)
+        let (e1, e2) = (c[1].sub(c[0]), c[2].sub(c[0]))
+        w.ax[k] = a.x.to_f32(); w.ay[k] = a.y.to_f32(); w.az[k] = a.z.to_f32()
+        w.e1x[k] = e1.x.to_f32(); w.e1y[k] = e1.y.to_f32(); w.e1z[k] = e1.z.to_f32()
+        w.e2x[k] = e2.x.to_f32(); w.e2y[k] = e2.y.to_f32(); w.e2z[k] = e2.z.to_f32()
+        w.id[k] = tid
+        let bit = 1u8 << k.to_u8()
+        w.valid = w.valid | bit
+        if opaque.is_empty() || opaque[tid.to_u64()] { w.opaque = w.opaque | bit }
+    }
+    w
+}
+
 pub fn rays(tris: [[sc.V3; 3]]) -> sc.bvh.Rays {
     let t = sc.bvh.build([sc.Aabb.of(c) for c in tris])
-    let out = sc.bvh.Rays { nodes: [], tris: Vec.with_capacity(tris.len()) }
-    if t.nodes.is_empty() { return out }
-    for id in t.items {
-        let c = tris[id.to_u64()]
-        out.tris.push(Wedge { a: c[0], e1: c[1].sub(c[0]), e2: c[2].sub(c[0]), id })
-    }
-    out.nodes = pairs_of(t)
-    out
-}
-/// The boxes of a tree two by two.
-fn pairs_of(t: Tree) -> Vec<Pair> {
-    let out: Vec<Pair> = []
-    if t.nodes.is_empty() { return out }
-    if t.nodes[0].count > 0 {
-        // A single leaf still needs a pair above it; its partner is an empty box.
-        out.push(pair_of(t.nodes[0], Node { bounds: sc.Aabb.empty(), first: 0, count: 1 }))
-        return out
-    }
-    // Pairs are numbered in the order their branches are met.
+    if t.nodes.is_empty() { return sc.bvh.Rays { nodes: [], wedges: [], origin: sc.ZERO, root_box: sc.Aabb.empty() } }
+    let root_box = t.nodes[0].bounds
+    let origin = if root_box.center().is_finite() { root_box.center() } else { sc.ZERO }
+    let eps = std.f64.max(root_box.size().len(), 1e-6) * 5e-7
+    let counts = subtree_counts(t)
+    let octs: Vec<OctNode> = [empty_oct()]
+    let wedges: Vec<Wedge4> = Vec.with_capacity(tris.len() / 2 + 1)
     let todo: Vec<(u32, u32)> = [(0, 0)]
-    out.push(pair_of(t.nodes[0], t.nodes[0]))
+    let kids: Vec<u32> = Vec.with_capacity(8)
+    let leaf_ids: Vec<u32> = Vec.with_capacity(8)
     while todo.try_pop() is .Some(job) {
-        let at = t.nodes[job.0.to_u64()].first
-        let (a, b) = (t.nodes[at.to_u64()], t.nodes[at.to_u64() + 1])
-        let p = pair_of(a, b)
-        for side in 0..2u64 {
-            if p.count[side] > 0 { continue }
-            p.first[side] = out.len().to_u32()
-            out.push(p)
-            todo.push((at + side.to_u32(), p.first[side]))
+        expand_oct(t, counts, job.0, 4, mut kids)
+        let node = empty_oct()
+        for s in 0..kids.len() {
+            let k = kids[s]
+            let bb = t.nodes[k.to_u64()].bounds
+            node.lo_x[s] = down_rel(bb.min.x - origin.x, eps)
+            node.lo_y[s] = down_rel(bb.min.y - origin.y, eps)
+            node.lo_z[s] = down_rel(bb.min.z - origin.z, eps)
+            node.hi_x[s] = up_rel(bb.max.x - origin.x, eps)
+            node.hi_y[s] = up_rel(bb.max.y - origin.y, eps)
+            node.hi_z[s] = up_rel(bb.max.z - origin.z, eps)
+            node.valid = node.valid | (1u8 << s.to_u8())
+            if counts[k.to_u64()] <= 4 {
+                collect_items(t, k, mut leaf_ids)
+                node.first[s] = wedges.len().to_u32()
+                node.count[s] = 1
+                wedges.push(pack_wedge4(tris, leaf_ids))
+            } else {
+                let child_idx = octs.len().to_u32()
+                octs.push(empty_oct())
+                node.first[s] = child_idx
+                node.count[s] = 0
+                todo.push((k, child_idx))
+            }
         }
-        out[job.1.to_u64()] = p
+        octs[job.1.to_u64()] = node
     }
-    out
+    sc.bvh.Rays { nodes: move octs, wedges: move wedges, origin, root_box }
 }
-priv fn pair_of(a: Node, b: Node) -> Pair {
-    Pair { lo: [down(a.bounds.min), down(b.bounds.min)], hi: [up(a.bounds.max), up(b.bounds.max)], first: [a.first, b.first], count: [a.count, b.count] }
-}
-// Rounding to short numbers may only make a box larger.
-priv fn down(p: sc.V3) -> [f32; 3] { [(p.x - std.f64.abs(p.x) * 2e-7).to_f32(), (p.y - std.f64.abs(p.y) * 2e-7).to_f32(), (p.z - std.f64.abs(p.z) * 2e-7).to_f32()] }
-priv fn up(p: sc.V3) -> [f32; 3] { [(p.x + std.f64.abs(p.x) * 2e-7).to_f32(), (p.y + std.f64.abs(p.y) * 2e-7).to_f32(), (p.z + std.f64.abs(p.z) * 2e-7).to_f32()] }
 
-@derive(Copy) struct Beam { o: [f32; 3], inv: [f32; 3] }
+/// Build an 8-wide SIMD `FastRays` BVH in parallel for path tracing (`Wedge8` `f32x8` leaves).
+/// `opaque[i]` is true when triangle `i` is solid/opaque (false for glass or alpha-faded surfaces).
+pub fn fast_rays(tris: [[sc.V3; 3]], opaque: [bool]) -> sc.bvh.FastRays needs { std.tasks.Tasks } {
+    if tris.is_empty() { return sc.bvh.FastRays { nodes: [], wedges: [], origin: sc.ZERO, root_box: sc.Aabb.empty() } }
+    let boxes: Vec<sc.Aabb> = if tris.len() >= 16384 {
+        let out: Vec<sc.Aabb> = Vec.filled(tris.len(), sc.Aabb.empty())
+        std.tasks.par_for_chunks_mut(mut out, 8192) { k, mut part =>
+            let base = k * 8192
+            for i in 0..part.len { part[i] = sc.Aabb.of(tris[base + i]) }
+        }
+        move out
+    } else {
+        [sc.Aabb.of(c) for c in tris]
+    }
+    let t = sc.bvh.build_wide(move boxes)
+    let root_box = t.nodes[0].bounds
+    let origin = if root_box.center().is_finite() { root_box.center() } else { sc.ZERO }
+    let eps = std.f64.max(root_box.size().len(), 1e-6) * 5e-7
+    let counts = subtree_counts(t)
+    let octs: Vec<OctNode> = [empty_oct()]
+    let wedges: Vec<Wedge8> = Vec.with_capacity(tris.len() / 4 + 1)
+    let todo: Vec<(u32, u32)> = [(0, 0)]
+    let kids: Vec<u32> = Vec.with_capacity(8)
+    let leaf_ids: Vec<u32> = Vec.with_capacity(16)
+    while todo.try_pop() is .Some(job) {
+        expand_oct(t, counts, job.0, 8, mut kids)
+        let node = empty_oct()
+        for s in 0..kids.len() {
+            let k = kids[s]
+            let bb = t.nodes[k.to_u64()].bounds
+            node.lo_x[s] = down_rel(bb.min.x - origin.x, eps)
+            node.lo_y[s] = down_rel(bb.min.y - origin.y, eps)
+            node.lo_z[s] = down_rel(bb.min.z - origin.z, eps)
+            node.hi_x[s] = up_rel(bb.max.x - origin.x, eps)
+            node.hi_y[s] = up_rel(bb.max.y - origin.y, eps)
+            node.hi_z[s] = up_rel(bb.max.z - origin.z, eps)
+            node.valid = node.valid | (1u8 << s.to_u8())
+            if counts[k.to_u64()] <= 8 {
+                collect_items(t, k, mut leaf_ids)
+                node.first[s] = wedges.len().to_u32()
+                node.count[s] = 1
+                wedges.push(pack_wedge8(tris, origin, opaque, leaf_ids))
+            } else {
+                let child_idx = octs.len().to_u32()
+                octs.push(empty_oct())
+                node.first[s] = child_idx
+                node.count[s] = 0
+                todo.push((k, child_idx))
+            }
+        }
+        octs[job.1.to_u64()] = node
+    }
+    sc.bvh.FastRays { nodes: move octs, wedges: move wedges, origin, root_box }
+}
+
+pub fn FastRays.bounds(r: sc.bvh.FastRays) -> sc.Aabb { r.root_box }
+pub fn FastRays.is_empty(r: sc.bvh.FastRays) -> bool { r.nodes.is_empty() }
+pub fn FastRays.origin(r: sc.bvh.FastRays) -> sc.V3 { r.origin }
+pub fn FastRays.node_count(r: sc.bvh.FastRays) -> u64 { r.nodes.len() }
+pub fn FastRays.wedge_count(r: sc.bvh.FastRays) -> u64 { r.wedges.len() }
+
 /// A direction of exactly zero would give 0 * infinity.
-priv fn inv(x: f64) -> f32 { (1.0 / (if std.f64.abs(x) < 1e-18 { 1e-18 } else { x })).to_f32() }
-fn beam(o: sc.V3, dir: sc.V3) -> Beam {
-    Beam { o: [o.x.to_f32(), o.y.to_f32(), o.z.to_f32()], inv: [inv(dir.x), inv(dir.y), inv(dir.z)] }
-}
-/// Distance at which the beam enters a box; infinite when it misses.
-@inline(always) fn gate(b: Beam, lo: [f32; 3], hi: [f32; 3], far: f32) -> f32 {
-    let (x0, x1) = ((lo[0] - b.o[0]) * b.inv[0], (hi[0] - b.o[0]) * b.inv[0])
-    let (y0, y1) = ((lo[1] - b.o[1]) * b.inv[1], (hi[1] - b.o[1]) * b.inv[1])
-    let (z0, z1) = ((lo[2] - b.o[2]) * b.inv[2], (hi[2] - b.o[2]) * b.inv[2])
-    let near = std.f32.max(std.f32.max(std.f32.min(x0, x1), std.f32.min(y0, y1)), std.f32.max(std.f32.min(z0, z1), 0.0))
-    let end = std.f32.min(std.f32.min(std.f32.max(x0, x1), std.f32.max(y0, y1)), std.f32.min(std.f32.max(z0, z1), far))
-    // A little slack for the rounding of the beam itself.
-    if near <= end * 1.000001 { near } else { std.f32.INFINITY }
-}
-@inline(always) priv fn Wedge.meet(w: Wedge, o: sc.V3, dir: sc.V3) -> (f64, f64, f64) {
-    let p = dir.cross(w.e2)
-    let det = w.e1.dot(p)
-    let inv = 1.0 / det
-    let s = o.sub(w.a)
-    let u = s.dot(p) * inv
-    let q = s.cross(w.e1)
-    let v = dir.dot(q) * inv
-    // Written so that a ray in the triangle's own plane, which gives no number, misses.
-    if u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 { (w.e2.dot(q) * inv, u, v) } else { (-1.0, 0.0, 0.0) }
+@inline(always) priv fn inv_dir(x: f64) -> f32 { (1.0 / (if std.f64.abs(x) < 1e-18 { 1e-18 } else { x })).to_f32() }
+
+@inline(always) priv fn f32x8_min(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+@inline(always) priv fn f32x8_max(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+/// Test all 8 child boxes of `node` simultaneously; returns hit bitmask and entry distances.
+@inline(always) priv fn gate8(
+    node: OctNode,
+    ox: simd<f32, 8>, oy: simd<f32, 8>, oz: simd<f32, 8>,
+    ix: simd<f32, 8>, iy: simd<f32, 8>, iz: simd<f32, 8>,
+    from_v: simd<f32, 8>, far_v: simd<f32, 8>,
+) -> (u32, [f32; 8]) {
+    let t0x = (std.simd.f32x8.from_array(node.lo_x) - ox) * ix
+    let t1x = (std.simd.f32x8.from_array(node.hi_x) - ox) * ix
+    let t0y = (std.simd.f32x8.from_array(node.lo_y) - oy) * iy
+    let t1y = (std.simd.f32x8.from_array(node.hi_y) - oy) * iy
+    let t0z = (std.simd.f32x8.from_array(node.lo_z) - oz) * iz
+    let t1z = (std.simd.f32x8.from_array(node.hi_z) - oz) * iz
+    let tmin = f32x8_max(f32x8_max(f32x8_min(t0x, t1x), f32x8_min(t0y, t1y)), f32x8_max(f32x8_min(t0z, t1z), from_v))
+    let tmax = f32x8_min(f32x8_min(f32x8_max(t0x, t1x), f32x8_max(t0y, t1y)), f32x8_min(f32x8_max(t0z, t1z), far_v))
+    let pad = std.simd.f32x8.splat(1.000002f32)
+    let mask = std.simd.boolx8.bitmask(tmin <= tmax * pad) & node.valid.to_u32()
+    (mask, std.simd.f32x8.to_array(tmin))
 }
 
-/// The first triangle met between `from` and `limit`.
+/// Test 4 exact `f64` triangles simultaneously against `(o, dir)` and update `best`.
+@inline(always) priv fn Wedge4.meet_first(
+    w: Wedge4,
+    ox: simd<f64, 4>, oy: simd<f64, 4>, oz: simd<f64, 4>,
+    dx: simd<f64, 4>, dy: simd<f64, 4>, dz: simd<f64, 4>,
+    from: f64, mut best: sc.bvh.Land,
+) {
+    let e2x = std.simd.f64x4.from_array(w.e2x)
+    let e2y = std.simd.f64x4.from_array(w.e2y)
+    let e2z = std.simd.f64x4.from_array(w.e2z)
+    let px = dy * e2z - dz * e2y
+    let py = dz * e2x - dx * e2z
+    let pz = dx * e2y - dy * e2x
+    let e1x = std.simd.f64x4.from_array(w.e1x)
+    let e1y = std.simd.f64x4.from_array(w.e1y)
+    let e1z = std.simd.f64x4.from_array(w.e1z)
+    let det = e1x * px + e1y * py + e1z * pz
+    let inv = std.simd.f64x4.splat(1.0) / det
+    let sx = ox - std.simd.f64x4.from_array(w.ax)
+    let sy = oy - std.simd.f64x4.from_array(w.ay)
+    let sz = oz - std.simd.f64x4.from_array(w.az)
+    let u = (sx * px + sy * py + sz * pz) * inv
+    let neg_eps = std.simd.f64x4.splat(-1e-9)
+    let hi_eps = std.simd.f64x4.splat(1.0 + 1e-9)
+    let m = std.simd.boolx4.bitmask(u >= neg_eps) & std.simd.boolx4.bitmask(u <= hi_eps) & w.valid.to_u32()
+    if m == 0 { return }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = (dx * qx + dy * qy + dz * qz) * inv
+    m = m & std.simd.boolx4.bitmask(v >= neg_eps) & std.simd.boolx4.bitmask(u + v <= hi_eps)
+    if m == 0 { return }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv
+    m = m & std.simd.boolx4.bitmask(t > std.simd.f64x4.splat(from)) & std.simd.boolx4.bitmask(t <= std.simd.f64x4.splat(best.t))
+    if m == 0 { return }
+    let ts = std.simd.f64x4.to_array(t)
+    let us = std.simd.f64x4.to_array(u)
+    let vs = std.simd.f64x4.to_array(v)
+    while m != 0 {
+        let k = std.u32.trailing_zeros(m).to_u64()
+        m = m & (m - 1)
+        let tk = ts[k]
+        let id = w.id[k]
+        if tk < best.t || (tk == best.t && id < best.tri) {
+            best = sc.bvh.Land { t: tk, tri: id, u: us[k], v: vs[k] }
+        }
+    }
+}
+
+@inline(always) priv fn Wedge4.meet_any(
+    w: Wedge4,
+    ox: simd<f64, 4>, oy: simd<f64, 4>, oz: simd<f64, 4>,
+    dx: simd<f64, 4>, dy: simd<f64, 4>, dz: simd<f64, 4>,
+    from_v: simd<f64, 4>, limit_v: simd<f64, 4>,
+) -> bool {
+    let e2x = std.simd.f64x4.from_array(w.e2x)
+    let e2y = std.simd.f64x4.from_array(w.e2y)
+    let e2z = std.simd.f64x4.from_array(w.e2z)
+    let px = dy * e2z - dz * e2y
+    let py = dz * e2x - dx * e2z
+    let pz = dx * e2y - dy * e2x
+    let e1x = std.simd.f64x4.from_array(w.e1x)
+    let e1y = std.simd.f64x4.from_array(w.e1y)
+    let e1z = std.simd.f64x4.from_array(w.e1z)
+    let det = e1x * px + e1y * py + e1z * pz
+    let inv = std.simd.f64x4.splat(1.0) / det
+    let sx = ox - std.simd.f64x4.from_array(w.ax)
+    let sy = oy - std.simd.f64x4.from_array(w.ay)
+    let sz = oz - std.simd.f64x4.from_array(w.az)
+    let u = (sx * px + sy * py + sz * pz) * inv
+    let neg_eps = std.simd.f64x4.splat(-1e-9)
+    let hi_eps = std.simd.f64x4.splat(1.0 + 1e-9)
+    let m = std.simd.boolx4.bitmask(u >= neg_eps) & std.simd.boolx4.bitmask(u <= hi_eps) & w.valid.to_u32()
+    if m == 0 { return false }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = (dx * qx + dy * qy + dz * qz) * inv
+    m = m & std.simd.boolx4.bitmask(v >= neg_eps) & std.simd.boolx4.bitmask(u + v <= hi_eps)
+    if m == 0 { return false }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv
+    (m & std.simd.boolx4.bitmask(t > from_v) & std.simd.boolx4.bitmask(t < limit_v)) != 0
+}
+
+/// Test 8 origin-shifted `f32` triangles simultaneously against `(o_rel, dir)` and update `best`,
+/// skipping `skip_tri` to prevent self-intersection on bounced/refracted rays.
+@inline(always) priv fn Wedge8.meet_first(
+    w: Wedge8,
+    ox: simd<f32, 8>, oy: simd<f32, 8>, oz: simd<f32, 8>,
+    dx: simd<f32, 8>, dy: simd<f32, 8>, dz: simd<f32, 8>,
+    from_v: simd<f32, 8>, skip_tri: u32, mut best: sc.bvh.Land,
+) {
+    let e2x = std.simd.f32x8.from_array(w.e2x)
+    let e2y = std.simd.f32x8.from_array(w.e2y)
+    let e2z = std.simd.f32x8.from_array(w.e2z)
+    let px = dy * e2z - dz * e2y
+    let py = dz * e2x - dx * e2z
+    let pz = dx * e2y - dy * e2x
+    let e1x = std.simd.f32x8.from_array(w.e1x)
+    let e1y = std.simd.f32x8.from_array(w.e1y)
+    let e1z = std.simd.f32x8.from_array(w.e1z)
+    let det = e1x * px + e1y * py + e1z * pz
+    let inv = std.simd.f32x8.splat(1.0f32) / det
+    let sx = ox - std.simd.f32x8.from_array(w.ax)
+    let sy = oy - std.simd.f32x8.from_array(w.ay)
+    let sz = oz - std.simd.f32x8.from_array(w.az)
+    let u = (sx * px + sy * py + sz * pz) * inv
+    let neg_eps = std.simd.f32x8.splat(-1e-6f32)
+    let hi_eps = std.simd.f32x8.splat(1.000001f32)
+    let m = std.simd.boolx8.bitmask(u >= neg_eps) & std.simd.boolx8.bitmask(u <= hi_eps) & w.valid.to_u32()
+    if m == 0 { return }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = (dx * qx + dy * qy + dz * qz) * inv
+    m = m & std.simd.boolx8.bitmask(v >= neg_eps) & std.simd.boolx8.bitmask(u + v <= hi_eps)
+    if m == 0 { return }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv
+    let far_v = std.simd.f32x8.splat(best.t.to_f32())
+    m = m & std.simd.boolx8.bitmask(t > from_v) & std.simd.boolx8.bitmask(t <= far_v)
+    if m == 0 { return }
+    let ts = std.simd.f32x8.to_array(t)
+    let us = std.simd.f32x8.to_array(u)
+    let vs = std.simd.f32x8.to_array(v)
+    while m != 0 {
+        let k = std.u32.trailing_zeros(m).to_u64()
+        m = m & (m - 1)
+        let id = w.id[k]
+        if id == skip_tri { continue }
+        let tk = ts[k].to_f64()
+        if tk < best.t || (tk == best.t && id < best.tri) {
+            best = sc.bvh.Land { t: tk, tri: id, u: sc.within(us[k].to_f64(), 0.0, 1.0), v: sc.within(vs[k].to_f64(), 0.0, 1.0) }
+        }
+    }
+}
+
+/// Test 8 origin-shifted `f32` triangles for shadow occlusion, skipping `skip_tri`.
+@inline(always) priv fn Wedge8.meet_shadow_mask(
+    w: Wedge8,
+    ox: simd<f32, 8>, oy: simd<f32, 8>, oz: simd<f32, 8>,
+    dx: simd<f32, 8>, dy: simd<f32, 8>, dz: simd<f32, 8>,
+    from_v: simd<f32, 8>, limit_v: simd<f32, 8>, skip_tri: u32,
+) -> u32 {
+    let e2x = std.simd.f32x8.from_array(w.e2x)
+    let e2y = std.simd.f32x8.from_array(w.e2y)
+    let e2z = std.simd.f32x8.from_array(w.e2z)
+    let px = dy * e2z - dz * e2y
+    let py = dz * e2x - dx * e2z
+    let pz = dx * e2y - dy * e2x
+    let e1x = std.simd.f32x8.from_array(w.e1x)
+    let e1y = std.simd.f32x8.from_array(w.e1y)
+    let e1z = std.simd.f32x8.from_array(w.e1z)
+    let det = e1x * px + e1y * py + e1z * pz
+    let inv = std.simd.f32x8.splat(1.0f32) / det
+    let sx = ox - std.simd.f32x8.from_array(w.ax)
+    let sy = oy - std.simd.f32x8.from_array(w.ay)
+    let sz = oz - std.simd.f32x8.from_array(w.az)
+    let u = (sx * px + sy * py + sz * pz) * inv
+    let neg_eps = std.simd.f32x8.splat(-1e-6f32)
+    let hi_eps = std.simd.f32x8.splat(1.000001f32)
+    let m = std.simd.boolx8.bitmask(u >= neg_eps) & std.simd.boolx8.bitmask(u <= hi_eps) & w.valid.to_u32()
+    if m == 0 { return 0 }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = (dx * qx + dy * qy + dz * qz) * inv
+    m = m & std.simd.boolx8.bitmask(v >= neg_eps) & std.simd.boolx8.bitmask(u + v <= hi_eps)
+    if m == 0 { return 0 }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv
+    m = m & std.simd.boolx8.bitmask(t > from_v) & std.simd.boolx8.bitmask(t < limit_v)
+    if m != 0 && skip_tri != 0xFFFFFFFF {
+        let chk = m
+        while chk != 0 {
+            let k = std.u32.trailing_zeros(chk).to_u64()
+            chk = chk & (chk - 1)
+            if w.id[k] == skip_tri { m = m & ~(1u32 << k.to_u32()) }
+        }
+    }
+    m
+}
+
+/// The first triangle met between `from` and `limit`, in exact `f64` precision.
 pub fn Rays.first(r: sc.bvh.Rays, o: sc.V3, dir: sc.V3, from: f64, limit: f64) -> Option<sc.bvh.Land> {
     let best = sc.bvh.Land { t: limit, tri: 0xFFFFFFFF, u: 0.0, v: 0.0 }
     if r.nodes.is_empty() { return .None }
-    let b = beam(o, dir)
-    let stack: [u32; 96] = [0; 96]
-    let entry: [f32; 96] = [0.0; 96]
+    let o_rel = o.sub(r.origin)
+    let box_ox = std.simd.f32x8.splat(o_rel.x.to_f32())
+    let box_oy = std.simd.f32x8.splat(o_rel.y.to_f32())
+    let box_oz = std.simd.f32x8.splat(o_rel.z.to_f32())
+    let box_ix = std.simd.f32x8.splat(inv_dir(dir.x))
+    let box_iy = std.simd.f32x8.splat(inv_dir(dir.y))
+    let box_iz = std.simd.f32x8.splat(inv_dir(dir.z))
+    let from_v = std.simd.f32x8.splat(sc.greater(from, 0.0).to_f32())
+    let ox4 = std.simd.f64x4.splat(o.x)
+    let oy4 = std.simd.f64x4.splat(o.y)
+    let oz4 = std.simd.f64x4.splat(o.z)
+    let dx4 = std.simd.f64x4.splat(dir.x)
+    let dy4 = std.simd.f64x4.splat(dir.y)
+    let dz4 = std.simd.f64x4.splat(dir.z)
+
+    let stack: [u32; 256] = [0; 256]
+    let entry: [f32; 256] = [0.0; 256]
     let n: u64 = 1
+    let hit_id: [u32; 8] = [0; 8]
+    let hit_d: [f32; 8] = [0.0; 8]
+
     while n > 0 {
         n -= 1
-        if entry[n].to_f64() > best.t { continue }
+        if entry[n].to_f64() > best.t * 1.000002 { continue }
         let at = stack[n]
         while true {
-            let p = r.nodes[at.to_u64()]
-            let far = (best.t * 1.0000002).to_f32()
-            let d0 = gate(b, p.lo[0], p.hi[0], far)
-            let d1 = gate(b, p.lo[1], p.hi[1], far)
-            let next: u32 = 0xFFFFFFFF
-            let next_d = std.f32.INFINITY
-            for k in 0..2u64 {
-                // The nearer box first.
-                let side = if d0 <= d1 { k } else { 1 - k }
-                let d = if side == 0 { d0 } else { d1 }
-                if d == std.f32.INFINITY { continue }
-                if p.count[side] > 0 {
-                    for i in p.first[side].to_u64()..(p.first[side] + p.count[side]).to_u64() {
-                        let w = r.tris[i]
-                        let (t, u, v) = w.meet(o, dir)
-                        if t > from && (t < best.t || (t == best.t && w.id < best.tri)) { best = sc.bvh.Land { t, tri: w.id, u, v } }
+            let node = r.nodes[at.to_u64()]
+            let pad_t = best.t * 1.000002
+            let far_f = pad_t.to_f32()
+            let (mask, tmins) = gate8(node, box_ox, box_oy, box_oz, box_ix, box_iy, box_iz, from_v, std.simd.f32x8.splat(far_f))
+            if mask == 0 { break }
+            let n_int: u64 = 0
+            let m = mask
+            while m != 0 {
+                let s = std.u32.trailing_zeros(m).to_u64()
+                m = m & (m - 1)
+                if node.count[s] > 0 {
+                    if tmins[s].to_f64() <= best.t * 1.000002 {
+                        r.wedges[node.first[s].to_u64()].meet_first(ox4, oy4, oz4, dx4, dy4, dz4, from, mut best)
                     }
-                } else if next == 0xFFFFFFFF {
-                    next = p.first[side]
-                    next_d = d
                 } else {
-                    stack[n] = p.first[side]
-                    entry[n] = d
+                    hit_id[n_int] = node.first[s]
+                    hit_d[n_int] = tmins[s]
+                    n_int += 1
+                }
+            }
+            if n_int == 0 { break }
+            let cur_pad = best.t * 1.000002
+            if n_int == 1 {
+                if hit_d[0].to_f64() > cur_pad { break }
+                at = hit_id[0]
+                continue
+            }
+            for i in 1..n_int {
+                let ki = hit_id[i]
+                let kd = hit_d[i]
+                let j = i
+                while j > 0 && hit_d[j - 1] < kd {
+                    hit_id[j] = hit_id[j - 1]
+                    hit_d[j] = hit_d[j - 1]
+                    j -= 1
+                }
+                hit_id[j] = ki
+                hit_d[j] = kd
+            }
+            for i in 0..n_int - 1 {
+                if hit_d[i].to_f64() <= cur_pad && n < 256 {
+                    stack[n] = hit_id[i]
+                    entry[n] = hit_d[i]
                     n += 1
                 }
             }
-            if next == 0xFFFFFFFF || next_d.to_f64() > best.t { break }
-            at = next
+            if hit_d[n_int - 1].to_f64() > cur_pad { break }
+            at = hit_id[n_int - 1]
         }
     }
     if best.tri == 0xFFFFFFFF { .None } else { .Some(best) }
 }
-/// Whether anything lies between `from` and `limit`.
+
+/// Whether anything lies between `from` and `limit`, in exact `f64` precision.
 pub fn Rays.blocked(r: sc.bvh.Rays, o: sc.V3, dir: sc.V3, from: f64, limit: f64) -> bool {
     if r.nodes.is_empty() { return false }
-    let b = beam(o, dir)
-    let far = (limit * 1.0000002).to_f32()
-    let stack: [u32; 96] = [0; 96]
+    let o_rel = o.sub(r.origin)
+    let box_ox = std.simd.f32x8.splat(o_rel.x.to_f32())
+    let box_oy = std.simd.f32x8.splat(o_rel.y.to_f32())
+    let box_oz = std.simd.f32x8.splat(o_rel.z.to_f32())
+    let box_ix = std.simd.f32x8.splat(inv_dir(dir.x))
+    let box_iy = std.simd.f32x8.splat(inv_dir(dir.y))
+    let box_iz = std.simd.f32x8.splat(inv_dir(dir.z))
+    let from_v = std.simd.f32x8.splat(sc.greater(from, 0.0).to_f32())
+    let far_v = std.simd.f32x8.splat((limit * 1.0000005).to_f32())
+    let ox4 = std.simd.f64x4.splat(o.x)
+    let oy4 = std.simd.f64x4.splat(o.y)
+    let oz4 = std.simd.f64x4.splat(o.z)
+    let dx4 = std.simd.f64x4.splat(dir.x)
+    let dy4 = std.simd.f64x4.splat(dir.y)
+    let dz4 = std.simd.f64x4.splat(dir.z)
+    let from4 = std.simd.f64x4.splat(from)
+    let limit4 = std.simd.f64x4.splat(limit)
+
+    let stack: [u32; 256] = [0; 256]
     let n: u64 = 1
     while n > 0 {
         n -= 1
-        let p = r.nodes[stack[n].to_u64()]
-        for side in 0..2u64 {
-            if gate(b, p.lo[side], p.hi[side], far) == std.f32.INFINITY { continue }
-            if p.count[side] == 0 {
-                stack[n] = p.first[side]
+        let node = r.nodes[stack[n].to_u64()]
+        let (mask, _) = gate8(node, box_ox, box_oy, box_oz, box_ix, box_iy, box_iz, from_v, far_v)
+        let m = mask
+        while m != 0 {
+            let s = std.u32.trailing_zeros(m).to_u64()
+            m = m & (m - 1)
+            if node.count[s] > 0 {
+                if r.wedges[node.first[s].to_u64()].meet_any(ox4, oy4, oz4, dx4, dy4, dz4, from4, limit4) { return true }
+            } else if n < 256 {
+                stack[n] = node.first[s]
                 n += 1
-                continue
-            }
-            for i in p.first[side].to_u64()..(p.first[side] + p.count[side]).to_u64() {
-                let (t, _, _) = r.tris[i].meet(o, dir)
-                if t > from && t < limit { return true }
             }
         }
     }
     false
+}
+
+/// First triangle hit between `from` and `limit` using 8-wide `f32` SIMD traversal, skipping `skip_tri`.
+pub fn FastRays.first(r: sc.bvh.FastRays, o: sc.V3, dir: sc.V3, from: f64, limit: f64, skip_tri: u32 = 0xFFFFFFFF) -> Option<sc.bvh.Land> {
+    let best = sc.bvh.Land { t: limit, tri: 0xFFFFFFFF, u: 0.0, v: 0.0 }
+    if r.nodes.is_empty() { return .None }
+    let o_rel = o.sub(r.origin)
+    let ox = std.simd.f32x8.splat(o_rel.x.to_f32())
+    let oy = std.simd.f32x8.splat(o_rel.y.to_f32())
+    let oz = std.simd.f32x8.splat(o_rel.z.to_f32())
+    let dx = std.simd.f32x8.splat(dir.x.to_f32())
+    let dy = std.simd.f32x8.splat(dir.y.to_f32())
+    let dz = std.simd.f32x8.splat(dir.z.to_f32())
+    let ix = std.simd.f32x8.splat(inv_dir(dir.x))
+    let iy = std.simd.f32x8.splat(inv_dir(dir.y))
+    let iz = std.simd.f32x8.splat(inv_dir(dir.z))
+    let from_f = sc.greater(from, 0.0).to_f32()
+    let from_v = std.simd.f32x8.splat(from_f)
+
+    let stack: [u32; 256] = [0; 256]
+    let entry: [f32; 256] = [0.0; 256]
+    let n: u64 = 1
+    let hit_id: [u32; 8] = [0; 8]
+    let hit_d: [f32; 8] = [0.0; 8]
+
+    while n > 0 {
+        n -= 1
+        if entry[n].to_f64() > best.t * 1.000002 { continue }
+        let at = stack[n]
+        while true {
+            let node = r.nodes[at.to_u64()]
+            let far_f = (best.t * 1.000002).to_f32()
+            let (mask, tmins) = gate8(node, ox, oy, oz, ix, iy, iz, from_v, std.simd.f32x8.splat(far_f))
+            if mask == 0 { break }
+            let n_int: u64 = 0
+            let m = mask
+            while m != 0 {
+                let s = std.u32.trailing_zeros(m).to_u64()
+                m = m & (m - 1)
+                if node.count[s] > 0 {
+                    if tmins[s].to_f64() <= best.t * 1.000002 {
+                        r.wedges[node.first[s].to_u64()].meet_first(ox, oy, oz, dx, dy, dz, from_v, skip_tri, mut best)
+                    }
+                } else {
+                    hit_id[n_int] = node.first[s]
+                    hit_d[n_int] = tmins[s]
+                    n_int += 1
+                }
+            }
+            if n_int == 0 { break }
+            let cur_pad = best.t * 1.000002
+            if n_int == 1 {
+                if hit_d[0].to_f64() > cur_pad { break }
+                at = hit_id[0]
+                continue
+            }
+            for i in 1..n_int {
+                let ki = hit_id[i]
+                let kd = hit_d[i]
+                let j = i
+                while j > 0 && hit_d[j - 1] < kd {
+                    hit_id[j] = hit_id[j - 1]
+                    hit_d[j] = hit_d[j - 1]
+                    j -= 1
+                }
+                hit_id[j] = ki
+                hit_d[j] = kd
+            }
+            for i in 0..n_int - 1 {
+                if hit_d[i].to_f64() <= cur_pad && n < 256 {
+                    stack[n] = hit_id[i]
+                    entry[n] = hit_d[i]
+                    n += 1
+                }
+            }
+            if hit_d[n_int - 1].to_f64() > cur_pad { break }
+            at = hit_id[n_int - 1]
+        }
+    }
+    if best.tri == 0xFFFFFFFF { .None } else { .Some(best) }
+}
+
+/// Single-pass shadow query distinguishing unblocked (`0`), opaque-blocked (`1`), and glass/fade-only hit (`2`).
+/// Returns `1` immediately on the first opaque triangle met anywhere in `(from, limit)`.
+pub fn FastRays.blocked_opaque(r: sc.bvh.FastRays, o: sc.V3, dir: sc.V3, from: f64, limit: f64, skip_tri: u32 = 0xFFFFFFFF) -> u8 {
+    if r.nodes.is_empty() { return 0 }
+    let o_rel = o.sub(r.origin)
+    let ox = std.simd.f32x8.splat(o_rel.x.to_f32())
+    let oy = std.simd.f32x8.splat(o_rel.y.to_f32())
+    let oz = std.simd.f32x8.splat(o_rel.z.to_f32())
+    let dx = std.simd.f32x8.splat(dir.x.to_f32())
+    let dy = std.simd.f32x8.splat(dir.y.to_f32())
+    let dz = std.simd.f32x8.splat(dir.z.to_f32())
+    let ix = std.simd.f32x8.splat(inv_dir(dir.x))
+    let iy = std.simd.f32x8.splat(inv_dir(dir.y))
+    let iz = std.simd.f32x8.splat(inv_dir(dir.z))
+    let from_v = std.simd.f32x8.splat(sc.greater(from, 0.0).to_f32())
+    let limit_v = std.simd.f32x8.splat(limit.to_f32())
+    let far_v = std.simd.f32x8.splat((limit * 1.000001).to_f32())
+
+    let stack: [u32; 256] = [0; 256]
+    let n: u64 = 1
+    let saw_glass = false
+    while n > 0 {
+        n -= 1
+        let node = r.nodes[stack[n].to_u64()]
+        let (mask, _) = gate8(node, ox, oy, oz, ix, iy, iz, from_v, far_v)
+        let m = mask
+        while m != 0 {
+            let s = std.u32.trailing_zeros(m).to_u64()
+            m = m & (m - 1)
+            if node.count[s] > 0 {
+                let w = r.wedges[node.first[s].to_u64()]
+                let hm = w.meet_shadow_mask(ox, oy, oz, dx, dy, dz, from_v, limit_v, skip_tri)
+                if (hm & w.opaque.to_u32()) != 0 { return 1 }
+                if hm != 0 { saw_glass = true }
+            } else if n < 256 {
+                stack[n] = node.first[s]
+                n += 1
+            }
+        }
+    }
+    if saw_glass { 2 } else { 0 }
 }

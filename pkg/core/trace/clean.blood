@@ -20,6 +20,28 @@ fn Tally.add(mut t: Tally, light: sc.V3, seen: Seen) {
     t.count += 1
     if seen.hair { t.hair += 1 }
 }
+/// True when the two independent sample halves agree and the relative standard error of the mean is low enough
+/// for the NLM denoiser to produce an indistinguishable image (stricter on edges where paint/normal varies).
+@inline fn Tally.converged(t: Tally) -> bool {
+    if t.count < 8 || (t.count & 1) != 0 { return false }
+    let n = t.count.to_f64()
+    let inv_half = 2.0 / n
+    let m0 = t.light[0].scale(inv_half)
+    let m1 = t.light[1].scale(inv_half)
+    let mean = m0.add(m1).scale(0.5)
+    let lum = sc.greater(bright(mean), 0.08)
+    // Detect silhouette/material edges via paint & normal variance across samples in this pixel.
+    let (paint, facing) = (t.paint.scale(1.0 / n), t.facing.scale(1.0 / n))
+    let is_edge = (t.paint_squares - paint.len_sq() * n) > 0.02 * n || (t.facing_squares - facing.len_sq() * n) > 0.05 * n
+    let se_rel = if is_edge { 0.011 } else { 0.018 }
+    let diff_rel = if is_edge { 0.032 } else { 0.048 }
+    let diff = sc.greater(std.f64.abs(m0.x - m1.x), sc.greater(std.f64.abs(m0.y - m1.y), std.f64.abs(m0.z - m1.z)))
+    if diff > diff_rel * lum { return false }
+    let var_mean = t.squares.sub(mean.mul(mean).scale(n)).scale(1.0 / ((n - 1.0) * n))
+    let max_se2 = sc.greater(var_mean.x, sc.greater(var_mean.y, var_mean.z))
+    let tol = se_rel * lum
+    max_se2 <= tol * tol
+}
 fn Tally.dot(t: Tally) -> Dot {
     let n = t.count.to_f64()
     let half = sc.greater((t.count / 2).to_f64(), 1.0)
@@ -55,7 +77,7 @@ priv const FAR: f32 = 1000.0
 /// The light of every pixel without its grain.
 fn cleaned(dots: [Dot], w: u64, h: u64) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
     let give = in_a_row(std.tasks.par_map_dynamic([y for y in 0..h], 16) { y => [leeway(dots, w, h, x, y) for x in 0..w] })
-    let out = in_a_row(std.tasks.par_map_dynamic(sc.shares(h, 16), 1) { b => band(dots, give, w, h, b.0, b.1) })
+    let out = in_a_row(std.tasks.par_map_dynamic(sc.shares(h, 32), 1) { b => band(dots, give, w, h, b.0, b.1) })
     // Next to each other hairs differ as grain does. So where there is hair, how bright it is stays mostly as it was gathered.
     let light: fn([f32; 3]) -> f32 = { c => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
     for i in 0..out.len() {
@@ -98,6 +120,18 @@ priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) 
     let off: Vec<[f32; 2]> = Vec.filled(wide * tall, [0.0f32; 2])
     let sums: Vec<[f32; 8]> = Vec.filled(w * (end - top), [0.0f32; 8])
     let size = ((2 * PATCH + 1) * (2 * PATCH + 1)).to_f64().to_f32()
+    let inv_size = 1.0f32 / size
+    let is_sky: Vec<bool> = Vec.with_capacity(w * (end - top))
+    let all_sky = true
+    for y in top..end { for x in 0..w {
+        let d = dots[y * w + x]
+        let s = d.facing[0] == 0.0 && d.facing[1] == 0.0 && d.facing[2] == 0.0 && d.vary[0] == 0.0 && d.vary[1] == 0.0 && d.vary[2] == 0.0 && d.paint_varies == 0.0 && d.facing_varies == 0.0
+        is_sky.push(s)
+        if !s { all_sky = false }
+    } }
+    if all_sky {
+        return [dots[(top + i / w) * w + (i % w)].one for i in 0..w * (end - top)]
+    }
     for dy in -REACH..REACH + 1 { for dx in -REACH..REACH + 1 {
         for j in 0..tall {
             let from = rows[j] * w
@@ -115,18 +149,26 @@ priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) 
                 for i in 0..2 * PATCH { sum = plus(sum, down[i]) }
                 for x in 0..w {
                     sum = plus(sum, down[x + 2 * PATCH])
-                    let there = x.to_i64() + dx
-                    if there >= 0 && there < w.to_i64() {
-                        let k = y * w + x
-                        let q = dots[to.to_u64() * w + there.to_u64()]
-                        let shown = unlike(dots[k], q, give[k])
-                        let (a, b) = (std.f32.max(sum[0] / size, shown), std.f32.max(sum[1] / size, shown))
-                        let (by_one, by_two) = (likeness(a), likeness(b))
-                        let s = sums[j * w + x]
-                        sums[j * w + x] = [
-                            s[0] + by_two * q.one[0], s[1] + by_two * q.one[1], s[2] + by_two * q.one[2], s[3] + by_two
-                            s[4] + by_one * q.two[0], s[5] + by_one * q.two[1], s[6] + by_one * q.two[2], s[7] + by_one
-                        ]
+                    if !is_sky[j * w + x] {
+                        let there = x.to_i64() + dx
+                        if there >= 0 && there < w.to_i64() {
+                            let k = y * w + x
+                            let pk = dots[k]
+                            let q = dots[to.to_u64() * w + there.to_u64()]
+                            let shown = unlike(pk, q, give[k])
+                            if shown < 12.0 {
+                                let a = std.f32.max(sum[0] * inv_size, shown)
+                                let b = std.f32.max(sum[1] * inv_size, shown)
+                                if a < 12.0 || b < 12.0 {
+                                    let (by_one, by_two) = (likeness(a), likeness(b))
+                                    let s = sums[j * w + x]
+                                    sums[j * w + x] = [
+                                        s[0] + by_two * q.one[0], s[1] + by_two * q.one[1], s[2] + by_two * q.one[2], s[3] + by_two
+                                        s[4] + by_one * q.two[0], s[5] + by_one * q.two[1], s[6] + by_one * q.two[2], s[7] + by_one
+                                    ]
+                                }
+                            }
+                        }
                     }
                     sum = [sum[0] - down[x][0], sum[1] - down[x][1]]
                 }
@@ -134,21 +176,33 @@ priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) 
             for i in 0..wide { down[i] = [down[i][0] - off[j * wide + i][0], down[i][1] - off[j * wide + i][1]] }
         }
     } }
-    [[0.5 * (s[0] / s[3] + s[4] / s[7]), 0.5 * (s[1] / s[3] + s[5] / s[7]), 0.5 * (s[2] / s[3] + s[6] / s[7])] for s in sums]
+    [
+        if is_sky[i] { dots[(top + i / w) * w + (i % w)].one } else {
+            let s = sums[i]
+            [0.5 * (s[0] / s[3] + s[4] / s[7]), 0.5 * (s[1] / s[3] + s[5] / s[7]), 0.5 * (s[2] / s[3] + s[6] / s[7])]
+        }
+        for i in 0..sums.len()
+    ]
 }
 @inline priv fn plus(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] + b[0], a[1] + b[1]] }
 /// How far two pixels differ in each half, against what their grain explains.
-@inline priv fn differ(p: Dot, q: Dot) -> [f32; 2] {
-    let (one, two) = (0.0f32, 0.0f32)
-    for c in 0..3u64 {
-        let (v, u) = (p.vary[c], q.vary[c])
-        let grain = v + std.f32.min(v, u)
-        let scale = 1.0 / (1e-8 + LIGHT * LIGHT * (v + u))
-        let (a, b) = (p.one[c] - q.one[c], p.two[c] - q.two[c])
-        one += (a * a - grain) * scale
-        two += (b * b - grain) * scale
-    }
-    [std.f32.min(one / 3.0, FAR), std.f32.min(two / 3.0, FAR)]
+@inline(always) priv fn differ(p: Dot, q: Dot) -> [f32; 2] {
+    let k_scale = LIGHT * LIGHT
+    let (v0, u0) = (p.vary[0], q.vary[0])
+    let g0 = v0 + std.f32.min(v0, u0)
+    let s0 = 1.0f32 / (1e-8f32 + k_scale * (v0 + u0))
+    let (a0, b0) = (p.one[0] - q.one[0], p.two[0] - q.two[0])
+    let (v1, u1) = (p.vary[1], q.vary[1])
+    let g1 = v1 + std.f32.min(v1, u1)
+    let s1 = 1.0f32 / (1e-8f32 + k_scale * (v1 + u1))
+    let (a1, b1) = (p.one[1] - q.one[1], p.two[1] - q.two[1])
+    let (v2, u2) = (p.vary[2], q.vary[2])
+    let g2 = v2 + std.f32.min(v2, u2)
+    let s2 = 1.0f32 / (1e-8f32 + k_scale * (v2 + u2))
+    let (a2, b2) = (p.one[2] - q.one[2], p.two[2] - q.two[2])
+    let one = ((a0 * a0 - g0) * s0 + (a1 * a1 - g1) * s1 + (a2 * a2 - g2) * s2) * (1.0f32 / 3.0f32)
+    let two = ((b0 * b0 - g0) * s0 + (b1 * b1 - g1) * s1 + (b2 * b2 - g2) * s2) * (1.0f32 / 3.0f32)
+    [std.f32.min(one, FAR), std.f32.min(two, FAR)]
 }
 /// How far what they show differs.
 @inline priv fn unlike(p: Dot, q: Dot, give: [f32; 2]) -> f32 {
@@ -156,7 +210,21 @@ priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) 
     let facing = (apart(p.facing, q.facing) - p.facing_varies - std.f32.min(p.facing_varies, q.facing_varies)) * give[1]
     std.f32.max(paint, facing)
 }
-@inline priv fn likeness(d: f32) -> f32 { if d <= 0.0 { 1.0 } else if d > 12.0 { 0.0 } else { std.f32.exp(-d) } }
+priv fn make_exp_neg() -> [f32; 257] {
+    let t: [f32; 257] = [0.0f32; 257]
+    for i in 0..257u64 { t[i] = std.f64.exp(-(i.to_f64() * 12.0 / 256.0)).to_f32() }
+    t
+}
+priv const EXP_NEG: [f32; 257] = make_exp_neg()
+
+@inline(always) priv fn likeness(d: f32) -> f32 {
+    if d <= 0.0 { return 1.0 }
+    if d >= 12.0 { return 0.0 }
+    let x = d * (256.0f32 / 12.0f32)
+    let i = x.to_u64()
+    let f = x - i.to_f32()
+    EXP_NEG[i] + (EXP_NEG[i + 1] - EXP_NEG[i]) * f
+}
 @inline priv fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
     x * x + y * y + z * z
