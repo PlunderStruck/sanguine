@@ -22,7 +22,7 @@ _Static_assert(sizeof(GpuSlideDesc) == 64, "GpuSlideDesc size mismatch");
 _Static_assert(sizeof(GpuLamp) == 80, "GpuLamp size mismatch");
 _Static_assert(sizeof(GpuGlow) == 32, "GpuGlow size mismatch");
 _Static_assert(sizeof(GpuParams) == 240, "GpuParams size mismatch");
-_Static_assert(sizeof(GpuTally) == 112, "GpuTally size mismatch");
+_Static_assert(sizeof(GpuTally) == 160, "GpuTally size mismatch");
 _Static_assert(sizeof(GpuDot) == 80, "GpuDot size mismatch");
 
 @interface SanguineCachedScene : NSObject
@@ -45,6 +45,7 @@ _Static_assert(sizeof(GpuDot) == 80, "GpuDot size mismatch");
 @property (nonatomic, strong) id<MTLBuffer> wraps;
 @property (nonatomic, strong) id<MTLBuffer> slides;
 @property (nonatomic, strong) id<MTLBuffer> texBytes;
+@property (nonatomic, strong) id accel; /* id<MTLAccelerationStructure> on macOS 12+ HW RT */
 @end
 
 @implementation SanguineCachedScene
@@ -52,6 +53,7 @@ _Static_assert(sizeof(GpuDot) == 80, "GpuDot size mismatch");
 
 @interface SanguineMetalState : NSObject
 @property (nonatomic, assign) int32_t status; /* 0 = init error, 1 = ready, 2 = no device / disabled */
+@property (nonatomic, assign) BOOL useHwRt;
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoTrace;
@@ -73,6 +75,48 @@ _Static_assert(sizeof(GpuDot) == 80, "GpuDot size mismatch");
 @implementation SanguineMetalState
 @end
 
+static BOOL compile_pipelines(
+    id<MTLDevice> dev, NSString *src, BOOL hwRt,
+    NSMutableArray<id<MTLComputePipelineState>> *outPsos, BOOL logError
+) {
+    [outPsos removeAllObjects];
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.preprocessorMacros = @{ @"SANGUINE_HW_RT": hwRt ? @1 : @0 };
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+    if (lib == nil) {
+        if (logError && err != nil) {
+            fprintf(stderr, "sanguine metal: shader compile failed (hwrt=%d): %s\n",
+                    hwRt ? 1 : 0, [[err localizedDescription] UTF8String]);
+        }
+        return NO;
+    }
+    NSArray<NSString *> *names = @[
+        @"sanguine_path_trace",
+        @"sanguine_finalize_dots",
+        @"sanguine_denoise_leeway",
+        @"sanguine_denoise_nlm",
+        @"sanguine_tonemap_raw"
+    ];
+    for (NSString *fnName in names) {
+        id<MTLFunction> fn = [lib newFunctionWithName:fnName];
+        if (fn == nil) {
+            if (logError) fprintf(stderr, "sanguine metal: missing kernel %s\n", [fnName UTF8String]);
+            return NO;
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (pso == nil) {
+            if (logError) {
+                fprintf(stderr, "sanguine metal: pipeline failed for %s: %s\n",
+                        [fnName UTF8String], err ? [[err localizedDescription] UTF8String] : "unknown");
+            }
+            return NO;
+        }
+        [outPsos addObject:pso];
+    }
+    return YES;
+}
+
 static SanguineMetalState *sanguine_state(void) {
     static SanguineMetalState *state = nil;
     static dispatch_once_t once;
@@ -80,6 +124,7 @@ static SanguineMetalState *sanguine_state(void) {
         @autoreleasepool {
             state = [[SanguineMetalState alloc] init];
             state.status = 2;
+            state.useHwRt = NO;
             state.scenes = [NSMutableArray arrayWithCapacity:2];
 
             const char *no_gpu = getenv("SANGUINE_NO_GPU");
@@ -99,41 +144,32 @@ static SanguineMetalState *sanguine_state(void) {
             }
 
             NSString *src = [NSString stringWithUTF8String:SANGUINE_MSL_SOURCE];
-            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-            NSError *err = nil;
-            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-            if (lib == nil) {
-                if (err != nil) {
-                    fprintf(stderr, "sanguine metal: shader compile failed: %s\n",
-                            [[err localizedDescription] UTF8String]);
+            NSMutableArray<id<MTLComputePipelineState>> *psos = [NSMutableArray arrayWithCapacity:5];
+
+            /* Prefer Apple Silicon hardware ray tracing when supported, with automatic fallback to software BVH2. */
+            BOOL wantHwRt = NO;
+            const char *no_hwrt = getenv("SANGUINE_NO_HWRT");
+            BOOL hwrtAllowed = (no_hwrt == NULL || no_hwrt[0] == '\0' || strcmp(no_hwrt, "0") == 0);
+            if (@available(macOS 12.0, *)) {
+                if (hwrtAllowed && dev.supportsRaytracing) {
+                    wantHwRt = YES;
                 }
-                state.status = 0;
-                return;
             }
 
-            NSArray<NSString *> *names = @[
-                @"sanguine_path_trace",
-                @"sanguine_finalize_dots",
-                @"sanguine_denoise_leeway",
-                @"sanguine_denoise_nlm",
-                @"sanguine_tonemap_raw"
-            ];
-            NSMutableArray<id<MTLComputePipelineState>> *psos = [NSMutableArray arrayWithCapacity:5];
-            for (NSString *fnName in names) {
-                id<MTLFunction> fn = [lib newFunctionWithName:fnName];
-                if (fn == nil) {
-                    fprintf(stderr, "sanguine metal: missing kernel %s\n", [fnName UTF8String]);
-                    state.status = 0;
-                    return;
+            BOOL compiled = NO;
+            BOOL activeHwRt = NO;
+            if (wantHwRt) {
+                compiled = compile_pipelines(dev, src, YES, psos, NO);
+                if (compiled) {
+                    activeHwRt = YES;
                 }
-                id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-                if (pso == nil) {
-                    fprintf(stderr, "sanguine metal: pipeline failed for %s: %s\n",
-                            [fnName UTF8String], err ? [[err localizedDescription] UTF8String] : "unknown");
-                    state.status = 0;
-                    return;
-                }
-                [psos addObject:pso];
+            }
+            if (!compiled) {
+                compiled = compile_pipelines(dev, src, NO, psos, YES);
+            }
+            if (!compiled) {
+                state.status = 0;
+                return;
             }
 
             id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
@@ -145,6 +181,7 @@ static SanguineMetalState *sanguine_state(void) {
 
             state.device = dev;
             state.queue = q;
+            state.useHwRt = activeHwRt;
             state.psoTrace = psos[0];
             state.psoFinalize = psos[1];
             state.psoLeeway = psos[2];
@@ -260,6 +297,67 @@ int32_t sc_gpu_upload_scene(
                 return 0;
             }
 
+            /* Build and cache GPU-private hardware ray-tracing acceleration structure once per scene. */
+            if (st.useHwRt) {
+                if (@available(macOS 12.0, *)) {
+                    size_t vtxBytes = tri_count * 3 * sizeof(float) * 3;
+                    id<MTLBuffer> vtxBuf = [st.device newBufferWithLength:vtxBytes options:MTLResourceStorageModeShared];
+                    if (vtxBuf == nil) return 0;
+                    const GpuTriGeo *tg = (const GpuTriGeo *)tris;
+                    float *dst = (float *)[vtxBuf contents];
+                    for (size_t ti = 0; ti < tri_count; ++ti) {
+                        float ax = tg[ti].ax, ay = tg[ti].ay, az = tg[ti].az;
+                        size_t base = ti * 9;
+                        dst[base + 0] = ax;
+                        dst[base + 1] = ay;
+                        dst[base + 2] = az;
+                        dst[base + 3] = ax + tg[ti].e1x;
+                        dst[base + 4] = ay + tg[ti].e1y;
+                        dst[base + 5] = az + tg[ti].e1z;
+                        dst[base + 6] = ax + tg[ti].e2x;
+                        dst[base + 7] = ay + tg[ti].e2y;
+                        dst[base + 8] = az + tg[ti].e2z;
+                    }
+
+                    MTLAccelerationStructureTriangleGeometryDescriptor *geo =
+                        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                    geo.vertexBuffer = vtxBuf;
+                    geo.vertexBufferOffset = 0;
+                    geo.vertexFormat = MTLAttributeFormatFloat3;
+                    geo.vertexStride = sizeof(float) * 3;
+                    geo.triangleCount = (NSUInteger)tri_count;
+                    geo.opaque = YES;
+                    geo.allowDuplicateIntersectionFunctionInvocation = NO;
+
+                    MTLPrimitiveAccelerationStructureDescriptor *desc =
+                        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                    desc.geometryDescriptors = @[geo];
+#ifdef __MAC_13_0
+                    if (@available(macOS 13.0, *)) {
+                        desc.usage = MTLAccelerationStructureUsagePreferFastTrace;
+                    }
+#endif
+
+                    MTLAccelerationStructureSizes sizes = [st.device accelerationStructureSizesWithDescriptor:desc];
+                    id<MTLAccelerationStructure> accel =
+                        [st.device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                    id<MTLBuffer> scratch =
+                        [st.device newBufferWithLength:sizes.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+                    if (accel == nil || scratch == nil) return 0;
+
+                    id<MTLCommandBuffer> cmd = [st.queue commandBuffer];
+                    if (cmd == nil) return 0;
+                    id<MTLAccelerationStructureCommandEncoder> asEnc = [cmd accelerationStructureCommandEncoder];
+                    if (asEnc == nil) return 0;
+                    [asEnc buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+                    [asEnc endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+                    sc.accel = accel;
+                }
+            }
+
             if (st.scenes.count >= 2) {
                 NSUInteger evict = 0;
                 if (st.scenes[1].useTick < st.scenes[0].useTick) evict = 1;
@@ -330,9 +428,10 @@ int32_t sc_gpu_render(
                 return 0;
             }
 
-            /* Dispatch path tracing in watchdog-safe 16-path chunks. */
-            const uint32_t CHUNK = 16;
+            /* Dispatch path tracing in pipelined watchdog-safe chunks (no inter-chunk CPU stalls). */
+            const uint32_t CHUNK = st.useHwRt ? 32u : 16u;
             uint32_t total_paths = gp.paths > 0 ? gp.paths : 1;
+            NSMutableArray<id<MTLCommandBuffer>> *cmds = [NSMutableArray arrayWithCapacity:(total_paths + CHUNK - 1) / CHUNK];
             for (uint32_t p0 = 0; p0 < total_paths; p0 += CHUNK) {
                 uint32_t pn = total_paths - p0;
                 if (pn > CHUNK) pn = CHUNK;
@@ -359,6 +458,17 @@ int32_t sc_gpu_render(
                 [enc setBuffer:lampBuf offset:0 atIndex:12];
                 [enc setBuffer:glowBuf offset:0 atIndex:13];
                 [enc setBuffer:st.tallyBuf offset:0 atIndex:14];
+                if (st.useHwRt) {
+                    if (@available(macOS 12.0, *)) {
+                        id<MTLAccelerationStructure> as = (id<MTLAccelerationStructure>)sc.accel;
+                        if (as == nil) {
+                            [enc endEncoding];
+                            return 0;
+                        }
+                        [enc setAccelerationStructure:as atBufferIndex:15];
+                        [enc useResource:as usage:MTLResourceUsageRead];
+                    }
+                }
                 dispatch_2d(enc, st.psoTrace, gp.width, gp.height);
                 [enc endEncoding];
 
@@ -397,7 +507,11 @@ int32_t sc_gpu_render(
                 }
 
                 [cmd commit];
-                [cmd waitUntilCompleted];
+                [cmds addObject:cmd];
+            }
+
+            [[cmds lastObject] waitUntilCompleted];
+            for (id<MTLCommandBuffer> cmd in cmds) {
                 if (cmd.status != MTLCommandBufferStatusCompleted) {
                     return 0;
                 }

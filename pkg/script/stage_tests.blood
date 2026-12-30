@@ -86,3 +86,70 @@ test "warm cache matches cold eval and preserves lazy sheet fold diagnostics" {
         assert warm.last_fault.is_some()
     }
 }
+
+test "statement DAG memoization handles lazy forcing, reassignment, rollback op_ids, line shifts, and strictness" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        // 1. Lazy mesh-list forced with OLD value when dependency scalar is reassigned before read.
+        let s1 = """
+            r = 2
+            _holes = [cyl(r, 12, at=(x, 0, 0)) for x in [-4, 4]]
+            r = 5
+            plate = box(20, 10, 4) | cut(_holes)
+            """
+        let s1_edit = """
+            r = 2
+            _holes = [cyl(r, 12, at=(x, 0, 0)) for x in [-4, 4]]
+            r = 5
+            plate = box(22, 10, 4) | cut(_holes)
+            """
+        let st = stage(true)
+        std.test.assert_eq("lazy1", outcome(mut st, s1), "ok")
+        let v1 = st.scene.get_invariants("plate")?.volume
+        std.test.assert_eq("lazy2", outcome(mut st, s1_edit), "ok")
+        let v2 = st.scene.get_invariants("plate")?.volume
+        let cold = stage(true)
+        std.test.assert_eq("lazy_cold", outcome(mut cold, s1_edit), "ok")
+        let v2_cold = cold.scene.get_invariants("plate")?.volume
+        assert std.f64.abs(v2 - v2_cold) <= 1e-6 && v2 > v1
+
+        // 2. Rollback resets scene.now.ops, yet cached part + new edited part keep distinct op_ids for bevel("seam").
+        let rbase = """
+            checkpoint("zero")
+            a = box(10, 10, 10)
+            b = box(6, 6, 10, at=(4, 0, 2))
+            c = a | add(b) | bevel("seam", 0.5)
+            """
+        let redit = """
+            rollback("zero")
+            a = box(10, 10, 10)
+            b = box(7, 6, 10, at=(4, 0, 2))
+            c = a | add(b) | bevel("seam", 0.5)
+            """
+        let sr = stage(true)
+        std.test.assert_eq("rb1", outcome(mut sr, rbase), "ok")
+        std.test.assert_eq("rb2", outcome(mut sr, redit), "ok")
+        let sr_cold = stage(true)
+        std.test.assert_eq("rb_cold", outcome(mut sr_cold, "a = box(10, 10, 10)\nb = box(7, 6, 10, at=(4, 0, 2))\nc = a | add(b) | bevel(\"seam\", 0.5)"), "ok")
+        std.test.assert_eq("seam faces", sr.scene.get_invariants("c")?.faces, sr_cold.scene.get_invariants("c")?.faces)
+
+        // 3. Deleting an earlier mat("red") preserves the finish() warning on the remaining cached statement at its new line.
+        let m1 = "a = box(2, 2, 2) | mat(\"red\")\nb = box(3, 3, 3) | mat(\"red\")"
+        let m2 = "b = box(3, 3, 3) | mat(\"red\")"
+        let sm = stage(true)
+        let obs1 = sm.eval(sc.lang.Table.new(), .Pipe, m1) catch { e => fail sc.err(e.text()) }
+        assert obs1.warnings.any({ w => w.contains("line 1:") && w.contains("mat(\"red\")") })
+        let obs2 = sm.eval(sc.lang.Table.new(), .Pipe, m2) catch { e => fail sc.err(e.text()) }
+        assert obs2.warnings.any({ w => w.contains("line 1:") && w.contains("mat(\"red\")") })
+
+        // 4. Switching strict_manifold from false to true does not reuse an unverified broken part.
+        let sn = stage(false)
+        let bad_sheet = """
+            rows = [[(x*20, y*20, 0) if x < 5 else (80 + 20*sin((x-4)*0.5), y*20, 20 - 20*cos((x-4)*0.5)) for x in range(0,9)] for y in range(0,4)]
+            bad = sheet(rows, t=2, shift=40, smooth=true, steps=4)
+            """
+        std.test.assert_eq("nonstrict", outcome(mut sn, bad_sheet), "ok")
+        sn.scene.strict_manifold = true
+        let rejected = outcome(mut sn, bad_sheet)
+        assert rejected != "ok" && rejected.contains("self-intersecting")
+    }
+}

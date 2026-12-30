@@ -50,7 +50,78 @@ pub struct Stage {
     priv hash_cache: Map<u64, u64>
     priv tex_cache: Map<str, sc.Texture>
     priv font_cache: Map<str, (Vec<u8>, u64)>
+    priv file_hash_cache: Map<str, Option<u64>>
     priv cache_bytes: u64 = 0
+    /// Statement-level incremental DAG cache (committed only on successful eval).
+    priv stmt_cache: Map<u64, StmtEntry>
+    priv pending_stmt_cache: Map<u64, StmtEntry>
+    priv stmt_cache_bytes: u64 = 0
+    /// Per-statement side-effect recording state while executing a cacheable assignment.
+    priv stmt_active: bool = false
+    priv stmt_line: u64 = 0
+    priv stmt_warn0: u64 = 0
+    priv stmt_note0: u64 = 0
+    priv stmt_seam0: u64 = 0
+    priv stmt_cross0: u64 = 0
+    priv stmt_trace0: u64 = 0
+    priv stmt_approx0: bool = false
+    priv stmt_set_bevel_fault: bool = false
+    priv stmt_files: Vec<(str, u64)> = []
+    priv stmt_parts_read: Vec<str> = []
+    priv stmt_named: Vec<Named> = []
+    priv stmt_evened: Vec<(str, str)> = []
+    priv stmt_quiet_depth: u64 = 0
+    priv stmt_quiet_mark: Option<QuietMark> = .None
+}
+/// Cached outcome of one pure top-level assignment statement.
+priv enum StmtOutcome {
+    Part {
+        name: str
+        mesh: sc.Mesh
+        inv: sc.check.Invariants
+        skin: Option<sc.check.Skin>
+        part_gen: u64
+        consumed: Vec<str>
+        refined: Vec<str>
+        group: Option<sc.lang.Membership>
+    }
+    Scalar { val: sc.lang.Val }
+    SingleMesh { mesh: sc.Mesh, size: u64 }
+    LazyList { size: u64 }
+}
+/// Complete side-effect and result record for a memoized top-level statement.
+priv struct StmtEntry {
+    outcome: StmtOutcome
+    val_hash: u64
+    work: u64
+    saved_line: u64
+    max_op_id: u32
+    has_macro_line_msg: bool
+    warnings: Vec<str>
+    notes: Vec<str>
+    seam_warnings: Vec<str>
+    crossings: Vec<Cause>
+    sheet_traces: Vec<SheetTrace>
+    files: Vec<(str, u64)>
+    parts_read: Vec<str>
+    named: Vec<Named>
+    evened: Vec<(str, str)>
+    bevel_fault: Option<sc.render.Fault>
+}
+/// Saved side-effect lengths while forcing a lazy variable so already-replayed diagnostics are not duplicated.
+priv struct QuietMark {
+    warns: u64
+    notes: u64
+    seams: u64
+    cross: u64
+    traces: u64
+    named: u64
+    s_files: u64
+    s_parts: u64
+    s_named: u64
+    s_evened: u64
+    bevel_flag: bool
+    bevel_fault: Option<sc.render.Fault>
 }
 /// Why a shape passes through itself. It was seen at `places`, or it is not known where, and a fault within `reach` of one of
 /// them comes from there. `line` is where the script makes the shape.
@@ -80,7 +151,15 @@ const CAUSES: u64 = 12
 /// The first `mat("steel")` of a name, and where it stands.
 priv struct Named { line: u64, material: sc.Material }
 
-pub fn Stage.on(move scene: sc.scene.Scene) -> Stage { Stage { scene: move scene, drafts: Map.new(), unread: Map.new(), evened: Map.new(), mesh_cache: Map.new(), pending_cache: Map.new(), grid_cache: Map.new(), bevel_fault_cache: Map.new(), pending_bevel_faults: Map.new(), hash_cache: Map.new(), tex_cache: Map.new(), font_cache: Map.new() } }
+pub fn Stage.on(move scene: sc.scene.Scene) -> Stage {
+    Stage {
+        scene: move scene, drafts: Map.new(), unread: Map.new(), evened: Map.new()
+        mesh_cache: Map.new(), pending_cache: Map.new(), grid_cache: Map.new()
+        bevel_fault_cache: Map.new(), pending_bevel_faults: Map.new()
+        hash_cache: Map.new(), tex_cache: Map.new(), font_cache: Map.new(), file_hash_cache: Map.new()
+        stmt_cache: Map.new(), pending_stmt_cache: Map.new()
+    }
+}
 
 /// FNV-1a 64-bit hash step for deterministic geometry cache keys.
 @overflow(wrap) fn hash_u64(h: u64, x: u64) -> u64 { (h ^ x) * 0x100000001b3 }
@@ -228,7 +307,10 @@ fn Stage.hash_held(mut st: Stage, id: u64) -> u64 {
         if st.hash_cache.lookup(gen) is .Some(h) { return h }
     }
     let h = hash_mesh(st.scene.held(id))
-    if gen > 0 { st.hash_cache.insert(gen, h) }
+    if gen > 0 {
+        if st.hash_cache.len() >= 8192 { st.hash_cache = Map.new() }
+        st.hash_cache.insert(gen, h)
+    }
     h
 }
 
@@ -293,6 +375,430 @@ priv fn Stage.commit_cache(mut st: Stage) {
             st.bevel_fault_cache.insert(k.clone(), move fval)
         }
     }
+    if !st.pending_stmt_cache.is_empty() {
+        let skeys = st.pending_stmt_cache.keys()
+        for k in skeys {
+            let .Some(entry) = st.pending_stmt_cache.remove(k) else { continue }
+            let b = stmt_entry_bytes(entry)
+            if st.stmt_cache.remove(k) is .Some(old) {
+                let ob = stmt_entry_bytes(old)
+                st.stmt_cache_bytes = if st.stmt_cache_bytes > ob { st.stmt_cache_bytes - ob } else { 0 }
+            }
+            if st.stmt_cache.len() >= 2048 || st.stmt_cache_bytes + b > 268_435_456 {
+                let existing = st.stmt_cache.keys()
+                let drop_n = std.num.max(existing.len() / 4, 1)
+                for di in 0..std.num.min(drop_n, existing.len()) {
+                    if st.stmt_cache.remove(existing[di]) is .Some(old) {
+                        let ob = stmt_entry_bytes(old)
+                        st.stmt_cache_bytes = if st.stmt_cache_bytes > ob { st.stmt_cache_bytes - ob } else { 0 }
+                    }
+                }
+            }
+            if st.stmt_cache_bytes + b <= 268_435_456 {
+                st.stmt_cache.insert(k, move entry)
+                st.stmt_cache_bytes += b
+            }
+        }
+    }
+}
+
+priv fn stmt_entry_bytes(e: StmtEntry) -> u64 {
+    match e.outcome {
+        .Part { mesh, .. } | .SingleMesh { mesh, .. } => 512 + mesh_cache_bytes(mesh)
+        .Scalar { .. } | .LazyList { .. } => 512
+    }
+}
+
+fn Stage.record_stmt_file(mut st: Stage, path: str, fh: u64) {
+    for i in 0..st.stmt_files.len() {
+        if st.stmt_files[i].0 == path { st.stmt_files[i].1 = fh; return }
+    }
+    st.stmt_files.push((path.clone(), fh))
+}
+
+fn Stage.record_stmt_part_read(mut st: Stage, name: str) {
+    if !st.stmt_parts_read.contains(name) { st.stmt_parts_read.push(name.clone()) }
+}
+
+priv fn Stage.current_file_hash(mut st: Stage, path: str) -> Option<u64> needs { std.sys.Fs } {
+    if st.file_hash_cache.lookup(path) is .Some(cached) { return cached }
+    let res = match try st.scene.read_sandboxed_asset_bytes(path) {
+        .Ok(b) => .Some(hash_bytes(0xcbf29ce484222325u64, b.view_of()))
+        .Err(_) => .None
+    }
+    st.file_hash_cache.insert(path.clone(), res)
+    res
+}
+
+priv fn rewrite_line(s: str, saved_line: u64, cur_line: u64) -> str {
+    if saved_line == cur_line { return s.clone() }
+    let old_p = "line $saved_line"
+    let new_p = "line $cur_line"
+    if s.starts_with(old_p) {
+        let rest = s[old_p.len()..].clone()
+        return "$new_p$rest"
+    }
+    s.clone()
+}
+
+priv fn is_other_line_msg(s: str, saved_line: u64) -> bool {
+    if !s.starts_with("line ") { return false }
+    let p = "line $saved_line"
+    if !s.starts_with(p) { return true }
+    // Distinguish `line 10` from `line 100`.
+    if s.len() > p.len() {
+        let b = s.byte(p.len())
+        if b >= 48 && b <= 57 { return true }
+    }
+    false
+}
+
+priv fn max_face_op_id(m: sc.Mesh) -> u32 {
+    let hi = 0u32
+    for f in m.faces { if f.op_id > hi { hi = f.op_id } }
+    hi
+}
+
+fn Stage.stmt_env(st: Stage, uses_cameras: bool) -> u64 {
+    if st.trying.is_some() { return 0 }
+    let h = 0xcbf29ce484222325u64
+    h = hash_u64(h, if st.scene.strict_manifold { 1 } else { 0 })
+    h = hash_u64(h, st.scene.max_faces_per_part)
+    let nudge_k: u64 = match st.nudging { .Never => 0, .IfNeeded => 1, .Always => 2 }
+    h = hash_u64(h, nudge_k)
+    h = hash_u64(h, if st.scene.now.boolean_approximate { 1 } else { 0 })
+    h = hash_str(h, st.scene.now.unit.symbol())
+    h = if st.scene.now.chord_tol is .Some(ct) { hash_f64(hash_u64(h, 1), ct) } else { hash_u64(h, 0) }
+    if uses_cameras {
+        h = hash_u64(h, st.scene.now.cameras.len())
+        for c in st.scene.now.cameras {
+            h = hash_f64(hash_v3(hash_v3(hash_v3(hash_str(h, c.name), c.eye), c.target), c.up), c.fov_deg)
+            h = if c.size is .Some((sw, sh)) { hash_f64(hash_f64(hash_u64(h, 1), sw), sh) } else { hash_u64(h, 0) }
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn Stage.stmt_part_hash(mut st: Stage, name: str) -> u64 {
+    let .Some((id, _)) = st.scene.part_stored_info(name) else { return 0 }
+    st.hash_held(id)
+}
+
+fn Stage.stmt_start(mut st: Stage, line: u64) {
+    st.stmt_active = true
+    st.stmt_line = line
+    st.stmt_warn0 = st.scene.warnings.len()
+    st.stmt_note0 = st.scene.notes.len()
+    st.stmt_seam0 = st.scene.seam_warnings.len()
+    st.stmt_cross0 = st.crossings.len()
+    st.stmt_trace0 = st.sheet_traces.len()
+    st.stmt_approx0 = st.scene.now.boolean_approximate
+    st.stmt_set_bevel_fault = false
+    st.stmt_files.clear()
+    st.stmt_parts_read.clear()
+    st.stmt_named.clear()
+    st.stmt_evened.clear()
+}
+
+fn Stage.stmt_quiet(mut st: Stage, on: bool) {
+    if on {
+        if st.stmt_quiet_depth == 0 {
+            st.stmt_quiet_mark = .Some(QuietMark {
+                warns: st.scene.warnings.len()
+                notes: st.scene.notes.len()
+                seams: st.scene.seam_warnings.len()
+                cross: st.crossings.len()
+                traces: st.sheet_traces.len()
+                named: st.named.len()
+                s_files: st.stmt_files.len()
+                s_parts: st.stmt_parts_read.len()
+                s_named: st.stmt_named.len()
+                s_evened: st.stmt_evened.len()
+                bevel_flag: st.stmt_set_bevel_fault
+                bevel_fault: st.last_bevel_fault.clone()
+            })
+        }
+        st.stmt_quiet_depth += 1
+        return
+    }
+    if st.stmt_quiet_depth == 0 { return }
+    st.stmt_quiet_depth -= 1
+    if st.stmt_quiet_depth == 0 {
+        if std.mem.replace(mut st.stmt_quiet_mark, .None) is .Some(m) {
+            while st.scene.warnings.len() > m.warns { let _ = st.scene.warnings.try_pop() }
+            while st.scene.notes.len() > m.notes { let _ = st.scene.notes.try_pop() }
+            while st.scene.seam_warnings.len() > m.seams { let _ = st.scene.seam_warnings.try_pop() }
+            while st.crossings.len() > m.cross { let _ = st.crossings.try_pop() }
+            while st.sheet_traces.len() > m.traces { let _ = st.sheet_traces.try_pop() }
+            while st.named.len() > m.named { let _ = st.named.try_pop() }
+            while st.stmt_files.len() > m.s_files { let _ = st.stmt_files.try_pop() }
+            while st.stmt_parts_read.len() > m.s_parts { let _ = st.stmt_parts_read.try_pop() }
+            while st.stmt_named.len() > m.s_named { let _ = st.stmt_named.try_pop() }
+            while st.stmt_evened.len() > m.s_evened { let _ = st.stmt_evened.try_pop() }
+            st.stmt_set_bevel_fault = m.bevel_flag
+            st.last_bevel_fault = m.bevel_fault
+        }
+    }
+}
+
+fn Stage.stmt_load_mesh(mut st: Stage, key: u64) -> Option<u64> {
+    let found: Option<(sc.Mesh, u32, u64)> = if st.pending_stmt_cache.get_view(key) is .Some(e) {
+        if e.outcome is .SingleMesh { mesh, .. } { .Some((mesh.clone(), e.max_op_id, e.val_hash)) } else { .None }
+    } else if st.stmt_cache.get_view(key) is .Some(e) {
+        if e.outcome is .SingleMesh { mesh, .. } { .Some((mesh.clone(), e.max_op_id, e.val_hash)) } else { .None }
+    } else { .None }
+    let .Some((mesh, max_op, vh)) = found else { return .None }
+    st.scene.bump_ops(max_op)
+    let id = st.scene.hold(move mesh)
+    let gen = st.scene.held_gen(id)
+    if gen > 0 && vh != 0 { st.hash_cache.insert(gen, vh) }
+    .Some(id)
+}
+
+fn Stage.stmt_hit(mut st: Stage, key: u64, cur_line: u64) -> Option<sc.lang.StmtHit> needs { std.sys.Fs } fails { sc.lang.Error } {
+    if st.trying.is_some() { return .None }
+    // Clone metadata we need to validate & replay (avoiding cloning large meshes when `reuse_part_same` succeeds).
+    let in_pending = st.pending_stmt_cache.contains(key)
+    let in_main = !in_pending && st.stmt_cache.contains(key)
+    if !in_pending && !in_main { return .None }
+    let (saved_line, has_macro_line_msg, files, parts_read, max_op_id, val_hash, work) = {
+        let e: view StmtEntry = if in_pending {
+            let .Some(v) = st.pending_stmt_cache.get_view(key) else { return .None }
+            v
+        } else {
+            let .Some(v) = st.stmt_cache.get_view(key) else { return .None }
+            v
+        }
+        (e.saved_line, e.has_macro_line_msg, e.files.clone(), e.parts_read.clone(), e.max_op_id, e.val_hash, e.work)
+    }
+    if cur_line != saved_line && has_macro_line_msg { return .None }
+    for (path, want_h) in files {
+        let cur_h = st.current_file_hash(path)
+        if cur_h is .Some(h) && h == want_h { continue }
+        return .None
+    }
+    // Extract outcome-specific replay info without unnecessary mesh cloning on exact same-gen part reuse.
+    let outcome_kind: u8 = 0
+    let part_name = ""
+    let part_gen = 0u64
+    let part_hairs = 0u32
+    let part_consumed: Vec<str> = []
+    let part_refined: Vec<str> = []
+    let part_group: Option<sc.lang.Membership> = .None
+    let scalar_val: Option<sc.lang.Val> = .None
+    let lazy_size = 0u64
+    let warnings: Vec<str> = []
+    let notes: Vec<str> = []
+    let seam_warnings: Vec<str> = []
+    let crossings: Vec<Cause> = []
+    let sheet_traces: Vec<SheetTrace> = []
+    let named: Vec<Named> = []
+    let evened: Vec<(str, str)> = []
+    let bevel_fault: Option<sc.render.Fault> = .None
+    {
+        let e: view StmtEntry = if in_pending {
+            let .Some(v) = st.pending_stmt_cache.get_view(key) else { return .None }
+            v
+        } else {
+            let .Some(v) = st.stmt_cache.get_view(key) else { return .None }
+            v
+        }
+        warnings = e.warnings.clone()
+        notes = e.notes.clone()
+        seam_warnings = e.seam_warnings.clone()
+        crossings = e.crossings.clone()
+        sheet_traces = e.sheet_traces.clone()
+        named = e.named.clone()
+        evened = e.evened.clone()
+        bevel_fault = e.bevel_fault.clone()
+        match e.outcome {
+            .Part { name, mesh, part_gen: pg, consumed, refined, group, .. } => {
+                outcome_kind = 1
+                part_name = name.clone()
+                part_gen = pg
+                part_hairs = mesh.hairs
+                part_consumed = consumed.clone()
+                part_refined = refined.clone()
+                part_group = group.clone()
+            }
+            .Scalar { val } => {
+                outcome_kind = 2
+                scalar_val = .Some(val.clone())
+            }
+            .SingleMesh { size, .. } | .LazyList { size } => {
+                outcome_kind = 3
+                lazy_size = size
+            }
+        }
+    }
+    // Replay read-part consumption first (matches RHS eval before Stage.store).
+    for p in parts_read { let _ = st.unread.remove(p) }
+    if outcome_kind == 1 {
+        let reused = st.scene.reuse_part_same(part_name, part_gen) catch { e => fail refused("line $cur_line", e) }
+        if !reused {
+            let snap: Option<(sc.Mesh, sc.check.Invariants, Option<sc.check.Skin>)> = {
+                let e_opt = if in_pending { st.pending_stmt_cache.get_view(key) } else { st.stmt_cache.get_view(key) }
+                if e_opt is .Some(e) && e.outcome is .Part { mesh, inv, skin, .. } {
+                    .Some((mesh.clone(), inv.clone(), skin))
+                } else { .None }
+            }
+            let .Some((mesh, inv, skin)) = snap else { return .None }
+            let new_gen = st.scene.set_part_prechecked(part_name, move mesh, move inv, skin) catch { e => fail refused("line $cur_line", e) }
+            if new_gen > 0 && val_hash != 0 { st.hash_cache.insert(new_gen, val_hash) }
+        }
+        let was = st.unread.get(part_name) ?? ""
+        if !was.is_empty() { st.scene.warnings.push("line $cur_line ('$part_name'): this replaces the part of $was, which nothing has used. Two parts need two names") }
+        st.unread.insert(part_name.clone(), "line $cur_line")
+        if part_group is .Some(g) {
+            st.scene.set_part_group(part_name, g.path) catch { e => fail refused("line $cur_line", e) }
+            if g.pivot is .Some(pivot) { st.scene.set_group_pivot(g.path, pivot) catch { e => fail refused("line $cur_line", e) } }
+        }
+        if part_hairs == 0 {
+            for from in part_consumed { if from != part_name { st.scene.mark_consumed_operand(from) } }
+            if !part_refined.is_empty() {
+                if (try st.scene.get_part(part_name)) is .Ok(pm) {
+                    let box = pm.aabb()
+                    if box.is_valid() {
+                        for from in part_refined {
+                            if from == part_name { continue }
+                            let near = if (try st.scene.get_part(from)) is .Ok(m) { m.aabb().overlaps(box, 0.0) } else { false }
+                            if near { st.scene.mark_consumed_operand(from) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    st.scene.bump_ops(max_op_id)
+    for w in warnings { st.scene.warnings.push(rewrite_line(w, saved_line, cur_line)) }
+    for n in notes { st.scene.notes.push(rewrite_line(n, saved_line, cur_line)) }
+    for sw in seam_warnings { st.scene.seam_warnings.push(rewrite_line(sw, saved_line, cur_line)) }
+    for (pfx, ev_note) in evened {
+        if !st.evened.contains(ev_note) {
+            st.evened.insert(ev_note.clone(), true)
+            st.scene.notes.push("${rewrite_line(pfx, saved_line, cur_line)}: $ev_note")
+        }
+    }
+    for c in crossings {
+        if st.crossings.len() < CAUSES {
+            st.crossings.push(Cause {
+                line: rewrite_line(c.line, saved_line, cur_line)
+                text: rewrite_line(c.text, saved_line, cur_line)
+                places: c.places.clone(), reach: c.reach
+            })
+        }
+    }
+    for tr in sheet_traces {
+        if st.sheet_traces.len() < 256 {
+            st.sheet_traces.push(SheetTrace {
+                line: rewrite_line(tr.line, saved_line, cur_line)
+                stays: tr.stays, cache_key: tr.cache_key.clone(), given: tr.given.clone()
+                is_smooth: tr.is_smooth, has_within: tr.has_within, within_val: tr.within_val
+                steps: tr.steps, shift: tr.shift, thickness: tr.thickness, wrap: tr.wrap
+            })
+        }
+    }
+    for nm in named {
+        if !st.named.any({ x => x.material.name == nm.material.name }) {
+            st.named.push(Named { line: if nm.line == saved_line { cur_line } else { nm.line }, material: nm.material.clone() })
+        }
+    }
+    if bevel_fault is .Some(bf) { st.last_bevel_fault = .Some(bf) }
+    if outcome_kind == 1 {
+        .Some(.Part { val_hash, work })
+    } else if outcome_kind == 2 {
+        let .Some(sv) = scalar_val else { return .None }
+        .Some(.Scalar { val: move sv, val_hash, work })
+    } else {
+        .Some(.Lazy { val_hash, size: lazy_size, work })
+    }
+}
+
+fn Stage.stmt_save(mut st: Stage, key: u64, line: u64, name: str, result: sc.lang.StmtSaved, val_hash: u64, work: u64) -> u64 {
+    let was_active = st.stmt_active
+    st.stmt_active = false
+    if !was_active || key == 0 || st.trying.is_some() { return val_hash }
+    let final_h = val_hash
+    for (p, fh) in st.stmt_files { final_h = hash_u64(hash_str(final_h, p), fh) }
+    if final_h == 0 { final_h = 1 }
+    // Do not cache statements that triggered a boolean nudge.
+    if st.scene.now.boolean_approximate && !st.stmt_approx0 { return final_h }
+    if st.pending_stmt_cache.len() >= 2048 { return final_h }
+    let max_op = st.scene.current_ops()
+    let outcome: Option<StmtOutcome> = match result {
+        .Part { name: pname, consumed, refined, group } => {
+            if st.scene.part_stored_snapshot(pname) is .Some((mesh, inv, skin, pgen)) {
+                if mesh_cache_bytes(mesh) <= 33_554_432 {
+                    let mop = max_face_op_id(mesh)
+                    if mop > max_op { max_op = mop }
+                    .Some(.Part { name: pname.clone(), mesh: move mesh, inv: move inv, skin, part_gen: pgen, consumed: consumed.clone(), refined: refined.clone(), group: group.clone() })
+                } else { .None }
+            } else { .None }
+        }
+        .Scalar { val } => .Some(.Scalar { val: val.clone() })
+        .SingleMesh { id, size } => {
+            let m = st.scene.held(id).to_owned()
+            if mesh_cache_bytes(m) <= 33_554_432 {
+                let mop = max_face_op_id(m)
+                if mop > max_op { max_op = mop }
+                .Some(.SingleMesh { mesh: move m, size })
+            } else { .None }
+        }
+        .LazyList { size } => .Some(.LazyList { size })
+    }
+    let .Some(out) = outcome else { return final_h }
+    let has_macro_msg = false
+    let warnings: Vec<str> = []
+    for i in st.stmt_warn0..st.scene.warnings.len() {
+        let w = st.scene.warnings[i].clone()
+        // Re-computed dynamically from `st.unread` during `stmt_hit`.
+        if w.contains(": this replaces the part of ") { continue }
+        if is_other_line_msg(w, line) { has_macro_msg = true }
+        warnings.push(move w)
+    }
+    let notes: Vec<str> = []
+    for i in st.stmt_note0..st.scene.notes.len() {
+        let n = st.scene.notes[i].clone()
+        let is_ev = false
+        for (pfx, ev_txt) in st.stmt_evened {
+            if n == "$pfx: $ev_txt" { is_ev = true; break }
+        }
+        if is_ev { continue }
+        if is_other_line_msg(n, line) { has_macro_msg = true }
+        notes.push(move n)
+    }
+    let seam_warnings: Vec<str> = []
+    for i in st.stmt_seam0..st.scene.seam_warnings.len() {
+        let sw = st.scene.seam_warnings[i].clone()
+        if is_other_line_msg(sw, line) { has_macro_msg = true }
+        seam_warnings.push(move sw)
+    }
+    let crossings: Vec<Cause> = []
+    for i in st.stmt_cross0..st.crossings.len() {
+        let c = st.crossings[i].clone()
+        if is_other_line_msg(c.line, line) || is_other_line_msg(c.text, line) { has_macro_msg = true }
+        crossings.push(move c)
+    }
+    let sheet_traces: Vec<SheetTrace> = []
+    for i in st.stmt_trace0..st.sheet_traces.len() {
+        let tr = st.sheet_traces[i].clone()
+        if is_other_line_msg(tr.line, line) { has_macro_msg = true }
+        sheet_traces.push(move tr)
+    }
+    for (pfx, _) in st.stmt_evened { if is_other_line_msg(pfx, line) { has_macro_msg = true } }
+    for nm in st.stmt_named { if nm.line != line { has_macro_msg = true } }
+    let entry = StmtEntry {
+        outcome: move out, val_hash: final_h, work, saved_line: line, max_op_id: max_op
+        has_macro_line_msg: has_macro_msg
+        warnings: move warnings, notes: move notes, seam_warnings: move seam_warnings
+        crossings: move crossings, sheet_traces: move sheet_traces
+        files: st.stmt_files.clone(), parts_read: st.stmt_parts_read.clone()
+        named: st.stmt_named.clone(), evened: st.stmt_evened.clone()
+        bevel_fault: if st.stmt_set_bevel_fault { st.last_bevel_fault.clone() } else { .None }
+    }
+    st.pending_stmt_cache.insert(key, move entry)
+    let _ = name
+    final_h
 }
 
 /// Run a script, all of it or nothing, and report on the scene after it. `unit` is the unit it starts with; without one it
@@ -307,20 +813,28 @@ pub fn Stage.eval(
     st.last_bevel_fault = .None
     st.pending_cache = Map.new()
     st.pending_bevel_faults = Map.new()
-    st.hash_cache = Map.new()
+    st.pending_stmt_cache = Map.new()
     st.tex_cache = Map.new()
     st.font_cache = Map.new()
+    st.file_hash_cache = Map.new()
+    st.stmt_active = false
+    st.stmt_quiet_depth = 0
+    st.stmt_quiet_mark = .None
     let cell = std.sync.Shared.new_mutex(std.mem.replace(mut st, Stage.on(sc.scene.Scene.new())))
     let done = try { provide { OnStage(cell.share()) } { sc.lang.run_script(table, dialect, text)? } }
     std.sync.Shared.with_mutex(cell) { mut held => std.mem.swap(mut held, mut st) }
     std.sync.Shared.release_mutex(move cell)
-    st.hash_cache = Map.new()
     st.tex_cache = Map.new()
     st.font_cache = Map.new()
+    st.file_hash_cache = Map.new()
+    st.stmt_active = false
+    st.stmt_quiet_depth = 0
+    st.stmt_quiet_mark = .None
     st.sheet_traces.clear()
     if done is .Err(e) {
         st.pending_cache = Map.new()
         st.pending_bevel_faults = Map.new()
+        st.pending_stmt_cache = Map.new()
         fail e
     }
     st.commit_cache()
@@ -358,6 +872,14 @@ pub layer OnStage(move st: std.sync.Shared<std.sync.Mutex<sc.script.Stage>>): sc
     fn corners(mesh: u64, faces: Option<str>) -> Vec<sc.lang.Corner> fails { sc.lang.Error } { std.sync.Shared.with_mutex(st) { mut h => h.corners(mesh, faces)? } }
     fn run(op: sc.lang.Op, args: sc.lang.Args) -> sc.lang.Done fails { sc.lang.Error } { std.sync.Shared.with_mutex(st) { mut h => h.run(op, args)? } }
     fn finish() { std.sync.Shared.with_mutex(st) { mut h => h.finish() } }
+    fn stmt_env(uses_cameras: bool) -> u64 { std.sync.Shared.with_mutex(st) { mut h => h.stmt_env(uses_cameras) } }
+    fn part_hash(name: str) -> u64 { std.sync.Shared.with_mutex(st) { mut h => h.stmt_part_hash(name) } }
+    fn mesh_hash(id: u64) -> u64 { std.sync.Shared.with_mutex(st) { mut h => h.hash_held(id) } }
+    fn stmt_hit(key: u64, line: u64) -> Option<sc.lang.StmtHit> fails { sc.lang.Error } { std.sync.Shared.with_mutex(st) { mut h => h.stmt_hit(key, line)? } }
+    fn stmt_start(line: u64) -> () { std.sync.Shared.with_mutex(st) { mut h => h.stmt_start(line) } }
+    fn stmt_save(key: u64, line: u64, name: str, result: sc.lang.StmtSaved, val_hash: u64, work: u64) -> u64 { std.sync.Shared.with_mutex(st) { mut h => h.stmt_save(key, line, name, result, val_hash, work) } }
+    fn stmt_load_mesh(key: u64) -> Option<u64> { std.sync.Shared.with_mutex(st) { mut h => h.stmt_load_mesh(key) } }
+    fn stmt_quiet(on: bool) -> () { std.sync.Shared.with_mutex(st) { mut h => h.stmt_quiet(on) } }
 }
 
 fn Stage.settings(st: Stage) -> sc.lang.Settings {
@@ -406,6 +928,7 @@ fn Stage.keep(mut st: Stage, meshes: [u64], forms: [u64]) {
 fn Stage.last_part(st: Stage) -> Option<str> { st.scene.last_part_name() }
 fn Stage.part(mut st: Stage, name: str) -> u64 fails { sc.lang.Error } {
     let _ = st.unread.remove(name)
+    if st.stmt_active { st.record_stmt_part_read(name) }
     st.scene.hold_part(name) catch { e => fail sc.lang.bad(e.text()) }
 }
 fn Stage.store(mut st: Stage, name: str, mesh: u64, origin: sc.lang.Origin) needs { std.tasks.Tasks } fails { sc.lang.Error } {

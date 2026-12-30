@@ -10,7 +10,7 @@ priv fn eval(table: sc.lang.Table, mut env: sc.lang.Env, id: u64) -> sc.lang.Val
         .Text(w) => .Str(env.code.words[w].clone())
         .Bool(b) => .Bool(b)
         .Pi => .Num(std.f64.PI)
-        .Name { word, arg } => eval_name(mut env, word, n, arg)?
+        .Name { word, arg } => eval_name(table, mut env, word, n, arg)?
         .Neg(inner) => {
             let v = eval(table, mut env, inner)?
             if v is .Str(s) | .Axis(s) && (s == "x" || s == "y" || s == "z") { return .Str("-$s") }
@@ -100,9 +100,67 @@ priv fn eval(table: sc.lang.Table, mut env: sc.lang.Env, id: u64) -> sc.lang.Val
 priv const SELECTOR_WORDS: str = "vertical horizontal top_rim bottom_rim outer_rim rim sharp seam imprint cut_rim boundary all top bottom front back left right sides side x y z min center mid max"
 priv fn is_selector_word(s: str) -> bool { words(SELECTOR_WORDS).contains(s) }
 
+/// Materialize a lazily skipped helper variable on first read (fast-pathing cached single meshes when available).
+priv fn force_var(table: sc.lang.Table, mut env: sc.lang.Env, name: str) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let spec_opt: Option<(sc.lang.LazySpec, u64)> = if env.vars.get_view(name) is .Some(slot) {
+        if slot.lazy is .Some(sp) { .Some((sp.clone(), slot.hash)) } else { .None }
+    } else { .None }
+    let .Some((spec, old_hash)) = spec_opt else { return }
+    env.drop_var(name)
+    if sc.lang.Host.stmt_load_mesh(spec.stmt_key) is .Some(id) {
+        env.set_var_hashed(name, .Mesh(id), old_hash)?
+        return
+    }
+    let saved_now = std.mem.replace(mut env.now, .{ target: .Some(name.clone()) })
+    let saved_joining = env.joining
+    let saved_locals = std.mem.take(mut env.locals)
+    let saved_base = env.base
+    let saved_calls = env.calls
+    let saved_held = env.held
+    let saved_work = env.work
+    env.joining = 0
+    env.base = 0
+    env.calls = 0
+    env.held = 0
+    sc.lang.Host.stmt_quiet(true)
+    let res = try eval(table, mut env, spec.node)
+    sc.lang.Host.stmt_quiet(false)
+    env.now = move saved_now
+    env.joining = saved_joining
+    env.locals = move saved_locals
+    env.base = saved_base
+    env.calls = saved_calls
+    env.held = saved_held
+    let val = res?
+    env.set_var_hashed(name, move val, old_hash)?
+    env.work = saved_work
+}
+
+/// Force any lazy helper variables whose direct dependencies include `name`, before `name` is overwritten.
+priv fn force_deps_of(table: sc.lang.Table, mut env: sc.lang.Env, name: str) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let todo: Vec<str> = []
+    for k in env.vars.keys_view() {
+        if env.vars.get_view(k) is .Some(slot) && slot.lazy is .Some(sp) {
+            if sp.deps.contains(name) { todo.push(k.clone()) }
+        }
+    }
+    for k in todo { force_var(table, mut env, k)? }
+}
+
+/// Force all lazy helper variables (or only those depending on cameras) before a global scene mutation.
+priv fn force_all_lazy(table: sc.lang.Table, mut env: sc.lang.Env, only_cameras: bool) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    let todo: Vec<str> = []
+    for k in env.vars.keys_view() {
+        if env.vars.get_view(k) is .Some(slot) && slot.lazy is .Some(sp) {
+            if !only_cameras || sp.uses_cameras { todo.push(k.clone()) }
+        }
+    }
+    for k in todo { force_var(table, mut env, k)? }
+}
+
 /// A name: a macro parameter or loop variable, a variable, a part, a macro as a function, an axis or a
 /// selector word, in this order.
-priv fn eval_name(mut env: sc.lang.Env, word: u64, n: sc.lang.Node, arg: bool) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+priv fn eval_name(table: sc.lang.Table, mut env: sc.lang.Env, word: u64, n: sc.lang.Node, arg: bool) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
     let name = env.code.words[word].clone()
     if env.local(name) is .Some(i) {
         env.spend(env.locals[i].size)?
@@ -110,11 +168,14 @@ priv fn eval_name(mut env: sc.lang.Env, word: u64, n: sc.lang.Node, arg: bool) -
     }
     // A name on its own as an argument takes the levels of an expression unless it is a local.
     if arg && env.base + n.depth + 1 > MAX_DEPTH { fail bad(too_deep(n.line)) }
-    if env.vars.get_view(name) is .Some(slot) {
-        let v = slot.value.clone()
-        env.spend(slot.size)?
-        if env.joining > 0 && sc.lang.Host.has_part(name) { env.now.consumed.push(name) }
-        return v
+    if env.vars.contains(name) {
+        force_var(table, mut env, name)?
+        if env.vars.get_view(name) is .Some(slot) {
+            let v = slot.value.clone()
+            env.spend(slot.size)?
+            if env.joining > 0 && sc.lang.Host.has_part(name) { env.now.consumed.push(name) }
+            return v
+        }
     }
     if sc.lang.Host.has_part(name) {
         let mesh = sc.lang.Host.part(name)?
@@ -219,7 +280,10 @@ priv fn eval_index(table: sc.lang.Table, mut env: sc.lang.Env, id: u64) -> sc.la
             if word != NONE { fail bad(env.code.words[word].clone()) }
             let .Some(i) = i else { fail bad("line $line: missing list index") }
             if env.local(name) is .Some(l) { v = .Some(indexed(env.locals[l].value, i, line)?) }
-            else if env.vars.get_view(name) is .Some(slot) { v = .Some(indexed(slot.value, i, line)?) }
+            else if env.vars.contains(name) {
+                force_var(table, mut env, name)?
+                if env.vars.get_view(name) is .Some(slot) { v = .Some(indexed(slot.value, i, line)?) }
+            }
         }
     }
     let cur = if v is .Some(item) { item.clone() } else { eval(table, mut env, at)? }

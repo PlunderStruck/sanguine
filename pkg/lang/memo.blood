@@ -1,0 +1,324 @@
+/// Statement-level dependency analysis and content-addressed AST/value hashing for incremental DAG `eval`.
+namespace sc.lang
+
+/// Lazily skipped helper binding whose concrete value is materialized only if an edited downstream statement reads it.
+pub struct LazySpec {
+    pub stmt_key: u64
+    pub node: u64
+    pub line: u64
+    pub deps: Vec<str>
+    pub uses_cameras: bool = false
+}
+
+/// Result of a statement-level cache lookup in `Host.stmt_hit`.
+pub enum StmtHit {
+    Part { val_hash: u64, work: u64 }
+    Scalar { val: sc.lang.Val, val_hash: u64, work: u64 }
+    Lazy { val_hash: u64, size: u64, work: u64 }
+}
+
+/// Value summary passed to `Host.stmt_save` after a cacheable statement succeeds.
+pub enum StmtSaved {
+    Part { name: str, consumed: Vec<str>, refined: Vec<str>, group: Option<sc.lang.Membership> }
+    Scalar { val: sc.lang.Val }
+    SingleMesh { id: u64, size: u64 }
+    LazyList { size: u64 }
+}
+
+/// Static purity & dependency summary of a top-level assignment RHS.
+pub struct StmtPlan {
+    pub ast_hash: u64
+    pub deps: Vec<str>
+    pub uses_cameras: bool
+}
+
+@overflow(wrap) priv fn sh_u64(h: u64, x: u64) -> u64 { (h ^ x) * 0x100000001b3 }
+@overflow(wrap) priv fn sh_f64(h: u64, x: f64) -> u64 { sh_u64(h, x.to_bits()) }
+@overflow(wrap) priv fn sh_str(h: u64, s: str) -> u64 {
+    let cur = sh_u64(h, s.len())
+    for i in 0..s.len() { cur = sh_u64(cur, s.byte(i).to_u64()) }
+    cur
+}
+
+/// Deterministic content hash of a pure non-mesh `Val` (scalars, strings, lists of numbers/points).
+pub fn hash_val(v: sc.lang.Val) -> u64 { hash_val_step(0xcbf29ce484222325u64, v) }
+@overflow(wrap) priv fn hash_val_step(h: u64, v: sc.lang.Val) -> u64 {
+    match v {
+        .Num(x) => sh_f64(sh_u64(h, 1), x)
+        .Bool(b) => sh_u64(sh_u64(h, 2), if b { 1 } else { 0 })
+        .Str(s) => sh_str(sh_u64(h, 3), s)
+        .Axis(s) => sh_str(sh_u64(h, 4), s)
+        .List(items) => {
+            let cur = sh_u64(sh_u64(h, 5), items.len())
+            for it in items { cur = hash_val_step(cur, it) }
+            cur
+        }
+        .Mesh(id) => sh_u64(sh_u64(h, 6), id)
+        .Form(id) => sh_u64(sh_u64(h, 7), id)
+        .Lambda { params, body } => sh_u64(sh_u64(sh_u64(h, 8), params.len), body)
+    }
+}
+
+/// True when `v` contains a `.Lambda` anywhere inside it.
+pub fn has_lambda(v: sc.lang.Val) -> bool {
+    match v {
+        .Lambda { .. } => true
+        .List(items) => {
+            for it in items { if has_lambda(it) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// True when `v` contains a `.Form` anywhere inside it.
+pub fn has_form(v: sc.lang.Val) -> bool {
+    match v {
+        .Form(_) => true
+        .List(items) => {
+            for it in items { if has_form(it) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_pure_op(op: sc.lang.Op) -> bool {
+    match op {
+        .Box | .Cyl | .Cone | .Sphere | .Icosphere | .Ellipsoid | .Capsule | .Torus | .Revolve | .ArcTube | .Tube
+        | .Extrude2d | .Pipe | .Loft | .Sheet | .NurbsSurface | .Facets | .Thread | .Sweep | .Text3d | .Gear
+        | .BevelGear | .Worm | .Conform | .Hull | .Merge | .Beam | .Rim | .Patch | .Starter
+        | .CboreHole | .HeatsetBoss | .SnapHook | .Gusset | .PipHingeLeaf | .LivingHingeCuts | .DShaft | .OringGroove
+        | .Bezier | .Nurbs | .Spline | .Rect2d | .Circle2d | .Ellipse2d | .Superellipse | .Lens | .Slot2d | .Regpoly2d
+        | .Fillet2d | .FilletCorners | .Chamfer2d | .Offset2d | .Union2d | .Cut2d | .Intersect2d
+        | .Noise | .Scatter | .Grounded
+        | .SectionLoops | .SectionArea | .Volume | .SizeX | .SizeY | .SizeZ | .PointOn | .NormalOn
+        | .Add | .Cut | .Intersect | .SmoothAdd | .SmoothCut | .SmoothIntersect | .Repair | .BoxUv | .Offset | .Bevel
+        | .Shell | .Extrude | .Inset | .Subsurf | .Move | .Rot | .Scale | .AlignZ0 | .Align | .On | .Mount | .Paint
+        | .Mirror | .Array | .Radial | .Decimate | .Smooth | .Flat | .Pivot | .Intent | .Solidify
+        | .DeformCurve | .DeformLattice | .DeformShear | .DeformNoise | .DeformTaper | .DeformTurn | .MapSurface
+        | .Unwrap | .Tangents | .Decal | .Vcolor | .Remesh | .Bisect | .Imprint | .GridOn | .Nudge => true
+        _ => false
+    }
+}
+
+priv fn is_pure_fun(fun: sc.lang.Fun) -> bool {
+    match fun {
+        .Rand | .LoadCsv | .LoadJson | .Include => false
+        _ => true
+    }
+}
+
+priv fn is_pure_row(row: sc.lang.Row) -> (bool, bool) {
+    match row.does {
+        .Kernel(op) => (is_pure_op(op), op is .Beam | .Rim)
+        .Own(fun) => (is_pure_fun(fun), false)
+    }
+}
+
+priv struct WalkState {
+    h: u64 = 0xcbf29ce484222325u64
+    deps: Vec<str> = []
+    bound: Vec<str> = []
+    visiting: Vec<str> = []
+    uses_cameras: bool = false
+    ok: bool = true
+}
+
+priv fn WalkState.add_dep(mut w: WalkState, name: str) {
+    if w.bound.contains(name) { return }
+    if !w.deps.contains(name) { w.deps.push(name.clone()) }
+}
+
+priv fn walk_call_target(mut w: WalkState, code: sc.lang.Code, macros: Map<str, sc.lang.Macro>, table: sc.lang.Table, name: str, as_pipe: bool) {
+    w.h = sh_str(sh_u64(w.h, if as_pipe { 71 } else { 70 }), name)
+    if macros.lookup(name) is .Some(m) {
+        if w.visiting.contains(name) { w.ok = false; return }
+        w.visiting.push(name.clone())
+        let bmark = w.bound.len()
+        w.h = sh_u64(w.h, m.params.len)
+        for pi in m.params.start..m.params.start + m.params.len {
+            let mp = code.params[pi]
+            let pname = code.words[mp.word].clone()
+            w.h = sh_str(w.h, pname)
+            if mp.default != NONE { walk_node(mut w, code, macros, table, mp.default) }
+            w.bound.push(move pname)
+        }
+        walk_node(mut w, code, macros, table, m.body)
+        while w.bound.len() > bmark { let _ = w.bound.try_pop() }
+        let _ = w.visiting.try_pop()
+        return
+    }
+    let (pure, cams) = if as_pipe {
+        let .Some(row) = table.pipe(name) else { w.ok = false; return }
+        is_pure_row(row)
+    } else if table.call(name) is .Some(row) {
+        is_pure_row(row)
+    } else if table.pipe(name) is .Some(row) {
+        is_pure_row(row)
+    } else {
+        w.ok = false; return
+    }
+    if !pure { w.ok = false; return }
+    if cams { w.uses_cameras = true }
+    // A scene-setting name called as a function on a non-mesh mutates scene state (e.g. smooth(30)).
+    if !as_pipe && is_scene_setting(name) { w.ok = false }
+}
+
+priv fn walk_binop(op: sc.lang.BinOp) -> u64 {
+    match op {
+        .Add => 1, .Sub => 2, .Mul => 3, .Div => 4, .FloorDiv => 5, .Rem => 6
+        .Eq => 7, .Ne => 8, .Lt => 9, .Le => 10, .Gt => 11, .Ge => 12, .Or => 13, .And => 14
+    }
+}
+
+priv fn walk_node(mut w: WalkState, code: sc.lang.Code, macros: Map<str, sc.lang.Macro>, table: sc.lang.Table, id: u64) {
+    if !w.ok || id == NONE { return }
+    let k = code.nodes[id].kind
+    match k {
+        .Num(v) => { w.h = sh_f64(sh_u64(w.h, 1), v) }
+        .Text(word) => { w.h = sh_str(sh_u64(w.h, 2), code.words[word]) }
+        .Bool(b) => { w.h = sh_u64(sh_u64(w.h, 3), if b { 1 } else { 0 }) }
+        .Pi => { w.h = sh_u64(w.h, 4) }
+        .Name { word, arg } => {
+            let nm = code.words[word].clone()
+            w.h = sh_u64(sh_str(sh_u64(w.h, 5), nm), if arg { 1 } else { 0 })
+            if !w.bound.contains(nm) {
+                if macros.contains(nm) {
+                    walk_call_target(mut w, code, macros, table, nm, false)
+                } else {
+                    w.add_dep(nm)
+                }
+            }
+        }
+        .Neg(inner) => { w.h = sh_u64(w.h, 6); walk_node(mut w, code, macros, table, inner) }
+        .Power { base, exp } => { w.h = sh_u64(w.h, 7); walk_node(mut w, code, macros, table, base); walk_node(mut w, code, macros, table, exp) }
+        .Arith { first, rest } => {
+            w.h = sh_u64(sh_u64(w.h, 8), rest.len)
+            walk_node(mut w, code, macros, table, first)
+            for i in rest.start..rest.start + rest.len {
+                let l = code.links[i]
+                w.h = sh_u64(w.h, walk_binop(l.op))
+                walk_node(mut w, code, macros, table, l.node)
+            }
+        }
+        .Compare { first, rest } => {
+            w.h = sh_u64(sh_u64(w.h, 9), rest.len)
+            walk_node(mut w, code, macros, table, first)
+            for i in rest.start..rest.start + rest.len {
+                let l = code.links[i]
+                w.h = sh_u64(w.h, walk_binop(l.op))
+                walk_node(mut w, code, macros, table, l.node)
+            }
+        }
+        .Logic { any, first, rest } => {
+            w.h = sh_u64(sh_u64(sh_u64(w.h, 10), if any { 1 } else { 0 }), rest.len)
+            walk_node(mut w, code, macros, table, first)
+            for i in rest.start..rest.start + rest.len { walk_node(mut w, code, macros, table, code.links[i].node) }
+        }
+        .Not { node, times } => { w.h = sh_u64(sh_u64(w.h, 11), times); walk_node(mut w, code, macros, table, node) }
+        .If { cond, then, other } => {
+            w.h = sh_u64(w.h, 12)
+            walk_node(mut w, code, macros, table, cond)
+            walk_node(mut w, code, macros, table, then)
+            walk_node(mut w, code, macros, table, other)
+        }
+        .List { items } => {
+            w.h = sh_u64(sh_u64(w.h, 13), items.len)
+            for i in items.start..items.start + items.len { walk_node(mut w, code, macros, table, code.args[i].node) }
+        }
+        .Comp { body, clauses } => {
+            w.h = sh_u64(sh_u64(w.h, 14), clauses.len)
+            let bmark = w.bound.len()
+            for ci in clauses.start..clauses.start + clauses.len {
+                let c = code.clauses[ci]
+                w.h = sh_u64(sh_u64(sh_u64(w.h, if c.unpack { 1 } else { 0 }), if c.ranged { 1 } else { 0 }), c.source.len)
+                for si in c.source.start..c.source.start + c.source.len {
+                    let a = code.args[si]
+                    if a.name != NONE { w.h = sh_str(w.h, code.words[a.name]) }
+                    walk_node(mut w, code, macros, table, a.node)
+                }
+                w.h = sh_u64(w.h, c.names.len)
+                for ni in c.names.start..c.names.start + c.names.len {
+                    let vname = code.words[ni].clone()
+                    w.h = sh_str(w.h, vname)
+                    w.bound.push(move vname)
+                }
+                w.h = sh_u64(w.h, c.filters.len)
+                for fi in c.filters.start..c.filters.start + c.filters.len { walk_node(mut w, code, macros, table, code.args[fi].node) }
+            }
+            walk_node(mut w, code, macros, table, body)
+            while w.bound.len() > bmark { let _ = w.bound.try_pop() }
+        }
+        .Index { base, at, bad } => {
+            if bad != NONE { w.ok = false; return }
+            w.h = sh_u64(w.h, 15)
+            walk_node(mut w, code, macros, table, base)
+            walk_node(mut w, code, macros, table, at)
+        }
+        .Slice { base, start, stop, step, bad } => {
+            if bad != NONE { w.ok = false; return }
+            w.h = sh_u64(sh_u64(sh_u64(sh_u64(w.h, 16), if start != NONE { 1 } else { 0 }), if stop != NONE { 1 } else { 0 }), if step != NONE { 1 } else { 0 })
+            walk_node(mut w, code, macros, table, base)
+            walk_node(mut w, code, macros, table, start)
+            walk_node(mut w, code, macros, table, stop)
+            walk_node(mut w, code, macros, table, step)
+        }
+        .Call { word, args } => {
+            let nm = code.words[word].clone()
+            w.h = sh_u64(sh_u64(w.h, 17), args.len)
+            walk_call_target(mut w, code, macros, table, nm, false)
+            for ai in args.start..args.start + args.len {
+                let a = code.args[ai]
+                if a.name != NONE { w.h = sh_str(sh_u64(w.h, 1), code.words[a.name]) } else { w.h = sh_u64(w.h, 0) }
+                walk_node(mut w, code, macros, table, a.node)
+            }
+        }
+        .Pipe { head, ident, stages } => {
+            w.h = sh_u64(sh_u64(w.h, 18), stages.len)
+            if ident != NONE { w.h = sh_str(sh_u64(w.h, 1), code.words[ident]) } else { w.h = sh_u64(w.h, 0) }
+            walk_node(mut w, code, macros, table, head)
+            for si in stages.start..stages.start + stages.len {
+                let st = code.stages[si]
+                if st.word == NONE { w.ok = false; return }
+                let sn = code.words[st.word].clone()
+                w.h = sh_u64(w.h, st.args.len)
+                walk_call_target(mut w, code, macros, table, sn, true)
+                for ai in st.args.start..st.args.start + st.args.len {
+                    let a = code.args[ai]
+                    if a.name != NONE { w.h = sh_str(sh_u64(w.h, 1), code.words[a.name]) } else { w.h = sh_u64(w.h, 0) }
+                    walk_node(mut w, code, macros, table, a.node)
+                }
+            }
+        }
+        .Lambda { .. } | .Bad(_) | .Stray { .. } => { w.ok = false }
+    }
+}
+
+/// Analyze `value` for statement-level memoization. Returns `.None` if impure, dynamic, recursive, or containing errors/lambdas.
+pub fn analyze_stmt(code: sc.lang.Code, value: u64, macros: Map<str, sc.lang.Macro>, table: sc.lang.Table) -> Option<sc.lang.StmtPlan> {
+    let w = WalkState {}
+    walk_node(mut w, code, macros, table, value)
+    if !w.ok { return .None }
+    w.deps.sort()
+    .Some(sc.lang.StmtPlan { ast_hash: w.h, deps: move w.deps, uses_cameras: w.uses_cameras })
+}
+
+/// Compute the full content-addressed cache key for assigning `name = value` in the current `env` + `Host` state.
+pub fn stmt_cache_key(plan: sc.lang.StmtPlan, name: str, env: sc.lang.Env) -> u64 needs { sc.lang.Host } {
+    let env_h = sc.lang.Host.stmt_env(plan.uses_cameras)
+    if env_h == 0 { return 0 }
+    let h = sh_u64(sh_str(sh_u64(0xcbf29ce484222325u64, plan.ast_hash), name), env_h)
+    h = sh_u64(h, plan.deps.len())
+    for dep in plan.deps {
+        if env.vars.get_view(dep) is .Some(slot) {
+            let hp: u64 = if sc.lang.Host.has_part(dep) { 1 } else { 0 }
+            h = sh_u64(sh_u64(sh_str(sh_u64(h, 1), dep), slot.hash), hp)
+        } else if sc.lang.Host.has_part(dep) {
+            h = sh_u64(sh_str(sh_u64(h, 2), dep), sc.lang.Host.part_hash(dep))
+        } else {
+            h = sh_str(sh_u64(h, 3), dep)
+        }
+    }
+    if h == 0 { 1 } else { h }
+}

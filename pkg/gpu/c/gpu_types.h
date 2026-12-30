@@ -105,6 +105,12 @@ typedef struct GpuParams {
 typedef struct GpuTally {
     float light0_x, light0_y, light0_z, paint_sq;
     float light1_x, light1_y, light1_z, facing_sq;
+    float grp0_x, grp0_y, grp0_z;
+    uint32_t grp_c0;
+    float grp1_x, grp1_y, grp1_z;
+    uint32_t grp_c1;
+    float gmean_x, gmean_y, gmean_z;
+    uint32_t grp_k;
     float sq_x, sq_y, sq_z, pad0;
     float paint_x, paint_y, paint_z, pad1;
     float facing_x, facing_y, facing_z, pad2;

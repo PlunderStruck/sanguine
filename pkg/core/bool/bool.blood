@@ -17,6 +17,7 @@ pub struct Outcome {
 /// base's, and the tag `bool:<name>` when there is a name. Corners, tags, lineage, materials, surfaces, texture places
 /// and colours come along. Fails when the solids have no exact combination.
 pub fn op(base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, name: str = "", op_id: u32 = 0) -> sc.Mesh needs { std.tasks.Tasks } fails { sc.Error } {
+    if fast_disjoint_union(base, tool, kind, .Never, name, op_id) is .Some(m) { return move m }
     let r = answer(base, tool, kind, .Never, true, naming(base, name, op_id))?
     r.built.mesh
 }
@@ -24,8 +25,44 @@ pub fn op(base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, name: str = "", op_id:
 pub fn op_report(
     base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, name: str = "", op_id: u32 = 0, nudging: sc.bool.Nudging = .IfNeeded
 ) -> sc.bool.Outcome needs { std.tasks.Tasks } fails { sc.Error } {
+    if fast_disjoint_union(base, tool, kind, nudging, name, op_id) is .Some(m) { return sc.bool.Outcome { mesh: move m } }
     let r = answer(base, tool, kind, nudging, true, naming(base, name, op_id))?
     sc.bool.Outcome { mesh: r.built.mesh, nudges: if r.nudge is .Some(n) { [n] } else { [] } }
+}
+/// True when `m` carries an analytic cylinder surface whose true radius can extend slightly beyond its polygon chord AABB.
+priv fn has_cylinder(m: sc.Mesh) -> bool { m.surfaces.any({ s => s.shape is .Cylinder(_) }) }
+
+/// Fast path for strictly disjoint certified closed unions (e.g. `mirror(x)` on a one-sided part).
+priv fn fast_disjoint_union(base: sc.Mesh, tool: sc.Mesh, kind: sc.bool.Op, nudging: sc.bool.Nudging, name: str, op_id: u32) -> Option<sc.Mesh> needs { std.tasks.Tasks } {
+    if !(kind is .Union) || nudging == .Always || base.faces.is_empty() || tool.faces.is_empty() { return .None }
+    if base.si_cert.is_none() || base.manifold_cert.is_none() || tool.si_cert.is_none() || tool.manifold_cert.is_none() { return .None }
+    if !base.smooth_spans.is_empty() || !tool.smooth_spans.is_empty() || has_cylinder(base) { return .None }
+    // Check AABB separation BEFORE computing mesh fingerprints so overlapping unions pay zero hashing cost.
+    let pb = base.aabb()
+    let pt = tool.aabb()
+    if !pb.is_valid() || !pt.is_valid() { return .None }
+    let gap = 1e-6 * largest(pb.join(pt))
+    if pb.overlaps(pt, gap) { return .None }
+    let bfp = base.fingerprint()
+    if base.si_cert != .Some(bfp) || base.manifold_cert != .Some(bfp) { return .None }
+    let tfp = tool.fingerprint()
+    if tool.si_cert != .Some(tfp) || tool.manifold_cert != .Some(tfp) { return .None }
+    let base_ex = if base.exact is .Some(e) && e.of == bfp { true } else { false }
+    let tool_ex = if tool.exact is .Some(e) && e.of == tfp { true } else { false }
+    let want_exact = base_ex || tool_ex
+    let exact_normals: Vec<sc.V3> = if want_exact {
+        let all = base.corner_normals_parallel().normals
+        all.append_copy(tool.corner_normals_parallel().normals)
+        move all
+    } else { [] }
+    let out = base.clone()
+    let named = naming(out, name, op_id)
+    out.exact = .None
+    append_isolated(mut out, tool, named)
+    let fp = out.fingerprint()
+    out.certify_as(fp, true, true)
+    if want_exact { out.exact = .Some(sc.ExactNormals { of: fp, normals: move exact_normals }) }
+    .Some(move out)
 }
 
 /// Combine `base` with every tool in turn. Tools that are clear of each other go together.
@@ -37,7 +74,84 @@ pub fn batch(base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op, name: str = "", 
 pub fn batch_report(
     base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op, name: str = "", op_id: u32 = 0, nudging: sc.bool.Nudging = .IfNeeded
 ) -> sc.bool.Outcome needs { std.tasks.Tasks } fails { sc.Error } {
-    let groups = tool_groups(base, tools, kind)
+    if tools.is_empty() { return sc.bool.Outcome { mesh: base.clone() } }
+    // Fast path for Union: certified closed tools strictly isolated from `base` and from every other tool
+    // cannot intersect anything, so append them directly with exact `naming` stamps without running 3D booleans.
+    if kind is .Union && nudging != .Always && base.faces.len() > 0 && base.manifold_cert.is_some() && base.smooth_spans.is_empty() && !has_cylinder(base) {
+        let base_box = base.aabb()
+        let tboxes = [t.aabb() for t in tools]
+        let far = base_box
+        for b in tboxes { far = far.join(b) }
+        let gap = 1e-6 * largest(far)
+        let n = tools.len()
+        let touches_other = Vec.filled(n, false)
+        if n >= 4 {
+            let tree = sc.bvh.build(tboxes.clone())
+            for i in 0..n {
+                if !tboxes[i].is_valid() { touches_other[i] = true; continue }
+                if tboxes[i].overlaps(base_box, gap) { touches_other[i] = true; continue }
+                tree.each_near_box(tboxes[i], gap) { j => if j != i { touches_other[i] = true } }
+            }
+        } else {
+            for i in 0..n {
+                if !tboxes[i].is_valid() || tboxes[i].overlaps(base_box, gap) { touches_other[i] = true; continue }
+                for j in 0..n { if j != i && tboxes[j].is_valid() && tboxes[i].overlaps(tboxes[j], gap) { touches_other[i] = true; break } }
+            }
+        }
+        let any_cand = false
+        for i in 0..n {
+            if !touches_other[i] && tools[i].faces.len() > 0 && tools[i].si_cert.is_some() && tools[i].manifold_cert.is_some() && tools[i].smooth_spans.is_empty() {
+                any_cand = true
+                break
+            }
+        }
+        if any_cand && base.certified().1 {
+            let isolated: Vec<u64> = []
+            let active: Vec<u64> = []
+            for i in 0..n {
+                if !touches_other[i] && tools[i].faces.len() > 0 && tools[i].si_cert.is_some() && tools[i].manifold_cert.is_some() && tools[i].smooth_spans.is_empty() {
+                    let cert = tools[i].certified()
+                    if cert.0 && cert.1 { isolated.push(i); continue }
+                }
+                active.push(i)
+            }
+            if !isolated.is_empty() {
+                let out = if active.is_empty() {
+                    sc.bool.Outcome { mesh: base.clone() }
+                } else {
+                    let active_tools = [tools[i].clone() for i in active]
+                    batch_core(base, active_tools, kind, name, op_id, nudging)?
+                }
+                let (clean, whole) = out.mesh.certified()
+                let want_exact = out.mesh.has_exact_normals() || isolated.any({ i => tools[i].has_exact_normals() })
+                let exact_normals: Vec<sc.V3> = if want_exact {
+                    let all = out.mesh.corner_normals_parallel().normals
+                    for i in isolated { all.append_copy(tools[i].corner_normals_parallel().normals) }
+                    move all
+                } else { [] }
+                let named = naming(out.mesh, name, op_id)
+                out.mesh.exact = .None
+                for i in isolated {
+                    append_isolated(mut out.mesh, tools[i], named)
+                    let c = tools[i].certified()
+                    clean = clean && c.0
+                    whole = whole && c.1
+                }
+                if clean || whole || want_exact {
+                    let fp = out.mesh.fingerprint()
+                    if clean || whole { out.mesh.certify_as(fp, clean, whole) }
+                    if want_exact { out.mesh.exact = .Some(sc.ExactNormals { of: fp, normals: move exact_normals }) }
+                }
+                return out
+            }
+        }
+    }
+    batch_core(base, tools, kind, name, op_id, nudging)?
+}
+priv fn batch_core(
+    base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op, name: str, op_id: u32, nudging: sc.bool.Nudging
+) -> sc.bool.Outcome needs { std.tasks.Tasks } fails { sc.Error } {
+    let groups = tool_groups(base, tools, kind, nudging)
     if groups.is_empty() { return sc.bool.Outcome { mesh: base.clone() } }
     let out = sc.bool.Outcome { mesh: sc.Mesh.new() }
     for k in 0..groups.len() {
@@ -48,6 +162,30 @@ pub fn batch_report(
         out.mesh = move r.built.mesh
     }
     out
+}
+/// Append a strictly disjoint certified tool onto `dst` with the exact same metadata/stamps as `dress`.
+priv fn append_isolated(mut dst: sc.Mesh, tool: sc.Mesh, named: Naming) {
+    if dst.tangent_mode is .None { dst.tangent_mode = tool.tangent_mode }
+    dst.next_lineage = std.num.max(dst.next_lineage, tool.next_lineage)
+    let surf_base = dst.surfaces.len().to_u32()
+    dst.surfaces.append_copy(tool.surfaces)
+    for d in tool.decals { dst.add_decal(d.clone()) }
+    let slots: Vec<u16> = if tool.materials.is_empty() { [] } else {
+        if dst.materials.is_empty() && dst.faces.len() > 0 { dst.materials.push(sc.Material.standard()) }
+        [dst.add_material(mat.clone()) for mat in tool.materials]
+    }
+    let vbase = dst.verts.len()
+    dst.verts.append_copy(tool.verts)
+    dst.faces.reserve(tool.faces.len())
+    for f in tool.faces {
+        let g = f.clone()
+        for k in 0..g.ring.len() { g.ring.set(k, g.ring.at(k) + vbase) }
+        if named.op_id is .Some(id) { g.op_id = id }
+        g.tags.add(named.tag)
+        g.mat_id = if g.mat_id.to_u64() < slots.len() { slots[g.mat_id.to_u64()] } else { 0 }
+        if g.surface is .Some(r) { g.surface = .Some(sc.SurfaceRef { id: r.id + surf_base, same_sense: r.same_sense }) }
+        dst.faces.push(move g)
+    }
 }
 /// Tools that stand clear of each other as one mesh, which is as sound as each is alone.
 priv fn side_by_side(tools: [sc.Mesh], group: [u64]) -> sc.Mesh {
@@ -64,12 +202,83 @@ priv fn side_by_side(tools: [sc.Mesh], group: [u64]) -> sc.Mesh {
 }
 /// Which tools can go together: those whose boxes are clear of each other. Overlapping tools in one mesh would
 /// count twice where they overlap.
-priv fn tool_groups(base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op) -> Vec<Vec<u64>> {
+priv fn tool_groups(base: sc.Mesh, tools: [sc.Mesh], kind: sc.bool.Op, nudging: sc.bool.Nudging = .IfNeeded) -> Vec<Vec<u64>> {
     if kind is .Intersect { return [[i] for i in 0..tools.len()] }
+    if kind is .Difference && nudging != .Always && !has_cylinder(base) {
+        let base_box = base.aabb()
+        if !base_box.is_valid() { return [] }
+        let gap = 1e-6 * largest(base_box)
+        let kept_idx: Vec<u64> = []
+        let kept_boxes: Vec<sc.Aabb> = []
+        for i in 0..tools.len() {
+            let b = tools[i].aabb()
+            if !b.is_valid() || !b.overlaps(base_box, gap) { continue }
+            kept_idx.push(i)
+            kept_boxes.push(b)
+        }
+        if kept_idx.is_empty() { return [] }
+        // For large batches against curved/diagonal shells, drop single-component tools that touch no face of
+        // `base` and have a clear axis ray to infinity (guaranteed strictly outside `base`).
+        if kept_idx.len() >= 16 && base.faces.len() > 0 {
+            let btree = sc.bvh.of_faces(base)
+            let fidx: Vec<u64> = []
+            let fboxes: Vec<sc.Aabb> = []
+            for k in 0..kept_idx.len() {
+                let ti = kept_idx[k]
+                let tb = kept_boxes[k]
+                if btree.any_near_box(tb, gap, { _ => true }) {
+                    fidx.push(ti)
+                    fboxes.push(tb)
+                    continue
+                }
+                let t = tools[ti]
+                if t.faces.len() > 0 && t.faces.len() <= 64 && is_single_component_small(t) && sees_infinity_axis(btree, base_box, t.verts[t.faces[0].ring.at(0)]) {
+                    continue
+                }
+                fidx.push(ti)
+                fboxes.push(tb)
+            }
+            kept_idx = move fidx
+            kept_boxes = move fboxes
+            if kept_idx.is_empty() { return [] }
+        }
+        let far = base_box
+        for b in kept_boxes { far = far.join(b) }
+        let raw = clear_groups(move kept_boxes, 1e-6 * largest(far), true)
+        return [[kept_idx[j] for j in g] for g in raw]
+    }
     let all = [t.aabb() for t in tools]
     let far = base.aabb()
     for b in all { far = far.join(b) }
     clear_groups(move all, 1e-6 * largest(far), true)
+}
+/// True if all faces of a small mesh belong to one vertex-connected component.
+priv fn is_single_component_small(m: sc.Mesh) -> bool {
+    let g = sc.Groups.new(m.verts.len())
+    for f in m.faces {
+        let r = f.ring.view()
+        if r.is_empty() { return false }
+        let a = r[0]
+        if a >= m.verts.len() { return false }
+        for v in r[1..] {
+            if v >= m.verts.len() { return false }
+            g.join(a, v)
+        }
+    }
+    let root = g.find(m.faces[0].ring.at(0))
+    for f in m.faces[1..] { if g.find(f.ring.at(0)) != root { return false } }
+    true
+}
+/// True if `p` is outside `base_box` or has an axis-aligned ray to infinity that hits zero face AABBs in `btree`.
+priv fn sees_infinity_axis(btree: sc.bvh.Tree, base_box: sc.Aabb, p: sc.V3) -> bool {
+    if p.x < base_box.min.x || p.x > base_box.max.x || p.y < base_box.min.y || p.y > base_box.max.y || p.z < base_box.min.z || p.z > base_box.max.z {
+        return true
+    }
+    let dirs: [sc.V3; 6] = [sc.AXIS_X, sc.AXIS_X.neg(), sc.AXIS_Y, sc.AXIS_Y.neg(), sc.AXIS_Z, sc.AXIS_Z.neg()]
+    for d in dirs {
+        if !btree.any_on_ray(p, d, std.f64.INFINITY, { _ => true }) { return true }
+    }
+    false
 }
 
 /// Join all separate parts of a mesh that overlap into one solid. A mesh in one piece comes back as it is.

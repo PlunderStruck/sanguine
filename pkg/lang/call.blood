@@ -35,7 +35,7 @@ priv fn call_function(table: sc.lang.Table, mut env: sc.lang.Env, name: str, mov
     let target = env.now.target.clone()
     let c = Call { name: name.clone(), ctx: "line $line: $name()", line, target, pos: std.mem.take(mut got.pos), keys: std.mem.take(mut got.keys) }
     if table.call(name) is .Some(row) && !(on_mesh && is_scene_setting(name)) {
-        return run_row(table, mut env, row, c, depth) catch { e => fail with_usage(e, row.usage) }
+        return run_row(table, mut env, row, c, depth, false) catch { e => fail with_usage(e, row.usage) }
     }
     if on_form && table.on_form(name) is .Some(row) { return pass_form(table, mut env, row, move c, depth) catch { e => fail with_usage(e, row.usage) } }
     let .Some(row) = table.pipe(name) else {
@@ -77,7 +77,7 @@ priv fn pass_first(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row,
     c.input = .Some(v)
     c.operands = "${c.target ?? "result"} ${c.name} tool"
     c.ctx = "line ${c.line}: | ${c.name}()"
-    run_row(table, mut env, row, c, depth)?
+    run_row(table, mut env, row, c, depth, false)?
 }
 
 /// `grow(shape, ...)`: the same for a form.
@@ -90,7 +90,7 @@ priv fn pass_form(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, 
     }
     c.operands = "${c.target ?? "result"} ${c.name} tool"
     c.ctx = "line ${c.line}: | ${c.name}()"
-    run_row(table, mut env, row, c, depth)?
+    run_row(table, mut env, row, c, depth, false)?
 }
 /// A mesh operation was given a form.
 priv fn needs_mesh(ctx: str, name: str) -> sc.lang.Error {
@@ -139,9 +139,10 @@ priv fn unite(v: sc.lang.Val, ctx: str) -> u64 needs { sc.lang.Host } fails { sc
 }
 
 /// Checks the arguments of a call and does it.
-priv fn run_row(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, c: sc.lang.Call, depth: u64,
+priv fn run_row(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, c: sc.lang.Call, depth: u64, owned: bool,
 ) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
     let (args, does) = bind(row, c)?
+    args.owned_input = owned
     let op = match does {
         .Kernel(op) => op
         .Own(.JoinGroup) => {
@@ -158,6 +159,8 @@ priv fn run_row(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, c:
         .Own(.LoadJson) => return load_json(args)?
         .Own(fun) => return own_value(fun, args)?
     }
+    if op is .Del | .Units | .ChordTol { force_all_lazy(table, mut env, false)? }
+    else if op is .Camera { force_all_lazy(table, mut env, true)? }
     if op is .SetUv | .SetColors { ask_corners(table, mut env, op, mut args, depth)? }
     let done = sc.lang.Host.run(op, args) catch { e => {
         let said = if op is .Undo { with_undo_advice(e, "use checkpoint(\"x\") before editing and rollback(\"x\")") } else { e }
@@ -171,11 +174,21 @@ priv fn run_row(table: sc.lang.Table, mut env: sc.lang.Env, row: sc.lang.Row, c:
     done.value.clone()
 }
 
+/// True when `head` is a direct builtin kernel call guaranteed to allocate a fresh loose mesh.
+priv fn is_fresh_pipe_head(table: sc.lang.Table, env: sc.lang.Env, head: u64) -> bool {
+    let .Call { word, .. } = env.code.nodes[head].kind else { return false }
+    let name = env.code.words[word]
+    if env.macros.contains(name) { return false }
+    if table.call(name) is .Some(row) { return row.does is .Kernel(_) }
+    false
+}
+
 /// `x | f() | g()`.
 priv fn eval_pipe(table: sc.lang.Table, mut env: sc.lang.Env, head: u64, ident: u64, stages: sc.lang.Span, depth: u64,
 ) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
     let mark = env.held
     let cur = eval(table, mut env, head)?
+    let owned = cur is .Mesh(_) && is_fresh_pipe_head(table, env, head)
     let used = false
     let refined = false
     for i in stages.start..stages.start + stages.len {
@@ -192,7 +205,9 @@ priv fn eval_pipe(table: sc.lang.Table, mut env: sc.lang.Env, head: u64, ident: 
         }
         let got = eval_args(table, mut env, s.args)?
         if joins { env.joining -= 1 }
-        cur = run_stage(table, mut env, name, s, move cur, move got, ident, depth)?
+        let (next, next_owned) = run_stage(table, mut env, name, s, move cur, move got, ident, depth, owned)?
+        cur = move next
+        owned = next_owned
     }
     env.held = mark
     if ident != NONE && (used || refined) && sc.lang.Host.has_part(env.code.words[ident]) {
@@ -202,13 +217,13 @@ priv fn eval_pipe(table: sc.lang.Table, mut env: sc.lang.Env, head: u64, ident: 
     cur
 }
 
-priv fn run_stage(table: sc.lang.Table, mut env: sc.lang.Env, name: str, s: sc.lang.Stage, move cur: sc.lang.Val, move got: sc.lang.Got, ident: u64, depth: u64,
-) -> sc.lang.Val needs { sc.lang.Host } fails { sc.lang.Error } {
+priv fn run_stage(table: sc.lang.Table, mut env: sc.lang.Env, name: str, s: sc.lang.Stage, move cur: sc.lang.Val, move got: sc.lang.Got, ident: u64, depth: u64, owned: bool,
+) -> (sc.lang.Val, bool) needs { sc.lang.Host } fails { sc.lang.Error } {
     let line = s.line
     if env.macros.lookup(name) is .Some(m) {
         let pos: Vec<sc.lang.Given> = [.{ value: move cur }]
         pos.append_move(std.mem.take(mut got.pos))
-        return call_macro(table, mut env, name, m, Got { pos: move pos, keys: std.mem.take(mut got.keys) }, line, depth)?
+        return (call_macro(table, mut env, name, m, Got { pos: move pos, keys: std.mem.take(mut got.keys) }, line, depth)?, false)
     }
     let on_form = cur.is_form()
     let found = if on_form { table.on_form(name) } else { table.pipe(name) }
@@ -217,9 +232,14 @@ priv fn run_stage(table: sc.lang.Table, mut env: sc.lang.Env, name: str, s: sc.l
     let bare_list = cur is .List(_) && got.pos.len() == 0 && got.keys.len() == 0
     let takes_list = name == "hull" || name == "merge"
     let sketch = found is .Some(row) && row.shape is .Sketch
+    let stage_owned = owned
     if !on_form && !sketch && !(takes_list && bare_list) {
+        let was_mesh = cur is .Mesh(_)
         cur = .Mesh(unite(cur, "line $line: pipe into '$name'")?)
-        if bare_list && (name == "add" || name == "union") { return cur }
+        if !was_mesh { stage_owned = false }
+        if bare_list && (name == "add" || name == "union") { return (cur, false) }
+    } else {
+        stage_owned = false
     }
     let ctx = "line $line: | $name()"
     let usage = if found is .Some(row) { row.usage.clone() } else if table.call(name) is .Some(row) { row.usage.clone() } else { "" }
@@ -235,7 +255,13 @@ priv fn run_stage(table: sc.lang.Table, mut env: sc.lang.Env, name: str, s: sc.l
         name: name.clone(), ctx, line, target: env.now.target.clone(), operands: "$left $name $right"
         input: .Some(move cur), pos: std.mem.take(mut got.pos), keys: std.mem.take(mut got.keys)
     }
-    run_row(table, mut env, row, c, depth) catch { e => fail if sketch { e.clone() } else { with_usage(e, usage) } }
+    let out = run_row(table, mut env, row, c, depth, stage_owned) catch { e => fail if sketch { e.clone() } else { with_usage(e, usage) } }
+    let next_owned = match row.does {
+        .Kernel(_) => out is .Mesh(_)
+        .Own(.JoinGroup) => stage_owned && out is .Mesh(_)
+        _ => false
+    }
+    (move out, next_owned)
 }
 
 priv fn call_macro(table: sc.lang.Table, mut env: sc.lang.Env, name: str, m: sc.lang.Macro, move got: sc.lang.Got, line: u64, depth: u64,

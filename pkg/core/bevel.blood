@@ -225,6 +225,7 @@ priv fn fitting_report(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount
         }
         return best_rep
     }
+    let tried_raw = false
     for part in SLIVERS { if without_slivers(m, adj, picked, part * amount, false) is .Some(clean) {
         let links = clean.0.build_adjacency()
         if fitting_in_report(clean.0, links, pick(clean.0, links, clean.1, "bevel")?, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) {
@@ -233,33 +234,43 @@ priv fn fitting_report(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount
             let said = "points closer than ${sc.num(std.num.parse_f64(sc.sci(part * amount, 2)) ?? 0.0)} on these edges were joined"
             return .Some(sc.bevel.BevelReport { mesh: move whole, note: .Some(if done.note is .Some(note) { "$note; $said" } else { "bevel: $said" }), quality_note: done.quality_note.clone(), cramped: done.cramped, cramped_at: done.cramped_at })
         }
-    } else if part == SLIVERS[0] && fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) { return .Some(move done) } }
-    if fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) { .Some(move done) } else { .None }
+    } else if part == SLIVERS[0] {
+        tried_raw = true
+        if fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) { return .Some(move done) }
+    } }
+    if !tried_raw && fitting_in_report(m, adj, picked, amount, form, op_id, given, before_slivers, allow_clamp, false)? is .Some((done, _)) { .Some(move done) } else { .None }
 }
 priv fn fitting_in_report(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64, form: Form, op_id: u32, given: str, before_slivers: u64, allow_clamp: bool, smooth: bool) -> Option<(sc.bevel.BevelReport, f64)> needs { std.tasks.Tasks } fails { sc.Error } {
     let now = picked.clone()
     let left: Vec<(u64, u64)> = []
     let fill = if smooth { FILL_SMOOTH } else { FILL }
     loop {
-        let whole = plan_for(m, adj, now, amount, form, Map.new())?
+        let base = make_plan_base(m, adj, now)?
+        let w = Work { m: m.clone(), regions: base.regions.clone(), form, reach: [], tol: 0.0, size_tol: base.size_tol, grid: false, held: [], picked: now.clone() }
+        let one = Reach { low: amount, high: amount }
+        let whole = plan_reuse(mut w, adj, base, move [(one, one) for _ in now.keys], move Map.new(), move [])?
         let (limit, snug) = most_of(whole.room)
         let even = if snug && whole.lone { limit } else { fill * limit }
-        let fit = if limit >= 1.0 { all_of(whole.w, amount) } else {
-            let .Some(f) = fitted(m, adj, whole.w, amount, even, [], smooth) else { return .None }
+        let fit_base = make_fit_base(m, adj, w, amount)
+        let fit = if limit >= 1.0 { all_of(w, amount) } else {
+            let .Some(f) = fitted_with_base(m, w, fit_base, even, [], smooth) else { return .None }
             f
         }
         let (kept, out) = without_narrow(m, now, fit)
         // What does not come out at once gets a little less where it goes wrong, after the hopeless edges are left out.
-        let done = fitted_out(m, adj, now, form, op_id, whole.w, fit, amount, if out.is_empty() || kept.is_empty() { mends_for(m) } else { 0 }, smooth)?
+        let done = fitted_out(m, adj, now, form, op_id, base, fit_base, mut w, fit, amount, if out.is_empty() || kept.is_empty() { mends_for(m) } else { 0 }, smooth)?
         if done is .Some(d) {
             let diag = told_of_diag(d.1, m, now, picked, left, given, amount)
             let chosen = d.0.clone()
             if short_tapers(m, now, d.1) is .Some(finer) {
                 let links = finer.0.build_adjacency()
-                let again = plan_for(finer.0, links, pick(finer.0, links, finer.1, "bevel")?, amount, form, Map.new())?
-                if fitted(finer.0, links, again.w, amount, even, finer.2, smooth) is .Some(f) {
-                    if fitted_out(finer.0, links, again.w.picked, form, op_id, again.w, f, amount, mends_for(m), smooth)? is .Some(better) {
-                        let (was, is_now) = (worth(m, now, d.1), worth(finer.0, again.w.picked, better.1))
+                let finer_picked = pick(finer.0, links, finer.1, "bevel")?
+                let fbase = make_plan_base(finer.0, links, finer_picked)?
+                let fw = Work { m: finer.0.clone(), regions: fbase.regions.clone(), form, reach: [], tol: 0.0, size_tol: fbase.size_tol, grid: false, held: [], picked: finer_picked.clone() }
+                let ffb = make_fit_base(finer.0, links, fw, amount)
+                if fitted_with_base(finer.0, fw, ffb, even, finer.2, smooth) is .Some(f) {
+                    if fitted_out(finer.0, links, finer_picked, form, op_id, fbase, ffb, mut fw, f, amount, mends_for(m), smooth)? is .Some(better) {
+                        let (was, is_now) = (worth(m, now, d.1), worth(finer.0, finer_picked, better.1))
                         if is_now.0 >= was.0 && is_now.1 >= 0.99 * was.1 { chosen = better.0.clone() }
                     }
                 }
@@ -283,7 +294,7 @@ priv fn fitting_in_report(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amo
 }
 /// How often to try again while places that go wrong get less. Large parts take longer, so they get fewer.
 priv fn mends_for(m: sc.Mesh) -> u64 { std.num.clamp(200000 / m.faces.len(), 12, 240) }
-priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form, op_id: u32, w: Work, start: Fit, amount: f64, mends: u64, smooth: bool = false) -> Option<(sc.Mesh, Fit)> needs { std.tasks.Tasks } fails { sc.Error } {
+priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form, op_id: u32, base: PlanBase, fb: FitBase, mut w: Work, start: Fit, amount: f64, mends: u64, smooth: bool = false) -> Option<(sc.Mesh, Fit)> needs { std.tasks.Tasks } fails { sc.Error } {
     let fit = start.clone()
     let ways: Map<u64, u64> = Map.new()
     let mended: u64 = 0
@@ -293,10 +304,10 @@ priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form
     loop {
         let held = Vec.filled(picked.keys.len(), false)
         for o in fit.over.keys() { held[o.0] = true }
-        let p = plan(m, adj, picked.clone(), form, reaches(fit, w, amount), false, ways.clone(), held)?
+        let p = plan_reuse(mut w, adj, base, move reaches(fit, w, amount), move ways.clone(), move held)?
         let bad = [x for x in p.tight if x.t < 1.0 - 1e-6]
         if bad.is_empty() {
-            let got = finished(p, m, 1.0, op_id)
+            let got = finished_step(w, p, m, 1.0, op_id)
             if got is .Err(.Folded { near }) {
                 // First join the strips there in another way, and when that does not help a few times, make them smaller.
                 ways = p.ways.clone()
@@ -315,7 +326,7 @@ priv fn fitted_out(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, form: Form
         mended += 1
         if mended > mends { return .None }
         let less = less_at(m, picked, fit, bad)
-        let .Some(f) = fitted(m, adj, w, amount, fit.even, less, smooth) else { return .None }
+        let .Some(f) = fitted_with_base(m, w, fb, fit.even, less, smooth, .Some(fit)) else { return .None }
         fit = f
     }
 }
@@ -351,6 +362,13 @@ priv fn plan_for(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, amount: f64,
 /// Build the plan at the part `t` of its size and check the result.
 priv fn finished(p: Plan, m: sc.Mesh, t: f64, op_id: u32) -> Result<sc.Mesh, Flaw> needs { std.tasks.Tasks } {
     let b = match try assemble(p.w, p.k, p.loops, t, Finish { op_id, share: false, plain: false }) {
+        .Ok(b) => b
+        .Err(e) => return .Err(.Torn(e.msg))
+    }
+    if flaw_of(mut b, m, m.is_closed_solid()) is .Some(f) { .Err(f) } else { .Ok(move b.mesh) }
+}
+priv fn finished_step(w: Work, p: PlanStep, m: sc.Mesh, t: f64, op_id: u32) -> Result<sc.Mesh, Flaw> needs { std.tasks.Tasks } {
+    let b = match try assemble(w, p.k, p.loops, t, Finish { op_id, share: false, plain: false }) {
         .Ok(b) => b
         .Err(e) => return .Err(.Torn(e.msg))
     }

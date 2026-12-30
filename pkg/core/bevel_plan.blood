@@ -3,13 +3,25 @@ namespace sc.bevel
 /// Everything known about a bevel before its final size is chosen. `ways` tells how the strips were joined at each vertex.
 priv struct Plan { w: Work, k: Skin, loops: Vec<Vec<Vec<u64>>>, room: Room, tight: Vec<Tight>, lone: bool, ways: Map<u64, u64> }
 
-/// Regions that one thread takes at a time.
-priv const REGIONS: u64 = 16
-/// `ways` has the first way to try at a vertex where that is not the usual one.
-priv fn plan(m: sc.Mesh, adj: sc.EdgeAdjacency, move picked: Picked, form: Form, reach: Vec<(Reach, Reach)>, grid: bool, move ways: Map<u64, u64>, move held: Vec<bool>) -> Plan needs { std.tasks.Tasks } fails { sc.Error } {
+/// Reach-independent bevel topology and vertex data for a fixed `(m, adj, picked)`.
+priv struct PlanBase {
+    size_tol: f64
+    at: Vec<u64>
+    fans: Vec<Fan>
+    spokes: Vec<Vec<SpokeBase>>
+    regions: Regions
+    starts: Vec<u64>
+    lone_base: bool
+}
+
+/// Output of planning against a reused `Work` and `PlanBase` without cloning the mesh or regions.
+priv struct PlanStep { k: Skin, loops: Vec<Vec<Vec<u64>>>, room: Room, tight: Vec<Tight>, lone: bool, ways: Map<u64, u64> }
+
+/// Precompute fans, regions, aimed normals, and invariant spoke geometry once per `(m, adj, picked)`.
+priv fn make_plan_base(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked) -> PlanBase fails { sc.Error } {
     let size = m.aabb().size().len()
-    let most = reach.fold(0.0) { x, r => std.f64.max(x, std.f64.max(std.f64.max(r.0.low, r.0.high), std.f64.max(r.1.low, r.1.high))) }
-    let fans = m.fans()
+    let size_tol = 1e-7 * size
+    let mesh_fans = m.fans()
     let at: Vec<u64> = []
     for key in picked.keys {
         at.push(key.0)
@@ -18,34 +30,56 @@ priv fn plan(m: sc.Mesh, adj: sc.EdgeAdjacency, move picked: Picked, form: Form,
     at.sort()
     at.dedup()
     let seeds: Vec<u64> = []
-    for v in at { for c in fans.of(v) { seeds.push(c.face.to_u64()) } }
+    for v in at { for c in mesh_fans.of(v) { seeds.push(c.face.to_u64()) } }
     seeds.sort()
     seeds.dedup()
-    let regions = regions_of(m, adj, picked, seeds, 1e-7 * size)
-    let w = Work { m: m.clone(), regions: move regions, form, reach: reach.clone(), tol: 1e-9 * most, size_tol: 1e-7 * size, grid, held: move held, picked: move picked }
+    let regions = regions_of(m, adj, picked, seeds, size_tol)
     let starts: Vec<u64> = [0]
     for f in m.faces { starts.push(starts[starts.len() - 1] + f.ring.len()) }
+    let fans: Vec<Fan> = Vec.with_capacity(at.len())
+    let spokes: Vec<Vec<SpokeBase>> = Vec.with_capacity(at.len())
+    let lone_base = true
+    for v in at {
+        let fan = fan_at(m, v, mesh_fans.of(v))?
+        aim(m, adj, picked, regions, mut fan, size_tol)
+        let sb = spokes_base_at(m, adj, picked, regions, fan, size_tol)
+        if sb.len() > 1 { lone_base = false }
+        fans.push(move fan)
+        spokes.push(move sb)
+    }
+    PlanBase { size_tol, at: move at, fans: move fans, spokes: move spokes, regions: move regions, starts: move starts, lone_base }
+}
+
+/// Regions that one thread takes at a time.
+priv const REGIONS: u64 = 16
+/// Run one planning step using a precomputed `PlanBase` and an in-place `Work`.
+priv fn plan_reuse(mut w: Work, adj: sc.EdgeAdjacency, base: PlanBase, move reach: Vec<(Reach, Reach)>, move ways: Map<u64, u64>, move held: Vec<bool>) -> PlanStep needs { std.tasks.Tasks } fails { sc.Error } {
+    let most = reach.fold(0.0) { x, r => std.f64.max(x, std.f64.max(std.f64.max(r.0.low, r.0.high), std.f64.max(r.1.low, r.1.high))) }
+    w.reach = move reach
+    w.tol = 1e-9 * most
+    w.held = move held
     let n = w.picked.keys.len()
     let k = Skin {
-        spots: [], at: [[] for _ in 0..starts[m.faces.len()]], starts: move starts
+        spots: [], at: [[] for _ in 0..base.starts[w.m.faces.len()]], starts: base.starts.clone()
         low: [End { ids: [], marks: [] } for _ in 0..n], high: [End { ids: [], marks: [] } for _ in 0..n], patches: [], rounds: Vec.filled(n, (.None, .None)), balls: []
     }
-    let lone = true
-    for v in at {
-        let fan = fan_at(m, v, fans.of(v))?
-        aim(m, adj, w.picked, w.regions, mut fan, w.size_tol)
+    let lone = base.lone_base
+    for idx in 0..base.at.len() {
+        let v = base.at[idx]
         let before = k.patches.len()
-        ways.insert(v, solve_vertex(w, adj, fan, ways.get(v) ?? 0, mut k)?)
-        if k.patches.len() > before || at_most_one(w, adj, fan) == false { lone = false }
+        ways.insert(v, solve_vertex_base(w, base.fans[idx], base.spokes[idx], ways.get(v) ?? 0, mut k)?)
+        if k.patches.len() > before { lone = false }
     }
-    let loops = std.tasks.par_map_dynamic([id for id in 0..w.regions.faces.len()], REGIONS) { id => loops_of(m, adj, w.picked, w.regions, id, k) }
-    let (room, tight) = room_for(m, k, w.regions, loops, w.picked, std.f64.min(1e-3 * most, w.size_tol))
-    Plan { w: move w, k: move k, loops: move loops, room, tight: move tight, lone, ways: move ways }
+    let loops = std.tasks.par_map_dynamic([id for id in 0..w.regions.faces.len()], REGIONS) { id => loops_of(w.m, adj, w.picked, w.regions, id, k) }
+    let (room, tight) = room_for(w.m, k, w.regions, loops, w.picked, std.f64.min(1e-3 * most, w.size_tol))
+    PlanStep { k: move k, loops: move loops, room, tight: move tight, lone, ways: move ways }
 }
-priv fn at_most_one(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> bool {
-    let n: u64 = 0
-    for i in 0..fan.at.len() { if adj.find(fan.v, far_end(fan, w.m, i)) is .Some(e) { if w.picked.at[e] != NONE { n += 1 } } }
-    n <= 1
+/// `ways` has the first way to try at a vertex where that is not the usual one.
+priv fn plan(m: sc.Mesh, adj: sc.EdgeAdjacency, move picked: Picked, form: Form, reach: Vec<(Reach, Reach)>, grid: bool, move ways: Map<u64, u64>, move held: Vec<bool>) -> Plan needs { std.tasks.Tasks } fails { sc.Error } {
+    let base = make_plan_base(m, adj, picked)?
+    let w = Work { m: m.clone(), regions: base.regions.clone(), form, reach: [], tol: 0.0, size_tol: base.size_tol, grid, held: [], picked: move picked }
+    let step = plan_reuse(mut w, adj, base, move reach.clone(), move ways, move held)?
+    Plan { w: move w, k: move step.k, loops: move step.loops, room: step.room, tight: move step.tight, lone: step.lone, ways: move step.ways }
 }
 
 /// The largest part of the asked size there is room for, and whether it uses up a side of the part completely.

@@ -67,14 +67,19 @@ priv fn put_group(mut k: Skin, fan: Fan, group: [u64], ids: [u64]) {
     }
 }
 
-/// The spokes of a vertex.
-priv fn spokes_at(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> Vec<Spoke> {
-    let out: Vec<Spoke> = []
-    let m = w.m
+/// Precomputed per-spoke geometry at a vertex that does not depend on bevel reach.
+@derive(Copy) priv struct SpokeBase {
+    edge: u64, dir: sc.V3, cw: u64, ccw: u64, into_cw: sc.V3, into_ccw: sc.V3
+    convex: bool, low: bool, swap: bool, rad_k: f64
+}
+
+/// Precompute reach-independent spoke geometry around a vertex once for reuse across retries.
+priv fn spokes_base_at(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, regions: Regions, fan: Fan, size_tol: f64) -> Vec<SpokeBase> {
+    let out: Vec<SpokeBase> = []
     for i in 0..fan.at.len() {
         let far = far_end(fan, m, i)
         let .Some(e) = adj.find(fan.v, far) else { continue }
-        let edge = w.picked.at[e]
+        let edge = picked.at[e]
         if edge == NONE { continue }
         let ccw = i
         let cw = place_before(fan, i)
@@ -83,10 +88,10 @@ priv fn spokes_at(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> Vec<Spoke> {
         let chord = m.verts[far].sub(m.verts[fan.v]).normalized()
         let n_ccw = fan.normal[ccw]
         let n_cw = fan.normal[cw]
-        let flat_ccw = w.regions.normal[w.regions.of[f_ccw]]
-        let flat_cw = w.regions.normal[w.regions.of[f_cw]]
+        let flat_ccw = regions.normal[regions.of[f_ccw]]
+        let flat_cw = regions.normal[regions.of[f_cw]]
         let dir = chord
-        if is_seam(m, f_ccw, f_cw, fan.v, far, w.size_tol) {
+        if is_seam(m, f_ccw, f_cw, fan.v, far, size_tol) {
             n_ccw = flat_ccw
             n_cw = flat_cw
         } else if n_ccw != flat_ccw || n_cw != flat_cw {
@@ -96,25 +101,39 @@ priv fn spokes_at(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> Vec<Spoke> {
         }
         let into_ccw = n_ccw.cross(dir).normalized()
         let into_cw = dir.cross(n_cw).normalized()
-        let (first, second) = w.reach[edge]
         let low = fan.v < far
-        let swap = w.picked.first[edge].face.to_u64() != f_ccw || w.picked.first[edge].face == w.picked.second[edge].face
-        let reach_ccw = reach_of(if swap { second } else { first }, low)
-        let reach_cw = reach_of(if swap { first } else { second }, low)
-        if w.form.by_radius {
-            // An arc of radius r between two faces starts r * tan(half the bend) from the edge.
-            let k = std.f64.tan((std.f64.PI - std.f64.atan2(into_cw.cross(into_ccw).len(), into_cw.dot(into_ccw))) / 2.0)
-            reach_ccw *= k
-            reach_cw *= k
+        let swap = picked.first[edge].face.to_u64() != f_ccw || picked.first[edge].face == picked.second[edge].face
+        let rad_k = std.f64.tan((std.f64.PI - std.f64.atan2(into_cw.cross(into_ccw).len(), into_cw.dot(into_ccw))) / 2.0)
+        out.push(SpokeBase { edge, dir, cw, ccw, into_cw, into_ccw, convex: into_ccw.dot(n_cw) < 0.0, low, swap, rad_k })
+    }
+    out
+}
+
+/// Materialize full `Spoke`s from precomputed `SpokeBase`s for the current `reach` and `form`.
+priv fn spokes_from_base(base: [SpokeBase], reach: [(Reach, Reach)], form: Form) -> Vec<Spoke> {
+    let out: Vec<Spoke> = Vec.with_capacity(base.len())
+    for sb in base {
+        let (first, second) = reach[sb.edge]
+        let reach_ccw = reach_of(if sb.swap { second } else { first }, sb.low)
+        let reach_cw = reach_of(if sb.swap { first } else { second }, sb.low)
+        if form.by_radius {
+            reach_ccw *= sb.rad_k
+            reach_cw *= sb.rad_k
         }
+        let vc = sb.into_cw.scale(reach_cw)
+        let vcc = sb.into_ccw.scale(reach_ccw)
         out.push(Spoke {
-            edge, dir, cw, ccw, into_cw, into_ccw, reach_cw, reach_ccw
-            convex: into_ccw.dot(n_cw) < 0.0
-            round: round_of(into_cw.scale(reach_cw), into_ccw.scale(reach_ccw), w.form)
-            pts: bend(into_cw.scale(reach_cw), into_ccw.scale(reach_ccw), w.form)
+            edge: sb.edge, dir: sb.dir, cw: sb.cw, ccw: sb.ccw, into_cw: sb.into_cw, into_ccw: sb.into_ccw, reach_cw, reach_ccw
+            convex: sb.convex, round: round_of(vc, vcc, form), pts: bend(vc, vcc, form)
         })
     }
     out
+}
+
+/// The spokes of a vertex.
+priv fn spokes_at(w: Work, adj: sc.EdgeAdjacency, fan: Fan) -> Vec<Spoke> {
+    let base = spokes_base_at(w.m, adj, w.picked, w.regions, fan, w.size_tol)
+    spokes_from_base(base, w.reach, w.form)
 }
 
 /// Where a line at distance `reach` beside spoke `s` meets the edge at place `i`: its direction and how far along it.
@@ -241,7 +260,13 @@ priv fn rescale(mut s: Spoke, by_cw: f64, by_ccw: f64, form: Form) {
 
 /// Work out everything at one vertex, from the way `way` to join strips on. Gives the way taken.
 priv fn solve_vertex(w: Work, adj: sc.EdgeAdjacency, fan: Fan, way: u64, mut k: Skin) -> u64 fails { sc.Error } {
-    let spokes = spokes_at(w, adj, fan)
+    solve_vertex_spokes(w, fan, spokes_at(w, adj, fan), way, mut k)?
+}
+/// Same as [`solve_vertex`] using precomputed [`SpokeBase`]s.
+priv fn solve_vertex_base(w: Work, fan: Fan, sb: [SpokeBase], way: u64, mut k: Skin) -> u64 fails { sc.Error } {
+    solve_vertex_spokes(w, fan, spokes_from_base(sb, w.reach, w.form), way, mut k)?
+}
+priv fn solve_vertex_spokes(w: Work, fan: Fan, move spokes: Vec<Spoke>, way: u64, mut k: Skin) -> u64 fails { sc.Error } {
     if spokes.all({ s => s.reach_cw == 0.0 && s.reach_ccw == 0.0 }) {
         // No room at all: the strips end in the vertex itself.
         let id = add_spot(mut k, w.m, fan.v, sc.ZERO)

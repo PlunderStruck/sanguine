@@ -189,18 +189,23 @@ priv fn used_up(l: [Side2], i: u64, gone: [bool], fit: Fit) -> bool {
     true
 }
 
-/// Make edges narrower where there is no room for the asked size, until everything fits. None when that does not end,
-/// or when all of them come out alike, which is a smaller bevel all over.
-priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f64, start: [[f64; 2]], smooth: bool = false) -> Option<Fit> needs { std.tasks.Tasks } {
+/// Precomputed region border sides and incidence maps for `fitted` so `fitted_out` retries never rebuild them.
+priv struct FitBase {
+    borders: Vec<Vec<Vec<Side2>>>
+    beside: Vec<Vec<u64>>
+    at: Map<u64, Vec<u64>>
+    full: Vec<f64>
+    initial_todo: Vec<u64>
+}
+
+priv fn make_fit_base(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64) -> FitBase needs { std.tasks.Tasks } {
     let n = w.picked.keys.len()
-    let flare = if smooth { FLARE_SMOOTH } else { FLARE }
-    let fit = Fit { share: if start.is_empty() { Vec.filled(n, [1.0, 1.0]) } else { start.to_vec() }, full: Vec.filled(n, amount), over: Map.new(), even }
+    let full = Vec.filled(n, amount)
     if w.form.by_radius { for e in 0..n {
         let (a, b) = (m.face_normal(w.picked.first[e].face.to_u64()), m.face_normal(w.picked.second[e].face.to_u64()))
-        fit.full[e] = amount * std.f64.tan(std.f64.atan2(a.cross(b).len(), a.dot(b)) / 2.0)
+        full[e] = amount * std.f64.tan(std.f64.atan2(a.cross(b).len(), a.dot(b)) / 2.0)
     } }
     let borders = std.tasks.par_map_dynamic([id for id in 0..w.regions.faces.len()], REGIONS) { id => sides_of(m, adj, w.picked, w.regions, id) }
-    // The regions beside each edge, and the edges at each vertex.
     let beside: Vec<Vec<u64>> = [[] for _ in 0..n]
     for id in 0..borders.len() { for l in borders[id] { for s in l { if s.edge != NONE { beside[s.edge].push(id) } } } }
     let at: Map<u64, Vec<u64>> = Map.new()
@@ -209,8 +214,35 @@ priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f6
         list.push(e)
         at.insert(v, move list)
     } }
-    let todo = [id for id in 0..borders.len() if !borders[id].is_empty()]
-    let over: Vec<Vec<(u64, f64)>> = [[] for _ in borders]
+    let initial_todo = [id for id in 0..borders.len() if !borders[id].is_empty()]
+    FitBase { borders: move borders, beside: move beside, at: move at, full: move full, initial_todo: move initial_todo }
+}
+
+/// Make edges narrower where there is no room for the asked size, until everything fits. None when that does not end,
+/// or when all of them come out alike, which is a smaller bevel all over.
+priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f64, start: [[f64; 2]], smooth: bool = false) -> Option<Fit> needs { std.tasks.Tasks } {
+    let fb = make_fit_base(m, adj, w, amount)
+    fitted_with_base(m, w, fb, even, start, smooth)
+}
+priv fn fitted_with_base(m: sc.Mesh, w: Work, fb: FitBase, even: f64, start: [[f64; 2]], smooth: bool = false, prev: Option<Fit> = .None) -> Option<Fit> needs { std.tasks.Tasks } {
+    let n = w.picked.keys.len()
+    let flare = if smooth { FLARE_SMOOTH } else { FLARE }
+    let fit = Fit { share: if start.is_empty() { Vec.filled(n, [1.0, 1.0]) } else { start.to_vec() }, full: fb.full.clone(), over: Map.new(), even }
+    let over: Vec<Vec<(u64, f64)>> = [[] for _ in fb.borders]
+    let todo: Vec<u64> = if prev is .Some(pf) && pf.share.len() == n {
+        let dirty: Map<u64, bool> = Map.new()
+        for e in 0..n {
+            if fit.share[e][0] != pf.share[e][0] || fit.share[e][1] != pf.share[e][1] {
+                for id in fb.beside[e] { dirty.insert(id, true) }
+            }
+        }
+        pf.over.for_each { key, val => if !dirty.contains(key.1) { over[key.1].push((key.0, val)) } }
+        let list = dirty.keys()
+        list.sort()
+        move list
+    } else {
+        fb.initial_todo.clone()
+    }
     for _ in 0..ROUNDS {
         if todo.is_empty() {
             for id in 0..over.len() { for o in over[id] { fit.over.insert((o.0, id), o.1) } }
@@ -218,21 +250,23 @@ priv fn fitted(m: sc.Mesh, adj: sc.EdgeAdjacency, w: Work, amount: f64, even: f6
             for s in fit.share { low = std.f64.min(low, std.f64.min(s[0], s[1])); high = std.f64.max(high, std.f64.max(s[0], s[1])) }
             return if fit.over.is_empty() && high - low < 0.02 { .None } else { .Some(move fit) }
         }
-        let found = std.tasks.par_map_dynamic(todo.clone(), REGIONS) { id => fitted_in(borders[id], id, fit, w.size_tol) }
+        let found = if todo.len() <= REGIONS { [fitted_in(fb.borders[id], id, fit, w.size_tol) for id in todo] } else {
+            std.tasks.par_map_dynamic(todo.clone(), REGIONS) { id => fitted_in(fb.borders[id], id, fit, w.size_tol) }
+        }
         let less: Vec<Less> = []
         for i in 0..todo.len() {
             over[todo[i]] = found[i].over.clone()
             for x in found[i].less { less.push(x) }
         }
         let touched: Map<u64, bool> = Map.new()
-        for x in less { narrow(m, w.picked, at, mut fit, x.edge, if x.high { 1 } else { 0 }, x.to, flare, mut touched) }
+        for x in less { narrow(m, w.picked, fb.at, mut fit, x.edge, if x.high { 1 } else { 0 }, x.to, flare, mut touched) }
         // Where next to nothing is left the strips end in a point, which always fits.
         for e in 0..n { for k in 0..2u64 { if fit.share[e][k] > 0.0 && fit.share[e][k] < LEAST {
             let v = if k == 0 { w.picked.keys[e].0 } else { w.picked.keys[e].1 }
-            for o in at.get(v) ?? [] { narrow(m, w.picked, at, mut fit, o, if w.picked.keys[o].0 == v { 0 } else { 1 }, 0.0, flare, mut touched) }
+            for o in fb.at.get(v) ?? [] { narrow(m, w.picked, fb.at, mut fit, o, if w.picked.keys[o].0 == v { 0 } else { 1 }, 0.0, flare, mut touched) }
         } } }
         let next: Map<u64, bool> = Map.new()
-        for e in touched.keys() { for id in beside[e] { next.insert(id, true) } }
+        for e in touched.keys() { for id in fb.beside[e] { next.insert(id, true) } }
         todo = next.keys()
         todo.sort()
     }
@@ -493,11 +527,12 @@ priv fn without_slivers(m: sc.Mesh, adj: sc.EdgeAdjacency, picked: Picked, tol: 
     if sc.check.has_self_intersections(out) && !sc.check.has_self_intersections(m) { return .None }
     let links = out.build_adjacency()
     let edges: Vec<(u64, u64)> = []
+    let seen_e: std.Set<(u64, u64)> = Set.new()
     for key in picked.keys {
         let (a, b) = (to[key.0], to[key.1])
         if a == b { continue }
         let e = (std.num.min(a, b), std.num.max(a, b))
-        if links.find(a, b).is_some() && !edges.contains(e) { edges.push(e) }
+        if links.find(a, b).is_some() && seen_e.insert(e) { edges.push(e) }
     }
     if edges.is_empty() { return .None }
     .Some((move out, move edges))

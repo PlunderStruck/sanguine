@@ -86,18 +86,98 @@ priv fn run_statement(table: sc.lang.Table, mut env: sc.lang.Env, s: sc.lang.Sta
         .Bad(w) => fail bad(env.code.words[w].clone())
         .Def { word, params, body } => {
             let name = env.code.words[word].clone()
+            if env.macros.contains(name) { force_all_lazy(table, mut env, false)? }
+            force_deps_of(table, mut env, name)?
             env.macros.insert(name, sc.lang.Macro { params, body })
         }
         .Assert { lhs, op, rhs, msg } => run_assert(table, mut env, s.line, lhs, op, rhs, msg)?
         .Assign { word, value, lone } => {
             let name = env.code.words[word].clone()
             env.now.target = .Some(name.clone())
-            let v = eval(table, mut env, value)?
-            if lone != NONE {
-                let sel = env.code.words[lone].clone()
-                if is_selector_word(sel) && v is .Str(t) | .Axis(t) && t == sel { env.lone = .Some(.{ line: s.line, name: name.clone(), word: sel }) }
+            let memo_key = 0u64
+            let memo_deps: Vec<str> = []
+            let memo_cams = false
+            if env.includes.is_empty() && s.tail == NONE && lone == NONE && sc.lang.Host.stmt_env(false) != 0 {
+                if analyze_stmt(env.code, value, env.macros, table) is .Some(plan) {
+                    memo_key = stmt_cache_key(plan, name, env)
+                    memo_deps = move plan.deps
+                    memo_cams = plan.uses_cameras
+                }
             }
-            assign(mut env, s.line, name, move v)?
+            if memo_key != 0 {
+                if sc.lang.Host.stmt_hit(memo_key, s.line)? is .Some(hit) {
+                    force_deps_of(table, mut env, name)?
+                    match hit {
+                        .Part { val_hash: _, work } => {
+                            env.spend(work)?
+                            env.drop_var(name)
+                        }
+                        .Scalar { val, val_hash, work } => {
+                            env.spend(work)?
+                            if !name.starts_with("_") && val is .Num(n) && std.f64.is_finite(n) { sc.lang.Host.set_scalar(name, n) }
+                            env.set_var_hashed(name, move val, val_hash)?
+                        }
+                        .Lazy { val_hash, size, work } => {
+                            env.spend(work)?
+                            env.set_var_lazy(name, size, val_hash, sc.lang.LazySpec { stmt_key: memo_key, node: value, line: s.line, deps: move memo_deps, uses_cameras: memo_cams })?
+                        }
+                    }
+                    return
+                }
+                force_deps_of(table, mut env, name)?
+                sc.lang.Host.stmt_start(s.line)
+                let work0 = env.work
+                let v = eval(table, mut env, value)?
+                let work_used = if env.work >= work0 { env.work - work0 } else { 0 }
+                let consumed = env.now.consumed.clone()
+                let refined = env.now.refined.clone()
+                let group = env.now.group.clone()
+                let is_helper = name.starts_with("_")
+                if !is_helper && v is .Mesh(_) {
+                    assign(mut env, s.line, name, move v)?
+                    if env.now.late == NONE {
+                        let _ = sc.lang.Host.stmt_save(memo_key, s.line, name, .Part { name: name.clone(), consumed: move consumed, refined: move refined, group: move group }, 0, work_used)
+                    }
+                } else if is_helper && v is .Mesh(id) {
+                    let final_h = if env.now.late == NONE {
+                        sc.lang.Host.stmt_save(memo_key, s.line, name, .SingleMesh { id, size: 1 }, memo_key, work_used)
+                    } else { memo_key }
+                    env.set_var_hashed(name, move v, final_h)?
+                } else if is_helper && v.has_mesh() && !has_form(v) && !has_lambda(v) {
+                    let sz = v.extent().items
+                    let final_h = if env.now.late == NONE {
+                        sc.lang.Host.stmt_save(memo_key, s.line, name, .LazyList { size: sz }, memo_key, work_used)
+                    } else { memo_key }
+                    env.set_var_hashed(name, move v, final_h)?
+                } else if !v.has_mesh() && !has_form(v) && !has_lambda(v) {
+                    let vh = hash_val(v)
+                    let sz = v.extent().items
+                    let saved_v: Option<sc.lang.Val> = if sz <= 16384 { .Some(v.clone()) } else { .None }
+                    assign_hashed(mut env, s.line, name, move v, vh)?
+                    if env.now.late == NONE && saved_v is .Some(sv) {
+                        let final_h = sc.lang.Host.stmt_save(memo_key, s.line, name, .Scalar { val: move sv }, vh, work_used)
+                        if final_h != vh && env.vars.get_view(name) is .Some(slot) {
+                            let val2 = slot.value.clone()
+                            env.set_var_hashed(name, move val2, final_h)?
+                        }
+                    }
+                } else {
+                    assign(mut env, s.line, name, move v)?
+                }
+            } else {
+                force_deps_of(table, mut env, name)?
+                let v = eval(table, mut env, value)?
+                if lone != NONE {
+                    let sel = env.code.words[lone].clone()
+                    if is_selector_word(sel) && v is .Str(t) | .Axis(t) && t == sel { env.lone = .Some(.{ line: s.line, name: name.clone(), word: sel }) }
+                }
+                if name.starts_with("_") && v is .Mesh(id) {
+                    let mh = sc.lang.Host.mesh_hash(id)
+                    env.set_var_hashed(name, move v, mh)?
+                } else {
+                    assign(mut env, s.line, name, move v)?
+                }
+            }
         }
         .Run { value, lead } => {
             let v = eval(table, mut env, value)?
@@ -111,6 +191,9 @@ priv fn run_statement(table: sc.lang.Table, mut env: sc.lang.Env, s: sc.lang.Sta
 /// `name = v`: a mesh becomes a part, a number or a form a variable the scene remembers. Names that start with
 /// `_` are only variables.
 priv fn assign(mut env: sc.lang.Env, line: u64, name: str, move v: sc.lang.Val) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
+    assign_hashed(mut env, line, name, move v, 0)?
+}
+priv fn assign_hashed(mut env: sc.lang.Env, line: u64, name: str, move v: sc.lang.Val, hash: u64) -> () needs { sc.lang.Host } fails { sc.lang.Error } {
     if !name.starts_with("_") {
         if v is .Mesh(id) {
             let group = std.mem.replace(mut env.now.group, .None)
@@ -129,7 +212,7 @@ priv fn assign(mut env: sc.lang.Env, line: u64, name: str, move v: sc.lang.Val) 
             sc.lang.Host.warn("line $line: '$name' holds a list of meshes, which is not a scene part and is not exported; use '$name = union([...])' for one part, or name it '_$name' if it is a helper$old")
         }
     }
-    env.set_var(name, move v)?
+    env.set_var_hashed(name, move v, hash)?
 }
 
 priv fn store(mut env: sc.lang.Env, line: u64, name: str, mesh: u64, move group: Option<sc.lang.Membership>,

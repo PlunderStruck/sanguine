@@ -8,11 +8,39 @@ namespace sc.trace
 /// What a path met first. Clear glass does not count, but what lies behind it does.
 @derive(Copy) struct Seen { paint: sc.V3 = sc.ZERO, facing: sc.V3 = sc.ZERO, done: bool = false, hair: bool = false }
 
-/// The sums over the paths of a pixel.
-struct Tally { light: [sc.V3; 2] = [sc.ZERO; 2], squares: sc.V3 = sc.ZERO, paint: sc.V3 = sc.ZERO, facing: sc.V3 = sc.ZERO, paint_squares: f64 = 0.0, facing_squares: f64 = 0.0, count: u64 = 0, hair: u64 = 0 }
-fn Tally.add(mut t: Tally, light: sc.V3, seen: Seen) {
-    t.light[t.count & 1] = t.light[t.count & 1].add(light)
-    t.squares = t.squares.add(light.mul(light))
+/// The sums over the paths of a pixel. When stratified primary-lamp cycling is active (`grp_n > 1`),
+/// paths in each half-buffer are grouped in blocks of `grp_n` (covering every lamp once per block)
+/// before updating `grp_sq`, so variance reflects true estimator noise without lamp-switching inflation.
+struct Tally {
+    light: [sc.V3; 2] = [sc.ZERO; 2]
+    grp: [sc.V3; 2] = [sc.ZERO; 2]
+    grp_c: [u64; 2] = [0; 2]
+    grp_mean_sum: sc.V3 = sc.ZERO
+    grp_sq: sc.V3 = sc.ZERO
+    grp_k: u64 = 0
+    paint: sc.V3 = sc.ZERO, facing: sc.V3 = sc.ZERO
+    paint_squares: f64 = 0.0, facing_squares: f64 = 0.0
+    count: u64 = 0, hair: u64 = 0
+}
+@inline fn Tally.add(mut t: Tally, light: sc.V3, seen: Seen, grp_n: u64 = 1) {
+    let h = t.count & 1
+    t.light[h] = t.light[h].add(light)
+    if grp_n <= 1 {
+        t.grp_mean_sum = t.grp_mean_sum.add(light)
+        t.grp_sq = t.grp_sq.add(light.mul(light))
+        t.grp_k += 1
+    } else {
+        t.grp[h] = t.grp[h].add(light)
+        t.grp_c[h] += 1
+        if t.grp_c[h] == grp_n {
+            let gm = t.grp[h].scale(1.0 / grp_n.to_f64())
+            t.grp_mean_sum = t.grp_mean_sum.add(gm)
+            t.grp_sq = t.grp_sq.add(gm.mul(gm))
+            t.grp_k += 1
+            t.grp[h] = sc.ZERO
+            t.grp_c[h] = 0
+        }
+    }
     t.paint = t.paint.add(seen.paint)
     t.facing = t.facing.add(seen.facing)
     t.paint_squares += seen.paint.len_sq()
@@ -23,21 +51,23 @@ fn Tally.add(mut t: Tally, light: sc.V3, seen: Seen) {
 /// True when the two independent sample halves agree and the relative standard error of the mean is low enough
 /// for the NLM denoiser to produce an indistinguishable image (stricter on edges where paint/normal varies).
 @inline fn Tally.converged(t: Tally) -> bool {
-    if t.count < 8 || (t.count & 1) != 0 { return false }
+    if t.count < 8 || (t.count & 1) != 0 || t.grp_k < 4 || (t.grp_k & 1) != 0 { return false }
     let n = t.count.to_f64()
     let inv_half = 2.0 / n
     let m0 = t.light[0].scale(inv_half)
     let m1 = t.light[1].scale(inv_half)
     let mean = m0.add(m1).scale(0.5)
-    let lum = sc.greater(bright(mean), 0.08)
+    let lum = sc.greater(bright(mean), 0.06)
     // Detect silhouette/material edges via paint & normal variance across samples in this pixel.
     let (paint, facing) = (t.paint.scale(1.0 / n), t.facing.scale(1.0 / n))
     let is_edge = (t.paint_squares - paint.len_sq() * n) > 0.02 * n || (t.facing_squares - facing.len_sq() * n) > 0.05 * n
-    let se_rel = if is_edge { 0.011 } else { 0.018 }
-    let diff_rel = if is_edge { 0.032 } else { 0.048 }
+    let se_rel = if is_edge { 0.013 } else { 0.022 }
+    let diff_rel = if is_edge { 0.036 } else { 0.056 }
     let diff = sc.greater(std.f64.abs(m0.x - m1.x), sc.greater(std.f64.abs(m0.y - m1.y), std.f64.abs(m0.z - m1.z)))
     if diff > diff_rel * lum { return false }
-    let var_mean = t.squares.sub(mean.mul(mean).scale(n)).scale(1.0 / ((n - 1.0) * n))
+    let k = t.grp_k.to_f64()
+    let gm = t.grp_mean_sum.scale(1.0 / k)
+    let var_mean = t.grp_sq.sub(gm.mul(gm).scale(k)).scale(1.0 / ((k - 1.0) * k))
     let max_se2 = sc.greater(var_mean.x, sc.greater(var_mean.y, var_mean.z))
     let tol = se_rel * lum
     max_se2 <= tol * tol
@@ -47,10 +77,16 @@ fn Tally.dot(t: Tally) -> Dot {
     let half = sc.greater((t.count / 2).to_f64(), 1.0)
     let one = t.light[0].scale(1.0 / ((t.count + 1) / 2).to_f64())
     let two = if t.count < 2 { one } else { t.light[1].scale(1.0 / half) }
-    let mean = t.light[0].add(t.light[1]).scale(1.0 / n)
     let (paint, facing) = (t.paint.scale(1.0 / n), t.facing.scale(1.0 / n))
     let less = 1.0 / sc.greater(n - 1.0, 1.0)
-    let off = t.squares.sub(mean.mul(mean).scale(n)).scale(less / half)
+    let off = if t.grp_k >= 2 {
+        let k = t.grp_k.to_f64()
+        let gm = t.grp_mean_sum.scale(1.0 / k)
+        let half_k = sc.greater((t.grp_k / 2).to_f64(), 1.0)
+        t.grp_sq.sub(gm.mul(gm).scale(k)).scale(1.0 / (sc.greater(k - 1.0, 1.0) * half_k))
+    } else {
+        sc.ZERO
+    }
     Dot {
         one: one.to_f32_array(), two: two.to_f32_array(), vary: sc.v3(sc.greater(off.x, 0.0), sc.greater(off.y, 0.0), sc.greater(off.z, 0.0)).to_f32_array()
         paint: paint.to_f32_array(), facing: facing.to_f32_array()
@@ -74,10 +110,61 @@ priv const ROUND: f32 = 400.0
 /// Beyond this, patches are not alike at all.
 priv const FAR: f32 = 1000.0
 
+/// Border-padded SoA buffers for 8-wide SIMD `differ` without inner-loop clamping or wasted struct bandwidth.
+priv struct Planes {
+    stride: u64
+    one_r: Vec<f32>, one_g: Vec<f32>, one_b: Vec<f32>
+    two_r: Vec<f32>, two_g: Vec<f32>, two_b: Vec<f32>
+    var_r: Vec<f32>, var_g: Vec<f32>, var_b: Vec<f32>
+}
+priv const PAD_L: u64 = 12
+priv const PAD_R: u64 = 20
+
+priv fn pack_planes(dots: [Dot], w: u64, h: u64) -> Planes {
+    let stride = w + PAD_L + PAD_R
+    let total = stride * h
+    let one_r: Vec<f32> = Vec.filled(total, 0.0f32)
+    let one_g: Vec<f32> = Vec.filled(total, 0.0f32)
+    let one_b: Vec<f32> = Vec.filled(total, 0.0f32)
+    let two_r: Vec<f32> = Vec.filled(total, 0.0f32)
+    let two_g: Vec<f32> = Vec.filled(total, 0.0f32)
+    let two_b: Vec<f32> = Vec.filled(total, 0.0f32)
+    let var_r: Vec<f32> = Vec.filled(total, 0.0f32)
+    let var_g: Vec<f32> = Vec.filled(total, 0.0f32)
+    let var_b: Vec<f32> = Vec.filled(total, 0.0f32)
+    for y in 0..h {
+        let src = y * w
+        let dst = y * stride
+        let first = dots[src]
+        for i in 0..PAD_L {
+            let k = dst + i
+            one_r[k] = first.one[0]; one_g[k] = first.one[1]; one_b[k] = first.one[2]
+            two_r[k] = first.two[0]; two_g[k] = first.two[1]; two_b[k] = first.two[2]
+            var_r[k] = first.vary[0]; var_g[k] = first.vary[1]; var_b[k] = first.vary[2]
+        }
+        for x in 0..w {
+            let d = dots[src + x]
+            let k = dst + PAD_L + x
+            one_r[k] = d.one[0]; one_g[k] = d.one[1]; one_b[k] = d.one[2]
+            two_r[k] = d.two[0]; two_g[k] = d.two[1]; two_b[k] = d.two[2]
+            var_r[k] = d.vary[0]; var_g[k] = d.vary[1]; var_b[k] = d.vary[2]
+        }
+        let last = dots[src + w - 1]
+        for i in 0..PAD_R {
+            let k = dst + PAD_L + w + i
+            one_r[k] = last.one[0]; one_g[k] = last.one[1]; one_b[k] = last.one[2]
+            two_r[k] = last.two[0]; two_g[k] = last.two[1]; two_b[k] = last.two[2]
+            var_r[k] = last.vary[0]; var_g[k] = last.vary[1]; var_b[k] = last.vary[2]
+        }
+    }
+    Planes { stride, one_r, one_g, one_b, two_r, two_g, two_b, var_r, var_g, var_b }
+}
+
 /// The light of every pixel without its grain.
 fn cleaned(dots: [Dot], w: u64, h: u64) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
     let give = in_a_row(std.tasks.par_map_dynamic([y for y in 0..h], 16) { y => [leeway(dots, w, h, x, y) for x in 0..w] })
-    let out = in_a_row(std.tasks.par_map_dynamic(sc.shares(h, 32), 1) { b => band(dots, give, w, h, b.0, b.1) })
+    let planes = pack_planes(dots, w, h)
+    let out = in_a_row(std.tasks.par_map_dynamic(sc.shares(h, 32), 1) { b => band(dots, planes, give, w, h, b.0, b.1) })
     // Next to each other hairs differ as grain does. So where there is hair, how bright it is stays mostly as it was gathered.
     let light: fn([f32; 3]) -> f32 = { c => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
     for i in 0..out.len() {
@@ -110,59 +197,155 @@ priv fn leeway(dots: [Dot], w: u64, h: u64, x: u64, y: u64) -> [f32; 2] {
         1.0 / (SHOWN * SHOWN * std.f32.max(wide, std.f32.max(p.facing_varies, facing)))
     ]
 }
-/// The rows from `top` up to `end`. For each way to step from a pixel to another, the differences of all pixels are found and
-/// then summed over the patches, so the size of a patch costs nothing.
-priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) -> Vec<[f32; 3]> {
-    let (wide, tall) = (w + 2 * PATCH, end - top + 2 * PATCH)
-    let rows = [near(top, j.to_i64() - PATCH.to_i64(), h) for j in 0..tall]
-    let cols = [near(0, i.to_i64() - PATCH.to_i64(), w) for i in 0..wide]
-    for i in PATCH..wide { cols[i] = std.num.min(i - PATCH, w - 1) }
-    let off: Vec<[f32; 2]> = Vec.filled(wide * tall, [0.0f32; 2])
-    let sums: Vec<[f32; 8]> = Vec.filled(w * (end - top), [0.0f32; 8])
-    let size = ((2 * PATCH + 1) * (2 * PATCH + 1)).to_f64().to_f32()
-    let inv_size = 1.0f32 / size
-    let is_sky: Vec<bool> = Vec.with_capacity(w * (end - top))
+/// Multi-scale stride-2 NLM offsets covering the full `REACH = 8` footprint without grid aliasing:
+/// dense `5x5` core (`|dx|,|dy| <= 2`) plus stride-2 outer grid (88 non-zero taps + analytical `(0, 0)` = 89 taps vs 289).
+priv fn make_offsets() -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.with_capacity(96)
+    for dy in -REACH..REACH + 1 {
+        let ay = if dy < 0 { -dy } else { dy }
+        for dx in -REACH..REACH + 1 {
+            if dx == 0 && dy == 0 { continue }
+            let ax = if dx < 0 { -dx } else { dx }
+            if (ax <= 2 && ay <= 2) || ((ax & 1) == 0 && (ay & 1) == 0) {
+                out.push((dx, dy))
+            }
+        }
+    }
+    out
+}
+
+@inline(always) priv fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) priv fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always) priv fn min8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+@inline(always) priv fn load8(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+@inline(always) priv fn store8(v: simd<f32, 8>, mut xs: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut xs, at) }
+
+/// The rows from `top` up to `end`. For each way to step from a pixel to another, the differences of all pixels are found
+/// 8-wide in AVX2 SIMD over padded SoA planes and summed over patches in O(1) via sliding box filters.
+priv fn band(dots: [Dot], pl: Planes, give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) -> Vec<[f32; 3]> {
+    let rows_n = end - top
+    let is_sky: Vec<bool> = Vec.with_capacity(w * rows_n)
     let all_sky = true
+    let x_lo = w
+    let x_hi: u64 = 0
     for y in top..end { for x in 0..w {
         let d = dots[y * w + x]
         let s = d.facing[0] == 0.0 && d.facing[1] == 0.0 && d.facing[2] == 0.0 && d.vary[0] == 0.0 && d.vary[1] == 0.0 && d.vary[2] == 0.0 && d.paint_varies == 0.0 && d.facing_varies == 0.0
         is_sky.push(s)
-        if !s { all_sky = false }
+        if !s {
+            all_sky = false
+            if x < x_lo { x_lo = x }
+            if x + 1 > x_hi { x_hi = x + 1 }
+        }
     } }
     if all_sky {
-        return [dots[(top + i / w) * w + (i % w)].one for i in 0..w * (end - top)]
+        return [dots[(top + i / w) * w + (i % w)].one for i in 0..w * rows_n]
     }
-    for dy in -REACH..REACH + 1 { for dx in -REACH..REACH + 1 {
+    let sub_w = x_hi - x_lo
+    let (wide, tall) = (sub_w + 2 * PATCH, rows_n + 2 * PATCH)
+    let wide8 = ((wide + 7) / 8) * 8
+    let rows = [near(top, j.to_i64() - PATCH.to_i64(), h) for j in 0..tall]
+    let off0: Vec<f32> = Vec.filled(wide8 * tall, 0.0f32)
+    let off1: Vec<f32> = Vec.filled(wide8 * tall, 0.0f32)
+    let down0: Vec<f32> = Vec.filled(wide8, 0.0f32)
+    let down1: Vec<f32> = Vec.filled(wide8, 0.0f32)
+    // Initialize `sums` with the exact `(0, 0)` self-weight (`likeness(0) == 1.0`).
+    let sums: Vec<[f32; 8]> = Vec.with_capacity(w * rows_n)
+    for y in top..end { for x in 0..w {
+        let pk = dots[y * w + x]
+        sums.push([pk.one[0], pk.one[1], pk.one[2], 1.0f32, pk.two[0], pk.two[1], pk.two[2], 1.0f32])
+    } }
+    let inv_size = 1.0f32 / ((2 * PATCH + 1) * (2 * PATCH + 1)).to_f64().to_f32()
+    let k_v = std.simd.f32x8.splat(LIGHT * LIGHT)
+    let eps_v = std.simd.f32x8.splat(1e-8f32)
+    let one_v = std.simd.f32x8.splat(1.0f32)
+    let third_v = std.simd.f32x8.splat(1.0f32 / 3.0f32)
+    let far_v = std.simd.f32x8.splat(FAR)
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let col_base = PAD_L + x_lo - PATCH
+    let offsets = make_offsets()
+    for step in offsets {
+        let (dx, dy) = step
+        let col_to = (col_base.to_i64() + dx).to_u64()
         for j in 0..tall {
-            let from = rows[j] * w
-            let to = near(rows[j], dy, h) * w
-            for i in 0..wide { off[j * wide + i] = differ(dots[from + cols[i]], dots[to + near(cols[i], dx, w)]) }
+            let fbase = rows[j] * pl.stride + col_base
+            let tbase = near(rows[j], dy, h) * pl.stride + col_to
+            let row_off = j * wide8
+            let i: u64 = 0
+            while i < wide8 {
+                let fi = fbase + i
+                let ti = tbase + i
+                let v0 = load8(pl.var_r, fi); let u0 = load8(pl.var_r, ti)
+                let g0 = v0 + min8(v0, u0)
+                let s0 = one_v / (eps_v + k_v * (v0 + u0))
+                let a0 = load8(pl.one_r, fi) - load8(pl.one_r, ti)
+                let b0 = load8(pl.two_r, fi) - load8(pl.two_r, ti)
+                let v1 = load8(pl.var_g, fi); let u1 = load8(pl.var_g, ti)
+                let g1 = v1 + min8(v1, u1)
+                let s1 = one_v / (eps_v + k_v * (v1 + u1))
+                let a1 = load8(pl.one_g, fi) - load8(pl.one_g, ti)
+                let b1 = load8(pl.two_g, fi) - load8(pl.two_g, ti)
+                let v2 = load8(pl.var_b, fi); let u2 = load8(pl.var_b, ti)
+                let g2 = v2 + min8(v2, u2)
+                let s2 = one_v / (eps_v + k_v * (v2 + u2))
+                let a2 = load8(pl.one_b, fi) - load8(pl.one_b, ti)
+                let b2 = load8(pl.two_b, fi) - load8(pl.two_b, ti)
+                let d_one = ((a0 * a0 - g0) * s0 + (a1 * a1 - g1) * s1 + (a2 * a2 - g2) * s2) * third_v
+                let d_two = ((b0 * b0 - g0) * s0 + (b1 * b1 - g1) * s1 + (b2 * b2 - g2) * s2) * third_v
+                store8(min8(d_one, far_v), mut off0, row_off + i)
+                store8(min8(d_two, far_v), mut off1, row_off + i)
+                i += 8
+            }
         }
-        let down: Vec<[f32; 2]> = Vec.filled(wide, [0.0f32; 2])
-        for j in 0..2 * PATCH { for i in 0..wide { down[i] = plus(down[i], off[j * wide + i]) } }
+        let i: u64 = 0
+        while i < wide8 {
+            store8(zero_v, mut down0, i)
+            store8(zero_v, mut down1, i)
+            i += 8
+        }
+        for j in 0..2 * PATCH {
+            let row_off = j * wide8
+            let i: u64 = 0
+            while i < wide8 {
+                store8(load8(down0, i) + load8(off0, row_off + i), mut down0, i)
+                store8(load8(down1, i) + load8(off1, row_off + i), mut down1, i)
+                i += 8
+            }
+        }
         for y in top..end {
             let j = y - top
-            for i in 0..wide { down[i] = plus(down[i], off[(j + 2 * PATCH) * wide + i]) }
+            let add_off = (j + 2 * PATCH) * wide8
+            let i: u64 = 0
+            while i < wide8 {
+                store8(load8(down0, i) + load8(off0, add_off + i), mut down0, i)
+                store8(load8(down1, i) + load8(off1, add_off + i), mut down1, i)
+                i += 8
+            }
             let to = y.to_i64() + dy
             if to >= 0 && to < h.to_i64() {
-                let sum = [0.0f32; 2]
-                for i in 0..2 * PATCH { sum = plus(sum, down[i]) }
-                for x in 0..w {
-                    sum = plus(sum, down[x + 2 * PATCH])
-                    if !is_sky[j * w + x] {
+                let to_row = to.to_u64() * w
+                let sum0 = 0.0f32
+                let sum1 = 0.0f32
+                for p in 0..2 * PATCH { sum0 += down0[p]; sum1 += down1[p] }
+                for sx in 0..sub_w {
+                    sum0 += down0[sx + 2 * PATCH]
+                    sum1 += down1[sx + 2 * PATCH]
+                    let x = x_lo + sx
+                    let slot = j * w + x
+                    if !is_sky[slot] {
                         let there = x.to_i64() + dx
                         if there >= 0 && there < w.to_i64() {
                             let k = y * w + x
                             let pk = dots[k]
-                            let q = dots[to.to_u64() * w + there.to_u64()]
+                            let q = dots[to_row + there.to_u64()]
                             let shown = unlike(pk, q, give[k])
                             if shown < 12.0 {
-                                let a = std.f32.max(sum[0] * inv_size, shown)
-                                let b = std.f32.max(sum[1] * inv_size, shown)
+                                let a = maxf(sum0 * inv_size, shown)
+                                let b = maxf(sum1 * inv_size, shown)
                                 if a < 12.0 || b < 12.0 {
                                     let (by_one, by_two) = (likeness(a), likeness(b))
-                                    let s = sums[j * w + x]
-                                    sums[j * w + x] = [
+                                    let s = sums[slot]
+                                    sums[slot] = [
                                         s[0] + by_two * q.one[0], s[1] + by_two * q.one[1], s[2] + by_two * q.one[2], s[3] + by_two
                                         s[4] + by_one * q.two[0], s[5] + by_one * q.two[1], s[6] + by_one * q.two[2], s[7] + by_one
                                     ]
@@ -170,12 +353,19 @@ priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) 
                             }
                         }
                     }
-                    sum = [sum[0] - down[x][0], sum[1] - down[x][1]]
+                    sum0 -= down0[sx]
+                    sum1 -= down1[sx]
                 }
             }
-            for i in 0..wide { down[i] = [down[i][0] - off[j * wide + i][0], down[i][1] - off[j * wide + i][1]] }
+            let sub_off = j * wide8
+            let i: u64 = 0
+            while i < wide8 {
+                store8(load8(down0, i) - load8(off0, sub_off + i), mut down0, i)
+                store8(load8(down1, i) - load8(off1, sub_off + i), mut down1, i)
+                i += 8
+            }
         }
-    } }
+    }
     [
         if is_sky[i] { dots[(top + i / w) * w + (i % w)].one } else {
             let s = sums[i]
@@ -184,31 +374,11 @@ priv fn band(dots: [Dot], give: [[f32; 2]], w: u64, h: u64, top: u64, end: u64) 
         for i in 0..sums.len()
     ]
 }
-@inline priv fn plus(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] + b[0], a[1] + b[1]] }
-/// How far two pixels differ in each half, against what their grain explains.
-@inline(always) priv fn differ(p: Dot, q: Dot) -> [f32; 2] {
-    let k_scale = LIGHT * LIGHT
-    let (v0, u0) = (p.vary[0], q.vary[0])
-    let g0 = v0 + std.f32.min(v0, u0)
-    let s0 = 1.0f32 / (1e-8f32 + k_scale * (v0 + u0))
-    let (a0, b0) = (p.one[0] - q.one[0], p.two[0] - q.two[0])
-    let (v1, u1) = (p.vary[1], q.vary[1])
-    let g1 = v1 + std.f32.min(v1, u1)
-    let s1 = 1.0f32 / (1e-8f32 + k_scale * (v1 + u1))
-    let (a1, b1) = (p.one[1] - q.one[1], p.two[1] - q.two[1])
-    let (v2, u2) = (p.vary[2], q.vary[2])
-    let g2 = v2 + std.f32.min(v2, u2)
-    let s2 = 1.0f32 / (1e-8f32 + k_scale * (v2 + u2))
-    let (a2, b2) = (p.one[2] - q.one[2], p.two[2] - q.two[2])
-    let one = ((a0 * a0 - g0) * s0 + (a1 * a1 - g1) * s1 + (a2 * a2 - g2) * s2) * (1.0f32 / 3.0f32)
-    let two = ((b0 * b0 - g0) * s0 + (b1 * b1 - g1) * s1 + (b2 * b2 - g2) * s2) * (1.0f32 / 3.0f32)
-    [std.f32.min(one, FAR), std.f32.min(two, FAR)]
-}
 /// How far what they show differs.
 @inline priv fn unlike(p: Dot, q: Dot, give: [f32; 2]) -> f32 {
-    let paint = (apart(p.paint, q.paint) - p.paint_varies - std.f32.min(p.paint_varies, q.paint_varies)) * give[0]
-    let facing = (apart(p.facing, q.facing) - p.facing_varies - std.f32.min(p.facing_varies, q.facing_varies)) * give[1]
-    std.f32.max(paint, facing)
+    let paint = (apart(p.paint, q.paint) - p.paint_varies - minf(p.paint_varies, q.paint_varies)) * give[0]
+    let facing = (apart(p.facing, q.facing) - p.facing_varies - minf(p.facing_varies, q.facing_varies)) * give[1]
+    maxf(paint, facing)
 }
 priv fn make_exp_neg() -> [f32; 257] {
     let t: [f32; 257] = [0.0f32; 257]

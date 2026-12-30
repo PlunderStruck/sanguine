@@ -1,6 +1,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#if defined(SANGUINE_HW_RT) && SANGUINE_HW_RT
+#include <metal_raytracing>
+using namespace metal::raytracing;
+#define SANG_ACCEL_PARAM , primitive_acceleration_structure accel
+#define SANG_ACCEL_ARG   , accel
+#else
+#define SANG_ACCEL_PARAM
+#define SANG_ACCEL_ARG
+#endif
+
 constant float PI_F = 3.141592653589793f;
 constant float INV_PI_F = 0.3183098861837907f;
 constant float FILM_IOR_F = 1.9f;
@@ -109,6 +119,12 @@ struct GpuParams {
 struct GpuTally {
     float light0_x, light0_y, light0_z, paint_sq;
     float light1_x, light1_y, light1_z, facing_sq;
+    float grp0_x, grp0_y, grp0_z;
+    uint grp_c0;
+    float grp1_x, grp1_y, grp1_z;
+    uint grp_c1;
+    float gmean_x, gmean_y, gmean_z;
+    uint grp_k;
     float sq_x, sq_y, sq_z, pad0;
     float paint_x, paint_y, paint_z, pad1;
     float facing_x, facing_y, facing_z, pad2;
@@ -172,6 +188,7 @@ struct Dice {
     ulong s;
     ulong pixel;
     ulong path;
+    ulong path_rev;
     ulong pairs;
 };
 
@@ -211,14 +228,18 @@ inline ulong shuffled32(ulong x, ulong by) {
     return x & 0xFFFFFFFFULL;
 }
 
+inline float2 dice_pair_fast(thread Dice& d) {
+    return float2(dice_roll(d), dice_roll(d));
+}
+
 inline float2 dice_pair(thread Dice& d) {
     Dice own;
     own.s = dice_seed(d.pixel, 2ULL * d.pairs + (d.path & 1ULL) + 1ULL);
-    own.pixel = 0; own.path = 0; own.pairs = 0;
+    own.pixel = 0; own.path = 0; own.path_rev = 0; own.pairs = 0;
     d.pairs += 1;
     ulong order = dice_whole(own);
     ulong sides = dice_whole(own);
-    ulong n = turned32(shuffled32(turned32(d.path >> 1), order & 0xFFFFFFFFULL));
+    ulong n = turned32(shuffled32(d.path_rev, order & 0xFFFFFFFFULL));
     ulong across = n;
     across = across ^ ((across >> 16) & 0x0000FFFFULL);
     across = across ^ ((across >> 8) & 0x00FF00FFULL);
@@ -406,59 +427,79 @@ inline float3 mirror_part(float3 f0, float rim, float c) {
     return f0 + (float3(rim) - f0) * k;
 }
 
-inline float look_thrown_scalar(thread const GpuLook& l, float f0, float rim, float c) {
+inline float2 look_table_at(thread const GpuLook& l, float c) {
     float at = sqrt(clamp(c, 0.0f, 1.0f)) * 15.0f;
     uint i = min(uint(at), 14u);
     float f = at - float(i);
-    float own = l.mirror[i] + (l.mirror[i + 1] - l.mirror[i]) * f;
-    float ed = l.edge[i] + (l.edge[i + 1] - l.edge[i]) * f;
-    return f0 * own + rim * ed;
+    return float2(l.mirror[i] + (l.mirror[i + 1] - l.mirror[i]) * f,
+                  l.edge[i] + (l.edge[i + 1] - l.edge[i]) * f);
+}
+
+inline float look_thrown_scalar(thread const GpuLook& l, float f0, float rim, float c) {
+    float2 tb = look_table_at(l, c);
+    return f0 * tb.x + rim * tb.y;
 }
 
 inline float3 look_thrown(thread const GpuLook& l, float3 f0, float rim, float c) {
-    float at = sqrt(clamp(c, 0.0f, 1.0f)) * 15.0f;
-    uint i = min(uint(at), 14u);
-    float f = at - float(i);
-    float own = l.mirror[i] + (l.mirror[i + 1] - l.mirror[i]) * f;
-    float ed = rim * (l.edge[i] + (l.edge[i + 1] - l.edge[i]) * f);
-    return f0 * own + float3(ed);
+    float2 tb = look_table_at(l, c);
+    return f0 * tb.x + float3(rim * tb.y);
 }
 
-inline float look_shiny_share(thread const GpuLook& l, float3 v) {
-    float s = bright_f(look_thrown(l, look_base(l), l.rim_v, v.z));
+struct ViewCache {
+    float a2;
+    float gv_over_4vz;
+    float caught_v;
+    float flat_v;
+    float share;
+    float share_gv_4vz;
+    float diff_pdf;
+};
+
+inline ViewCache look_view_cache(thread const GpuLook& l, float3 v) {
+    ViewCache vc;
+    vc.a2 = l.alpha * l.alpha;
+    float gv = (v.z > 0.0f) ? (2.0f * v.z / (v.z + sqrt(vc.a2 + (1.0f - vc.a2) * v.z * v.z))) : 0.0f;
+    vc.gv_over_4vz = (v.z > 0.0f) ? (gv / (4.0f * v.z)) : 0.0f;
+    float2 tb = look_table_at(l, v.z);
+    vc.caught_v = (1.0f - (tb.x + tb.y)) * l.inv_caught;
+    float through_v = (1.0f - (l.coat_v * tb.x + l.gloss * tb.y)) * l.inv_kept;
+    vc.flat_v = (1.0f - l.metal) * through_v * INV_PI_F;
+    float ed_r = l.rim_v * tb.y;
+    float s = bright_f(look_base(l) * tb.x + float3(ed_r));
     float d = bright_f(look_color(l)) * (1.0f - l.metal) * (1.0f - s);
-    if (s + d <= 0.0f) return 1.0f;
-    float lo = (l.metal >= 1.0f) ? 1.0f : 0.1f;
-    float hi = (d <= 0.0f) ? 1.0f : 0.95f;
-    return clamp(s / (s + d), lo, hi);
+    if (s + d <= 0.0f) {
+        vc.share = 1.0f;
+    } else {
+        float lo = (l.metal >= 1.0f) ? 1.0f : 0.1f;
+        float hi = (d <= 0.0f) ? 1.0f : 0.95f;
+        vc.share = clamp(s / (s + d), lo, hi);
+    }
+    vc.share_gv_4vz = vc.share * vc.gv_over_4vz;
+    vc.diff_pdf = (1.0f - vc.share) * INV_PI_F;
+    return vc;
 }
 
-inline float3 look_sends(thread const GpuLook& l, float3 v, float3 iv, thread float& odds_out) {
+inline float3 look_sends_cached(thread const GpuLook& l, thread const ViewCache& vc, float3 v, float3 iv, thread float& odds_out) {
     if (iv.z <= 0.0f || v.z <= 0.0f) { odds_out = 0.0f; return float3(0.0f); }
     float3 h = safe_normalize(v + iv);
-    float a2 = l.alpha * l.alpha;
-    float d = spread_of(h, a2);
-    float gv = shade_one(v, l.alpha);
-    float gi = shade_one(iv, l.alpha);
+    float d = spread_of(h, vc.a2);
     if (look_frosted(l)) {
-        float odds = d * gv / (4.0f * v.z);
+        float odds = d * vc.gv_over_4vz;
         odds_out = odds;
         return look_glint(l, dot(v, h), 1.0f / l.ior) * odds;
     }
+    float gi = 2.0f * iv.z / (iv.z + sqrt(vc.a2 + (1.0f - vc.a2) * iv.z * iv.z));
     float3 f = mirror_part(look_base(l), l.rim_v, dot(v, h));
-    float one = d * gv * gi / (4.0f * v.z);
-    float caught = (1.0f - look_thrown_scalar(l, 1.0f, 1.0f, v.z))
-                 * (1.0f - look_thrown_scalar(l, 1.0f, 1.0f, iv.z)) * l.inv_caught;
+    float one = d * vc.gv_over_4vz * gi;
+    float2 tbi = look_table_at(l, iv.z);
+    float caught = vc.caught_v * (1.0f - (tbi.x + tbi.y));
     float3 shiny = f * one + look_many_mix(l) * (caught * iv.z);
-    float through = (1.0f - look_thrown_scalar(l, l.coat_v, l.gloss, v.z))
-                  * (1.0f - look_thrown_scalar(l, l.coat_v, l.gloss, iv.z)) * l.inv_kept;
-    float sh = look_shiny_share(l, v);
     if (look_soaks(l)) {
-        odds_out = sh * d * gv / (4.0f * v.z);
+        odds_out = d * vc.share_gv_4vz;
         return shiny;
     }
-    float flat_k = (1.0f - l.metal) * through * iv.z * INV_PI_F;
-    odds_out = sh * d * gv / (4.0f * v.z) + (1.0f - sh) * iv.z * INV_PI_F;
+    float flat_k = vc.flat_v * (1.0f - (l.coat_v * tbi.x + l.gloss * tbi.y)) * iv.z;
+    odds_out = d * vc.share_gv_4vz + vc.diff_pdf * iv.z;
     return shiny + look_color(l) * flat_k;
 }
 
@@ -489,9 +530,9 @@ inline float3 any_way_dir(float a, float b) {
     return float3(r * cos(phi), r * sin(phi), z);
 }
 
-inline bool look_bounce(thread const GpuLook& l, float3 v, thread Dice& dice, thread float3& out_dir) {
-    float2 ab = dice_pair(dice);
-    if (dice_roll(dice) < look_shiny_share(l, v)) {
+inline bool look_bounce_cached(thread const GpuLook& l, thread const ViewCache& vc, float3 v, bool fast_rng, thread Dice& dice, thread float3& out_dir) {
+    float2 ab = fast_rng ? dice_pair_fast(dice) : dice_pair(dice);
+    if (dice_roll(dice) < vc.share) {
         float3 h = look_facet(l, v, ab.x, ab.y);
         out_dir = h * (2.0f * dot(v, h)) - v;
         return true;
@@ -945,6 +986,98 @@ inline uint bvh_blocked_opaque(device const GpuNode* nodes, uint node_count,
     return state;
 }
 
+#if defined(SANGUINE_HW_RT) && SANGUINE_HW_RT
+inline bool scene_first(device const GpuNode* /*nodes*/, uint /*node_count*/,
+                        device const GpuTriGeo* /*tris*/,
+                        float3 o, float3 dir, float max_t, uint skip_tri,
+                        thread Hit& out_hit,
+                        primitive_acceleration_structure accel) {
+    intersector<triangle_data> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    ray r;
+    r.origin = o;
+    r.direction = dir;
+    r.min_distance = 0.0f;
+    r.max_distance = max_t;
+    for (uint attempt = 0u; attempt < 8u; ++attempt) {
+        auto res = inter.intersect(r, accel);
+        if (res.type != intersection_type::triangle) return false;
+        uint tid = res.primitive_id;
+        if (tid == skip_tri) {
+            float next_min = res.distance + max(res.distance * 1e-5f, 1e-6f);
+            if (next_min >= max_t) return false;
+            r.min_distance = next_min;
+            continue;
+        }
+        out_hit.t = res.distance;
+        out_hit.u = res.triangle_barycentric_coord.x;
+        out_hit.v = res.triangle_barycentric_coord.y;
+        out_hit.tri = tid;
+        return true;
+    }
+    return false;
+}
+
+inline uint scene_blocked_opaque(device const GpuNode* /*nodes*/, uint /*node_count*/,
+                                 device const GpuTriGeo* tris,
+                                 uint gp_flags,
+                                 float3 o, float3 dir, float max_t, uint skip_tri,
+                                 primitive_acceleration_structure accel) {
+    // Fast single-query hardware shadow ray when the scene contains no transmissive or alpha-faded materials.
+    if ((gp_flags & 4u) == 0u) {
+        intersector<triangle_data> inter_any;
+        inter_any.assume_geometry_type(geometry_type::triangle);
+        inter_any.force_opacity(forced_opacity::opaque);
+        inter_any.accept_any_intersection(true);
+        ray r;
+        r.origin = o;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = max_t;
+        auto res = inter_any.intersect(r, accel);
+        if (res.type != intersection_type::triangle) return 0u;
+        if (res.primitive_id != skip_tri) return 1u;
+    }
+    intersector<triangle_data> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    ray r;
+    r.origin = o;
+    r.direction = dir;
+    r.min_distance = 0.0f;
+    r.max_distance = max_t;
+    uint state = 0u;
+    for (uint step = 0u; step < 16u; ++step) {
+        auto res = inter.intersect(r, accel);
+        if (res.type != intersection_type::triangle) return state;
+        uint tid = res.primitive_id;
+        if (tid != skip_tri) {
+            if ((tris[tid].flags & 1u) != 0u) return 1u;
+            state = 2u;
+        }
+        float next_min = res.distance + max(res.distance * 1e-5f, 1e-6f);
+        if (next_min >= max_t) return state;
+        r.min_distance = next_min;
+    }
+    return state;
+}
+#else
+inline bool scene_first(device const GpuNode* nodes, uint node_count,
+                        device const GpuTriGeo* tris,
+                        float3 o, float3 dir, float max_t, uint skip_tri,
+                        thread Hit& out_hit) {
+    return bvh_first(nodes, node_count, tris, o, dir, max_t, skip_tri, out_hit);
+}
+
+inline uint scene_blocked_opaque(device const GpuNode* nodes, uint node_count,
+                                 device const GpuTriGeo* tris,
+                                 uint /*gp_flags*/,
+                                 float3 o, float3 dir, float max_t, uint skip_tri) {
+    return bvh_blocked_opaque(nodes, node_count, tris, o, dir, max_t, skip_tri);
+}
+#endif
+
 // ---------------- Surface Shading Evaluation ----------------
 
 inline void eval_met(Hit h, float3 p, constant GpuParams& gp,
@@ -1079,8 +1212,9 @@ inline float3 trace_through(float3 from, float3 dir, float d, uint skip_tri,
                             device const GpuLook* looks,
                             device const GpuWrapDesc* wraps,
                             device const GpuSlideDesc* slides,
-                            device const uchar* tex_bytes) {
-    uint hit = bvh_blocked_opaque(nodes, gp.node_count, tris, from, dir, d, skip_tri);
+                            device const uchar* tex_bytes
+                            SANG_ACCEL_PARAM) {
+    uint hit = scene_blocked_opaque(nodes, gp.node_count, tris, gp.flags, from, dir, d, skip_tri SANG_ACCEL_ARG);
     if (hit == 1u) return float3(0.0f);
     if (hit == 0u) return float3(1.0f);
 
@@ -1093,7 +1227,7 @@ inline float3 trace_through(float3 from, float3 dir, float d, uint skip_tri,
 
     for (uint step = 0u; step < 32u; ++step) {
         Hit h;
-        if (!bvh_first(nodes, gp.node_count, tris, o, dir, left, skip, h)) return share;
+        if (!scene_first(nodes, gp.node_count, tris, o, dir, left, skip, h SANG_ACCEL_ARG)) return share;
         uint mat_idx = tris[h.tri].flags >> 1u;
         if (looks[mat_idx].clear <= 0.0f && looks[mat_idx].fade <= 0.0f) return float3(0.0f);
         float3 p = o + dir * h.t;
@@ -1120,8 +1254,8 @@ inline float3 trace_through(float3 from, float3 dir, float d, uint skip_tri,
     return float3(0.0f);
 }
 
-inline float3 eval_lit(thread const GpuLook& look, float3 v, float3 fx, float3 fy, float3 fz,
-                       float3 side, float3 from, uint turn, uint skip_tri, float share_max,
+inline float3 eval_lit(thread const GpuLook& look, thread const ViewCache& vc, float3 v, float3 fx, float3 fy, float3 fz,
+                       float3 side, float3 from, uint turn, uint skip_tri, float share_max, uint primary_lamp,
                        thread Dice& dice,
                        constant GpuParams& gp,
                        device const GpuLamp* lamps,
@@ -1134,19 +1268,21 @@ inline float3 eval_lit(thread const GpuLook& look, float3 v, float3 fx, float3 f
                        device const GpuLook* looks,
                        device const GpuWrapDesc* wraps,
                        device const GpuSlideDesc* slides,
-                       device const uchar* tex_bytes) {
+                       device const uchar* tex_bytes
+                       SANG_ACCEL_PARAM) {
     uint count = gp.lamp_count;
     if (count == 0u) return float3(0.0f);
     float3 sum = float3(0.0f);
-    bool all = (turn == 0u);
-    uint pick = min(uint(dice_roll(dice) * float(count)), count - 1u);
+    bool all = (turn == 0u && primary_lamp >= count);
+    bool fast_rng = (turn >= 2u);
+    uint pick = all ? 0u : ((turn == 0u) ? primary_lamp : min(uint(dice_roll(dice) * float(count)), count - 1u));
     uint start_i = all ? 0u : pick;
     uint end_i = all ? count : (pick + 1u);
     bool has_floor = (gp.flags & 2u) != 0u;
 
     for (uint i = start_i; i < end_i; ++i) {
         GpuLamp l = lamps[i];
-        float2 ab = dice_pair(dice);
+        float2 ab = fast_rng ? dice_pair_fast(dice) : dice_pair(dice);
         float3 q = float3(l.corner_x, l.corner_y, l.corner_z)
                  + float3(l.across_x, l.across_y, l.across_z) * ab.x
                  + float3(l.down_x, l.down_y, l.down_z) * ab.y;
@@ -1157,7 +1293,7 @@ inline float3 eval_lit(thread const GpuLook& look, float3 v, float3 fx, float3 f
         float face = -dot(dir, float3(l.normal_x, l.normal_y, l.normal_z));
         if (face <= 0.0f || dot(dir, side) <= 0.0f) continue;
         float by_bounce = 0.0f;
-        float3 sent = look_sends(look, v, float3(dot(dir, fx), dot(dir, fy), dot(dir, fz)), by_bounce);
+        float3 sent = look_sends_cached(look, vc, v, float3(dot(dir, fx), dot(dir, fy), dot(dir, fz)), by_bounce);
         if (dot(sent, sent) == 0.0f) continue;
         float picked = (d2 / face) * (all ? 1.0f : gp.inv_lamp_count);
         float rival = (d2 / face) * gp.inv_lamp_count;
@@ -1167,7 +1303,7 @@ inline float3 eval_lit(thread const GpuLook& look, float3 v, float3 fx, float3 f
         if (pot < 4e-4f) continue;
         if (has_floor && dir.z < 0.0f && (from.z + dir.z * d) < gp.floor_z) continue;
         float3 left = trace_through(from, dir, d * (1.0f - 1e-6f), skip_tri,
-                                    gp, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes);
+                                    gp, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes SANG_ACCEL_ARG);
         if (left.x == 0.0f && left.y == 0.0f && left.z == 0.0f) continue;
         sum += calm_firefly(contrib * left, turn);
     }
@@ -1191,7 +1327,8 @@ inline bool eval_wander(thread const GpuLook& look, float3 p, float3 side, uint 
                         device const GpuTriGeo* tris,
                         device const GpuTriNorm* norms,
                         device const GpuLook* looks,
-                        thread ExitHit& out_exit) {
+                        thread ExitHit& out_exit
+                        SANG_ACCEL_PARAM) {
     float3 tx, ty;
     frame_of(-side, tx, ty);
     float3 sp = spray_dir(dice_roll(dice), dice_roll(dice));
@@ -1211,7 +1348,7 @@ inline bool eval_wander(thread const GpuLook& look, float3 p, float3 side, uint 
         float d = (r < odds.x) ? dense.x : ((r < odds.x + odds.y) ? dense.y : dense.z);
         float t = -log(max(1.0f - dice_roll(dice), 1e-7f)) / max(d, 1e-30f);
         Hit h;
-        bool got = bvh_first(nodes, gp.node_count, tris, o, dir, t, skip, h);
+        bool got = scene_first(nodes, gp.node_count, tris, o, dir, t, skip, h SANG_ACCEL_ARG);
         float gone = got ? h.t : t;
         float3 left = float3(exp(-dense.x * gone), exp(-dense.y * gone), exp(-dense.z * gone));
         if (got) {
@@ -1273,7 +1410,7 @@ inline float3 offset_pt(float3 p, float3 side, float3 d, float eps) {
     return p + side * ((dot(d, side) > 0.0f) ? eps : -eps);
 }
 
-inline float3 follow_path(float3 init_o, float3 init_dir,
+inline float3 follow_path(float3 init_o, float3 init_dir, uint primary_lamp,
                           thread Dice& dice,
                           thread float3& seen_paint, thread float3& seen_facing, thread bool& seen_done,
                           thread uint& hard_flag, thread uint& hit_any_flag,
@@ -1290,7 +1427,8 @@ inline float3 follow_path(float3 init_o, float3 init_dir,
                           device const GpuLook* looks,
                           device const GpuWrapDesc* wraps,
                           device const GpuSlideDesc* slides,
-                          device const uchar* tex_bytes) {
+                          device const uchar* tex_bytes
+                          SANG_ACCEL_PARAM) {
     WayItem stack[6];
     int sp = 0;
     stack[sp].o = init_o;
@@ -1330,7 +1468,7 @@ inline float3 follow_path(float3 init_o, float3 init_dir,
 
         while (turn <= gp.bounces) {
             Hit h;
-            bool got_tri = bvh_first(nodes, gp.node_count, tris, o, dir, 1e30f, skip_tri, h);
+            bool got_tri = scene_first(nodes, gp.node_count, tris, o, dir, 1e30f, skip_tri, h SANG_ACCEL_ARG);
             float t = got_tri ? h.t : 1e30f;
             bool on_floor = false;
             if (has_floor && dir.z < 0.0f) {
@@ -1467,12 +1605,13 @@ inline float3 follow_path(float3 init_o, float3 init_dir,
                     if (inward) {
                         GpuLook front_lk = look;
                         front_lk.flags |= 2u; // frosted = true
+                        ViewCache fvc = look_view_cache(front_lk, v_loc);
                         float dummy_odds = 0.0f;
-                        look_sends(front_lk, v_loc, float3(dot(back, fx), dot(back, fy), dot(back, fz)), dummy_odds);
+                        look_sends_cached(front_lk, fvc, v_loc, float3(dot(back, fx), dot(back, fy), dot(back, fz)), dummy_odds);
                         odds = dummy_odds;
                         float smax = max(share.x, max(share.y, share.z));
-                        total += share * eval_lit(front_lk, v_loc, fx, fy, fz, near_n, offset_pt(p, side, near_n, gp.eps),
-                                                  turn, hit_tri, smax, dice, gp, lamps, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes);
+                        total += share * eval_lit(front_lk, fvc, v_loc, fx, fy, fz, near_n, offset_pt(p, side, near_n, gp.eps),
+                                                  turn, hit_tri, smax, primary_lamp, dice, gp, lamps, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes SANG_ACCEL_ARG);
                     }
                 }
                 float3 mir_o = offset_pt(p, side, back, gp.eps);
@@ -1543,13 +1682,14 @@ inline float3 follow_path(float3 init_o, float3 init_dir,
             float3 v = float3(dot(back_v, tx), dot(back_v, ty), dot(back_v, n));
             float3 from = p + side * gp.eps;
             float smax = max(share.x, max(share.y, share.z));
-            total += share * eval_lit(look, v, tx, ty, n, side, from, turn, hit_tri, smax,
-                                      dice, gp, lamps, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes);
+            ViewCache vc = look_view_cache(look, v);
+            total += share * eval_lit(look, vc, v, tx, ty, n, side, from, turn, hit_tri, smax, primary_lamp,
+                                      dice, gp, lamps, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes SANG_ACCEL_ARG);
 
             float3 bi;
-            if (look_bounce(look, v, dice, bi)) {
+            if (look_bounce_cached(look, vc, v, turn >= 2u, dice, bi)) {
                 float c_pdf = 0.0f;
-                float3 f_val = look_sends(look, v, bi, c_pdf);
+                float3 f_val = look_sends_cached(look, vc, v, bi, c_pdf);
                 if (c_pdf <= 0.0f) break;
                 dir = tx * bi.x + ty * bi.y + n * bi.z;
                 if (dot(dir, side) <= 0.0f) break;
@@ -1558,21 +1698,22 @@ inline float3 follow_path(float3 init_o, float3 init_dir,
                 o = from;
                 skip_tri = hit_tri;
             } else {
-                share *= look_let_in(look, v.z) / max(1.0f - look_shiny_share(look, v), 1e-6f);
+                share *= look_let_in(look, v.z) / max(1.0f - vc.share, 1e-6f);
                 ExitHit eh;
-                if (!eval_wander(look, p, side, hit_tri, dice, gp, nodes, tris, norms, looks, eh)) break;
+                if (!eval_wander(look, p, side, hit_tri, dice, gp, nodes, tris, norms, looks, eh SANG_ACCEL_ARG)) break;
                 share *= eh.share;
                 float3 etx, ety;
                 frame_of(eh.n, etx, ety);
                 float3 efrom = eh.p + eh.side * gp.eps;
                 GpuLook chalk = looks[gp.chalk_idx];
                 float smax2 = max(share.x, max(share.y, share.z));
-                total += share * eval_lit(chalk, float3(0.0f, 0.0f, 1.0f), etx, ety, eh.n, eh.side, efrom, turn, eh.tri, smax2,
-                                          dice, gp, lamps, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes);
+                ViewCache cvc = look_view_cache(chalk, float3(0.0f, 0.0f, 1.0f));
+                total += share * eval_lit(chalk, cvc, float3(0.0f, 0.0f, 1.0f), etx, ety, eh.n, eh.side, efrom, turn, eh.tri, smax2, primary_lamp,
+                                          dice, gp, lamps, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes SANG_ACCEL_ARG);
                 float3 ci;
-                if (!look_bounce(chalk, float3(0.0f, 0.0f, 1.0f), dice, ci)) break;
+                if (!look_bounce_cached(chalk, cvc, float3(0.0f, 0.0f, 1.0f), turn >= 2u, dice, ci)) break;
                 float c_pdf2 = 0.0f;
-                float3 f_val2 = look_sends(chalk, float3(0.0f, 0.0f, 1.0f), ci, c_pdf2);
+                float3 f_val2 = look_sends_cached(chalk, cvc, float3(0.0f, 0.0f, 1.0f), ci, c_pdf2);
                 if (c_pdf2 <= 0.0f) break;
                 dir = etx * ci.x + ety * ci.y + eh.n * ci.z;
                 if (dot(dir, eh.side) <= 0.0f) break;
@@ -1601,23 +1742,25 @@ inline float3 follow_path(float3 init_o, float3 init_dir,
 // ---------------- Adaptive Convergence Check ----------------
 
 inline bool tally_converged(thread const GpuTally& t) {
-    if (t.count < 8u || (t.count & 1u) != 0u) return false;
+    if (t.count < 8u || (t.count & 1u) != 0u || t.grp_k < 4u || (t.grp_k & 1u) != 0u) return false;
     float n = float(t.count);
     float inv_half = 2.0f / n;
     float3 m0 = float3(t.light0_x, t.light0_y, t.light0_z) * inv_half;
     float3 m1 = float3(t.light1_x, t.light1_y, t.light1_z) * inv_half;
     float3 mean = (m0 + m1) * 0.5f;
-    float lum = max(bright_f(mean), 0.08f);
+    float lum = max(bright_f(mean), 0.06f);
     float3 paint = float3(t.paint_x, t.paint_y, t.paint_z) / n;
     float3 facing = float3(t.facing_x, t.facing_y, t.facing_z) / n;
     bool is_edge = (t.paint_sq - dot(paint, paint) * n) > (0.02f * n)
                 || (t.facing_sq - dot(facing, facing) * n) > (0.05f * n);
-    float se_rel = is_edge ? 0.011f : 0.018f;
-    float diff_rel = is_edge ? 0.032f : 0.048f;
+    float se_rel = is_edge ? 0.013f : 0.022f;
+    float diff_rel = is_edge ? 0.036f : 0.056f;
     float3 d = abs(m0 - m1);
     if (max(d.x, max(d.y, d.z)) > diff_rel * lum) return false;
+    float k = float(t.grp_k);
+    float3 gm = float3(t.gmean_x, t.gmean_y, t.gmean_z) / k;
     float3 sq = float3(t.sq_x, t.sq_y, t.sq_z);
-    float3 vm = (sq - mean * mean * n) / ((n - 1.0f) * n);
+    float3 vm = (sq - gm * gm * k) / ((k - 1.0f) * k);
     float max_se2 = max(vm.x, max(vm.y, vm.z));
     float tol = se_rel * lum;
     return max_se2 <= tol * tol;
@@ -1641,6 +1784,9 @@ kernel void sanguine_path_trace(
     device const GpuLamp* lamps [[buffer(12)]],
     device const GpuGlow* glows [[buffer(13)]],
     device GpuTally* tallies [[buffer(14)]],
+#if defined(SANGUINE_HW_RT) && SANGUINE_HW_RT
+    primitive_acceleration_structure accel [[buffer(15)]],
+#endif
     uint2 gid [[thread_position_in_grid]]) {
 
     if (gid.x >= gp.width || gid.y >= gp.height) return;
@@ -1659,6 +1805,9 @@ kernel void sanguine_path_trace(
     if (gp.path_start == 0u) {
         t.light0_x = 0.0f; t.light0_y = 0.0f; t.light0_z = 0.0f; t.paint_sq = 0.0f;
         t.light1_x = 0.0f; t.light1_y = 0.0f; t.light1_z = 0.0f; t.facing_sq = 0.0f;
+        t.grp0_x = 0.0f; t.grp0_y = 0.0f; t.grp0_z = 0.0f; t.grp_c0 = 0u;
+        t.grp1_x = 0.0f; t.grp1_y = 0.0f; t.grp1_z = 0.0f; t.grp_c1 = 0u;
+        t.gmean_x = 0.0f; t.gmean_y = 0.0f; t.gmean_z = 0.0f; t.grp_k = 0u;
         t.sq_x = 0.0f; t.sq_y = 0.0f; t.sq_z = 0.0f; t.pad0 = 0.0f;
         t.paint_x = 0.0f; t.paint_y = 0.0f; t.paint_z = 0.0f; t.pad1 = 0.0f;
         t.facing_x = 0.0f; t.facing_y = 0.0f; t.facing_z = 0.0f; t.pad2 = 0.0f;
@@ -1685,6 +1834,7 @@ kernel void sanguine_path_trace(
         ulong pattern = dice_whole(dice);
         dice.pixel = pattern;
         dice.path = 0ULL;
+        dice.path_rev = 0ULL;
         dice.pairs = 0ULL;
         t.pattern_lo = uint(pattern & 0xFFFFFFFFULL);
         t.pattern_hi = uint(pattern >> 32);
@@ -1694,13 +1844,21 @@ kernel void sanguine_path_trace(
         dice.s = (ulong(t.rng_hi) << 32) | ulong(t.rng_lo);
         dice.pixel = (ulong(t.pattern_hi) << 32) | ulong(t.pattern_lo);
         dice.path = ulong(t.count);
+        dice.path_rev = turned32(dice.path >> 1);
         dice.pairs = 0ULL;
     }
+
+    uint lamp_n = gp.lamp_count;
+    bool strat_lamp = (lamp_n > 1u) && (gp.paths >= 24u) && (gp.paths >= 4u * lamp_n) && ((gp.flags & 1u) != 0u);
+    uint lamp_off = strat_lamp ? uint(dice.pixel % ulong(lamp_n)) : 0u;
+    uint cycle = strat_lamp ? (2u * lamp_n) : 4u;
+    uint full_cycles = strat_lamp ? ((gp.paths / cycle) * cycle) : 0u;
 
     uint end_path = min(gp.path_start + gp.path_count, gp.paths);
     uint i = gp.path_start;
     while (i < end_path) {
         dice.path = ulong(i);
+        dice.path_rev = turned32(ulong(i >> 1));
         dice.pairs = 0ULL;
         float2 ab = dice_pair(dice);
         float a = ab.x * 2.0f;
@@ -1722,16 +1880,45 @@ kernel void sanguine_path_trace(
         float3 seen_paint = float3(0.0f);
         float3 seen_facing = float3(0.0f);
         bool seen_done = false;
-        float3 light = follow_path(o, safe_normalize(dir), dice, seen_paint, seen_facing, seen_done,
+        bool in_strat = strat_lamp && (i < full_cycles);
+        uint primary_lamp = in_strat ? (((i >> 1) + lamp_off) % lamp_n) : 0xFFFFFFFFu;
+        float3 light = follow_path(o, safe_normalize(dir), primary_lamp, dice, seen_paint, seen_facing, seen_done,
                                    t.hard_flag, t.hit_any,
-                                   gp, ground_look, lamps, glows, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes);
+                                   gp, ground_look, lamps, glows, nodes, tris, norms, uvs, leans, tints, looks, wraps, slides, tex_bytes SANG_ACCEL_ARG);
         light *= gp.exposure;
-        if ((t.count & 1u) == 0u) {
+        bool half0 = ((t.count & 1u) == 0u);
+        if (half0) {
             t.light0_x += light.x; t.light0_y += light.y; t.light0_z += light.z;
         } else {
             t.light1_x += light.x; t.light1_y += light.y; t.light1_z += light.z;
         }
-        t.sq_x += light.x * light.x; t.sq_y += light.y * light.y; t.sq_z += light.z * light.z;
+        if (!in_strat) {
+            t.gmean_x += light.x; t.gmean_y += light.y; t.gmean_z += light.z;
+            t.sq_x += light.x * light.x; t.sq_y += light.y * light.y; t.sq_z += light.z * light.z;
+            t.grp_k += 1u;
+        } else if (half0) {
+            t.grp0_x += light.x; t.grp0_y += light.y; t.grp0_z += light.z;
+            t.grp_c0 += 1u;
+            if (t.grp_c0 == lamp_n) {
+                float inv_g = 1.0f / float(lamp_n);
+                float3 gm = float3(t.grp0_x, t.grp0_y, t.grp0_z) * inv_g;
+                t.gmean_x += gm.x; t.gmean_y += gm.y; t.gmean_z += gm.z;
+                t.sq_x += gm.x * gm.x; t.sq_y += gm.y * gm.y; t.sq_z += gm.z * gm.z;
+                t.grp_k += 1u;
+                t.grp0_x = 0.0f; t.grp0_y = 0.0f; t.grp0_z = 0.0f; t.grp_c0 = 0u;
+            }
+        } else {
+            t.grp1_x += light.x; t.grp1_y += light.y; t.grp1_z += light.z;
+            t.grp_c1 += 1u;
+            if (t.grp_c1 == lamp_n) {
+                float inv_g = 1.0f / float(lamp_n);
+                float3 gm = float3(t.grp1_x, t.grp1_y, t.grp1_z) * inv_g;
+                t.gmean_x += gm.x; t.gmean_y += gm.y; t.gmean_z += gm.z;
+                t.sq_x += gm.x * gm.x; t.sq_y += gm.y * gm.y; t.sq_z += gm.z * gm.z;
+                t.grp_k += 1u;
+                t.grp1_x = 0.0f; t.grp1_y = 0.0f; t.grp1_z = 0.0f; t.grp_c1 = 0u;
+            }
+        }
         t.paint_x += seen_paint.x; t.paint_y += seen_paint.y; t.paint_z += seen_paint.z;
         t.facing_x += seen_facing.x; t.facing_y += seen_facing.y; t.facing_z += seen_facing.z;
         t.paint_sq += dot(seen_paint, seen_paint);
@@ -1739,8 +1926,9 @@ kernel void sanguine_path_trace(
         t.count += 1u;
         i += 1u;
 
-        if (gp.adaptive != 0u && i < gp.paths && (i & 3u) == 0u) {
-            uint min_n = (t.hit_any == 0u) ? 8u : ((t.hard_flag != 0u) ? 16u : 12u);
+        if (gp.adaptive != 0u && i < gp.paths && (i % cycle) == 0u) {
+            uint min_base = strat_lamp ? (2u * cycle) : 8u;
+            uint min_n = (t.hit_any == 0u) ? max(8u, min_base) : ((t.hard_flag != 0u) ? max(16u, min_base) : max(12u, min_base));
             if (i >= min_n && tally_converged(t)) {
                 t.done_flag = 1u;
                 break;
@@ -1781,12 +1969,17 @@ kernel void sanguine_finalize_dots(
     float half_c = max(float(t.count / 2u), 1.0f);
     float3 one = float3(t.light0_x, t.light0_y, t.light0_z) / float((t.count + 1u) / 2u);
     float3 two = (t.count < 2u) ? one : (float3(t.light1_x, t.light1_y, t.light1_z) / half_c);
-    float3 mean = (float3(t.light0_x, t.light0_y, t.light0_z) + float3(t.light1_x, t.light1_y, t.light1_z)) / n;
     float3 paint = float3(t.paint_x, t.paint_y, t.paint_z) / n;
     float3 facing = float3(t.facing_x, t.facing_y, t.facing_z) / n;
     float less = 1.0f / max(n - 1.0f, 1.0f);
-    float3 off = (float3(t.sq_x, t.sq_y, t.sq_z) - mean * mean * n) * (less / half_c);
-    float3 vary = max(off, float3(0.0f));
+    float3 vary = float3(0.0f);
+    if (t.grp_k >= 2u) {
+        float k = float(t.grp_k);
+        float3 gm = float3(t.gmean_x, t.gmean_y, t.gmean_z) / k;
+        float half_k = max(float(t.grp_k / 2u), 1.0f);
+        float3 off = (float3(t.sq_x, t.sq_y, t.sq_z) - gm * gm * k) / (max(k - 1.0f, 1.0f) * half_k);
+        vary = max(off, float3(0.0f));
+    }
     float pv = max(t.paint_sq - dot(paint, paint) * n, 0.0f) * less / n;
     float fv = max(t.facing_sq - dot(facing, facing) * n, 0.0f) * less / n;
     bool sky = (facing.x == 0.0f && facing.y == 0.0f && facing.z == 0.0f
@@ -1907,14 +2100,21 @@ kernel void sanguine_denoise_nlm(
     }
 
     float2 g_k = give_buf[idx];
-    float3 s0 = float3(0.0f); float w0 = 0.0f;
-    float3 s1 = float3(0.0f); float w1 = 0.0f;
+    // Analytical (0, 0) self-weight (likeness(0) == 1.0), plus 88 multi-scale stride-2 neighbors
+    // (dense 5x5 core + stride-2 outer grid across full REACH=8 footprint = 3.25x fewer reads).
+    float3 s0 = float3(pk.one_x, pk.one_y, pk.one_z); float w0 = 1.0f;
+    float3 s1 = float3(pk.two_x, pk.two_y, pk.two_z); float w1 = 1.0f;
     const float inv_patch = 1.0f / 25.0f;
 
     for (int dy = -8; dy <= 8; ++dy) {
         int ty = y + dy;
         if (ty < 0 || ty >= h) continue;
+        int ay = abs(dy);
+        bool dy_even = ((ay & 1) == 0);
         for (int dx = -8; dx <= 8; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int ax = abs(dx);
+            if (!((ax <= 2 && ay <= 2) || (dy_even && ((ax & 1) == 0)))) continue;
             int tx = x + dx;
             if (tx < 0 || tx >= w) continue;
             device const GpuDot& q = dots[uint(ty * w + tx)];
