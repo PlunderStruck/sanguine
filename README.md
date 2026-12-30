@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/plunderstruck/sanguine.svg)](https://bloodpkg.org/pkg/plunderstruck/sanguine/)
+
 <p align="center">
   <img src="assets/sanguine.webp" alt="Sanguine: a red-eyed tree frog sitting on a planetary gearbox. The left edge is a red chalk drawing on torn paper, the rest is a photo" width="100%">
 </p>
